@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable
 import urllib.request
 
-from .paths import KBPaths, atomic_write_json, ensure_owned_by_target_user, load_state, save_state
+from .paths import KBPaths, atomic_write_json, create_ssl_context, ensure_owned_by_target_user, load_state, save_state
 
 
 def current_arch_key() -> str:
@@ -169,7 +169,7 @@ def download_and_install_runtime(
     fd_path = Path(tempfile.mktemp(prefix=".runtime-dl-", suffix=".tar.gz", dir=str(paths.data_dir)))
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "KeyboardBuddy/0.1"})
-        with urllib.request.urlopen(req, timeout=60) as resp, fd_path.open("wb") as out:
+        with urllib.request.urlopen(req, timeout=60, context=create_ssl_context()) as resp, fd_path.open("wb") as out:
             total = int(resp.headers.get("Content-Length") or expected_size or 0)
             downloaded = 0
             while True:

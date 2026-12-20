@@ -17,6 +17,7 @@ from .custom_phrase import HEADER as CUSTOM_PHRASE_HEADER
 from .paths import (
     KBPaths,
     atomic_write_json,
+    create_ssl_context,
     ensure_owned_by_target_user,
     load_state,
     run_as_target_user,
@@ -70,7 +71,7 @@ def list_catalog_with_status(plugin_dir: Path, paths: KBPaths) -> list[dict[str,
 
 def _download_file(url: str, dest: Path, on_progress: Callable[[int, int], None] | None = None) -> None:
     req = urllib.request.Request(url, headers={"User-Agent": "KeyboardBuddy/0.1"})
-    with urllib.request.urlopen(req, timeout=90) as resp, dest.open("wb") as out:
+    with urllib.request.urlopen(req, timeout=90, context=create_ssl_context()) as resp, dest.open("wb") as out:
         total = int(resp.headers.get("Content-Length") or 0)
         done = 0
         while True:
@@ -109,7 +110,7 @@ def download_repo(
             else:
                 api_url = f"https://api.github.com/repos/{slug}/releases/latest"
                 req = urllib.request.Request(api_url, headers={"User-Agent": "KeyboardBuddy/0.1"})
-                rel = json.loads(urllib.request.urlopen(req, timeout=20).read().decode("utf-8"))
+                rel = json.loads(urllib.request.urlopen(req, timeout=20, context=create_ssl_context()).read().decode("utf-8"))
                 version_ref = str(rel.get("tag_name") or "latest")
                 assets = rel.get("assets") or []
                 dict_asset = next((a for a in assets if str(a.get("name", "")).endswith(".dict.yaml")), None)

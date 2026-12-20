@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import ssl
 import subprocess
 import tempfile
 from typing import Any
@@ -239,3 +240,16 @@ def run_as_target_user(
         timeout=timeout,
         check=False,
     )
+
+
+def create_ssl_context() -> ssl.SSLContext:
+    """Load SteamOS / Linux system CA bundle explicitly inside PyInstaller PluginLoader."""
+    for cafile in (
+        os.environ.get("SSL_CERT_FILE"),
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+    ):
+        if cafile and os.path.isfile(cafile):
+            return ssl.create_default_context(cafile=cafile)
+    return ssl.create_default_context()
