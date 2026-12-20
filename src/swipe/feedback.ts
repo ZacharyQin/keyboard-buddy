@@ -4,6 +4,7 @@ export interface TracePoint {
   time: number;
   x: number;
   y: number;
+  seg?: number;
   mapped?: boolean;
   contact?: number;
   controller?: number;
@@ -26,6 +27,7 @@ export interface FeedbackKey {
 interface Point {
   x: number;
   y: number;
+  seg?: number;
 }
 
 interface TrailPoint extends Point {
@@ -47,8 +49,8 @@ const SVG = "http://www.w3.org/2000/svg";
 const finite = (point: Point) => Number.isFinite(point.x) && Number.isFinite(point.y);
 const coordinate = (value: number) => Number(value.toFixed(2));
 
-export function smoothPath(points: readonly Point[]): string {
-  if (!points.length || points.some(point => !finite(point))) return "";
+function smoothContiguousRun(points: readonly Point[]): string {
+  if (!points.length) return "";
   const pair = (point: Point) => `${coordinate(point.x)} ${coordinate(point.y)}`;
   let path = `M ${pair(points[0])}`;
   for (let index = 1; index < points.length - 1; index++) {
@@ -57,6 +59,20 @@ export function smoothPath(points: readonly Point[]): string {
   }
   if (points.length > 1) path += ` L ${pair(points[points.length - 1])}`;
   return path;
+}
+
+export function smoothPath(points: readonly Point[]): string {
+  if (!points.length || points.some(point => !finite(point))) return "";
+  const runs: Point[][] = [];
+  for (const pt of points) {
+    const lastRun = runs[runs.length - 1];
+    if (!lastRun || (pt.seg !== undefined && lastRun[0].seg !== undefined && pt.seg !== lastRun[0].seg)) {
+      runs.push([pt]);
+    } else {
+      lastRun.push(pt);
+    }
+  }
+  return runs.map(smoothContiguousRun).filter(Boolean).join(" ");
 }
 
 export function crossesKey(a: Point, b: Point, rect: FeedbackRect): boolean {
@@ -88,7 +104,6 @@ export class KeyboardFeedback implements CaptureFeedback {
   private readonly id = `kb-swipe-${Math.random().toString(36).slice(2)}`;
   private readonly style: HTMLStyleElement;
   private readonly svg: SVGSVGElement;
-  private readonly bounds: FeedbackRect;
   private readonly strokes = new Map<Hand, Stroke>();
   private readonly hits = new Map<HTMLElement, number>();
   private readonly painted = new Set<HTMLElement>();
@@ -111,14 +126,11 @@ export class KeyboardFeedback implements CaptureFeedback {
     this.view = document.defaultView;
     const rect = root.getBoundingClientRect();
     const scale = Number.isFinite(rectToViewportScale) && rectToViewportScale > 0 ? rectToViewportScale : 1;
-    this.bounds = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
     this.style = document.createElement("style");
     this.style.textContent = `[data-kb-swipe-key="${this.id}"]{background-color:rgba(98,217,245,.72)!important;box-shadow:inset 0 0 0 2px rgba(194,236,255,.9),inset 0 -3px 0 rgba(0,0,0,.24)!important;filter:brightness(1.2)!important;transform:translateY(2px) scale(.96)!important;transform-origin:center!important}`;
     this.svg = document.createElementNS(SVG, "svg");
     this.svg.setAttribute("data-kb-swipe-trail", this.id);
     this.svg.setAttribute("aria-hidden", "true");
-    // Align viewBox directly to root getBoundingClientRect() coordinates so both bottom/top
-    // docked OSKs and zoomed StandaloneKeyboard render trails without offset clipping.
     this.svg.setAttribute("viewBox", `${rect.x} ${rect.y} ${rect.width} ${rect.height}`);
     this.svg.style.cssText = `position:fixed;left:${rect.x * scale}px;top:${rect.y * scale}px;width:${rect.width * scale}px;height:${rect.height * scale}px;pointer-events:none;overflow:hidden;z-index:2147483646`;
     for (const hand of HANDS) {
@@ -166,10 +178,11 @@ export class KeyboardFeedback implements CaptureFeedback {
     if (!stroke) return;
     const now = performance.now();
     const prev = stroke.points[stroke.points.length - 1];
+    const sameSeg = prev && (point.seg === undefined || prev.seg === undefined || point.seg === prev.seg);
     stroke.down = true;
-    stroke.points.push({ x: point.x, y: point.y, at: now });
+    stroke.points.push({ x: point.x, y: point.y, seg: point.seg, at: now });
     if (stroke.points.length > MAX_POINTS) stroke.points.splice(0, stroke.points.length - MAX_POINTS);
-    this.paintKey(prev, point, now);
+    this.paintKey(sameSeg ? prev : undefined, point, now);
     this.draw(hand);
     this.schedule();
   }

@@ -89,11 +89,16 @@ export interface SwipeGeometryResult {
   feedbackKeys: FeedbackKey[];
 }
 
-const DEFAULT_LPAD_TOUCH = 38;
-const DEFAULT_RPAD_TOUCH = 40;
-const STICK_TOUCH_BUTTONS = new Set([42, 43]);
+// SteamUI v.pR gamepad enum (chunk~fac4c69429.js): LSTICK_TOUCH=17, RSTICK_TOUCH=18, LPAD_TOUCH=19, LPAD_CLICK=20, RPAD_TOUCH=21, RPAD_CLICK=22
+const DEFAULT_LPAD_TOUCH = 19;
+const DEFAULT_RPAD_TOUCH = 21;
+const TRACKPAD_HALF_SPAN_RATIO = 0.55;
 const LONG_PRESS_LOCK_MS = 430;
-const BIMANUAL_HANDOFF_MS = 110;
+const BIMANUAL_HANDOFF_MS = 185;
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
 
 function asRecord(value: unknown): Record<string, any> | undefined {
   return value !== null && (typeof value === "object" || typeof value === "function")
@@ -191,8 +196,6 @@ export function computeCoordinateScales(root: HTMLElement): { touchScale: number
   if (Math.abs(cssZoom - 1) < 0.02) return { touchScale: 1, rectToViewportScale: 1 };
   const rectWidth = root.getBoundingClientRect().width;
   const offsetWidth = root.offsetWidth;
-  // Pre-Chrome 128 (Steam CEF 126): getBoundingClientRect() & trackpad coords are unzoomed,
-  // whereas Touch.clientX/Y and fixed viewport overlays are zoomed by cssZoom.
   if (offsetWidth > 0 && Math.abs(rectWidth / offsetWidth - 1) < 0.08) {
     return { touchScale: cssZoom, rectToViewportScale: cssZoom };
   }
@@ -225,6 +228,30 @@ export function extractSwipeGeometry(root: HTMLElement): SwipeGeometryResult | u
       rectToViewportScale: scales.rectToViewportScale,
     },
     feedbackKeys,
+  };
+}
+
+/**
+ * Mirrors Valve's `Pe` TouchpadPointerContainer 55%/55% keyboard projection:
+ * - LeftTrackpad:  left = kb.x,               width = 0.55 * kb.width (0% ~ 55%)
+ * - RightTrackpad: left = kb.x + 0.45 * kb.w, width = 0.55 * kb.width (45% ~ 100%)
+ * Used to recover Frame-1 coordinates when Valve's `Pe` is still unmounted (`!a?.active`).
+ */
+export function projectTrackpadAnalog(
+  hand: "left" | "right",
+  rawX: number,
+  rawY: number,
+  kbRect: { x: number; y: number; width: number; height: number },
+  inputScale = 1.25,
+): { x: number; y: number } | undefined {
+  if (!Number.isFinite(rawX) || !Number.isFinite(rawY) || kbRect.width <= 0 || kbRect.height <= 0) return undefined;
+  const spanWidth = kbRect.width * TRACKPAD_HALF_SPAN_RATIO;
+  const left = hand === "left" ? kbRect.x : kbRect.x + kbRect.width * (1 - TRACKPAD_HALF_SPAN_RATIO);
+  const tx = 0.5 * (1 + clamp(rawX * inputScale, -1, 1));
+  const ty = 0.5 * (1 - clamp(rawY * inputScale, -1, 1));
+  return {
+    x: left + spanWidth * tx,
+    y: kbRect.y + kbRect.height * ty,
   };
 }
 
@@ -380,13 +407,6 @@ export interface TouchCaptureOptions {
   onComplete(trace: InputTrace): void;
 }
 
-/**
- * iPhone QuickPath-style touchscreen tap vs. long-press vs. swipe auto-classifier:
- * - Single-key tap inside start key: untouched native HandleTouchEnd at 0ms extra latency.
- * - Multi-finger overlapping tap / Shift chord: immediately released to native OSK.
- * - Hold >= 430ms inside start key (or extended accent menu open): locked as native long-press.
- * - Exit start key boundary (< 430ms): claims swipe, purges Valve touch state, records 60fps trail.
- */
 export class NativeTouchCapture {
   private disposed = false;
   private sequence?: {
@@ -420,6 +440,7 @@ export class NativeTouchCapture {
       time: now,
       x: touch.clientX / scale,
       y: touch.clientY / scale,
+      seg: 0,
       mapped: true,
       contact: touch.identifier,
     };
@@ -453,7 +474,6 @@ export class NativeTouchCapture {
 
   private onTouchStart = (event: TouchEvent): void => {
     if (this.disposed) return;
-    // Second finger down before swipe claim -> fast multi-thumb typing or Shift chord; release immediately
     if (this.sequence) {
       if (!this.sequence.claimed && event.touches.length > 1) {
         this.sequence = undefined;
@@ -593,11 +613,13 @@ export interface PadCaptureOptions {
 }
 
 /**
- * Zero-trigger dual-trackpad click-vs-glide auto-classifier:
- * - No L2/R2 trigger required: glide one or both thumbs concurrently across trackpads.
- * - Any click / trigger / button press immediately aborts swipe for that contact session so
- *   point-and-click single-key typing works natively without interference.
- * - Supports 110ms bimanual handoff grace window for alternating left/right thumb strokes.
+ * Cooperative bimanual dual-trackpad capture for spelling ONE single word/phrase across
+ * Left (0%~55%) and Right (45%~100%) keyboard halves:
+ * - Zero L2/R2 trigger required; any click/button press aborts swipe into native single-key tap.
+ * - Tracks per-pad lift-and-reland sub-stroke IDs (`seg`) so multi-touch ping-pong across both
+ *   pads (e.g. R:'k' -> L:'e' -> R:'y' -> L:'b' -> R:'o' -> L:'a-r-d') synthesizes ONE word
+ *   without interpolating fake mid-air lines.
+ * - Recovers Frame-1 coordinates directly from `(rawX, rawY)` when Valve's `Pe` is unmounted.
  */
 export class DualPadSwipeCapture {
   private disposed = false;
@@ -606,6 +628,9 @@ export class DualPadSwipeCapture {
   private trace?: InputTrace;
   private visitedKeys = new Set<string>();
   private streamLengths: { left: number; right: number } = { left: 0, right: 0 };
+  private segIds: { left: number; right: number } = { left: -1, right: -1 };
+  private handTouching: { left: boolean; right: boolean } = { left: false, right: false };
+  private inputScale = 1.25;
   private feedbackView?: CaptureFeedback;
   private trailStarted = false;
   private handoffTimer: ReturnType<typeof setTimeout> | undefined;
@@ -634,6 +659,11 @@ export class DualPadSwipeCapture {
     return undefined;
   }
 
+  private isCapacitiveStickTouch(button: number): boolean {
+    const lpad = this.binding.padButtons.left;
+    return button === lpad - 2 || button === lpad - 1 || button === 17 || button === 18 || button === 42 || button === 43;
+  }
+
   private clearHandoffTimer(): void {
     if (this.handoffTimer !== undefined) {
       clearTimeout(this.handoffTimer);
@@ -657,6 +687,8 @@ export class DualPadSwipeCapture {
     };
     this.visitedKeys.clear();
     this.streamLengths = { left: 0, right: 0 };
+    this.segIds = { left: -1, right: -1 };
+    this.handTouching = { left: false, right: false };
     this.trailStarted = false;
   }
 
@@ -670,7 +702,7 @@ export class DualPadSwipeCapture {
     if (this.disposed || event.bRepeat || event.repeat) return;
     const hand = this.padHand(event.button);
     if (!hand) {
-      if (down && !STICK_TOUCH_BUTTONS.has(event.button)) {
+      if (down && !this.isCapacitiveStickTouch(event.button)) {
         this.abortByClick();
       }
       return;
@@ -686,9 +718,17 @@ export class DualPadSwipeCapture {
       }
       if (!this.suppressedByClick) {
         this.ensureSession();
+        if (!this.handTouching[hand]) {
+          this.handTouching[hand] = true;
+          this.segIds[hand] += 1;
+        }
       }
     } else {
       this.activeContacts.delete(contactKey);
+      const anySameHandLeft = [...this.activeContacts].some(k => k.startsWith(`${hand}:`));
+      if (!anySameHandLeft) {
+        this.handTouching[hand] = false;
+      }
       try {
         this.feedbackView?.release(hand);
       } catch {
@@ -718,6 +758,40 @@ export class DualPadSwipeCapture {
     }
   }
 
+  private resolveScreenCoordinates(
+    hand: "left" | "right",
+    rawX: number,
+    rawY: number,
+  ): { x: number; y: number } | undefined {
+    const position = hand === "left" ? this.binding.keyboard.m_leftTrackpad : this.binding.keyboard.m_rightTrackpad;
+    const kbRect =
+      typeof this.binding.root.getBoundingClientRect === "function"
+        ? this.binding.root.getBoundingClientRect()
+        : undefined;
+
+    if (position?.active && Number.isFinite(position.x) && Number.isFinite(position.y)) {
+      if (kbRect && kbRect.width > 0 && Math.abs(rawX) > 0.15) {
+        const spanW = kbRect.width * TRACKPAD_HALF_SPAN_RATIO;
+        const left = hand === "left" ? kbRect.x : kbRect.x + kbRect.width * (1 - TRACKPAD_HALF_SPAN_RATIO);
+        const tx = (position.x - left) / spanW;
+        const unclamped = 2 * tx - 1;
+        if (Math.abs(unclamped) < 0.96) {
+          const est = unclamped / rawX;
+          if (Number.isFinite(est) && est >= 0.5 && est <= 2.5) {
+            this.inputScale = est;
+          }
+        }
+      }
+      return { x: position.x, y: position.y };
+    }
+
+    // Frame-1 fallback when Valve's Pe component has not mounted TouchpadPointerContainer yet
+    if (kbRect && (rawX !== 0 || rawY !== 0)) {
+      return projectTrackpadAnalog(hand, rawX, rawY, kbRect, this.inputScale);
+    }
+    return undefined;
+  }
+
   private onAnalog(pad: number, controller: number, rawX: number, rawY: number): void {
     if (this.disposed || this.suppressedByClick) return;
     const hand = this.padHand(pad);
@@ -726,21 +800,28 @@ export class DualPadSwipeCapture {
       this.abortByClick();
       return;
     }
-    const position = hand === "left" ? this.binding.keyboard.m_leftTrackpad : this.binding.keyboard.m_rightTrackpad;
-    if (!position?.active || !Number.isFinite(position.x) || !Number.isFinite(position.y)) return;
 
-    // Ensure contact is tracked even if analog frame arrives slightly before touch-down button event
+    const coords = this.resolveScreenCoordinates(hand, rawX, rawY);
+    if (!coords) return;
+
     const contactKey = `${hand}:${controller ?? 0}`;
     if (!this.activeContacts.has(contactKey)) {
       this.clearHandoffTimer();
       this.activeContacts.add(contactKey);
     }
     this.ensureSession();
+    if (!this.handTouching[hand]) {
+      this.handTouching[hand] = true;
+      this.segIds[hand] += 1;
+    }
+
     const trace = this.trace!;
+    const seg = Math.max(0, this.segIds[hand]);
     const point: TracePoint = {
       time: performance.now(),
-      x: position.x,
-      y: position.y,
+      x: coords.x,
+      y: coords.y,
+      seg,
       rawX,
       rawY,
       controller,
@@ -748,17 +829,18 @@ export class DualPadSwipeCapture {
     };
     const stream = trace.points[hand];
     const prev = stream[stream.length - 1];
-    if (prev) {
-      const seg = Math.hypot(point.x - prev.x, point.y - prev.y);
-      if (seg < 0.75 && point.time - prev.time < 12) return;
-      this.streamLengths[hand] += seg;
+    if (prev && prev.seg === seg) {
+      const dist = Math.hypot(point.x - prev.x, point.y - prev.y);
+      if (dist < 0.75 && point.time - prev.time < 12) return;
+      this.streamLengths[hand] += dist;
     }
     stream.push(point);
     const hit = hitKeyAt(this.geometry, point.x, point.y);
     if (hit) this.visitedKeys.add(hit.key);
 
     const maxStream = Math.max(this.streamLengths.left, this.streamLengths.right);
-    if (!this.trailStarted && maxStream >= this.geometry.medianWidth * 0.5) {
+    const multiTouchActive = trace.points.left.length > 0 && trace.points.right.length > 0;
+    if (!this.trailStarted && (maxStream >= this.geometry.medianWidth * 0.5 || (multiTouchActive && this.visitedKeys.size >= 2))) {
       this.trailStarted = true;
       this.feedbackView = this.createFeedback();
       try {
@@ -783,11 +865,10 @@ export class DualPadSwipeCapture {
     const trace = this.trace;
     if (!trace) return;
     const maxStream = Math.max(this.streamLengths.left, this.streamLengths.right);
-    const validGlide =
-      this.visitedKeys.size >= 2 &&
-      (maxStream >= this.geometry.medianWidth * 0.95 ||
-        (trace.points.left.length > 0 && trace.points.right.length > 0 && maxStream >= this.geometry.medianWidth * 0.65));
-    if (validGlide) {
+    const bothHandsParticipated = trace.points.left.length > 0 && trace.points.right.length > 0;
+    const validBimanualWord =
+      this.visitedKeys.size >= 2 && (maxStream >= this.geometry.medianWidth * 0.9 || bothHandsParticipated);
+    if (validBimanualWord) {
       this.finish("completed");
     } else {
       this.finish("canceled", "insufficient glide");

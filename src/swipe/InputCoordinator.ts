@@ -175,9 +175,9 @@ export class InputCoordinator {
       const compactTrace = {
         mode: trace.mode,
         points: {
-          touch: trace.points.touch.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time) })),
-          left: trace.points.left.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time) })),
-          right: trace.points.right.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time) })),
+          touch: trace.points.touch.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time), seg: p.seg ?? 0 })),
+          left: trace.points.left.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time), seg: p.seg ?? 0 })),
+          right: trace.points.right.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time), seg: p.seg ?? 0 })),
         },
       };
       const result = await swipeDecodeTrace(language, compactTrace, entry.geometry.keys);

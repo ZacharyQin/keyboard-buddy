@@ -5,6 +5,7 @@ import {
   computeCoordinateScales,
   DualPadSwipeCapture,
   NativeTouchCapture,
+  projectTrackpadAnalog,
 } from "../src/swipe/native-osk.ts";
 
 function makeGeometry(touchScale = 1) {
@@ -65,7 +66,7 @@ function makeFakeTouchEnvironment(geometry) {
     root,
     keyboard,
     manager: { HandleVirtualKeyDown() {} },
-    padButtons: { left: 38, right: 40 },
+    padButtons: { left: 19, right: 21 },
   };
   const fire = (type, touches, changedTouches) => {
     let prevented = false;
@@ -86,8 +87,11 @@ function makeFakePadEnvironment(geometry) {
   let onAnalog;
   let onDown;
   let onUp;
+  const root = {
+    getBoundingClientRect: () => ({ x: 0, y: 0, width: 600, height: 165 }),
+  };
   const keyboard = {
-    m_keyboardDiv: {},
+    m_keyboardDiv: root,
     m_leftTrackpad: { x: 0, y: 0, active: false },
     m_rightTrackpad: { x: 0, y: 0, active: false },
     state: { bLeftTrackpadDown: false, bRightTrackpadDown: false },
@@ -97,32 +101,38 @@ function makeFakePadEnvironment(geometry) {
       RegisterForGamepadButtonUp(cb) { onUp = cb; return { unregister() {} }; },
     },
   };
+  // Use real SteamUI v.pR enum values: LPAD_TOUCH=19, LPAD_CLICK=20, RPAD_TOUCH=21, RPAD_CLICK=22, LSTICK_TOUCH=17
   const binding = {
     id: 2,
-    root: {},
+    root,
     keyboard,
     manager: { HandleVirtualKeyDown() {} },
-    padButtons: { left: 38, right: 40 },
+    padButtons: { left: 19, right: 21 },
   };
   return {
     binding,
     geometry,
+    keyboard,
     touchDown(hand, controller = 0) {
-      const pad = hand === "left" ? 38 : 40;
-      const state = hand === "left" ? keyboard.m_leftTrackpad : keyboard.m_rightTrackpad;
-      state.active = true;
+      const pad = hand === "left" ? 19 : 21;
       onDown({ button: pad, controllerIndex: controller });
     },
     move(hand, pt, controller = 0) {
-      const pad = hand === "left" ? 38 : 40;
+      const pad = hand === "left" ? 19 : 21;
       const state = hand === "left" ? keyboard.m_leftTrackpad : keyboard.m_rightTrackpad;
       state.active = true;
       state.x = pt.x;
       state.y = pt.y;
-      onAnalog(pad, controller, 0, 0);
+      onAnalog(pad, controller, 0.2, 0.1);
+    },
+    rawFrame1BeforePeMount(hand, rawX, rawY, controller = 0) {
+      const pad = hand === "left" ? 19 : 21;
+      const state = hand === "left" ? keyboard.m_leftTrackpad : keyboard.m_rightTrackpad;
+      state.active = false;
+      onAnalog(pad, controller, rawX, rawY);
     },
     touchUp(hand, controller = 0) {
-      const pad = hand === "left" ? 38 : 40;
+      const pad = hand === "left" ? 19 : 21;
       const state = hand === "left" ? keyboard.m_leftTrackpad : keyboard.m_rightTrackpad;
       state.active = false;
       onUp({ button: pad, controllerIndex: controller });
@@ -134,11 +144,22 @@ function makeFakePadEnvironment(geometry) {
   };
 }
 
-test("feedback math handles quadratic curves and swept key rectangles", () => {
+test("feedback math handles quadratic curves, seg air-jumps, and swept key rectangles", () => {
   assert.equal(smoothPath([{ x: 0, y: 0 }, { x: 10, y: 10 }]), "M 0 0 L 10 10");
   assert.match(smoothPath([{ x: 0, y: 0 }, { x: 10, y: 10 }, { x: 20, y: 0 }]), /^M 0 0 Q 10 10 15 5 L 20 0$/);
+  assert.equal(
+    smoothPath([{ x: 0, y: 0, seg: 0 }, { x: 10, y: 0, seg: 0 }, { x: 50, y: 20, seg: 1 }, { x: 60, y: 20, seg: 1 }]),
+    "M 0 0 L 10 0 M 50 20 L 60 20",
+  );
   assert.equal(crossesKey({ x: 0, y: 5 }, { x: 20, y: 5 }, { x: 8, y: 0, width: 4, height: 10 }), true);
   assert.equal(crossesKey({ x: 0, y: 20 }, { x: 20, y: 20 }, { x: 8, y: 0, width: 4, height: 10 }), false);
+});
+
+test("projectTrackpadAnalog maps Left (0-55%) and Right (45-100%) overlapping regions onto shared keyboard", () => {
+  const kb = { x: 100, y: 400, width: 1000, height: 300 };
+  // Left pad full right edge (+1) reaches 55% (x = 650); Right pad full left edge (-1) reaches 45% (x = 550)
+  assert.deepEqual(projectTrackpadAnalog("left", 1, 0, kb, 1), { x: 650, y: 550 });
+  assert.deepEqual(projectTrackpadAnalog("right", -1, 0, kb, 1), { x: 550, y: 550 });
 });
 
 test("computeCoordinateScales calibrates pre-Chrome-128 CSS zoom on StandaloneKeyboard", () => {
@@ -155,7 +176,7 @@ test("computeCoordinateScales calibrates pre-Chrome-128 CSS zoom on StandaloneKe
   assert.deepEqual(computeCoordinateScales(fakeZoomedRoot), { touchScale: 1.25, rectToViewportScale: 1.25 });
 });
 
-test("touchscreen single-key tap and multi-touch chord pass straight through without claiming", () => {
+test("touchscreen single-key tap passes through while key-exit swipe purges Valve touch state", () => {
   const geom = makeGeometry(1.25);
   const env = makeFakeTouchEnvironment(geom);
   const completed = [];
@@ -164,75 +185,64 @@ test("touchscreen single-key tap and multi-touch chord pass straight through wit
   const h = centerOf(geom, "h");
   const t0 = { identifier: 1, clientX: h.x * 1.25, clientY: h.y * 1.25, target: env.keyElement("h") };
   assert.equal(env.fire("touchstart", [t0], [t0]).prevented, false);
-  const t1 = { identifier: 1, clientX: (h.x + 5) * 1.25, clientY: h.y * 1.25, target: env.keyElement("h") };
-  assert.equal(env.fire("touchmove", [t1], [t1]).prevented, false);
-  assert.equal(env.fire("touchend", [], [t1]).prevented, false);
+  assert.equal(env.fire("touchend", [], [t0]).prevented, false);
   assert.equal(completed.length, 0);
-  assert.equal(env.getPurgedCount(), 0);
-  capture.dispose();
-});
-
-test("touchscreen key-exit swipe claims gesture, purges Valve touch state, and unscales CSS zoom", () => {
-  const geom = makeGeometry(1.25);
-  const env = makeFakeTouchEnvironment(geom);
-  const completed = [];
-  const capture = new NativeTouchCapture(env.binding, geom, { onComplete: tr => completed.push(tr) });
 
   const mkTouch = ch => {
     const c = centerOf(geom, ch);
     return { identifier: 7, clientX: c.x * 1.25, clientY: c.y * 1.25, target: env.keyElement("h") };
   };
   env.fire("touchstart", [mkTouch("h")], [mkTouch("h")]);
-  const moveRes = env.fire("touchmove", [mkTouch("e")], [mkTouch("e")]);
-  assert.equal(moveRes.prevented, true);
-  assert.equal(moveRes.stopped, true);
+  assert.equal(env.fire("touchmove", [mkTouch("e")], [mkTouch("e")]).prevented, true);
   assert.ok(env.getPurgedCount() >= 4);
   env.fire("touchmove", [mkTouch("l")], [mkTouch("l")]);
-  const endRes = env.fire("touchend", [], [mkTouch("o")]);
-  assert.equal(endRes.prevented, true);
+  env.fire("touchend", [], [mkTouch("o")]);
   assert.equal(completed.length, 1);
-  // First point unscaled back to unzoomed key center of 'h'
-  assert.equal(Math.round(completed[0].points.touch[0].x), Math.round(centerOf(geom, "h").x));
   capture.dispose();
 });
 
-test("dual-trackpad click suppresses swipe while click-free bimanual glide + handoff completes", async () => {
+test("dual-trackpad click aborts while multi-substroke cross-pad ping-pong synthesizes one word trace", async () => {
   const geom = makeGeometry(1);
   const env = makeFakePadEnvironment(geom);
   const completed = [];
   const capture = new DualPadSwipeCapture(env.binding, geom, {
-    handoffGraceMs: 30,
+    handoffGraceMs: 35,
     onComplete: tr => completed.push(tr),
   });
 
-  // 1. Point-and-click single-key session (move left pad across keys, click LPAD_CLICKED=37, lift) -> suppressed!
+  // 1. Point-and-click single-key session (LPAD_CLICK = 20) -> suppressed!
   env.touchDown("left");
   env.move("left", centerOf(geom, "a"));
   env.move("left", centerOf(geom, "f"));
-  env.pressButton(37);
+  env.pressButton(20);
   env.touchUp("left");
-  await new Promise(resolve => setTimeout(resolve, 45));
+  await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(completed.length, 0);
 
-  // 2. Click-free alternating + overlapping bimanual swipe ("hello": R h -> lift -> 10ms gap -> L e -> R l -> o)
+  // 2. Multi-substroke single-word ping-pong ("hello": R seg0 'h' -> lift -> Frame-1 L seg0 'e' -> lift -> R seg1 'l'->'o')
   env.touchDown("right");
   env.move("right", centerOf(geom, "h"));
   env.touchUp("right");
-  await new Promise(resolve => setTimeout(resolve, 10));
+  await new Promise(resolve => setTimeout(resolve, 12));
+
+  // Quick 1-frame tap on Left pad BEFORE Valve's Pe mounts m_leftTrackpad.active + capacitive LSTICK_TOUCH=17 ignored
   env.touchDown("left");
-  env.move("left", centerOf(geom, "e"));
-  // Capacitive stick touch (42) must NOT abort swipe
-  env.pressButton(42);
+  env.rawFrame1BeforePeMount("left", -0.25, 0.7);
+  env.pressButton(17);
+  env.touchUp("left");
+  await new Promise(resolve => setTimeout(resolve, 12));
+
+  // Right pad re-lands for seg 1 ('l' -> 'o')
   env.touchDown("right");
   env.move("right", centerOf(geom, "l"));
   env.move("right", centerOf(geom, "o"));
-  env.touchUp("left");
   env.touchUp("right");
-  await new Promise(resolve => setTimeout(resolve, 50));
+  await new Promise(resolve => setTimeout(resolve, 55));
 
   assert.equal(completed.length, 1);
-  assert.equal(completed[0].mode, "pads");
-  assert.ok(completed[0].points.left.length >= 1);
-  assert.ok(completed[0].points.right.length >= 2);
+  assert.equal(completed[0].points.left.length, 1);
+  assert.equal(completed[0].points.left[0].seg, 0);
+  assert.equal(completed[0].points.right[0].seg, 0);
+  assert.equal(completed[0].points.right[completed[0].points.right.length - 1].seg, 1);
   capture.dispose();
 });

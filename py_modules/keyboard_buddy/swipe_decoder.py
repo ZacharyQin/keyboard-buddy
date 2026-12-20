@@ -1,14 +1,10 @@
-"""Pure-Python C-Scheme kinematic & 2-cursor swipe decoder with D-Scheme .so slot.
+"""Pure-Python C-Scheme kinematic & 2-cursor bimanual swipe decoder with D-Scheme .so slot.
 
-Supports:
-- Single-stream touchscreen continuous swipe (1-cursor segment-aligned Trie beam search)
-- Bimanual dual-trackpad concurrent/alternating swipe & 1-key tap + stroke mixing
-  (2-cursor `(idx_L, idx_R)` state space with soft cross-hand temporal phase cost)
-- English 10k Opt-in Prefix-Trie decoding with Bayesian log-frequency prior
-- Mandarin ~415 closed-inventory Syllable Loop-Trie producing Top-K apostrophe-delimited
-  syllable paths for sub-millisecond `librime` lexical reranking
-- Pluggable `StrokeEncoder` protocol reserving a self-contained Linux `.so` (`ctypes`)
-  slot for future Opt-in 1D-TCN CTC neural encoding without ML runtime dependencies
+Steam Deck Dual-Trackpad Principle:
+- Left trackpad covers 0%~55% and Right trackpad covers 45%~100% of ONE shared QWERTY keyboard.
+- Both thumbs collaborate (via simultaneous overlap, alternating cross-hand ping-pong, or
+  1-key tap on one pad + multi-key glide on the other, including multiple lift-and-reland
+  sub-strokes `seg` on the same pad) to spell ONE single word or ONE single Mandarin phrase.
 """
 from __future__ import annotations
 
@@ -22,8 +18,6 @@ from typing import Any, Protocol, Sequence
 from .paths import KBPaths
 
 
-# Closed standard Mandarin Hanyu Pinyin syllable inventory (QWERTY a-z + v for u-umlaut).
-# Explicitly excludes English words from mixed Rime dictionaries (e.g. melt_eng).
 _HIGH_FREQ_SYLLABLES: tuple[str, ...] = (
     "de", "shi", "yi", "bu", "you", "zhi", "le", "zai", "ren", "wo", "ta", "zhe",
     "ge", "shang", "men", "lai", "dao", "shuo", "guo", "wei", "zi", "zhong", "ni",
@@ -36,7 +30,7 @@ _HIGH_FREQ_SYLLABLES: tuple[str, ...] = (
     "han", "feng", "yu", "dong", "wan", "qian", "bai", "ling", "san", "si", "qi",
     "ba", "jiu", "nian", "yue", "ri", "fen", "miao", "xin", "wen", "zhen", "chang",
     "kuai", "man", "di", "duan", "fang", "bian", "ti", "jie", "yuan", "yin", "zen",
-    "me", "na", "shen", "bei", "nan", "wai", "nei", "hou", "suo", "yi", "er",
+    "me", "na", "shen", "bei", "nan", "wai", "nei", "hou", "suo", "er",
 )
 
 _ALL_MANDARIN_SYLLABLES_RAW = """
@@ -94,8 +88,8 @@ MANDARIN_SYLLABLES: tuple[str, ...] = tuple(sorted(MANDARIN_SYLLABLE_PRIORS))
 class KeyLayout:
     """Normalized 26-key QWERTY layout in key-width units."""
 
-    centers: tuple[tuple[float, float], ...]  # length 26, indexed by ord(ch) - 97
-    radii: tuple[tuple[float, float], ...]    # half-width, half-height in key_unit
+    centers: tuple[tuple[float, float], ...]
+    radii: tuple[tuple[float, float], ...]
     key_unit: float
 
     @classmethod
@@ -136,23 +130,26 @@ class KeyLayout:
 
 @dataclass(frozen=True)
 class Waypoint:
-    """Normalized kinematic trajectory waypoint."""
+    """Normalized kinematic trajectory waypoint with sub-stroke `seg` ID and tap flag."""
 
     x: float
     y: float
     t: float
     weight: float
     dwell: bool = False
+    seg: int = 0
+    seg_is_tap: bool = False
 
 
 @dataclass(frozen=True)
 class EncodedStream:
-    """Encoded feature representation for a single touch or trackpad stream."""
+    """Encoded feature representation for one touch or trackpad stream (1+ sub-strokes)."""
 
     hand: str
     points: tuple[Waypoint, ...]
     is_tap: bool
     is_long_rest: bool
+    num_segments: int
     path_length: float
     duration_ms: float
     key_posteriors: tuple[tuple[float, ...], ...] | None = None
@@ -204,66 +201,38 @@ def _point_to_seg_sq(px: float, py: float, ax: float, ay: float, bx: float, by: 
 
 
 class KinematicStrokeEncoder:
-    """Scheme C zero-dependency kinematic feature extractor."""
+    """Scheme C zero-dependency kinematic feature extractor supporting multi-substroke `seg`s."""
 
     name = "kinematic-c-v2.1"
 
     def __init__(self, max_waypoints: int = 28, resample_step: float = 0.30):
-        self.max_waypoints = max(6, int(max_waypoints))
+        self.max_waypoints = max(8, int(max_waypoints))
         self.resample_step = max(0.12, float(resample_step))
 
-    def encode_stream(
+    def _encode_contiguous_substroke(
         self,
-        hand: str,
-        raw_points: Sequence[dict[str, Any]],
-        layout: KeyLayout,
-    ) -> EncodedStream | None:
-        unit = layout.key_unit
-        parsed: list[tuple[float, float, float]] = []
-        last_t = 0.0
-        for item in raw_points:
-            if not isinstance(item, dict):
-                continue
-            try:
-                x = float(item["x"]) / unit
-                y = float(item["y"]) / unit
-                t = float(item.get("t", item.get("time", last_t)))
-            except (KeyError, TypeError, ValueError):
-                continue
-            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(t)):
-                continue
-            if parsed and t < last_t:
-                t = last_t
-            last_t = t
-            if parsed and _dist_sq(x, y, parsed[-1][0], parsed[-1][1]) < 1e-6 and abs(t - parsed[-1][2]) < 0.5:
-                continue
-            parsed.append((x, y, t))
-
-        if not parsed:
-            return None
-
+        seg_id: int,
+        parsed: list[tuple[float, float, float]],
+        budget: int,
+    ) -> tuple[list[Waypoint], float, bool, float]:
         t0 = parsed[0][2]
-        duration_ms = max(0.0, parsed[-1][2] - t0)
+        dur = max(0.0, parsed[-1][2] - t0)
         path_len = 0.0
         for idx in range(1, len(parsed)):
             path_len += math.hypot(parsed[idx][0] - parsed[idx - 1][0], parsed[idx][1] - parsed[idx - 1][1])
         net_disp = math.hypot(parsed[-1][0] - parsed[0][0], parsed[-1][1] - parsed[0][1])
 
-        # Short single-key tap or resting contact
         if len(parsed) == 1 or (path_len < 0.58 and net_disp < 0.48):
             mx = sum(p[0] for p in parsed) / len(parsed)
             my = sum(p[1] for p in parsed) / len(parsed)
             mt = parsed[len(parsed) // 2][2]
-            return EncodedStream(
-                hand=hand,
-                points=(Waypoint(x=mx, y=my, t=mt, weight=1.45, dwell=True),),
-                is_tap=True,
-                is_long_rest=(duration_ms > 360.0),
-                path_length=path_len,
-                duration_ms=duration_ms,
+            return (
+                [Waypoint(x=mx, y=my, t=mt, weight=1.45, dwell=True, seg=seg_id, seg_is_tap=True)],
+                path_len,
+                True,
+                dur,
             )
 
-        # Equidistant spatial resampling preserving linear timestamps
         step = max(self.resample_step, path_len / 56.0)
         resampled: list[tuple[float, float, float]] = [parsed[0]]
         carry = 0.0
@@ -282,7 +251,6 @@ class KinematicStrokeEncoder:
         if _dist_sq(resampled[-1][0], resampled[-1][1], parsed[-1][0], parsed[-1][1]) > 1e-5:
             resampled.append(parsed[-1])
 
-        # 3-tap Savitzky-Golay / binomial smoothing on interior points (preserving endpoints)
         n_pts = len(resampled)
         if n_pts >= 4:
             smoothed = [resampled[0]]
@@ -324,7 +292,6 @@ class KinematicStrokeEncoder:
                 positive_speeds.append(spd)
 
         median_speed = sorted(positive_speeds)[len(positive_speeds) // 2] if positive_speeds else 1.0
-
         selected: list[tuple[int, float, bool]] = [(0, 1.65, False)]
         last_kept_x, last_kept_y, _ = smoothed[0]
         for idx in range(1, m - 1):
@@ -349,33 +316,96 @@ class KinematicStrokeEncoder:
                 last_kept_x, last_kept_y, _ = smoothed[idx]
 
         selected.append((m - 1, 1.65, False))
-
-        if len(selected) > self.max_waypoints:
+        cap = max(2, budget)
+        if len(selected) > cap:
             interior = selected[1:-1]
             interior.sort(key=lambda item: item[1], reverse=True)
-            kept_interior = sorted(interior[: self.max_waypoints - 2], key=lambda item: item[0])
+            kept_interior = sorted(interior[: max(0, cap - 2)], key=lambda item: item[0])
             selected = [selected[0], *kept_interior, selected[-1]]
 
-        waypoints = tuple(
-            Waypoint(x=smoothed[i][0], y=smoothed[i][1], t=smoothed[i][2], weight=w, dwell=dw)
+        wps = [
+            Waypoint(
+                x=smoothed[i][0],
+                y=smoothed[i][1],
+                t=smoothed[i][2],
+                weight=w,
+                dwell=dw,
+                seg=seg_id,
+                seg_is_tap=False,
+            )
             for i, w, dw in selected
-        )
+        ]
+        return wps, path_len, False, dur
+
+    def encode_stream(
+        self,
+        hand: str,
+        raw_points: Sequence[dict[str, Any]],
+        layout: KeyLayout,
+    ) -> EncodedStream | None:
+        unit = layout.key_unit
+        groups: list[list[tuple[float, float, float]]] = []
+        current_seg_key: int | None = None
+        last_t = 0.0
+
+        for item in raw_points:
+            if not isinstance(item, dict):
+                continue
+            try:
+                x = float(item["x"]) / unit
+                y = float(item["y"]) / unit
+                t = float(item.get("t", item.get("time", last_t)))
+                raw_seg = int(item.get("seg", 0))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(t)):
+                continue
+            if t < last_t:
+                t = last_t
+            last_t = t
+
+            if current_seg_key is None or raw_seg != current_seg_key:
+                current_seg_key = raw_seg
+                groups.append([(x, y, t)])
+                continue
+
+            cur_grp = groups[-1]
+            if _dist_sq(x, y, cur_grp[-1][0], cur_grp[-1][1]) < 1e-6 and abs(t - cur_grp[-1][2]) < 0.5:
+                continue
+            cur_grp.append((x, y, t))
+
+        if not groups:
+            return None
+
+        per_seg_budget = max(4, self.max_waypoints // max(1, len(groups)))
+        all_waypoints: list[Waypoint] = []
+        total_len = 0.0
+        all_taps = True
+        first_t = groups[0][0][2]
+        final_t = groups[-1][-1][2]
+
+        for norm_seg_id, grp in enumerate(groups):
+            wps, s_len, s_tap, _s_dur = self._encode_contiguous_substroke(norm_seg_id, grp, per_seg_budget)
+            all_waypoints.extend(wps)
+            total_len += s_len
+            if not s_tap:
+                all_taps = False
+
+        duration_ms = max(0.0, final_t - first_t)
+        is_single_tap = len(groups) == 1 and all_taps
         return EncodedStream(
             hand=hand,
-            points=waypoints,
-            is_tap=False,
-            is_long_rest=False,
-            path_length=path_len,
+            points=tuple(all_waypoints),
+            is_tap=is_single_tap,
+            is_long_rest=(is_single_tap and duration_ms > 360.0),
+            num_segments=len(groups),
+            path_length=total_len,
             duration_ms=duration_ms,
         )
 
 
 class OptionalNativeSoCtcEncoder:
-    """Scheme D reserved slot: loads a self-contained precompiled Linux C ABI module via ctypes.
-
-    Zero PyTorch / ONNX Runtime / ExecuTorch dependencies are ever required or downloaded.
-    Remains inactive unless the user explicitly installs the optional native encoder bundle.
-    """
+    """Scheme D reserved slot: loads a self-contained precompiled Linux C ABI module via ctypes."""
 
     name = "native-so-ctc-d-v1"
 
@@ -454,7 +484,6 @@ def build_english_trie(version: str, entries: Sequence[Sequence[Any]]) -> _Prefi
             max_log = lf
         valid.append((word, lf))
     for word, lf in valid:
-        # Higher frequency -> smaller prior_cost in [0.0, 2.35]
         prior_cost = 2.35 * (1.0 - (lf / max_log))
         trie.insert(word, prior_cost)
     return trie
@@ -478,7 +507,7 @@ _SYLLABLE_BOUNDARY_COST = 0.52
 
 
 class _StreamCostTable:
-    """Lazy-memoized segment & endpoint alignment costs for one encoded stream."""
+    """Lazy-memoized segment & multi-substroke air-jump alignment costs for one stream."""
 
     __slots__ = ("stream", "centers", "m", "_start_cache", "_step_cache", "_tail_cache")
 
@@ -513,10 +542,12 @@ class _StreamCostTable:
             return cached
         pts = self.stream.points
         nx, ny = self.centers[next_key]
+        p_from = pts[i_from]
+        p_to = pts[i_to]
+
         if prev_key == next_key:
-            p = pts[i_to]
-            base = 0.08 if p.dwell else 0.28
-            cost = base + 0.30 * _dist_sq(p.x, p.y, nx, ny) / _SIGMA_NODE_SQ_2
+            base = 0.08 if p_to.dwell else 0.28
+            cost = base + 0.30 * _dist_sq(p_to.x, p_to.y, nx, ny) / _SIGMA_NODE_SQ_2
             if i_to > i_from:
                 for m_idx in range(i_from + 1, i_to):
                     pm = pts[m_idx]
@@ -525,16 +556,37 @@ class _StreamCostTable:
             return cost
 
         if i_to == i_from:
-            p = pts[i_to]
-            d_pt = _dist_sq(p.x, p.y, nx, ny)
+            d_pt = _dist_sq(p_to.x, p_to.y, nx, ny)
             cost = 0.55 + 1.15 * d_pt / _SIGMA_NODE_SQ_2
             self._step_cache[ck] = cost
             return cost
 
         px, py = self.centers[prev_key]
-        pt = pts[i_to]
-        w_end = pt.weight if i_to == self.m - 1 else max(0.55, min(1.20, pt.weight))
-        cost = w_end * _dist_sq(pt.x, pt.y, nx, ny) / _SIGMA_NODE_SQ_2
+
+        # Air-jump across lift-and-reland sub-strokes on the same trackpad (`seg` changed):
+        # Do NOT charge a surface drag corridor line across mid-air! Instead verify the prior
+        # sub-stroke finished near prev_key and the new sub-stroke landed near next_key.
+        if p_to.seg != p_from.seg:
+            cost = p_to.weight * _dist_sq(p_to.x, p_to.y, nx, ny) / _SIGMA_START_SQ_2
+            for m_idx in range(i_from + 1, i_to):
+                pm = pts[m_idx]
+                if pm.seg == p_from.seg:
+                    cost += pm.weight * _dist_sq(pm.x, pm.y, px, py) / _SIGMA_NODE_SQ_2
+                elif pm.seg == p_to.seg:
+                    cost += 0.65 * pm.weight * _dist_sq(pm.x, pm.y, nx, ny) / _SIGMA_NODE_SQ_2
+                else:
+                    # Skipped an entire intermediate touch sub-stroke on this pad
+                    cost += 2.60 + 0.5 * pm.weight * min(
+                        _dist_sq(pm.x, pm.y, px, py),
+                        _dist_sq(pm.x, pm.y, nx, ny),
+                    ) / _SIGMA_NODE_SQ_2
+            self._step_cache[ck] = cost
+            return cost
+
+        # Same continuous surface sub-stroke: ideal piecewise-linear corridor alignment
+        is_seg_end = (i_to == self.m - 1) or (pts[i_to + 1].seg != p_to.seg)
+        w_end = p_to.weight if is_seg_end else max(0.55, min(1.20, p_to.weight))
+        cost = w_end * _dist_sq(p_to.x, p_to.y, nx, ny) / _SIGMA_NODE_SQ_2
         for m_idx in range(i_from + 1, i_to):
             pm = pts[m_idx]
             cost += pm.weight * _point_to_seg_sq(pm.x, pm.y, px, py, nx, ny) / _SIGMA_SEG_SQ_2
@@ -550,10 +602,15 @@ class _StreamCostTable:
             return cached
         pts = self.stream.points
         kx, ky = self.centers[last_key]
+        cur_seg = pts[idx].seg
         cost = 0.0
         for m_idx in range(idx + 1, self.m):
             pm = pts[m_idx]
-            cost += pm.weight * _dist_sq(pm.x, pm.y, kx, ky) / _SIGMA_NODE_SQ_2
+            if pm.seg != cur_seg:
+                # Leaving an entire subsequent sub-stroke unconsumed is strongly penalized
+                cost += 2.20 + pm.weight * _dist_sq(pm.x, pm.y, kx, ky) / _SIGMA_NODE_SQ_2
+            else:
+                cost += pm.weight * _dist_sq(pm.x, pm.y, kx, ky) / _SIGMA_NODE_SQ_2
         self._tail_cache[ck] = cost
         return cost
 
@@ -579,12 +636,13 @@ def _decode_single_stream_trie(
 ) -> list[DecodedCandidate]:
     """1-Cursor segment-aligned beam search over Prefix-Trie or Mandarin Loop-Trie."""
     m = table.m
+    pts = table.stream.points
     children = trie.children
     word_at = trie.word_at
     prior_at = trie.prior_cost_at
 
     beam: dict[tuple[int, int, str], tuple[float, float, int, int]] = {}
-    max_start_idx = 1 if (m >= 3 and not table.stream.is_tap) else 0
+    max_start_idx = 1 if (m >= 3 and not pts[0].seg_is_tap and pts[1].seg == pts[0].seg) else 0
     for key_idx, child_node in children[0].items():
         for s_idx in range(max_start_idx + 1):
             sc = table.start_cost(key_idx, s_idx)
@@ -643,13 +701,14 @@ def _decode_single_stream_trie(
             hi = min(m - 1, idx + max_jump)
             for key_idx, child_node in node_children.items():
                 kx, ky = table.centers[key_idx]
-                pts = table.stream.points
                 min_d2 = min(_dist_sq(pts[j].x, pts[j].y, kx, ky) for j in range(idx, hi + 1))
                 if key_idx != last_k and min_d2 > 6.25:
                     continue
 
                 j_candidates = (idx, min(m - 1, idx + 1)) if key_idx == last_k else range(idx, hi + 1)
                 for j in j_candidates:
+                    if pts[idx].seg_is_tap and j == idx and key_idx != last_k:
+                        continue
                     step = table.step_cost(last_k, key_idx, idx, j)
                     new_sc = sc + step
                     if new_sc > 24.0:
@@ -701,7 +760,7 @@ def _decode_dual_stream_trie(
     max_depth: int,
     max_syllables: int = 8,
 ) -> list[DecodedCandidate]:
-    """2-Cursor `(idx_L, idx_R)` bimanual beam search with soft cross-hand temporal phase."""
+    """2-Cursor `(idx_L, idx_R)` shared-Trie beam search synthesizing ONE word/phrase."""
     m_l = left_table.m
     m_r = right_table.m
     pts_l = left_table.stream.points
@@ -714,7 +773,7 @@ def _decode_dual_stream_trie(
         s = tbl.stream
         if s.is_tap:
             return 0.65 if s.is_long_rest else 2.60
-        return 4.5 + 1.8 * s.path_length
+        return 4.5 + 1.8 * s.path_length + 1.5 * max(0, s.num_segments - 1)
 
     unused_l_penalty = _unused_stream_cost(left_table)
     unused_r_penalty = _unused_stream_cost(right_table)
@@ -813,7 +872,7 @@ def _decode_dual_stream_trie(
                     if step_l <= 9.0:
                         t_l = pts_l[0].t
                         new_sc = sc + step_l + _temporal_order_penalty(lt, t_l)
-                        if new_sc <= 26.0:
+                        if new_sc <= 28.0:
                             _put(nxt_beam, child_node, 0, ir, prefix, new_sc, pc, key_idx, kr, t_l, sn)
                 else:
                     hi_l = min(m_l - 1, il + jump_l)
@@ -823,12 +882,12 @@ def _decode_dual_stream_trie(
                             (il,) if key_idx == kl else range(il, hi_l + 1)
                         )
                         for jl in j_iter:
-                            if left_table.stream.is_tap and jl == il and key_idx != kl:
+                            if pts_l[il].seg_is_tap and jl == il and key_idx != kl:
                                 continue
                             step_l = left_table.step_cost(kl, key_idx, il, jl)
                             t_l = pts_l[jl].t
                             new_sc = sc + step_l + _temporal_order_penalty(lt, t_l)
-                            if new_sc <= 26.0:
+                            if new_sc <= 28.0:
                                 _put(nxt_beam, child_node, jl, ir, prefix, new_sc, pc, key_idx, kr, t_l, sn)
 
                 if ir < 0:
@@ -836,7 +895,7 @@ def _decode_dual_stream_trie(
                     if step_r <= 9.0:
                         t_r = pts_r[0].t
                         new_sc = sc + step_r + _temporal_order_penalty(lt, t_r)
-                        if new_sc <= 26.0:
+                        if new_sc <= 28.0:
                             _put(nxt_beam, child_node, il, 0, prefix, new_sc, pc, kl, key_idx, t_r, sn)
                 else:
                     hi_r = min(m_r - 1, ir + jump_r)
@@ -846,12 +905,12 @@ def _decode_dual_stream_trie(
                             (ir,) if key_idx == kr else range(ir, hi_r + 1)
                         )
                         for jr in j_iter_r:
-                            if right_table.stream.is_tap and jr == ir and key_idx != kr:
+                            if pts_r[ir].seg_is_tap and jr == ir and key_idx != kr:
                                 continue
                             step_r = right_table.step_cost(kr, key_idx, ir, jr)
                             t_r = pts_r[jr].t
                             new_sc = sc + step_r + _temporal_order_penalty(lt, t_r)
-                            if new_sc <= 26.0:
+                            if new_sc <= 28.0:
                                 _put(nxt_beam, child_node, il, jr, prefix, new_sc, pc, kl, key_idx, t_r, sn)
 
         if not nxt_beam:
@@ -957,7 +1016,7 @@ class SwipeDecoder:
             _StreamCostTable(streams[1], layout),
             self._en_trie,
             loop_syllables=False,
-            beam_width=44,
+            beam_width=48,
             top_k=top_k,
             max_depth=18,
         )
@@ -989,7 +1048,7 @@ class SwipeDecoder:
             _StreamCostTable(streams[1], layout),
             _MANDARIN_TRIE,
             loop_syllables=True,
-            beam_width=48,
+            beam_width=52,
             top_k=top_k,
             max_depth=24,
             max_syllables=8,

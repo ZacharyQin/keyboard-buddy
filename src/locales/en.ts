@@ -59,7 +59,7 @@ export const en = {
   swipeTouch: "Touchscreen Swipe",
   swipeTouchDesc: "Glide across alphabet keys; taps and long-presses stay native",
   swipePads: "Dual-Trackpad Swipe",
-  swipePadsDesc: "Glide one or both trackpads concurrently; clicking types single keys",
+  swipePadsDesc: "Left (0-55%) and right (45-100%) pads combine across both thumbs into one word",
   swipeTrail: "Curve Trail & Key Highlight",
   swipeTrailDesc: "Show a short visual trail while tracing",
   swipePinyinIndex: "Chinese Pinyin index",
