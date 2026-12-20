@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <component>
   <name>org.freedesktop.IBus.KeyboardBuddy</name>
-  <description>Keyboard Buddy Rime Pinyin Component</description>
+  <description>Keyboard Buddy Input Component</description>
   <exec>@LAUNCHER_PATH@ --ibus</exec>
   <version>@VERSION@</version>
   <author>ZacharyQin</author>
@@ -9,17 +9,6 @@
   <homepage></homepage>
   <textdomain>keyboard-buddy</textdomain>
   <engines>
-    <engine>
-      <name>pinyin</name>
-      <language>zh</language>
-      <license>BSD-3-Clause</license>
-      <author>ZacharyQin</author>
-      <icon></icon>
-      <layout>default</layout>
-      <longname>Keyboard Buddy (Rime)</longname>
-      <description>Rime-powered Chinese Pinyin for SteamOS</description>
-      <rank>99</rank>
-      <symbol>拼</symbol>
-    </engine>
+@ENGINES_XML@
   </engines>
 </component>

@@ -1,11 +1,10 @@
-"""Decky Loader RPC facade for Keyboard Buddy (M1-M4)."""
+"""Decky Loader RPC facade for Keyboard Buddy."""
 from __future__ import annotations
 
 import asyncio
 import json
-import shutil
 from pathlib import Path
-import sys
+import shutil
 from typing import Any
 
 from .bundles import (
@@ -18,7 +17,13 @@ from .bundles import (
 )
 from .custom_phrase import delete_phrase, list_phrases, upsert_phrase
 from .ibus_ipc import is_ibus_socket_ready, send_ibus_command
-from .ibus_service import install_dropin, query_ibus_status, remove_dropin, sync_ibus_assets
+from .ibus_service import (
+    desired_ibus_engines,
+    query_ibus_status,
+    reconcile_ibus_deployment,
+    remove_dropin,
+    sync_ibus_assets,
+)
 from .paths import KBPaths, load_state, run_as_target_user, save_state
 from .repos import (
     assemble_rime_workspace,
@@ -34,6 +39,7 @@ from .runtime import (
     install_runtime_archive,
     remove_runtime,
 )
+from .swipe_decoder import SwipeDecoder
 from .swipe_lexicon import get_pinyin_swipe_entries
 from .version import __version__ as PLUGIN_VERSION
 
@@ -50,6 +56,7 @@ class Plugin:
         }
         self._bg_lock: asyncio.Lock | None = None
         self._bg_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._fallback_decoder: SwipeDecoder | None = None
 
     def _lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -69,6 +76,14 @@ class Plugin:
             "progress": max(0, min(100, int(progress))),
         }
 
+    async def _reconcile_ibus(self, paths: KBPaths, force_restart: bool = False) -> None:
+        engines = desired_ibus_engines(paths)
+        sync_ibus_assets(self._plugin_dir, paths, engine_names=engines)
+        if self._data_dir_override is not None:
+            return
+        need_restart = force_restart or (bool(engines) and not is_ibus_socket_ready(paths.ibus_socket_file))
+        await asyncio.to_thread(reconcile_ibus_deployment, self._plugin_dir, paths, need_restart)
+
     async def _main(self) -> None:
         try:
             import decky  # type: ignore
@@ -77,11 +92,7 @@ class Plugin:
         except Exception:
             pass
         paths = self._paths()
-        sync_ibus_assets(self._plugin_dir, paths)
-        st = load_state(paths)
-        if st.get("enabled") and paths.librime_so.is_file() and (paths.rime_user_dir / "build" / "default.yaml").is_file():
-            need_restart = not is_ibus_socket_ready(paths.ibus_socket_file)
-            await asyncio.to_thread(install_dropin, paths, need_restart)
+        await self._reconcile_ibus(paths, force_restart=False)
 
     async def _unload(self) -> None:
         pass
@@ -171,6 +182,7 @@ class Plugin:
                 "enabledBundles": enabled_bundles,
             },
         )
+        await self._reconcile_ibus(paths, force_restart=False)
         return await self.get_state()
 
     def _enable_bundle_flag(self, paths: KBPaths, bundle_id: str) -> None:
@@ -200,6 +212,7 @@ class Plugin:
                     _progress,
                 )
                 self._enable_bundle_flag(paths, bundle_id)
+                await self._reconcile_ibus(paths, force_restart=False)
                 self._set_task("idle", "done", "可选词库安装完成", 100)
             except Exception as exc:
                 self._set_task("error", "error", str(exc), 0)
@@ -213,6 +226,7 @@ class Plugin:
             try:
                 await asyncio.to_thread(import_local_bundle, self._plugin_dir, paths, bundle_id, Path(archive_path.strip()))
                 self._enable_bundle_flag(paths, bundle_id)
+                await self._reconcile_ibus(paths, force_restart=False)
                 self._set_task("idle", "done", "本地可选词库导入完成", 100)
             except Exception as exc:
                 self._set_task("error", "error", str(exc), 0)
@@ -225,6 +239,7 @@ class Plugin:
         state = load_state(paths)
         enabled_bundles = [item for item in (state.get("enabledBundles") or []) if item != bundle_id]
         save_state(paths, {"enabledBundles": enabled_bundles})
+        await self._reconcile_ibus(paths, force_restart=False)
         return await self.get_state()
 
     async def get_swipe_lexicon(self, language: str) -> dict[str, Any]:
@@ -241,6 +256,96 @@ class Plugin:
             version, entries = await asyncio.to_thread(get_pinyin_swipe_entries, self._paths())
             return {"language": "pinyin", "ready": bool(entries), "version": version, "entries": entries}
         raise ValueError("language must be en or pinyin")
+
+    def _local_decode_fallback(
+        self,
+        paths: KBPaths,
+        lang: str,
+        trace: dict[str, Any],
+        keys: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        if self._fallback_decoder is None:
+            self._fallback_decoder = SwipeDecoder.for_paths(paths)
+        dec = self._fallback_decoder
+        if lang == "en":
+            st = load_state(paths)
+            enabled_bundles = {str(item) for item in (st.get("enabledBundles") or []) if isinstance(item, str)}
+            if "swipe-en-lexicon" not in enabled_bundles:
+                return {"ok": False, "via": "none", "language": "en", "committed": False, "candidates": [], "error": "English swipe lexicon is disabled"}
+            ver, entries = load_english_swipe_lexicon(paths)
+            if not entries:
+                return {"ok": False, "via": "none", "language": "en", "committed": False, "candidates": [], "error": "English swipe lexicon is not installed"}
+            dec.set_english_lexicon(ver or "v1", entries)
+            cands = dec.decode_english(trace, keys, top_k=8)
+            words = [c.text for c in cands]
+            if not words:
+                return {"ok": False, "via": "none", "language": "en", "committed": False, "candidates": [], "error": "No matching English swipe word"}
+            return {
+                "ok": True,
+                "via": "local",
+                "language": "en",
+                "committed": False,
+                "word": words[0],
+                "candidates": words,
+            }
+        if lang == "pinyin":
+            cands = dec.decode_pinyin(trace, keys, top_k=6)
+            paths_list = [c.text for c in cands]
+            if not paths_list:
+                return {"ok": False, "via": "none", "language": "pinyin", "committed": False, "candidates": [], "error": "No valid Pinyin swipe path"}
+            return {
+                "ok": True,
+                "via": "local",
+                "language": "pinyin",
+                "committed": False,
+                "pinyin": paths_list[0],
+                "paths": paths_list,
+                "candidates": [],
+            }
+        return {"ok": False, "via": "none", "language": lang, "committed": False, "candidates": [], "error": "Unsupported language"}
+
+    async def swipe_decode_trace(
+        self,
+        language: str,
+        trace: dict[str, Any],
+        keys: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Decode one swipe gesture via the active IBus engine (with local fallback)."""
+        paths = self._paths()
+        lang = str(language or "auto").strip().lower()
+        if not isinstance(trace, dict) or not isinstance(keys, list):
+            return {"ok": False, "via": "none", "language": lang, "committed": False, "candidates": [], "error": "Invalid trace"}
+
+        if is_ibus_socket_ready(paths.ibus_socket_file):
+            res = await asyncio.to_thread(
+                send_ibus_command,
+                paths.ibus_socket_file,
+                {"action": "decode_swipe", "language": lang, "trace": trace, "keys": keys},
+            )
+            if res.get("ok"):
+                return {
+                    "ok": True,
+                    "via": "ipc",
+                    "language": str(res.get("language") or lang),
+                    "committed": bool(res.get("committed", False)),
+                    "word": str(res.get("word") or ""),
+                    "pinyin": str(res.get("pinyin") or ""),
+                    "paths": [str(x) for x in (res.get("paths") or [])],
+                    "candidates": [str(x) for x in (res.get("candidates") or [])],
+                }
+            # If IPC engine is up and explicitly rejected (e.g. no match), only fallback when English engine wasn't registered yet
+            err_msg = str(res.get("error") or "")
+            if lang != "en" or "not active" not in err_msg:
+                return {
+                    "ok": False,
+                    "via": "ipc",
+                    "language": str(res.get("language") or lang),
+                    "committed": False,
+                    "candidates": [],
+                    **({"error": err_msg} if err_msg else {}),
+                }
+
+        return await asyncio.to_thread(self._local_decode_fallback, paths, "en" if lang == "auto" else lang, trace, keys)
 
     async def swipe_inject_pinyin(self, pinyin: str) -> dict[str, Any]:
         result = await asyncio.to_thread(send_ibus_command, self._paths().ibus_socket_file, {"action": "set_pinyin", "pinyin": pinyin})
@@ -274,12 +379,11 @@ class Plugin:
                 raise ValueError("请先下载或导入 librime 运行时")
             if not (paths.rime_user_dir / "build" / "default.yaml").is_file():
                 raise ValueError("请先安装并部署至少一个 Rime 词库方案（推荐雾凇拼音）")
-            sync_ibus_assets(self._plugin_dir, paths)
             save_state(paths, {"enabled": True})
-            await asyncio.to_thread(install_dropin, paths, True)
+            await self._reconcile_ibus(paths, force_restart=True)
         else:
             save_state(paths, {"enabled": False})
-            await asyncio.to_thread(remove_dropin, paths, True)
+            await self._reconcile_ibus(paths, force_restart=True)
         return await self.get_state()
 
     async def install_runtime(self, custom_url: str = "", custom_sha256: str = "") -> dict[str, Any]:
@@ -330,7 +434,7 @@ class Plugin:
         st = load_state(paths)
         if st.get("enabled"):
             save_state(paths, {"enabled": False})
-            await asyncio.to_thread(remove_dropin, paths, True)
+            await self._reconcile_ibus(paths, force_restart=True)
         await asyncio.to_thread(remove_runtime, paths)
         return await self.get_state()
 
@@ -459,7 +563,7 @@ class Plugin:
             f"lib.initialize(Path({str(paths.shared_data_dir)!r}), Path({str(paths.rime_user_dir)!r})); "
             f"sid = lib.create_session({schema!r}); "
             f"lib.set_simplified(sid, {not bool(traditional)!r}); "
-            f"[lib.process_key(sid, ord(c), 0) for c in {clean!r}]; "
+            f"lib.set_input(sid, {clean!r}); "
             "snap = lib.get_context_snapshot(sid); "
             "out = {'input': " + repr(clean) + ", 'preedit': snap.preedit, 'candidates': [c.text for c in snap.candidates[:10]]}; "
             "lib.destroy_session(sid); lib.finalize(); "

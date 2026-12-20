@@ -394,6 +394,13 @@ class RimeLibrary:
     def process_key(self, session_id: int, keyval: int, mask: int = 0) -> bool:
         return bool(self.api.process_key(session_id, int(keyval), int(mask)))
 
+    def set_input(self, session_id: int, input_code: str) -> bool:
+        return bool(self.api.set_input(session_id, input_code.encode("utf-8")))
+
+    def get_input(self, session_id: int) -> str:
+        raw = self.api.get_input(session_id)
+        return raw.decode("utf-8", errors="replace") if raw else ""
+
     def select_candidate_on_page(self, session_id: int, index: int) -> bool:
         return bool(self.api.select_candidate_on_current_page(session_id, int(index)))
 

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Fail-safe IBus launcher for Keyboard Buddy.
+"""Fail-safe IBus launcher for Keyboard Buddy (Rime Pinyin + English QuickPath).
 
-Falls back to native /usr/lib/ibus/ibus-engine-pinyin via execv whenever:
-- Keyboard Buddy is disabled or uninstalled
-- librime.so runtime is missing
-- Rime user workspace has not been deployed yet
+Falls back to native /usr/lib/ibus/ibus-engine-pinyin (or ibus-engine-simple when
+running in English-only swipe mode) via execv whenever:
+- Neither Rime enhancement nor Opt-in English swipe is enabled and ready
 - Engine experienced a recent startup crash loop
 """
 from __future__ import annotations
@@ -15,13 +14,20 @@ from pathlib import Path
 import sys
 import time
 
-NATIVE_ENGINE = "/usr/lib/ibus/ibus-engine-pinyin"
+NATIVE_PINYIN_ENGINE = "/usr/lib/ibus/ibus-engine-pinyin"
+NATIVE_SIMPLE_ENGINE = "/usr/lib/ibus/ibus-engine-simple"
 CRASH_WINDOW_SEC = 15.0
 MAX_CRASHES = 3
 
 
-def fallback_to_native() -> "None":
-    target = os.environ.get("KB_NATIVE_ENGINE", NATIVE_ENGINE)
+def fallback_to_native(prefer_simple: bool = False) -> "None":
+    override = os.environ.get("KB_NATIVE_ENGINE")
+    if override:
+        target = override
+    elif prefer_simple and Path(NATIVE_SIMPLE_ENGINE).is_file():
+        target = NATIVE_SIMPLE_ENGINE
+    else:
+        target = NATIVE_PINYIN_ENGINE
     os.execv(target, [target, *sys.argv[1:]])
 
 
@@ -36,7 +42,7 @@ def crash_file_path() -> Path:
     return Path(f"/tmp/keyboard-buddy-ibus-crashes-{os.getuid()}.json")
 
 
-def check_crash_guard() -> list[float]:
+def check_crash_guard(prefer_simple: bool = False) -> list[float]:
     cf = crash_file_path()
     now = time.time()
     recent: list[float] = []
@@ -48,7 +54,7 @@ def check_crash_guard() -> list[float]:
         except Exception:
             recent = []
     if len(recent) >= MAX_CRASHES:
-        fallback_to_native()
+        fallback_to_native(prefer_simple=prefer_simple)
     return recent
 
 
@@ -60,29 +66,44 @@ def record_crash(recent: list[float]) -> None:
         pass
 
 
-def is_ready(data_dir: Path) -> bool:
+def check_modes(data_dir: Path) -> tuple[bool, bool]:
     state_file = data_dir / "state.json"
     if not state_file.is_file():
-        return False
+        return False, False
     try:
         state = json.loads(state_file.read_text(encoding="utf-8"))
     except Exception:
-        return False
-    if not isinstance(state, dict) or not state.get("enabled", False):
-        return False
-    if not (data_dir / "runtime" / "lib" / "librime.so").is_file():
-        return False
-    if not (data_dir / "rime-user" / "build" / "default.yaml").is_file():
-        return False
-    return True
+        return False, False
+    if not isinstance(state, dict):
+        return False, False
+
+    rime_ready = (
+        bool(state.get("enabled", False))
+        and (data_dir / "runtime" / "lib" / "librime.so").is_file()
+        and (data_dir / "rime-user" / "build" / "default.yaml").is_file()
+    )
+    bundles = {str(x) for x in (state.get("enabledBundles") or []) if isinstance(x, str)}
+    en_ready = (
+        bool(state.get("swipeEnabled", False))
+        and ("swipe-en-lexicon" in bundles)
+        and (data_dir / "bundles" / "swipe-en-lexicon" / "en.json").is_file()
+    )
+    return rime_ready, en_ready
+
+
+def is_ready(data_dir: Path) -> bool:
+    rime_ready, en_ready = check_modes(data_dir)
+    return rime_ready or en_ready
 
 
 def main() -> None:
     data_dir = resolve_data_dir()
-    if not is_ready(data_dir):
-        fallback_to_native()
+    rime_ready, en_ready = check_modes(data_dir)
+    prefer_simple = en_ready and not rime_ready
+    if not (rime_ready or en_ready):
+        fallback_to_native(prefer_simple=prefer_simple)
 
-    recent = check_crash_guard()
+    recent = check_crash_guard(prefer_simple=prefer_simple)
     started_at = time.monotonic()
 
     here = Path(__file__).resolve().parent
@@ -99,7 +120,7 @@ def main() -> None:
     except Exception:
         if time.monotonic() - started_at < 5.0:
             record_crash(recent)
-            fallback_to_native()
+            fallback_to_native(prefer_simple=prefer_simple)
         raise
 
 

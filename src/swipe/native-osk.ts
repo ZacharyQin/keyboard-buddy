@@ -1,170 +1,825 @@
-import type { CaptureFeedback, FeedbackKey } from "./feedback.ts";
-import type { InputTrace, KeyGeometry, SwipeGeometry, TracePoint } from "./decoder.ts";
+import type { CaptureFeedback, FeedbackKey, Hand, TracePoint } from "./feedback.ts";
 
-export interface Subscription { unregister(): void }
-export interface Notification { Register(callback: () => void): Subscription }
-export interface KeyboardManager { HandleVirtualKeyDown(text: string, shifted?: boolean): void; m_currentVirtualKeyboardRef?: object | null }
-export interface InputContext { get_engine?(): Promise<{ get_name?(): Promise<string> }>; process_key_event?(keyval: number, keycode: number, modifiers: number): Promise<boolean> }
+export interface KeyGeometry {
+  key: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface SwipeGeometry {
+  keys: KeyGeometry[];
+  medianWidth: number;
+  touchScale: number;
+  rectToViewportScale: number;
+}
+
+export interface InputTrace {
+  bindingId: number;
+  mode: "touch" | "pads";
+  startedAt: number;
+  endedAt?: number;
+  status: "recording" | "completed" | "canceled";
+  reason?: string;
+  points: Record<Hand, TracePoint[]>;
+}
+
+export interface Subscription {
+  unregister(): void;
+}
+
+export interface KeyboardManager {
+  HandleVirtualKeyDown(text: string, shifted?: boolean): void;
+  m_currentVirtualKeyboardRef?: object | null;
+}
+
+export interface InputContext {
+  get_engine?(): Promise<{ get_name?(): Promise<string> }>;
+  process_key_event?(keyval: number, keycode: number, modifiers: number): Promise<boolean>;
+}
+
+export interface PadButtonEvent {
+  button: number;
+  controllerIndex?: number;
+  bRepeat?: boolean;
+  repeat?: boolean;
+}
+
 export interface TrackpadInput {
   RegisterForAnalog(callback: (pad: number, controller: number, x: number, y: number) => void): Subscription;
   RegisterForGamepadButtonDown(callback: (event: PadButtonEvent) => void): Subscription;
   RegisterForGamepadButtonUp(callback: (event: PadButtonEvent) => void): Subscription;
 }
-export interface PadButtonEvent { button: number; controllerIndex?: number; bRepeat?: boolean; repeat?: boolean }
+
 export interface NativeKeyboard {
   m_keyboardDiv: HTMLElement;
   m_trackpadInput?: TrackpadInput;
   m_leftTrackpad?: { x: number; y: number; active: boolean };
   m_rightTrackpad?: { x: number; y: number; active: boolean };
+  m_mapTouched?: { clear?(): void; delete?(item: unknown): void };
   context?: InputContext | null;
   props?: { VirtualKeyboardManager?: KeyboardManager };
-  state?: { bLeftTrackpadDown?: boolean; bRightTrackpadDown?: boolean; standardLayout?: unknown; layoutState?: number };
-  TypeKeyInternal?: (key: { strKey: string }) => void;
+  state?: {
+    bLeftTrackpadDown?: boolean;
+    bRightTrackpadDown?: boolean;
+    standardLayout?: unknown;
+    layoutState?: number;
+    longPressRow?: number | null;
+    longPressCol?: number | null;
+  };
+  CancelLongPressTimer?: () => void;
+  DismissLongPress?: () => void;
+  ClearHoldTarget?: () => void;
+  UpdateTouchState?: (doc: Document, touches: ArrayLike<unknown>) => void;
   OnLeftTrackpadAnalog?: unknown;
   OnRightTrackpadAnalog?: unknown;
 }
-export interface KeyboardBinding { id: number; root: HTMLElement; keyboard: NativeKeyboard; manager: KeyboardManager; padButtons: { left?: number; right?: number } }
-export interface SwipeGeometryResult { geometry: SwipeGeometry; feedbackKeys: FeedbackKey[] }
 
-function asRecord(value: unknown): Record<string, any> | undefined { return value !== null && (typeof value === "object" || typeof value === "function") ? value as Record<string, any> : undefined }
-interface Fiber { stateNode?: unknown; memoizedProps?: Record<string, any>; return?: Fiber | null; child?: Fiber | null; sibling?: Fiber | null }
-function elementFiber(element: Element): Fiber | undefined { const name = Object.getOwnPropertyNames(element).find(key => key.startsWith("__reactFiber$")); return name ? asRecord(Object.getOwnPropertyDescriptor(element, name)?.value) as Fiber | undefined : undefined }
-function* descendants(root: Fiber): Generator<Fiber> { const stack = [root], seen = new Set<Fiber>(); while (stack.length) { const node = stack.pop()!; if (seen.has(node)) continue; seen.add(node); yield node; if (node.child) stack.push(node.child); if (node.sibling) stack.push(node.sibling); } }
+export interface KeyboardBinding {
+  id: number;
+  root: HTMLElement;
+  keyboard: NativeKeyboard;
+  manager: KeyboardManager;
+  padButtons: { left: number; right: number };
+}
+
+export interface SwipeGeometryResult {
+  geometry: SwipeGeometry;
+  feedbackKeys: FeedbackKey[];
+}
+
+const DEFAULT_LPAD_TOUCH = 38;
+const DEFAULT_RPAD_TOUCH = 40;
+const STICK_TOUCH_BUTTONS = new Set([42, 43]);
+const LONG_PRESS_LOCK_MS = 430;
+const BIMANUAL_HANDOFF_MS = 110;
+
+function asRecord(value: unknown): Record<string, any> | undefined {
+  return value !== null && (typeof value === "object" || typeof value === "function")
+    ? (value as Record<string, any>)
+    : undefined;
+}
+
+interface Fiber {
+  stateNode?: unknown;
+  memoizedProps?: Record<string, any>;
+  child?: Fiber | null;
+  sibling?: Fiber | null;
+}
+
+function elementFiber(element: Element): Fiber | undefined {
+  const name = Object.getOwnPropertyNames(element).find(key => key.startsWith("__reactFiber$"));
+  return name ? (asRecord(Object.getOwnPropertyDescriptor(element, name)?.value) as Fiber | undefined) : undefined;
+}
+
+function* descendants(root: Fiber): Generator<Fiber> {
+  const stack = [root];
+  const seen = new Set<Fiber>();
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (seen.has(node)) continue;
+    seen.add(node);
+    yield node;
+    if (node.child) stack.push(node.child);
+    if (node.sibling) stack.push(node.sibling);
+  }
+}
+
 function findKeyboard(root: HTMLElement): NativeKeyboard | undefined {
-  const fiber = elementFiber(root); if (!fiber) return undefined;
+  const fiber = elementFiber(root);
+  if (!fiber) return undefined;
   for (const node of descendants(fiber)) {
     const candidate = asRecord(node.stateNode);
     const div = asRecord(candidate?.m_keyboardDiv);
     const input = asRecord(candidate?.m_trackpadInput);
     const manager = asRecord(asRecord(candidate?.props)?.VirtualKeyboardManager);
-    if (div?.nodeType === 1 && (div === root || root.contains(div as HTMLElement)) && typeof manager?.HandleVirtualKeyDown === "function" && (typeof input?.RegisterForAnalog === "function" || !candidate?.m_trackpadInput)) return candidate as NativeKeyboard;
+    if (
+      div?.nodeType === 1 &&
+      (div === root || root.contains(div as HTMLElement)) &&
+      typeof manager?.HandleVirtualKeyDown === "function" &&
+      (typeof input?.RegisterForAnalog === "function" || !candidate?.m_trackpadInput)
+    ) {
+      return candidate as NativeKeyboard;
+    }
   }
   return undefined;
 }
-function findPadButtons(root: HTMLElement, keyboard: NativeKeyboard): { left?: number; right?: number } {
-  const result: { left?: number; right?: number } = {};
+
+function findPadButtons(root: HTMLElement, keyboard: NativeKeyboard): { left: number; right: number } {
+  let left: number | undefined;
+  let right: number | undefined;
   const fiber = elementFiber(root);
-  if (!fiber) return result;
-  for (const node of descendants(fiber)) {
-    const props = node.memoizedProps;
-    if (typeof props?.trackpad !== "number") continue;
-    if (props.fnCallback === keyboard.OnLeftTrackpadAnalog) result.left = props.trackpad;
-    if (props.fnCallback === keyboard.OnRightTrackpadAnalog) result.right = props.trackpad;
+  if (fiber) {
+    for (const node of descendants(fiber)) {
+      const props = node.memoizedProps;
+      if (typeof props?.trackpad !== "number") continue;
+      if (props.fnCallback === keyboard.OnLeftTrackpadAnalog) left = props.trackpad;
+      if (props.fnCallback === keyboard.OnRightTrackpadAnalog) right = props.trackpad;
+    }
   }
-  return result;
+  return { left: left ?? DEFAULT_LPAD_TOUCH, right: right ?? DEFAULT_RPAD_TOUCH };
 }
-function keyboardRoots(): HTMLElement[] {
+
+function discoverDocuments(): Document[] {
   const documents = new Set<Document>();
-  if (typeof document !== "undefined") documents.add(document);
+  if (typeof document !== "undefined" && document?.nodeType === 9) documents.add(document);
   if (typeof window !== "undefined") {
-    const host = asRecord(window)?.SteamUIStore;
-    const store = asRecord(host)?.WindowStore;
-    const collection = asRecord(store)?.SteamUIWindows;
-    const values = typeof collection?.values === "function" ? collection.values() as Iterable<unknown> : [];
+    const collection = asRecord(asRecord(asRecord(window)?.SteamUIStore)?.WindowStore)?.SteamUIWindows;
+    const values =
+      typeof collection?.values === "function"
+        ? (collection.values() as Iterable<unknown>)
+        : Array.isArray(collection)
+          ? collection
+          : [];
     for (const value of values) {
       const candidate = asRecord(asRecord(value)?.BrowserWindow)?.document;
       if (candidate && (candidate as Document).nodeType === 9) documents.add(candidate as Document);
     }
   }
-  return [...documents].flatMap(owner => Array.from(owner.querySelectorAll<HTMLElement>('[id="virtual keyboard"]')));
+  return [...documents];
 }
+
+export function computeCoordinateScales(root: HTMLElement): { touchScale: number; rectToViewportScale: number } {
+  const view = root.ownerDocument?.defaultView;
+  if (!view || typeof view.getComputedStyle !== "function") return { touchScale: 1, rectToViewportScale: 1 };
+  let cssZoom = 1;
+  for (let current: HTMLElement | null = root; current; current = current.parentElement) {
+    const rawZoom = parseFloat(view.getComputedStyle(current).getPropertyValue("zoom") || "1");
+    if (Number.isFinite(rawZoom) && rawZoom > 0) cssZoom *= rawZoom;
+  }
+  if (Math.abs(cssZoom - 1) < 0.02) return { touchScale: 1, rectToViewportScale: 1 };
+  const rectWidth = root.getBoundingClientRect().width;
+  const offsetWidth = root.offsetWidth;
+  // Pre-Chrome 128 (Steam CEF 126): getBoundingClientRect() & trackpad coords are unzoomed,
+  // whereas Touch.clientX/Y and fixed viewport overlays are zoomed by cssZoom.
+  if (offsetWidth > 0 && Math.abs(rectWidth / offsetWidth - 1) < 0.08) {
+    return { touchScale: cssZoom, rectToViewportScale: cssZoom };
+  }
+  return { touchScale: 1, rectToViewportScale: 1 };
+}
+
 export function extractSwipeGeometry(root: HTMLElement): SwipeGeometryResult | undefined {
   const feedbackKeys: FeedbackKey[] = [];
   const keys: KeyGeometry[] = [];
+  const seen = new Set<string>();
   for (const element of Array.from(root.querySelectorAll<HTMLElement>("[data-key]"))) {
     const key = element.getAttribute("data-key")?.toLowerCase() || "";
-    if (!/^[a-z]$/.test(key)) continue;
+    if (!/^[a-z]$/.test(key) || seen.has(key)) continue;
     const rect = element.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) continue;
+    seen.add(key);
     const geometry = { key, x: rect.x, y: rect.y, width: rect.width, height: rect.height };
-    keys.push(geometry); feedbackKeys.push({ element, rect: geometry });
+    keys.push(geometry);
+    feedbackKeys.push({ element, rect: geometry });
   }
-  const unique = new Set(keys.map(key => key.key));
-  return unique.size === 26 ? { geometry: { keys }, feedbackKeys } : undefined;
+  if (seen.size !== 26) return undefined;
+  const widths = keys.map(item => item.width).sort((a, b) => a - b);
+  const medianWidth = widths[Math.floor(widths.length / 2)] || 60;
+  const scales = computeCoordinateScales(root);
+  return {
+    geometry: {
+      keys,
+      medianWidth,
+      touchScale: scales.touchScale,
+      rectToViewportScale: scales.rectToViewportScale,
+    },
+    feedbackKeys,
+  };
 }
 
-export interface NativeWatcher { stop(): void; scan(): void }
-export function watchKeyboards(attached: (binding: KeyboardBinding) => void, detached: (binding: KeyboardBinding) => void, invalidated: (binding: KeyboardBinding, reason: "target" | "geometry") => void): NativeWatcher {
+export interface NativeWatcher {
+  stop(): void;
+  scan(): void;
+}
+
+export function watchKeyboards(
+  attached: (binding: KeyboardBinding) => void,
+  detached: (binding: KeyboardBinding) => void,
+  invalidated: (binding: KeyboardBinding, reason: "target" | "geometry") => void,
+): NativeWatcher {
   const bindings = new Map<HTMLElement, { binding: KeyboardBinding; cleanup: () => void }>();
-  let nextId = 1, stopped = false, timer: ReturnType<typeof setInterval> | undefined;
+  const observedDocs = new Map<Document, MutationObserver>();
+  let nextId = 1;
+  let stopped = false;
+  let scanQueued = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+
+  const queueScan = () => {
+    if (stopped || scanQueued) return;
+    scanQueued = true;
+    queueMicrotask(() => {
+      scanQueued = false;
+      scan();
+    });
+  };
+
+  const observeDocuments = (docs: readonly Document[]) => {
+    for (const doc of docs) {
+      if (observedDocs.has(doc) || typeof MutationObserver === "undefined") continue;
+      const target = doc.body || doc.documentElement;
+      if (!target) continue;
+      const observer = new MutationObserver(mutations => {
+        for (const m of mutations) {
+          if (m.addedNodes.length > 0 || m.removedNodes.length > 0) {
+            queueScan();
+            return;
+          }
+        }
+      });
+      observer.observe(target, { childList: true, subtree: true });
+      observedDocs.set(doc, observer);
+    }
+    for (const [doc, observer] of observedDocs) {
+      if (!docs.includes(doc)) {
+        observer.disconnect();
+        observedDocs.delete(doc);
+      }
+    }
+  };
+
   const scan = () => {
     if (stopped) return;
-    const roots = new Set(keyboardRoots());
+    const docs = discoverDocuments();
+    observeDocuments(docs);
+    const roots = new Set(docs.flatMap(owner => Array.from(owner.querySelectorAll<HTMLElement>('[id="virtual keyboard"]'))));
+
     for (const root of roots) {
-      const old = bindings.get(root); if (old && old.binding.keyboard.m_keyboardDiv.isConnected) continue;
-      if (old) { old.cleanup(); bindings.delete(root); detached(old.binding); }
-      const keyboard = findKeyboard(root); const manager = keyboard?.props?.VirtualKeyboardManager;
+      const old = bindings.get(root);
+      if (old && old.binding.keyboard.m_keyboardDiv.isConnected) continue;
+      if (old) {
+        old.cleanup();
+        bindings.delete(root);
+        detached(old.binding);
+      }
+      const keyboard = findKeyboard(root);
+      const manager = keyboard?.props?.VirtualKeyboardManager;
       if (!keyboard || !manager) continue;
+
       let rect = root.getBoundingClientRect();
-      const geometryChanged = () => { const next = root.getBoundingClientRect(); if (next.x === rect.x && next.y === rect.y && next.width === rect.width && next.height === rect.height) return; rect = next; invalidated(binding, "geometry"); };
-      const binding = { id: nextId++, root, keyboard, manager, padButtons: findPadButtons(root, keyboard) };
+      const binding: KeyboardBinding = {
+        id: nextId++,
+        root,
+        keyboard,
+        manager,
+        padButtons: findPadButtons(root, keyboard),
+      };
+      const geometryChanged = () => {
+        const next = root.getBoundingClientRect();
+        if (next.x === rect.x && next.y === rect.y && next.width === rect.width && next.height === rect.height) return;
+        rect = next;
+        invalidated(binding, "geometry");
+      };
       const view = root.ownerDocument.defaultView;
-      const resize = view ? new view.ResizeObserver(geometryChanged) : undefined; resize?.observe(root);
+      const resize = view && typeof view.ResizeObserver === "function" ? new view.ResizeObserver(geometryChanged) : undefined;
+      resize?.observe(root);
       view?.addEventListener("resize", geometryChanged);
-      const cleanup = () => { resize?.disconnect(); view?.removeEventListener("resize", geometryChanged); };
-      bindings.set(root, { binding, cleanup }); attached(binding);
+      const cleanup = () => {
+        resize?.disconnect();
+        view?.removeEventListener("resize", geometryChanged);
+      };
+      bindings.set(root, { binding, cleanup });
+      attached(binding);
     }
-    for (const [root, entry] of bindings) if (!roots.has(root) || !root.isConnected) { entry.cleanup(); bindings.delete(root); detached(entry.binding); }
+
+    for (const [root, entry] of bindings) {
+      if (!roots.has(root) || !root.isConnected) {
+        entry.cleanup();
+        bindings.delete(root);
+        detached(entry.binding);
+      }
+    }
   };
+
   scan();
-  if (typeof window !== "undefined") timer = window.setInterval(scan, 1000);
-  return { scan, stop() { if (stopped) return; stopped = true; if (timer !== undefined) clearInterval(timer); for (const entry of bindings.values()) { entry.cleanup(); detached(entry.binding); } bindings.clear(); } };
+  if (typeof window !== "undefined") timer = window.setInterval(scan, 1500);
+
+  return {
+    scan,
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      if (timer !== undefined) clearInterval(timer);
+      for (const observer of observedDocs.values()) observer.disconnect();
+      observedDocs.clear();
+      for (const entry of bindings.values()) {
+        entry.cleanup();
+        detached(entry.binding);
+      }
+      bindings.clear();
+    },
+  };
 }
 
-export interface TouchCaptureOptions { thresholdRatio?: number; feedback?: CaptureFeedback | (() => CaptureFeedback); onComplete(trace: InputTrace): void; onError?(error: unknown): void }
+export function purgeNativeTouchState(binding: KeyboardBinding): void {
+  const kb = binding.keyboard;
+  try {
+    kb.CancelLongPressTimer?.();
+    kb.DismissLongPress?.();
+    kb.ClearHoldTarget?.();
+    kb.m_mapTouched?.clear?.();
+    if (binding.root.ownerDocument) kb.UpdateTouchState?.(binding.root.ownerDocument, []);
+  } catch {
+    /* keep swipe capture resilient across SteamUI builds */
+  }
+}
+
+function hitKeyAt(geometry: SwipeGeometry, x: number, y: number): KeyGeometry | undefined {
+  for (const k of geometry.keys) {
+    if (x >= k.x && x <= k.x + k.width && y >= k.y && y <= k.y + k.height) return k;
+  }
+  return undefined;
+}
+
+function outsideRectWithMargin(rect: KeyGeometry, x: number, y: number, margin: number): boolean {
+  return x < rect.x - margin || x > rect.x + rect.width + margin || y < rect.y - margin || y > rect.y + rect.height + margin;
+}
+
+export interface TouchCaptureOptions {
+  feedback?: CaptureFeedback | (() => CaptureFeedback | undefined);
+  onComplete(trace: InputTrace): void;
+}
+
+/**
+ * iPhone QuickPath-style touchscreen tap vs. long-press vs. swipe auto-classifier:
+ * - Single-key tap inside start key: untouched native HandleTouchEnd at 0ms extra latency.
+ * - Multi-finger overlapping tap / Shift chord: immediately released to native OSK.
+ * - Hold >= 430ms inside start key (or extended accent menu open): locked as native long-press.
+ * - Exit start key boundary (< 430ms): claims swipe, purges Valve touch state, records 60fps trail.
+ */
 export class NativeTouchCapture {
   private disposed = false;
-  private sequence?: { id: number; threshold: number; trace: InputTrace; claimed: boolean; target: EventTarget | null; feedback?: CaptureFeedback };
+  private sequence?: {
+    id: number;
+    startKey: KeyGeometry;
+    startedAt: number;
+    claimed: boolean;
+    visitedKeys: Set<string>;
+    pathLength: number;
+    trace: InputTrace;
+    feedback?: CaptureFeedback;
+  };
   private readonly binding: KeyboardBinding;
   private readonly geometry: SwipeGeometry;
   private readonly options: TouchCaptureOptions;
+
   constructor(binding: KeyboardBinding, geometry: SwipeGeometry, options: TouchCaptureOptions) {
-    this.binding = binding; this.geometry = geometry; this.options = options;
-    const document = binding.root.ownerDocument;
-    document.addEventListener("touchstart", this.onTouchStart, { capture: true, passive: false });
-    document.addEventListener("touchmove", this.onTouchMove, { capture: true, passive: false });
-    document.addEventListener("touchend", this.onTouchEnd, { capture: true, passive: false });
-    document.addEventListener("touchcancel", this.onTouchCancel, { capture: true, passive: false });
+    this.binding = binding;
+    this.geometry = geometry;
+    this.options = options;
+    const doc = binding.root.ownerDocument;
+    doc.addEventListener("touchstart", this.onTouchStart, { capture: true, passive: false });
+    doc.addEventListener("touchmove", this.onTouchMove, { capture: true, passive: false });
+    doc.addEventListener("touchend", this.onTouchEnd, { capture: true, passive: false });
+    doc.addEventListener("touchcancel", this.onTouchCancel, { capture: true, passive: false });
   }
-  private point(touch: Touch): TracePoint { return { time: performance.now(), x: touch.clientX, y: touch.clientY, mapped: true, contact: touch.identifier }; }
-  private feedback(): CaptureFeedback | undefined { const value = this.options.feedback; return typeof value === "function" ? value() : value; }
+
+  private mapTouch(touch: Touch, now = performance.now()): TracePoint {
+    const scale = this.geometry.touchScale || 1;
+    return {
+      time: now,
+      x: touch.clientX / scale,
+      y: touch.clientY / scale,
+      mapped: true,
+      contact: touch.identifier,
+    };
+  }
+
+  private createFeedback(): CaptureFeedback | undefined {
+    const f = this.options.feedback;
+    return typeof f === "function" ? f() : f;
+  }
+
   private finish(status: "completed" | "canceled", reason?: string): void {
-    const sequence = this.sequence; if (!sequence) return; this.sequence = undefined; sequence.trace.status = status; sequence.trace.reason = reason; sequence.trace.endedAt = performance.now();
-    sequence.trace.events.push({ hand: "touch", kind: status === "completed" ? "contact-up" : "cancel", time: sequence.trace.endedAt, contact: sequence.id });
-   
-    try { sequence.feedback?.finish(status); } catch { /* visual cleanup */ }
-    if (status === "completed" && sequence.claimed) this.options.onComplete(sequence.trace);
+    const seq = this.sequence;
+    if (!seq) return;
+    this.sequence = undefined;
+    seq.trace.status = status;
+    seq.trace.reason = reason;
+    seq.trace.endedAt = performance.now();
+    try {
+      seq.feedback?.finish(status);
+    } catch {
+      /* visual cleanup */
+    }
+    if (
+      status === "completed" &&
+      seq.claimed &&
+      (seq.visitedKeys.size >= 2 || seq.pathLength >= this.geometry.medianWidth * 0.9)
+    ) {
+      this.options.onComplete(seq.trace);
+    }
   }
+
   private onTouchStart = (event: TouchEvent): void => {
-    if (this.disposed || this.sequence || event.touches.length !== 1 || event.changedTouches.length !== 1) return;
-    const touch = event.changedTouches[0]; const target = touch.target as HTMLElement | null; if (!target || typeof target.closest !== "function" || !this.binding.root.contains(target)) return;
-    const key = target.closest<HTMLElement>("[data-key]")?.getAttribute("data-key")?.toLowerCase() || "";
-    if (!/^[a-z]$/.test(key)) return;
-    const width = this.geometry.keys.find(item => item.key.toLowerCase() === key)?.width || 0; if (!width) return;
-    this.sequence = { id: touch.identifier, threshold: width * Math.max(.15, Math.min(1, this.options.thresholdRatio ?? .35)), target, claimed: false, trace: { bindingId: this.binding.id, mode: "touch", startedAt: performance.now(), status: "recording", points: { touch: [this.point(touch)], left: [], right: [] }, contacts: [{ hand: "touch", down: true, time: performance.now() }], events: [{ hand: "touch", kind: "contact-down", time: performance.now(), contact: touch.identifier }] } };
+    if (this.disposed) return;
+    // Second finger down before swipe claim -> fast multi-thumb typing or Shift chord; release immediately
+    if (this.sequence) {
+      if (!this.sequence.claimed && event.touches.length > 1) {
+        this.sequence = undefined;
+      }
+      return;
+    }
+    if (event.touches.length !== 1 || event.changedTouches.length !== 1) return;
+    if (this.binding.keyboard.state?.longPressRow != null) return;
+
+    const touch = event.changedTouches[0];
+    const now = performance.now();
+    const pt = this.mapTouch(touch, now);
+    const target = touch.target as HTMLElement | null;
+    const domKey =
+      target && typeof target.closest === "function" && this.binding.root.contains(target)
+        ? target.closest<HTMLElement>("[data-key]")?.getAttribute("data-key")?.toLowerCase() || ""
+        : "";
+    const startKey =
+      (/^[a-z]$/.test(domKey) ? this.geometry.keys.find(item => item.key === domKey) : undefined) ||
+      hitKeyAt(this.geometry, pt.x, pt.y);
+    if (!startKey) return;
+
+    this.sequence = {
+      id: touch.identifier,
+      startKey,
+      startedAt: now,
+      claimed: false,
+      visitedKeys: new Set([startKey.key]),
+      pathLength: 0,
+      trace: {
+        bindingId: this.binding.id,
+        mode: "touch",
+        startedAt: now,
+        status: "recording",
+        points: { touch: [pt], left: [], right: [] },
+      },
+    };
   };
-  private onTouchMove = (event: TouchEvent): void => { const sequence = this.sequence; if (!sequence) return; const touch = Array.from(event.changedTouches).find(item => item.identifier === sequence.id); if (!touch) return; const point = this.point(touch); sequence.trace.points.touch.push(point); if (!sequence.claimed && Math.hypot(point.x - sequence.trace.points.touch[0].x, point.y - sequence.trace.points.touch[0].y) >= sequence.threshold) { sequence.claimed = true; sequence.feedback = this.feedback(); event.preventDefault(); event.stopImmediatePropagation(); try { sequence.feedback?.point("touch", sequence.trace.points.touch[0]); } catch { /* visual cleanup */ } } if (sequence.claimed) { event.preventDefault(); event.stopImmediatePropagation(); try { sequence.feedback?.point("touch", point); } catch { /* visual cleanup */ } } };
-  private onTouchEnd = (event: TouchEvent): void => { this.endTouch(event, "completed"); };
-  private onTouchCancel = (event: TouchEvent): void => { this.endTouch(event, "canceled"); };
-  private endTouch(event: TouchEvent, status: "completed" | "canceled"): void { const sequence = this.sequence; if (!sequence || !Array.from(event.changedTouches).some(touch => touch.identifier === sequence.id)) return; if (sequence.claimed) { event.preventDefault(); event.stopImmediatePropagation(); } const touch = Array.from(event.changedTouches).find(item => item.identifier === sequence.id); if (touch) sequence.trace.points.touch.push(this.point(touch)); this.finish(status); }
-  dispose(): void { if (this.disposed) return; this.disposed = true; this.finish("canceled", "capture disposed"); const document = this.binding.root.ownerDocument; document.removeEventListener("touchstart", this.onTouchStart, true); document.removeEventListener("touchmove", this.onTouchMove, true); document.removeEventListener("touchend", this.onTouchEnd, true); document.removeEventListener("touchcancel", this.onTouchCancel, true); }
+
+  private onTouchMove = (event: TouchEvent): void => {
+    const seq = this.sequence;
+    if (!seq) return;
+    if (!seq.claimed) {
+      const now = performance.now();
+      if (
+        event.touches.length > 1 ||
+        now - seq.startedAt >= LONG_PRESS_LOCK_MS ||
+        this.binding.keyboard.state?.longPressRow != null
+      ) {
+        this.sequence = undefined;
+        return;
+      }
+    }
+    const touch = Array.from(event.changedTouches).find(item => item.identifier === seq.id);
+    if (!touch) return;
+    const pt = this.mapTouch(touch);
+    const pts = seq.trace.points.touch;
+    const prev = pts[pts.length - 1];
+    seq.pathLength += Math.hypot(pt.x - prev.x, pt.y - prev.y);
+    pts.push(pt);
+    const hit = hitKeyAt(this.geometry, pt.x, pt.y);
+    if (hit) seq.visitedKeys.add(hit.key);
+
+    if (!seq.claimed) {
+      const disp = Math.hypot(pt.x - pts[0].x, pt.y - pts[0].y);
+      const exitedStart =
+        (hit !== undefined && hit.key !== seq.startKey.key) ||
+        outsideRectWithMargin(seq.startKey, pt.x, pt.y, seq.startKey.width * 0.1);
+      if (exitedStart && disp >= seq.startKey.width * 0.52) {
+        seq.claimed = true;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        purgeNativeTouchState(this.binding);
+        seq.feedback = this.createFeedback();
+        try {
+          for (const buffered of pts) seq.feedback?.point("touch", buffered);
+        } catch {
+          /* visual cleanup */
+        }
+        return;
+      }
+    }
+
+    if (seq.claimed) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      try {
+        seq.feedback?.point("touch", pt);
+      } catch {
+        /* visual cleanup */
+      }
+    }
+  };
+
+  private onTouchEnd = (event: TouchEvent): void => {
+    this.endTouch(event, "completed");
+  };
+
+  private onTouchCancel = (event: TouchEvent): void => {
+    this.endTouch(event, "canceled");
+  };
+
+  private endTouch(event: TouchEvent, status: "completed" | "canceled"): void {
+    const seq = this.sequence;
+    if (!seq) return;
+    const touch = Array.from(event.changedTouches).find(item => item.identifier === seq.id);
+    if (!touch) return;
+    if (seq.claimed) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const pt = this.mapTouch(touch);
+      const prev = seq.trace.points.touch[seq.trace.points.touch.length - 1];
+      seq.pathLength += Math.hypot(pt.x - prev.x, pt.y - prev.y);
+      seq.trace.points.touch.push(pt);
+      const hit = hitKeyAt(this.geometry, pt.x, pt.y);
+      if (hit) seq.visitedKeys.add(hit.key);
+    }
+    this.finish(status);
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.finish("canceled", "capture disposed");
+    const doc = this.binding.root.ownerDocument;
+    doc.removeEventListener("touchstart", this.onTouchStart, true);
+    doc.removeEventListener("touchmove", this.onTouchMove, true);
+    doc.removeEventListener("touchend", this.onTouchEnd, true);
+    doc.removeEventListener("touchcancel", this.onTouchCancel, true);
+  }
 }
 
-export interface PadCaptureOptions { feedback?: CaptureFeedback | (() => CaptureFeedback); onComplete(trace: InputTrace): void; onError?(error: unknown): void }
+export interface PadCaptureOptions {
+  feedback?: CaptureFeedback | (() => CaptureFeedback | undefined);
+  handoffGraceMs?: number;
+  onComplete(trace: InputTrace): void;
+}
+
+/**
+ * Zero-trigger dual-trackpad click-vs-glide auto-classifier:
+ * - No L2/R2 trigger required: glide one or both thumbs concurrently across trackpads.
+ * - Any click / trigger / button press immediately aborts swipe for that contact session so
+ *   point-and-click single-key typing works natively without interference.
+ * - Supports 110ms bimanual handoff grace window for alternating left/right thumb strokes.
+ */
 export class DualPadSwipeCapture {
-  private disposed = false; private points = 0; private active = new Set<string>(); private trace?: InputTrace; private feedbackView?: CaptureFeedback; private handles: Subscription[] = [];
+  private disposed = false;
+  private activeContacts = new Set<string>();
+  private suppressedByClick = false;
+  private trace?: InputTrace;
+  private visitedKeys = new Set<string>();
+  private streamLengths: { left: number; right: number } = { left: 0, right: 0 };
+  private feedbackView?: CaptureFeedback;
+  private trailStarted = false;
+  private handoffTimer: ReturnType<typeof setTimeout> | undefined;
+  private handles: Subscription[] = [];
+
   private readonly binding: KeyboardBinding;
+  private readonly geometry: SwipeGeometry;
   private readonly options: PadCaptureOptions;
-  constructor(binding: KeyboardBinding, options: PadCaptureOptions) {
-    this.binding = binding; this.options = options;
-    const input = binding.keyboard.m_trackpadInput; if (!input) return;
-    this.handles.push(input.RegisterForAnalog((pad, controller, x, y) => this.onAnalog(pad, controller, x, y)), input.RegisterForGamepadButtonDown(event => this.onButton(event, true)), input.RegisterForGamepadButtonUp(event => this.onButton(event, false)));
+
+  constructor(binding: KeyboardBinding, geometry: SwipeGeometry, options: PadCaptureOptions) {
+    this.binding = binding;
+    this.geometry = geometry;
+    this.options = options;
+    const input = binding.keyboard.m_trackpadInput;
+    if (!input) return;
+    this.handles.push(
+      input.RegisterForAnalog((pad, controller, x, y) => this.onAnalog(pad, controller, x, y)),
+      input.RegisterForGamepadButtonDown(event => this.onButton(event, true)),
+      input.RegisterForGamepadButtonUp(event => this.onButton(event, false)),
+    );
   }
-  private hand(pad: number): "left" | "right" | undefined { return pad === this.binding.padButtons.left ? "left" : pad === this.binding.padButtons.right ? "right" : undefined; }
-  private feedback(): CaptureFeedback | undefined { const value = this.options.feedback; return typeof value === "function" ? value() : value; }
-  private start(): void { if (this.trace) return; this.trace = { bindingId: this.binding.id, mode: "pads", startedAt: performance.now(), status: "recording", points: { touch: [], left: [], right: [] }, contacts: [], events: [] }; this.feedbackView = this.feedback(); this.points = 0; }
-  private onButton(event: PadButtonEvent, down: boolean): void { const hand = this.hand(event.button); if (!hand || event.bRepeat || event.repeat) return; this.start(); const key = `${hand}:${event.controllerIndex ?? "unknown"}`; const time = performance.now(); if (down) this.active.add(key); else this.active.delete(key); this.trace!.contacts.push({ hand, down, time, controller: event.controllerIndex }); this.trace!.events.push({ hand, kind: down ? "contact-down" : "contact-up", time, controller: event.controllerIndex }); if (!down && !this.active.size && this.points >= 6) this.finish("completed"); }
-  private onAnalog(pad: number, controller: number, rawX: number, rawY: number): void { const hand = this.hand(pad); if (!hand || !this.trace) return; const position = hand === "left" ? this.binding.keyboard.m_leftTrackpad : this.binding.keyboard.m_rightTrackpad; if (!position?.active || !Number.isFinite(position.x) || !Number.isFinite(position.y)) return; const point = { time: performance.now(), x: position.x, y: position.y, rawX, rawY, controller, mapped: true }; this.trace.points[hand].push(point); this.points++; try { this.feedbackView?.point(hand, point); } catch { /* visual cleanup */ } }
-  private finish(status: "completed" | "canceled"): void { const trace = this.trace; this.trace = undefined; if (!trace) return; trace.status = status; trace.endedAt = performance.now(); try { this.feedbackView?.finish(status); } catch { /* visual cleanup */ } this.feedbackView = undefined; if (status === "completed") this.options.onComplete(trace); }
-  dispose(): void { if (this.disposed) return; this.disposed = true; this.finish("canceled"); for (const handle of this.handles.splice(0)) handle.unregister(); this.active.clear(); }
+
+  private padHand(button: number): "left" | "right" | undefined {
+    if (button === this.binding.padButtons.left) return "left";
+    if (button === this.binding.padButtons.right) return "right";
+    return undefined;
+  }
+
+  private clearHandoffTimer(): void {
+    if (this.handoffTimer !== undefined) {
+      clearTimeout(this.handoffTimer);
+      this.handoffTimer = undefined;
+    }
+  }
+
+  private createFeedback(): CaptureFeedback | undefined {
+    const f = this.options.feedback;
+    return typeof f === "function" ? f() : f;
+  }
+
+  private ensureSession(): void {
+    if (this.trace) return;
+    this.trace = {
+      bindingId: this.binding.id,
+      mode: "pads",
+      startedAt: performance.now(),
+      status: "recording",
+      points: { touch: [], left: [], right: [] },
+    };
+    this.visitedKeys.clear();
+    this.streamLengths = { left: 0, right: 0 };
+    this.trailStarted = false;
+  }
+
+  private abortByClick(): void {
+    this.suppressedByClick = true;
+    this.clearHandoffTimer();
+    this.finish("canceled", "button click");
+  }
+
+  private onButton(event: PadButtonEvent, down: boolean): void {
+    if (this.disposed || event.bRepeat || event.repeat) return;
+    const hand = this.padHand(event.button);
+    if (!hand) {
+      if (down && !STICK_TOUCH_BUTTONS.has(event.button)) {
+        this.abortByClick();
+      }
+      return;
+    }
+
+    const contactKey = `${hand}:${event.controllerIndex ?? 0}`;
+    if (down) {
+      this.clearHandoffTimer();
+      this.activeContacts.add(contactKey);
+      if (this.binding.keyboard.state?.bLeftTrackpadDown || this.binding.keyboard.state?.bRightTrackpadDown) {
+        this.abortByClick();
+        return;
+      }
+      if (!this.suppressedByClick) {
+        this.ensureSession();
+      }
+    } else {
+      this.activeContacts.delete(contactKey);
+      try {
+        this.feedbackView?.release(hand);
+      } catch {
+        /* visual cleanup */
+      }
+      if (this.activeContacts.size === 0) {
+        if (this.suppressedByClick) {
+          this.suppressedByClick = false;
+          this.finish("canceled", "click session ended");
+          return;
+        }
+        if (this.trace) {
+          const grace = this.options.handoffGraceMs ?? BIMANUAL_HANDOFF_MS;
+          if (grace <= 0) {
+            this.completeIfValid();
+          } else {
+            this.clearHandoffTimer();
+            this.handoffTimer = setTimeout(() => {
+              this.handoffTimer = undefined;
+              if (!this.disposed && this.activeContacts.size === 0 && !this.suppressedByClick) {
+                this.completeIfValid();
+              }
+            }, grace);
+          }
+        }
+      }
+    }
+  }
+
+  private onAnalog(pad: number, controller: number, rawX: number, rawY: number): void {
+    if (this.disposed || this.suppressedByClick) return;
+    const hand = this.padHand(pad);
+    if (!hand) return;
+    if (this.binding.keyboard.state?.bLeftTrackpadDown || this.binding.keyboard.state?.bRightTrackpadDown) {
+      this.abortByClick();
+      return;
+    }
+    const position = hand === "left" ? this.binding.keyboard.m_leftTrackpad : this.binding.keyboard.m_rightTrackpad;
+    if (!position?.active || !Number.isFinite(position.x) || !Number.isFinite(position.y)) return;
+
+    // Ensure contact is tracked even if analog frame arrives slightly before touch-down button event
+    const contactKey = `${hand}:${controller ?? 0}`;
+    if (!this.activeContacts.has(contactKey)) {
+      this.clearHandoffTimer();
+      this.activeContacts.add(contactKey);
+    }
+    this.ensureSession();
+    const trace = this.trace!;
+    const point: TracePoint = {
+      time: performance.now(),
+      x: position.x,
+      y: position.y,
+      rawX,
+      rawY,
+      controller,
+      mapped: true,
+    };
+    const stream = trace.points[hand];
+    const prev = stream[stream.length - 1];
+    if (prev) {
+      const seg = Math.hypot(point.x - prev.x, point.y - prev.y);
+      if (seg < 0.75 && point.time - prev.time < 12) return;
+      this.streamLengths[hand] += seg;
+    }
+    stream.push(point);
+    const hit = hitKeyAt(this.geometry, point.x, point.y);
+    if (hit) this.visitedKeys.add(hit.key);
+
+    const maxStream = Math.max(this.streamLengths.left, this.streamLengths.right);
+    if (!this.trailStarted && maxStream >= this.geometry.medianWidth * 0.5) {
+      this.trailStarted = true;
+      this.feedbackView = this.createFeedback();
+      try {
+        for (const p of trace.points.left) this.feedbackView?.point("left", p);
+        for (const p of trace.points.right) this.feedbackView?.point("right", p);
+      } catch {
+        /* visual cleanup */
+      }
+      return;
+    }
+
+    if (this.trailStarted) {
+      try {
+        this.feedbackView?.point(hand, point);
+      } catch {
+        /* visual cleanup */
+      }
+    }
+  }
+
+  private completeIfValid(): void {
+    const trace = this.trace;
+    if (!trace) return;
+    const maxStream = Math.max(this.streamLengths.left, this.streamLengths.right);
+    const validGlide =
+      this.visitedKeys.size >= 2 &&
+      (maxStream >= this.geometry.medianWidth * 0.95 ||
+        (trace.points.left.length > 0 && trace.points.right.length > 0 && maxStream >= this.geometry.medianWidth * 0.65));
+    if (validGlide) {
+      this.finish("completed");
+    } else {
+      this.finish("canceled", "insufficient glide");
+    }
+  }
+
+  private finish(status: "completed" | "canceled", reason?: string): void {
+    this.clearHandoffTimer();
+    const trace = this.trace;
+    this.trace = undefined;
+    const fb = this.feedbackView;
+    this.feedbackView = undefined;
+    this.trailStarted = false;
+    if (!trace) return;
+    trace.status = status;
+    trace.reason = reason;
+    trace.endedAt = performance.now();
+    try {
+      fb?.finish(status);
+    } catch {
+      /* visual cleanup */
+    }
+    if (status === "completed") {
+      this.options.onComplete(trace);
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.finish("canceled", "capture disposed");
+    for (const handle of this.handles.splice(0)) handle.unregister();
+    this.activeContacts.clear();
+  }
 }

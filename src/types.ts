@@ -88,6 +88,18 @@ export interface SwipeInjectResult {
   error?: string;
 }
 
+export interface SwipeDecodeResult {
+  ok: boolean;
+  via: "ipc" | "local" | "none";
+  language: string;
+  committed: boolean;
+  word?: string;
+  pinyin?: string;
+  paths?: string[];
+  candidates: string[];
+  error?: string;
+}
+
 export interface PluginState {
   enabled: boolean;
   activeRepoId: string | null;

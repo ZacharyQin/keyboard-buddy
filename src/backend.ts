@@ -1,5 +1,13 @@
 import { callable } from "@decky/api";
-import type { LicenseInfo, PhraseItem, PluginState, PreviewResult, SwipeInjectResult, SwipeLexiconPayload } from "./types";
+import type {
+  LicenseInfo,
+  PhraseItem,
+  PluginState,
+  PreviewResult,
+  SwipeDecodeResult,
+  SwipeInjectResult,
+  SwipeLexiconPayload,
+} from "./types";
 
 export const getState = callable<[], PluginState>("get_state");
 export const setEnabled = callable<[enabled: boolean], PluginState>("set_enabled");
@@ -16,11 +24,22 @@ export const saveCustomPhrase = callable<[word: string, code: string, weight?: n
 export const removeCustomPhrase = callable<[word: string, code: string], PhraseItem[]>("remove_custom_phrase");
 export const previewCandidates = callable<[pinyin: string, traditional?: boolean], PreviewResult>("preview_candidates");
 export const getLicenses = callable<[], LicenseInfo>("get_licenses");
-export const setSwipeConfig = callable<[enabled: boolean, touch_enabled?: boolean, pads_enabled?: boolean, trail_enabled?: boolean, en_lexicon_enabled?: boolean], PluginState>("set_swipe_config");
+export const setSwipeConfig = callable<
+  [enabled: boolean, touch_enabled?: boolean, pads_enabled?: boolean, trail_enabled?: boolean, en_lexicon_enabled?: boolean],
+  PluginState
+>("set_swipe_config");
 export const installBundle = callable<[bundle_id: string, custom_url?: string, custom_sha256?: string], PluginState>("install_bundle");
 export const importLocalBundle = callable<[bundle_id: string, archive_path: string], PluginState>("import_local_bundle");
 export const removeBundle = callable<[bundle_id: string], PluginState>("remove_bundle");
 export const getSwipeLexicon = callable<[language: "en" | "pinyin"], SwipeLexiconPayload>("get_swipe_lexicon");
+export const swipeDecodeTrace = callable<
+  [
+    language: "en" | "pinyin" | "auto",
+    trace: Record<string, unknown>,
+    keys: Array<{ key: string; x: number; y: number; width: number; height: number }>,
+  ],
+  SwipeDecodeResult
+>("swipe_decode_trace");
 export const swipeInjectPinyin = callable<[pinyin: string], SwipeInjectResult>("swipe_inject_pinyin");
 export const ibusCommitText = callable<[text: string], { ok: boolean; error?: string }>("ibus_commit_text");
 export const ibusClearComposition = callable<[], { ok: boolean; error?: string }>("ibus_clear_composition");

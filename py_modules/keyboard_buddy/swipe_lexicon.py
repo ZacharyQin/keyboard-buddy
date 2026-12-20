@@ -103,6 +103,9 @@ def _parse_file(path: Path, entries: dict[str, int]) -> None:
         parts = line.split("\t")
         if len(parts) < 2:
             continue
+        word_surface = parts[0].strip()
+        if not is_custom and word_surface.isascii():
+            continue
         code = parts[1].strip().lower().replace(" ", "").replace("'", "")
         if not _CODE_RE.fullmatch(code):
             continue
