@@ -1,0 +1,308 @@
+"""Configurable Rime upstream repository catalog, assembly, and out-of-process deploy."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+import tarfile
+import tempfile
+import time
+from typing import Any, Callable
+import urllib.error
+import urllib.request
+
+from .custom_phrase import HEADER as CUSTOM_PHRASE_HEADER
+from .paths import (
+    KBPaths,
+    atomic_write_json,
+    ensure_owned_by_target_user,
+    load_state,
+    run_as_target_user,
+    save_state,
+)
+
+
+def load_recommended_repos(plugin_dir: Path) -> list[dict[str, Any]]:
+    cfg = json.loads((plugin_dir / "config" / "recommended-repos.json").read_text(encoding="utf-8"))
+    return list(cfg.get("repositories") or [])
+
+
+def load_installed_repos(paths: KBPaths) -> dict[str, dict[str, Any]]:
+    if not paths.repos_state_file.is_file():
+        return {}
+    try:
+        raw = json.loads(paths.repos_state_file.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_installed_repos(paths: KBPaths, mapping: dict[str, dict[str, Any]]) -> None:
+    atomic_write_json(paths.repos_state_file, mapping, paths.user)
+
+
+def list_catalog_with_status(plugin_dir: Path, paths: KBPaths) -> list[dict[str, Any]]:
+    catalog = load_recommended_repos(plugin_dir)
+    installed = load_installed_repos(paths)
+    state = load_state(paths)
+    active_repo = state.get("activeRepoId")
+    enabled_addons = set(state.get("enabledAddons") or [])
+
+    result: list[dict[str, Any]] = []
+    for entry in catalog:
+        rid = entry["id"]
+        inst = installed.get(rid)
+        is_inst = bool(inst and (paths.repos_dir / rid).is_dir())
+        is_active = (rid == active_repo) if entry["kind"] == "schema-pack" else (rid in enabled_addons)
+        result.append(
+            {
+                **entry,
+                "installed": is_inst,
+                "active": bool(is_inst and is_active),
+                "installedAt": inst.get("installedAt") if inst else None,
+                "versionRef": inst.get("versionRef") if inst else None,
+            }
+        )
+    return result
+
+
+def _download_file(url: str, dest: Path, on_progress: Callable[[int, int], None] | None = None) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": "KeyboardBuddy/0.1"})
+    with urllib.request.urlopen(req, timeout=90) as resp, dest.open("wb") as out:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            chunk = resp.read(128 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+            done += len(chunk)
+            if on_progress:
+                on_progress(done, total)
+
+
+def download_repo(
+    plugin_dir: Path,
+    paths: KBPaths,
+    repo_id: str,
+    local_archive: Path | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> dict[str, Any]:
+    catalog = {r["id"]: r for r in load_recommended_repos(plugin_dir)}
+    if repo_id not in catalog:
+        raise ValueError(f"Unknown repository id: {repo_id}")
+    meta = catalog[repo_id]
+    slug = meta["repository"]
+
+    paths.repos_dir.mkdir(parents=True, exist_ok=True)
+    target_dir = paths.repos_dir / repo_id
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".repo-{repo_id}-", dir=str(paths.repos_dir)))
+
+    version_ref = "HEAD"
+    try:
+        if meta["kind"] == "dict-addon":
+            if local_archive and local_archive.is_file():
+                shutil.copy2(local_archive, stage_dir / f"{repo_id}.dict.yaml")
+                version_ref = "local"
+            else:
+                api_url = f"https://api.github.com/repos/{slug}/releases/latest"
+                req = urllib.request.Request(api_url, headers={"User-Agent": "KeyboardBuddy/0.1"})
+                rel = json.loads(urllib.request.urlopen(req, timeout=20).read().decode("utf-8"))
+                version_ref = str(rel.get("tag_name") or "latest")
+                assets = rel.get("assets") or []
+                dict_asset = next((a for a in assets if str(a.get("name", "")).endswith(".dict.yaml")), None)
+                if not dict_asset:
+                    raise RuntimeError(f"No .dict.yaml asset found in {slug} latest release")
+                dl_url = dict_asset["browser_download_url"]
+                asset_name = Path(dict_asset["name"]).name
+                _download_file(dl_url, stage_dir / asset_name, on_progress=on_progress)
+        else:
+            tmp_tar = stage_dir / "_archive.tar.gz"
+            if local_archive and local_archive.is_file():
+                shutil.copy2(local_archive, tmp_tar)
+                version_ref = "local"
+            else:
+                downloaded = False
+                for branch in ("main", "master"):
+                    url = f"https://codeload.github.com/{slug}/tar.gz/refs/heads/{branch}"
+                    try:
+                        _download_file(url, tmp_tar, on_progress=on_progress)
+                        version_ref = branch
+                        downloaded = True
+                        break
+                    except urllib.error.HTTPError as e:
+                        if e.code != 404:
+                            raise
+                if not downloaded:
+                    raise RuntimeError(f"Unable to download main/master archive for {slug}")
+
+            extract_root = stage_dir / "extracted"
+            extract_root.mkdir()
+            with tarfile.open(tmp_tar, "r:gz") as tf:
+                tf.extractall(extract_root, filter="data")
+            tmp_tar.unlink()
+
+            children = [p for p in extract_root.iterdir()]
+            src_tree = children[0] if len(children) == 1 and children[0].is_dir() else extract_root
+            for item in src_tree.iterdir():
+                if item.name.startswith(".git"):
+                    continue
+                shutil.move(str(item), str(stage_dir / item.name))
+            shutil.rmtree(extract_root, ignore_errors=True)
+
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
+        stage_dir.rename(target_dir)
+        ensure_owned_by_target_user(paths.repos_dir, paths.user)
+    except Exception:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
+    installed = load_installed_repos(paths)
+    installed[repo_id] = {
+        "installedAt": int(time.time()),
+        "versionRef": version_ref,
+        "kind": meta["kind"],
+    }
+    save_installed_repos(paths, installed)
+    return installed[repo_id]
+
+
+def detect_base_dictionary(schema_yaml_path: Path, default_name: str) -> str:
+    if not schema_yaml_path.is_file():
+        return default_name
+    in_translator = False
+    for line in schema_yaml_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if re.match(r"^translator:\s*$", line):
+            in_translator = True
+            continue
+        if in_translator:
+            if re.match(r"^\S", line):
+                in_translator = False
+                continue
+            m = re.match(r"^\s+dictionary:\s*([A-Za-z0-9_.-]+)", line)
+            if m:
+                return m.group(1)
+    return default_name
+
+
+def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
+    """Populate rime-user from active schema-pack + enabled dict-addons while preserving userdb & custom_phrase."""
+    state = load_state(paths)
+    catalog = {r["id"]: r for r in load_recommended_repos(plugin_dir)}
+    active_repo_id = state.get("activeRepoId")
+    if not active_repo_id or active_repo_id not in catalog:
+        raise ValueError("尚未选择启用的主 Rime 方案仓库")
+
+    repo_dir = paths.repos_dir / active_repo_id
+    if not repo_dir.is_dir():
+        raise FileNotFoundError(f"方案仓库未安装：{active_repo_id}")
+
+    schema_id = str(state.get("activeSchema") or catalog[active_repo_id].get("defaultSchema") or "rime_ice")
+    paths.rime_user_dir.mkdir(parents=True, exist_ok=True)
+
+    preserved_phrase = None
+    if paths.custom_phrase_file.is_file():
+        preserved_phrase = paths.custom_phrase_file.read_text(encoding="utf-8")
+
+    for entry in list(paths.rime_user_dir.iterdir()):
+        if entry.name.endswith(".userdb") or entry.name in ("installation.yaml", "user.yaml", "custom_phrase.txt"):
+            continue
+        if entry.is_dir():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+
+    for item in repo_dir.iterdir():
+        if item.name == "custom_phrase.txt" and preserved_phrase is not None:
+            continue
+        dst = paths.rime_user_dir / item.name
+        if item.is_dir():
+            shutil.copytree(item, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(item, dst)
+
+    if preserved_phrase is not None:
+        paths.custom_phrase_file.write_text(preserved_phrase, encoding="utf-8")
+    elif not paths.custom_phrase_file.is_file():
+        paths.custom_phrase_file.write_text(CUSTOM_PHRASE_HEADER, encoding="utf-8")
+
+    addon_dict_names: list[str] = []
+    for addon_id in state.get("enabledAddons") or []:
+        addon_dir = paths.repos_dir / addon_id
+        if not addon_dir.is_dir():
+            continue
+        for dict_file in sorted(addon_dir.glob("*.dict.yaml")):
+            shutil.copy2(dict_file, paths.rime_user_dir / dict_file.name)
+            dict_stem = dict_file.name[: -len(".dict.yaml")]
+            addon_dict_names.append(dict_stem)
+
+    schema_patch_lines = [
+        "patch:",
+        "  menu/page_size: 5",
+    ]
+    if addon_dict_names:
+        base_dict = detect_base_dictionary(paths.rime_user_dir / f"{schema_id}.schema.yaml", schema_id)
+        merged_name = f"kb_merged_{schema_id}"
+        imports = "\n".join(f"  - {d}" for d in [base_dict, *addon_dict_names])
+        (paths.rime_user_dir / f"{merged_name}.dict.yaml").write_text(
+            f'---\nname: {merged_name}\nversion: "1.0"\nsort: by_weight\nimport_tables:\n{imports}\n...\n',
+            encoding="utf-8",
+        )
+        schema_patch_lines.append(f"  translator/dictionary: {merged_name}")
+
+    (paths.rime_user_dir / "default.custom.yaml").write_text(
+        f"patch:\n  schema_list:\n    - schema: {schema_id}\n  menu/page_size: 5\n",
+        encoding="utf-8",
+    )
+    (paths.rime_user_dir / f"{schema_id}.custom.yaml").write_text(
+        "\n".join(schema_patch_lines) + "\n",
+        encoding="utf-8",
+    )
+    ensure_owned_by_target_user(paths.rime_user_dir, paths.user)
+    return schema_id
+
+
+def run_rime_deploy_subprocess(plugin_dir: Path, paths: KBPaths, timeout: float = 180.0) -> None:
+    if not paths.librime_so.is_file():
+        raise RuntimeError("librime.so 运行时未安装，无法执行 Rime 部署编译")
+
+    code = (
+        "import sys; from pathlib import Path; "
+        f"sys.path.insert(0, {str(plugin_dir / 'py_modules')!r}); "
+        "from keyboard_buddy.rime_api import RimeLibrary; "
+        f"ok = RimeLibrary(Path({str(paths.librime_so)!r})).deploy("
+        f"Path({str(paths.shared_data_dir)!r}), Path({str(paths.rime_user_dir)!r})); "
+        "raise SystemExit(0 if ok else 2)"
+    )
+    res = run_as_target_user([sys.executable, "-c", code], paths.user, timeout=timeout)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        raise RuntimeError(f"Rime 部署失败：{detail[-400:]}")
+    ensure_owned_by_target_user(paths.rime_user_dir, paths.user)
+    st = load_state(paths)
+    save_state(paths, {"reloadEpoch": int(st.get("reloadEpoch") or 0) + 1})
+
+
+def remove_repo(plugin_dir: Path, paths: KBPaths, repo_id: str) -> None:
+    state = load_state(paths)
+    if state.get("activeRepoId") == repo_id and state.get("enabled"):
+        raise ValueError("当前方案正在启用中，请先切换其他方案或关闭增强后再卸载")
+    target = paths.repos_dir / repo_id
+    if target.exists():
+        shutil.rmtree(target)
+    installed = load_installed_repos(paths)
+    installed.pop(repo_id, None)
+    save_installed_repos(paths, installed)
+
+    updates: dict[str, Any] = {}
+    if state.get("activeRepoId") == repo_id:
+        updates["activeRepoId"] = None
+    addons = [a for a in (state.get("enabledAddons") or []) if a != repo_id]
+    if addons != (state.get("enabledAddons") or []):
+        updates["enabledAddons"] = addons
+    if updates:
+        save_state(paths, updates)
