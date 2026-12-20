@@ -87,6 +87,25 @@ def get_runtime_status(plugin_dir: Path, paths: KBPaths) -> dict[str, Any]:
     }
 
 
+def _safe_extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
+    if hasattr(tarfile, "data_filter"):
+        tf.extractall(dest, filter="data")
+        return
+    base = dest.resolve()
+    for member in tf.getmembers():
+        if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+            raise ValueError(f"Unsupported special tar entry: {member.name}")
+        target = (base / member.name).resolve()
+        if target != base and base not in target.parents:
+            raise ValueError(f"Unsafe tar path traversal: {member.name}")
+        if member.issym() or member.islnk():
+            link_base = target.parent if member.issym() else base
+            link_target = (link_base / member.linkname).resolve()
+            if link_target != base and base not in link_target.parents:
+                raise ValueError(f"Unsafe tar link target: {member.name} -> {member.linkname}")
+    tf.extractall(dest)
+
+
 def install_runtime_archive(
     archive_path: Path,
     paths: KBPaths,
@@ -107,7 +126,7 @@ def install_runtime_archive(
     backup: Path | None = None
     try:
         with tarfile.open(archive_path, "r:gz") as tf:
-            tf.extractall(staging, filter="data")
+            _safe_extract_tar(tf, staging)
 
         if not (staging / "lib" / "librime.so").exists():
             raise ValueError("Invalid runtime archive: missing lib/librime.so")

@@ -113,6 +113,7 @@ export const en = {
   previewSecond: "Second screen candidates",
   previewNoCandidates: "No candidates",
   previewEngine: "Rime",
+  licensesPlugin: "Plugin & bundled notices",
   licensesRepos: "Upstream repository licenses",
   licensesRuntime: "Runtime third-party notices",
   licensesNotInstalled: "Install the runtime to view bundled notices",

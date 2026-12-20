@@ -55,8 +55,7 @@ export function createNotices() {
   }];
   const names = [...new Set([
     ...Object.keys(metadata.dependencies || {}),
-    ...Object.keys(metadata.devDependencies || {}),
-  ])].sort();
+      ])].sort();
   for (const name of names) {
     let entry = packageEntry(name);
     if (!entry && name === "@decky/api") {

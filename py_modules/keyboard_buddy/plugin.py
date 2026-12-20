@@ -310,10 +310,48 @@ class Plugin:
                     runtime_files.append(
                         {
                             "name": fp.name,
-                            "excerpt": fp.read_text(encoding="utf-8", errors="replace")[:1200],
+                            "excerpt": fp.read_text(encoding="utf-8", errors="replace")[:2400],
                         }
                     )
+        plugin_notices: list[dict[str, str]] = []
+        notices_path = self._plugin_dir / "dist" / "notices.json"
+        if notices_path.is_file():
+            try:
+                raw_notices = json.loads(notices_path.read_text(encoding="utf-8"))
+                for entry in raw_notices.get("entries", []):
+                    docs = entry.get("documents") or []
+                    combined = "\n\n".join(
+                        f"[{d.get('title', 'LICENSE')}]\n{d.get('text', '')}".strip()
+                        for d in docs
+                        if d.get("text")
+                    )
+                    plugin_notices.append(
+                        {
+                            "id": str(entry.get("id") or entry.get("name") or ""),
+                            "name": str(entry.get("name") or ""),
+                            "version": str(entry.get("version") or ""),
+                            "license": str(entry.get("license") or ""),
+                            "source": str(entry.get("source") or ""),
+                            "text": combined[:4000],
+                        }
+                    )
+            except Exception:
+                plugin_notices = []
+        if not plugin_notices:
+            lic = self._plugin_dir / "LICENSE"
+            if lic.is_file():
+                plugin_notices.append(
+                    {
+                        "id": "project",
+                        "name": "Keyboard Buddy",
+                        "version": PLUGIN_VERSION,
+                        "license": "BSD-3-Clause",
+                        "source": "https://github.com/ZacharyQin/keyboard-buddy",
+                        "text": lic.read_text(encoding="utf-8", errors="replace")[:4000],
+                    }
+                )
         return {
+            "pluginNotices": plugin_notices,
             "repositories": [
                 {
                     "id": r["id"],

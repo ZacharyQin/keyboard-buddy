@@ -92,7 +92,13 @@ if (existsSync(en) && existsSync(zh)) {
   const parse = (file) => {
     const map = new Map();
     const text = readFileSync(file, "utf8");
-    for (const match of text.matchAll(/^\s*["']([^"']+)["']\s*:\s*["']((?:\\.|[^"'])*)["']\s*,?\s*$/gm)) map.set(match[1], match[2]);
+    const start = text.indexOf("{", text.indexOf("="));
+    const end = text.lastIndexOf("}");
+    const body = start >= 0 && end > start ? text.slice(start + 1, end) : text;
+    for (const match of body.matchAll(/(?:["']([^"']+)["']|\b([A-Za-z][A-Za-z0-9_]*))\s*:\s*"((?:\\.|[^"\\])*)"/g)) {
+      const key = match[1] || match[2];
+      if (key) map.set(key, match[3]);
+    }
     return map;
   };
   const enMap = parse(en);

@@ -68,7 +68,17 @@ export interface PreviewResult {
   candidates: string[];
 }
 
+export interface PluginNoticeItem {
+  id: string;
+  name: string;
+  version: string;
+  license: string;
+  source: string;
+  text: string;
+}
+
 export interface LicenseInfo {
+  pluginNotices?: PluginNoticeItem[];
   repositories: Array<{ id: string; name: string; license: string; url: string }>;
   runtimeFiles: Array<{ name: string; excerpt: string }>;
 }

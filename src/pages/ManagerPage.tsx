@@ -1,26 +1,42 @@
-import { DialogBody } from "@decky/ui";
-import { FaBook, FaCommentAlt, FaFileAlt, FaMicrochip, FaVial, FaChevronLeft } from "react-icons/fa";
-import { KeyboardBuddyStyles } from "../styles";
-import { LocaleSwitcher } from "../LocaleSwitcher";
+import { DialogBody, Focusable } from "@decky/ui";
+import { FaBook, FaChevronLeft, FaCommentAlt, FaFileAlt, FaMicrochip, FaVial } from "react-icons/fa";
+import { ActionButton, ErrorBanner, StatusPill } from "../components";
 import { t, useLocale } from "../i18n";
+import { LocaleSwitcher } from "../LocaleSwitcher";
 import { closeManager } from "../navigation";
-import { getView, updateView, useView } from "../viewState";
-import { ErrorBanner, ActionButton } from "../components";
-import { useManagerState } from "../useManagerState";
+import { KeyboardBuddyStyles } from "../styles";
 import type { ManagerPageId } from "../types";
-import { RepositoriesPage } from "./RepositoriesPage";
-import { RuntimePage } from "./RuntimePage";
+import { useManagerState } from "../useManagerState";
+import { getView, updateView, useView } from "../viewState";
+import { LicensesPage } from "./LicensesPage";
 import { PhrasesPage } from "./PhrasesPage";
 import { PreviewPage } from "./PreviewPage";
-import { LicensesPage } from "./LicensesPage";
+import { RepositoriesPage } from "./RepositoriesPage";
+import { RuntimePage } from "./RuntimePage";
 
 export const MANAGER_ROUTE = "/keyboard-buddy";
-const destinations: Array<{ id: ManagerPageId; label: Parameters<typeof t>[0]; icon: typeof FaBook }> = [
-  { id: "repos", label: "navRepos", icon: FaBook }, { id: "runtime", label: "navRuntime", icon: FaMicrochip }, { id: "phrases", label: "navPhrases", icon: FaCommentAlt }, { id: "preview", label: "navPreview", icon: FaVial }, { id: "licenses", label: "navLicenses", icon: FaFileAlt },
-];
-const pageTitle: Record<ManagerPageId, Parameters<typeof t>[0]> = { repos: "pageReposTitle", runtime: "pageRuntimeTitle", phrases: "pagePhrasesTitle", preview: "pagePreviewTitle", licenses: "pageLicensesTitle" };
 
-function pageContent(page: ManagerPageId, state: ReturnType<typeof useManagerState>["state"], runAction: ReturnType<typeof useManagerState>["runAction"]) {
+const destinations: Array<{ id: ManagerPageId; label: Parameters<typeof t>[0]; icon: typeof FaBook }> = [
+  { id: "repos", label: "navRepos", icon: FaBook },
+  { id: "runtime", label: "navRuntime", icon: FaMicrochip },
+  { id: "phrases", label: "navPhrases", icon: FaCommentAlt },
+  { id: "preview", label: "navPreview", icon: FaVial },
+  { id: "licenses", label: "navLicenses", icon: FaFileAlt },
+];
+
+const pageTitle: Record<ManagerPageId, Parameters<typeof t>[0]> = {
+  repos: "pageReposTitle",
+  runtime: "pageRuntimeTitle",
+  phrases: "pagePhrasesTitle",
+  preview: "pagePreviewTitle",
+  licenses: "pageLicensesTitle",
+};
+
+function pageContent(
+  page: ManagerPageId,
+  state: ReturnType<typeof useManagerState>["state"],
+  runAction: ReturnType<typeof useManagerState>["runAction"]
+) {
   if (page === "repos") return <RepositoriesPage state={state} runAction={runAction} />;
   if (page === "runtime") return <RuntimePage state={state} runAction={runAction} />;
   if (page === "phrases") return <PhrasesPage runAction={runAction} />;
@@ -33,14 +49,78 @@ export function ManagerPage() {
   const view = useView();
   const { state, error, runAction } = useManagerState();
   const page = view.page || getView().page;
-  return <DialogBody className="kb-fullpage" style={{ height: "100%", boxSizing: "border-box", padding: "40px 0", overflow: "hidden" }} onCancel={closeManager}>
-    <KeyboardBuddyStyles />
-    <div className="kb-header"><div><div className="kb-title">{t(pageTitle[page])}</div><div className="kb-subtitle">{t("qamSubtitle")}</div></div><div style={{ display: "flex", alignItems: "center", gap: 8 }}><LocaleSwitcher /><ActionButton onClick={closeManager} ariaLabel={t("navClose")} description={t("commonBack")}><FaChevronLeft aria-hidden="true" /> {t("commonBack")}</ActionButton></div></div>
-    <div className="kb-shell">
-      <nav className="kb-rail" aria-label={t("appName")}>
-        {destinations.map(({ id, label, icon: Icon }) => <ActionButton key={id} className={`kb-rail-item${page === id ? " active" : ""}`} onClick={() => updateView({ page: id, focus: "content" })} ariaLabel={t(label)} description={t(label)}><span className="kb-rail-label"><Icon aria-hidden="true" />{t(label)}</span>{id === "repos" && state?.activeRepoId ? <span className="kb-status-pill ok" style={{ marginTop: 5 }}>{t("repoActive")}</span> : null}</ActionButton>)}
-      </nav>
-      <main className="kb-content" tabIndex={-1}><ErrorBanner error={error} />{pageContent(page, state, runAction)}</main>
-    </div>
-  </DialogBody>;
+  const activeRepo = state?.repositories.find((repo) => repo.id === state.activeRepoId);
+  const ready = Boolean(state?.enabled && state?.runtime.installed && state?.deployed);
+
+  return (
+    <DialogBody
+      className="kb-fullpage"
+      style={{ height: "100%", boxSizing: "border-box", padding: "40px 0", overflow: "hidden" }}
+      onCancel={closeManager}
+    >
+      <KeyboardBuddyStyles />
+      <Focusable className="kb-page-frame" flow-children="row">
+        <Focusable className="kb-page-nav" flow-children="column" aria-label={t("appName")}>
+          <div className="kb-rail-brand">
+            <h1 className="kb-rail-title">{t("appName")}</h1>
+            <span className={`kb-rail-rec${ready ? "" : " warn"}`}>
+              <i />
+              {state?.enabled ? t("commonEnabled") : t("commonDisabled")}
+            </span>
+            <span className="kb-rail-sub">
+              {activeRepo?.name || t("commonNone")}
+              {state?.runtime.librimeVersion ? ` · ${state.runtime.librimeVersion}` : ""}
+            </span>
+          </div>
+
+          {destinations.map(({ id, label, icon: Icon }) => (
+            <ActionButton
+              key={id}
+              className={`kb-rail-btn${page === id ? " kb-rail-current" : ""}`}
+              onClick={() => updateView({ page: id, focus: "content" })}
+              ariaLabel={t(label)}
+              description={t(label)}
+            >
+              <Icon aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t(label)}</span>
+            </ActionButton>
+          ))}
+
+          <div className="kb-rail-footer">
+            <LocaleSwitcher />
+            <ActionButton
+              className="kb-rail-btn"
+              onClick={closeManager}
+              ariaLabel={t("navClose")}
+              description={t("commonBack")}
+            >
+              <FaChevronLeft aria-hidden="true" /> {t("commonBack")}
+            </ActionButton>
+          </div>
+        </Focusable>
+
+        <div className="kb-page-main">
+          <div className="kb-main-header">
+            <div>
+              <div className="kb-title">{t(pageTitle[page])}</div>
+              <div className="kb-subtitle">{t("qamSubtitle")}</div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <StatusPill ok={Boolean(state?.runtime.installed)}>
+                {state?.runtime.librimeVersion ? `librime ${state.runtime.librimeVersion}` : t("runtimeNotInstalled")}
+              </StatusPill>
+              <StatusPill ok={Boolean(state?.ibus.serviceActive)}>
+                IBus {state?.ibus.serviceActive ? t("qamReady") : t("qamNotReady")}
+              </StatusPill>
+            </div>
+          </div>
+
+          <main className="kb-content" tabIndex={-1}>
+            <ErrorBanner error={error} />
+            {pageContent(page, state, runAction)}
+          </main>
+        </div>
+      </Focusable>
+    </DialogBody>
+  );
 }
