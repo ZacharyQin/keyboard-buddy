@@ -173,6 +173,13 @@ class Plugin:
         )
         return await self.get_state()
 
+    def _enable_bundle_flag(self, paths: KBPaths, bundle_id: str) -> None:
+        state = load_state(paths)
+        enabled_bundles = [str(item) for item in (state.get("enabledBundles") or []) if isinstance(item, str)]
+        if bundle_id not in enabled_bundles:
+            enabled_bundles.append(bundle_id)
+            save_state(paths, {"enabledBundles": enabled_bundles})
+
     async def install_bundle(self, bundle_id: str, custom_url: str = "", custom_sha256: str = "") -> dict[str, Any]:
         async with self._lock():
             paths = self._paths()
@@ -192,6 +199,7 @@ class Plugin:
                     custom_sha256.strip(),
                     _progress,
                 )
+                self._enable_bundle_flag(paths, bundle_id)
                 self._set_task("idle", "done", "可选词库安装完成", 100)
             except Exception as exc:
                 self._set_task("error", "error", str(exc), 0)
@@ -204,6 +212,7 @@ class Plugin:
             self._set_task("running", "verifying", "正在校验并导入本地可选词库...", 40)
             try:
                 await asyncio.to_thread(import_local_bundle, self._plugin_dir, paths, bundle_id, Path(archive_path.strip()))
+                self._enable_bundle_flag(paths, bundle_id)
                 self._set_task("idle", "done", "本地可选词库导入完成", 100)
             except Exception as exc:
                 self._set_task("error", "error", str(exc), 0)
@@ -221,7 +230,12 @@ class Plugin:
     async def get_swipe_lexicon(self, language: str) -> dict[str, Any]:
         lang = str(language or "").strip().lower()
         if lang == "en":
-            version, entries = load_english_swipe_lexicon(self._paths())
+            paths = self._paths()
+            st = load_state(paths)
+            enabled_bundles = {str(item) for item in (st.get("enabledBundles") or []) if isinstance(item, str)}
+            if "swipe-en-lexicon" not in enabled_bundles:
+                return {"language": "en", "ready": False, "version": "", "entries": []}
+            version, entries = load_english_swipe_lexicon(paths)
             return {"language": "en", "ready": bool(entries), "version": version, "entries": entries}
         if lang == "pinyin":
             version, entries = await asyncio.to_thread(get_pinyin_swipe_entries, self._paths())
