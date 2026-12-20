@@ -1,0 +1,14 @@
+{
+  "name": "Keyboard Buddy",
+  "author": "ZacharyQin",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": [
+      "input",
+      "chinese",
+      "rime"
+    ],
+    "description": "Lightweight Rime-powered Chinese IME enhancement for Steam Deck's native keyboard."
+  }
+}

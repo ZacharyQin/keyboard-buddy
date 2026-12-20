@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "cdnBaseUrl": "",
+  "artifacts": {
+    "linux-x86_64": {
+      "version": "pending",
+      "filename": "librime-runtime-linux-x86_64.tar.gz",
+      "sha256": "",
+      "size": 0
+    }
+  }
+}

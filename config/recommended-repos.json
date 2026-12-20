@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "repositories": [
+    {
+      "id": "rime-ice",
+      "name": "雾凇拼音（Rime Ice）",
+      "repository": "iDvel/rime-ice",
+      "url": "https://github.com/iDvel/rime-ice",
+      "kind": "schema-pack",
+      "recommended": true,
+      "defaultSchema": "rime_ice",
+      "license": "GPL-3.0-only",
+      "description": "长期维护的全拼/简拼现代词库与完整 Rime 配置方案，适合作为主力默认方案。"
+    },
+    {
+      "id": "rime-wanxiang",
+      "name": "万象拼音（Rime Wanxiang）",
+      "repository": "amzxyz/rime-wanxiang",
+      "url": "https://github.com/amzxyz/rime-wanxiang",
+      "kind": "schema-pack",
+      "recommended": false,
+      "defaultSchema": "wanxiang",
+      "license": "CC-BY-4.0",
+      "description": "覆盖面广、带辅助码与丰富新词生态的 Rime 方案。"
+    },
+    {
+      "id": "rime-frost",
+      "name": "白霜拼音（Rime Frost）",
+      "repository": "gaboolic/rime-frost",
+      "url": "https://github.com/gaboolic/rime-frost",
+      "kind": "schema-pack",
+      "recommended": false,
+      "defaultSchema": "rime_frost",
+      "license": "GPL-3.0-only",
+      "description": "基于雾凇派生并整合多源词表的社区 Rime 方案。"
+    },
+    {
+      "id": "mw2fcitx-moegirl",
+      "name": "萌娘百科（游戏 / ACG 扩展词库）",
+      "repository": "outloudvi/mw2fcitx",
+      "url": "https://github.com/outloudvi/mw2fcitx",
+      "kind": "dict-addon",
+      "recommended": true,
+      "license": "CC-BY-NC-SA-3.0",
+      "description": "游戏、二次元与 ACG 专有名词扩展词典，可挂接到主力 Rime 方案。"
+    }
+  ]
+}
