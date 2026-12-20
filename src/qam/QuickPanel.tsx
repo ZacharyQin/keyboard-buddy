@@ -1,7 +1,7 @@
 import { Focusable } from "@decky/ui";
 import { useState } from "react";
-import { FaBook, FaCommentAlt, FaExpand, FaFileAlt, FaMicrochip, FaVial } from "react-icons/fa";
-import { setEnabled } from "../backend";
+import { FaBook, FaCommentAlt, FaExpand, FaFileAlt, FaHandPointer, FaMicrochip, FaVial } from "react-icons/fa";
+import { setEnabled, setSwipeConfig } from "../backend";
 import { ActionButton, Card, ErrorBanner, MetricGrid, StatusPill, ToggleRow } from "../components";
 import { t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
@@ -13,6 +13,7 @@ import { QamDetailSheet } from "./QamDetailSheet";
 
 const tabs: Array<{ id: ManagerPageId; key: Parameters<typeof t>[0]; icon: typeof FaBook; hint: Parameters<typeof t>[0] }> = [
   { id: "repos", key: "navRepos", icon: FaBook, hint: "qamReposHint" },
+  { id: "swipe", key: "navSwipe", icon: FaHandPointer, hint: "qamSwipeHint" },
   { id: "runtime", key: "navRuntime", icon: FaMicrochip, hint: "qamRuntimeHint" },
   { id: "phrases", key: "navPhrases", icon: FaCommentAlt, hint: "qamPhrasesHint" },
   { id: "preview", key: "navPreview", icon: FaVial, hint: "qamPreviewHint" },
@@ -53,6 +54,13 @@ export function QuickPanel() {
           checked={Boolean(state?.enabled)}
           disabled={!state}
           onChange={(next) => void runAction(() => setEnabled(next))}
+        />
+        <ToggleRow
+          title={t("qamSwipeEnable")}
+          description={t("qamSwipeDesc")}
+          checked={Boolean(state?.swipe?.enabled)}
+          disabled={!state}
+          onChange={(next) => void runAction(() => setSwipeConfig(next, state?.swipe?.touchEnabled ?? true, state?.swipe?.padsEnabled ?? false, state?.swipe?.trailEnabled ?? true, state?.swipe?.enLexiconEnabled ?? true))}
         />
         {state?.task.status === "running" && (
           <>

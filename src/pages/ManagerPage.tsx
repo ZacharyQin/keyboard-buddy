@@ -1,5 +1,5 @@
 import { DialogBody, Focusable } from "@decky/ui";
-import { FaBook, FaChevronLeft, FaCommentAlt, FaFileAlt, FaMicrochip, FaVial } from "react-icons/fa";
+import { FaBook, FaChevronLeft, FaCommentAlt, FaFileAlt, FaHandPointer, FaMicrochip, FaVial } from "react-icons/fa";
 import { ActionButton, ErrorBanner, StatusPill } from "../components";
 import { t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
@@ -13,11 +13,13 @@ import { PhrasesPage } from "./PhrasesPage";
 import { PreviewPage } from "./PreviewPage";
 import { RepositoriesPage } from "./RepositoriesPage";
 import { RuntimePage } from "./RuntimePage";
+import { SwipePage } from "./SwipePage";
 
 export const MANAGER_ROUTE = "/keyboard-buddy";
 
 const destinations: Array<{ id: ManagerPageId; label: Parameters<typeof t>[0]; icon: typeof FaBook }> = [
   { id: "repos", label: "navRepos", icon: FaBook },
+  { id: "swipe", label: "navSwipe", icon: FaHandPointer },
   { id: "runtime", label: "navRuntime", icon: FaMicrochip },
   { id: "phrases", label: "navPhrases", icon: FaCommentAlt },
   { id: "preview", label: "navPreview", icon: FaVial },
@@ -26,6 +28,7 @@ const destinations: Array<{ id: ManagerPageId; label: Parameters<typeof t>[0]; i
 
 const pageTitle: Record<ManagerPageId, Parameters<typeof t>[0]> = {
   repos: "pageReposTitle",
+  swipe: "pageSwipeTitle",
   runtime: "pageRuntimeTitle",
   phrases: "pagePhrasesTitle",
   preview: "pagePreviewTitle",
@@ -38,6 +41,7 @@ function pageContent(
   runAction: ReturnType<typeof useManagerState>["runAction"]
 ) {
   if (page === "repos") return <RepositoriesPage state={state} runAction={runAction} />;
+  if (page === "swipe") return <SwipePage state={state} runAction={runAction} />;
   if (page === "runtime") return <RuntimePage state={state} runAction={runAction} />;
   if (page === "phrases") return <PhrasesPage runAction={runAction} />;
   if (page === "preview") return <PreviewPage state={state} />;

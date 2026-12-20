@@ -42,6 +42,52 @@ export interface IBusStatus {
   launcherReady: boolean;
 }
 
+export interface BundleStatus {
+  id: string;
+  kind: string;
+  name: string;
+  description: string;
+  license: string;
+  source: string;
+  installed: boolean;
+  enabled: boolean;
+  version: string;
+  installedSha256: string;
+  expectedVersion: string;
+  expectedSha256: string;
+  expectedSize: number;
+  filename: string;
+  wordCount: number;
+  needsUpdate: boolean;
+}
+
+export interface SwipeSettingsState {
+  enabled: boolean;
+  touchEnabled: boolean;
+  padsEnabled: boolean;
+  trailEnabled: boolean;
+  enLexiconInstalled: boolean;
+  enLexiconEnabled: boolean;
+  pinyinLexiconReady: boolean;
+  pinyinSpellingsCount: number;
+  ipcSocketReady: boolean;
+}
+
+export interface SwipeLexiconPayload {
+  language: "en" | "pinyin";
+  ready: boolean;
+  version: string;
+  entries: Array<[string, number]>;
+}
+
+export interface SwipeInjectResult {
+  ok: boolean;
+  via: "ipc" | "none";
+  preedit: string;
+  candidates: string[];
+  error?: string;
+}
+
 export interface PluginState {
   enabled: boolean;
   activeRepoId: string | null;
@@ -54,6 +100,8 @@ export interface PluginState {
   repositories: RepoItem[];
   phraseCount: number;
   task: TaskStatus;
+  bundles?: BundleStatus[];
+  swipe?: SwipeSettingsState;
 }
 
 export interface PhraseItem {
@@ -83,4 +131,4 @@ export interface LicenseInfo {
   runtimeFiles: Array<{ name: string; excerpt: string }>;
 }
 
-export type ManagerPageId = "repos" | "runtime" | "phrases" | "preview" | "licenses";
+export type ManagerPageId = "repos" | "swipe" | "runtime" | "phrases" | "preview" | "licenses";
