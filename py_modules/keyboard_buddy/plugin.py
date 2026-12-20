@@ -48,7 +48,15 @@ class Plugin:
             "message": "",
             "progress": 0,
         }
-        self._bg_lock = asyncio.Lock()
+        self._bg_lock: asyncio.Lock | None = None
+        self._bg_lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def _lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._bg_lock is None or self._bg_lock_loop is not loop:
+            self._bg_lock = asyncio.Lock()
+            self._bg_lock_loop = loop
+        return self._bg_lock
 
     def _paths(self) -> KBPaths:
         return KBPaths.resolve(self._data_dir_override)
@@ -70,14 +78,10 @@ class Plugin:
             pass
         paths = self._paths()
         sync_ibus_assets(self._plugin_dir, paths)
-        ipc_src = self._plugin_dir / "py_modules" / "keyboard_buddy" / "ibus_ipc.py"
-        ipc_dst = paths.ibus_dir / "py_modules" / "keyboard_buddy" / "ibus_ipc.py"
-        if ipc_src.is_file() and ipc_src.resolve() != ipc_dst.resolve():
-            ipc_dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ipc_src, ipc_dst)
         st = load_state(paths)
         if st.get("enabled") and paths.librime_so.is_file() and (paths.rime_user_dir / "build" / "default.yaml").is_file():
-            await asyncio.to_thread(install_dropin, paths, False)
+            need_restart = not is_ibus_socket_ready(paths.ibus_socket_file)
+            await asyncio.to_thread(install_dropin, paths, need_restart)
 
     async def _unload(self) -> None:
         pass
@@ -170,7 +174,7 @@ class Plugin:
         return await self.get_state()
 
     async def install_bundle(self, bundle_id: str, custom_url: str = "", custom_sha256: str = "") -> dict[str, Any]:
-        async with self._bg_lock:
+        async with self._lock():
             paths = self._paths()
             self._set_task("running", "downloading", f"正在安装可选词库 {bundle_id}...", 5)
 
@@ -195,7 +199,7 @@ class Plugin:
         return await self.get_state()
 
     async def import_local_bundle(self, bundle_id: str, archive_path: str) -> dict[str, Any]:
-        async with self._bg_lock:
+        async with self._lock():
             paths = self._paths()
             self._set_task("running", "verifying", "正在校验并导入本地可选词库...", 40)
             try:
@@ -265,7 +269,7 @@ class Plugin:
         return await self.get_state()
 
     async def install_runtime(self, custom_url: str = "", custom_sha256: str = "") -> dict[str, Any]:
-        async with self._bg_lock:
+        async with self._lock():
             paths = self._paths()
             self._set_task("running", "downloading", "正在下载并校验 librime 运行时...", 5)
 
@@ -289,7 +293,7 @@ class Plugin:
         return await self.get_state()
 
     async def import_local_runtime(self, archive_path: str) -> dict[str, Any]:
-        async with self._bg_lock:
+        async with self._lock():
             paths = self._paths()
             self._set_task("running", "verifying", "正在校验并导入本地 librime 运行时...", 40)
             try:
@@ -317,7 +321,7 @@ class Plugin:
         return await self.get_state()
 
     async def install_and_activate_repo(self, repo_id: str) -> dict[str, Any]:
-        async with self._bg_lock:
+        async with self._lock():
             paths = self._paths()
             catalog = {r["id"]: r for r in load_recommended_repos(self._plugin_dir)}
             if repo_id not in catalog:
@@ -356,7 +360,7 @@ class Plugin:
         return await self.get_state()
 
     async def activate_repo(self, repo_id: str, enabled: bool = True) -> dict[str, Any]:
-        async with self._bg_lock:
+        async with self._lock():
             paths = self._paths()
             catalog = {r["id"]: r for r in load_recommended_repos(self._plugin_dir)}
             if repo_id not in catalog:
@@ -394,7 +398,7 @@ class Plugin:
         return await self.get_state()
 
     async def redeploy_rime(self) -> dict[str, Any]:
-        async with self._bg_lock:
+        async with self._lock():
             paths = self._paths()
             self._set_task("running", "deploying", "正在重新编译部署 Rime 工作区...", 50)
             try:

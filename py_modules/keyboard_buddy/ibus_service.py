@@ -32,8 +32,9 @@ def sync_ibus_assets(plugin_dir: Path, paths: KBPaths, version: str = __version_
     paths.ibus_engine.chmod(0o755)
 
     pkg_src = plugin_dir / "py_modules" / "keyboard_buddy"
-    for mod in ("__init__.py", "paths.py", "version.py", "rime_api.py"):
-        shutil.copy2(pkg_src / mod, pkg_dst / mod)
+    for mod in ("__init__.py", "paths.py", "version.py", "rime_api.py", "ibus_ipc.py"):
+        if (pkg_src / mod).resolve() != (pkg_dst / mod).resolve():
+            shutil.copy2(pkg_src / mod, pkg_dst / mod)
 
     tpl = (plugin_dir / "ibus" / "component.xml.in").read_text(encoding="utf-8")
     rendered = (
