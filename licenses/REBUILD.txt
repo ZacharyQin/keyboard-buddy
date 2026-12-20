@@ -1,0 +1,17 @@
+Keyboard Buddy matching-source archive
+======================================
+
+The `keyboard-buddy-<version>-sources.zip` archive is a reproducible source
+snapshot for the same release. Build with Node.js 22+, pnpm 9+, Python 3.12+
+and the pinned lockfile.
+
+    pnpm install --frozen-lockfile
+    pnpm check:release
+    pnpm build
+    pnpm test
+    pnpm package
+    pnpm test:sources
+
+The runtime archive deliberately excludes tests, authoring scripts, source
+TypeScript, CI files and Rust/native inputs. It contains only the Decky plugin,
+Python support modules, IBus assets, configuration, notices and licenses.

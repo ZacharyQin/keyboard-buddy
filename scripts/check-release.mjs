@@ -1,0 +1,114 @@
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const root = resolve(import.meta.dirname, "..");
+const read = (relative) => readFileSync(join(root, relative), "utf8");
+const errors = [];
+const fail = (message) => errors.push(message);
+const isSemVer = (value) => typeof value === "string" && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(value);
+const nonEmpty = (relative) => {
+  const file = join(root, relative);
+  if (!existsSync(file) || !readFileSync(file).toString().trim()) fail(`Missing or empty ${relative}`);
+};
+
+let pkg;
+let plugin;
+try { pkg = JSON.parse(read("package.json")); } catch (error) { fail(`Invalid package.json: ${error.message}`); }
+try { plugin = JSON.parse(read("plugin.json")); } catch (error) { fail(`Invalid plugin.json: ${error.message}`); }
+const version = pkg?.version;
+if (!isSemVer(version)) fail(`package.json has invalid SemVer version: ${JSON.stringify(version)}`);
+if (pkg?.license !== "BSD-3-Clause") fail(`package.json license must be BSD-3-Clause`);
+if (pkg?.repository !== "https://github.com/ZacharyQin/keyboard-buddy") fail(`package.json repository is incorrect`);
+if (plugin?.flags?.length !== 0) fail("plugin.json flags must be []");
+if (plugin?.version !== version) fail("plugin.json version does not match package.json");
+
+const versionText = existsSync(join(root, "py_modules/keyboard_buddy/version.py")) ? read("py_modules/keyboard_buddy/version.py") : "";
+const versionMatch = versionText.match(/__version__\s*=\s*["']([^"']+)["']/);
+if (!versionMatch || versionMatch[1] !== version) fail("version.py does not match package.json");
+
+let manifest;
+try { manifest = JSON.parse(read("config/runtime-manifest.json")); } catch (error) { fail(`Invalid runtime-manifest.json: ${error.message}`); }
+for (const [arch, artifact] of Object.entries(manifest?.artifacts || {})) {
+  if (!/^[0-9a-f]{64}$/i.test(String(artifact?.sha256 || ""))) fail(`Invalid runtime SHA-256 for ${arch}`);
+  if (!Number.isInteger(artifact?.size) || artifact.size <= 0) fail(`Runtime size must be positive for ${arch}`);
+  if (!artifact?.filename || !artifact?.version) fail(`Runtime artifact is incomplete for ${arch}`);
+}
+if (!manifest?.artifacts || Object.keys(manifest.artifacts).length === 0) fail("runtime-manifest.json has no artifacts");
+
+try {
+  const recommended = JSON.parse(read("config/recommended-repos.json"));
+  if (!Array.isArray(recommended.repositories) || recommended.repositories.length === 0) fail("recommended-repos.json has no repositories");
+  for (const item of recommended.repositories) {
+    if (!item.id || !item.repository || !item.url || !item.kind) fail("recommended-repos.json contains an incomplete repository");
+  }
+} catch (error) { fail(`Invalid recommended-repos.json: ${error.message}`); }
+
+nonEmpty("LICENSE");
+const licensesDir = join(root, "licenses");
+if (!existsSync(licensesDir)) fail("Missing licenses directory");
+else {
+  const files = readdirSync(licensesDir).filter((file) => file.endsWith(".txt"));
+  if (!files.length) fail("licenses directory has no .txt files");
+  for (const file of files) nonEmpty(`licenses/${file}`);
+}
+
+const changelog = read("CHANGELOG.md");
+const sectionStart = changelog.split("\n").findIndex((line) => line === `## ${version}` || line.startsWith(`## ${version} `));
+if (sectionStart < 0) fail(`CHANGELOG.md has no section for ${version}`);
+else {
+  const lines = changelog.split("\n");
+  const sectionEnd = lines.findIndex((line, index) => index > sectionStart && line.startsWith("## "));
+  const section = lines.slice(sectionStart, sectionEnd < 0 ? lines.length : sectionEnd).join("\n");
+  if (!/^### English$/m.test(section)) fail("CHANGELOG release section is missing ### English");
+  if (!/^### 中文$/m.test(section)) fail("CHANGELOG release section is missing ### 中文");
+}
+
+const forbidden = ["Swift" + "Input", ["decky", "-capabilities-sdk"].join(""), ["backend", "-rs"].join("")];
+const scanRoots = ["src", "py_modules", "ibus", "config", "main.py", "plugin.json", "package.json", "rollup.config.js", "scripts"];
+const filesUnder = (base) => {
+  if (!existsSync(base)) return [];
+  if (!statSync(base).isDirectory()) return [base];
+  const result = [];
+  for (const entry of readdirSync(base, { withFileTypes: true })) {
+    const child = join(base, entry.name);
+    if (entry.isDirectory()) result.push(...filesUnder(child));
+    else if (entry.isFile()) result.push(child);
+  }
+  return result;
+};
+for (const relative of scanRoots) {
+  const base = join(root, relative);
+  for (const file of filesUnder(base)) {
+    try {
+      const text = readFileSync(file, "utf8");
+      for (const term of forbidden) if (text.includes(term)) fail(`Forbidden integration reference ${term} in ${file.slice(root.length + 1)}`);
+    } catch { /* directory traversal handles only regular text files */ }
+  }
+}
+
+const en = join(root, "src/locales/en.ts");
+const zh = join(root, "src/locales/zh-cn.ts");
+if (existsSync(en) && existsSync(zh)) {
+  const parse = (file) => {
+    const map = new Map();
+    const text = readFileSync(file, "utf8");
+    for (const match of text.matchAll(/^\s*["']([^"']+)["']\s*:\s*["']((?:\\.|[^"'])*)["']\s*,?\s*$/gm)) map.set(match[1], match[2]);
+    return map;
+  };
+  const enMap = parse(en);
+  const zhMap = parse(zh);
+  if (!enMap.size) fail("Unable to parse src/locales/en.ts");
+  const placeholders = (text) => [...new Set([...text.matchAll(/\{([A-Za-z0-9_]+)\}/g)].map((match) => match[1]))].sort().join(",");
+  for (const [key, value] of enMap) {
+    if (!zhMap.has(key)) fail(`zh-cn locale missing key ${key}`);
+    else if (placeholders(value) !== placeholders(zhMap.get(key))) fail(`Locale placeholder mismatch for ${key}`);
+  }
+  for (const key of zhMap.keys()) if (!enMap.has(key)) fail(`zh-cn locale has extra key ${key}`);
+}
+
+if (errors.length) {
+  console.error(`check-release FAILED (${errors.length} issue${errors.length === 1 ? "" : "s"}):`);
+  for (const error of errors) console.error(`  - ${error}`);
+  process.exit(1);
+}
+console.log(`check-release PASSED: version=${version}`);

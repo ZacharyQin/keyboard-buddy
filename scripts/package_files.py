@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Build deterministic Keyboard Buddy runtime and matching-source archives."""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import tempfile
+import zipfile
+
+
+VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+ZIP_TIME = (2020, 1, 1, 0, 0, 0)
+RUNTIME_FILES = (
+    "plugin.json",
+    "package.json",
+    "main.py",
+    "LICENSE",
+    "dist/index.js",
+    "dist/notices.json",
+)
+RUNTIME_TREES = ("config", "ibus", "py_modules", "licenses")
+FORBIDDEN_SHARED_OBJECT = re.compile(r"\.so(?:\.|$)")
+
+
+def read_rules(root: Path) -> tuple[list[str], list[str]]:
+    global_rules: list[str] = []
+    runtime_rules: list[str] = []
+    active = global_rules
+    ignore = root / ".packageignore"
+    if ignore.is_file():
+        for raw in ignore.read_text(encoding="utf-8").splitlines():
+            rule = raw.strip()
+            if not rule or rule.startswith("#"):
+                continue
+            if rule == "[runtime]":
+                active = runtime_rules
+                continue
+            active.append(rule.lstrip("/"))
+    return global_rules, runtime_rules
+
+
+def matches_rule(name: str, rule: str) -> bool:
+    normalized = name.replace("\\", "/")
+    if fnmatch.fnmatchcase(normalized, rule) or PurePosixPath(normalized).match(rule):
+        return True
+    if rule.endswith("/**") and (normalized == rule[:-3].rstrip("/") or normalized.startswith(rule[:-2])):
+        return True
+    if rule.endswith("/") and (normalized == rule.rstrip("/") or normalized.startswith(rule)):
+        return True
+    return False
+
+
+def excluded(name: str, rules: list[str]) -> bool:
+    return any(matches_rule(name, rule) for rule in rules)
+
+
+def safe_relative(path: Path, root: Path) -> str:
+    if path.is_symlink():
+        raise ValueError(f"symlink is not allowed in archive input: {path}")
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        raise ValueError(f"archive input escapes project root: {path}")
+    return path.relative_to(root).as_posix()
+
+
+def required(root: Path, name: str, rules: list[str]) -> Path:
+    if excluded(name, rules):
+        raise ValueError(f"required archive input is excluded: {name}")
+    path = root / name
+    if not path.is_file():
+        raise FileNotFoundError(f"missing archive input: {name}")
+    safe_relative(path, root)
+    return path
+
+
+def tree_files(root: Path, directory: str, rules: list[str]) -> list[Path]:
+    base = root / directory
+    if not base.is_dir():
+        return []
+    result: list[Path] = []
+    for path in sorted(base.rglob("*")):
+        if not path.is_file():
+            if path.is_symlink():
+                raise ValueError(f"symlink is not allowed in archive tree: {path}")
+            continue
+        name = safe_relative(path, root)
+        if not excluded(name, rules):
+            result.append(path)
+    return result
+
+
+def source_files(root: Path, global_rules: list[str]) -> list[Path]:
+    paths: list[Path] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            if path.is_symlink():
+                raise ValueError(f"symlink is not allowed in source archive: {path}")
+            continue
+        name = safe_relative(path, root)
+        if not excluded(name, global_rules):
+            paths.append(path)
+    return paths
+
+
+def validate_metadata(root: Path) -> tuple[str, dict]:
+    package = json.loads((root / "package.json").read_text(encoding="utf-8"))
+    plugin = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
+    version_text = (root / "py_modules" / "keyboard_buddy" / "version.py").read_text(encoding="utf-8")
+    match = re.search(r"__version__\s*=\s*[\"']([^\"']+)[\"']", version_text)
+    version = str(package.get("version", ""))
+    if package.get("name") != "keyboard-buddy" or not VERSION_RE.fullmatch(version):
+        raise ValueError("package.json has invalid Keyboard Buddy identity/version")
+    if plugin.get("version") != version:
+        raise ValueError(f"plugin.json version {plugin.get('version')!r} does not match {version}")
+    if not match or match.group(1) != version:
+        raise ValueError("version.py does not match package.json version")
+    return version, package
+
+
+def archive_member_name(path: Path, root: Path, runtime: bool) -> str:
+    relative = path.relative_to(root).as_posix()
+    return f"keyboard-buddy/{relative}" if runtime else relative
+
+
+def zip_bytes(paths: list[Path], root: Path, runtime: bool) -> bytes:
+    content = io.BytesIO()
+    with zipfile.ZipFile(content, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+        members: set[str] = set()
+        for path in sorted(paths, key=lambda item: archive_member_name(item, root, runtime)):
+            name = archive_member_name(path, root, runtime)
+            if name in members or ".." in PurePosixPath(name).parts or PurePosixPath(name).is_absolute():
+                raise ValueError(f"unsafe or duplicate archive member: {name}")
+            members.add(name)
+            payload = path.read_bytes()
+            info = zipfile.ZipInfo(name, ZIP_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, payload)
+    return content.getvalue()
+
+
+def validate_runtime_payload(paths: list[Path], root: Path) -> None:
+    for path in paths:
+        name = path.relative_to(root).as_posix()
+        if name == "Cargo.toml" or name.endswith("/Cargo.toml") or name.endswith(".rs"):
+            raise ValueError(f"runtime archive input contains forbidden Rust member: {name}")
+        if FORBIDDEN_SHARED_OBJECT.search(name) or name.endswith(".rs"):
+            raise ValueError(f"runtime archive input contains forbidden shared object: {name}")
+        data = path.read_bytes()
+        if data.startswith(b"\x7fELF"):
+            raise ValueError(f"runtime archive input contains ELF payload: {name}")
+        if re.search(rb"sourceMappingURL\s*=", data):
+            raise ValueError(f"runtime archive input contains sourceMappingURL: {name}")
+
+
+def write_atomic(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def package(root: Path, output: Path | None = None, ref: str = "") -> tuple[Path, Path]:
+    version, _package = validate_metadata(root)
+    if ref.startswith("refs/tags/") and ref != f"refs/tags/v{version}":
+        raise ValueError(f"{ref} does not match package.json version v{version}")
+    global_rules, runtime_rules = read_rules(root)
+    paths: list[Path] = [required(root, name, global_rules + runtime_rules) for name in RUNTIME_FILES]
+    for directory in RUNTIME_TREES:
+        paths.extend(tree_files(root, directory, global_rules + runtime_rules))
+    # The runtime allow-list is explicit. It is intentionally independent of Git tracking.
+    names = {path.relative_to(root).as_posix() for path in paths}
+    allowed = set(RUNTIME_FILES) | {name for name in names if any(name == d or name.startswith(d + "/") for d in RUNTIME_TREES)}
+    unexpected = sorted(names - allowed)
+    if unexpected:
+        raise ValueError(f"runtime archive contains non-whitelisted input: {unexpected}")
+    validate_runtime_payload(paths, root)
+    runtime_bytes = zip_bytes(paths, root, runtime=True)
+    source_bytes = zip_bytes(source_files(root, global_rules), root, runtime=False)
+    out = output or root / "dist" / f"keyboard-buddy-{version}.zip"
+    source = out.parent / f"keyboard-buddy-{version}-sources.zip"
+    if out.resolve() == source.resolve():
+        raise ValueError("runtime and source artifact paths must differ")
+    write_atomic(out, runtime_bytes)
+    write_atomic(source, source_bytes)
+    return out, source
+
+
+def archive_content_manifest(path: Path) -> dict[str, str]:
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        if len(names) != len(set(names)) or archive.testzip() is not None:
+            raise ValueError("archive contains duplicate or damaged members")
+        result: dict[str, str] = {}
+        for entry in archive.infolist():
+            name = PurePosixPath(entry.filename)
+            if (name.is_absolute() or ".." in name.parts or "\\" in entry.filename
+                    or stat.S_ISLNK(entry.external_attr >> 16)):
+                raise ValueError(f"unsafe archive member: {entry.filename}")
+            result[entry.filename] = hashlib.sha256(archive.read(entry)).hexdigest()
+        return result
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, help="Runtime ZIP output path")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    ref = os.environ.get("BUILD_REF") or os.environ.get("GITHUB_REF", "")
+    output, source = package(root, args.output, ref)
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+            stream.write(f"package_path={output.resolve()}\nsource_path={source.resolve()}\n")
+    for path in (output, source):
+        print(f"{path} ({path.stat().st_size:,} bytes, sha256={hashlib.sha256(path.read_bytes()).hexdigest()})")
+
+
+if __name__ == "__main__":
+    main()

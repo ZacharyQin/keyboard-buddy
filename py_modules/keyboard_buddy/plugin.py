@@ -109,7 +109,7 @@ class Plugin:
             await asyncio.to_thread(remove_dropin, paths, True)
         return await self.get_state()
 
-    async def install_runtime(self, custom_url: str = "") -> dict[str, Any]:
+    async def install_runtime(self, custom_url: str = "", custom_sha256: str = "") -> dict[str, Any]:
         async with self._bg_lock:
             paths = self._paths()
             self._set_task("running", "downloading", "正在下载并校验 librime 运行时...", 5)
@@ -125,6 +125,7 @@ class Plugin:
                     paths,
                     custom_url.strip() or None,
                     _progress,
+                    custom_sha256.strip() or None,
                 )
                 self._set_task("idle", "done", "librime 运行时安装完成", 100)
             except Exception as e:

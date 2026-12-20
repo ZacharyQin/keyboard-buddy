@@ -1,3 +1,6 @@
 import deckyPlugin from "@decky/rollup";
+import licenseNotices from "./scripts/license-notices.mjs";
 
-export default deckyPlugin();
+const config = deckyPlugin({ plugins: [licenseNotices()] });
+config.output = { ...config.output, sourcemap: false };
+export default config;

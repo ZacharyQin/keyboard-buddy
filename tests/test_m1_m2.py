@@ -16,10 +16,19 @@ sys.path.insert(0, str(REPO_ROOT / "ibus"))
 from keyboard_buddy.ibus_service import render_dropin_content, sync_ibus_assets
 from keyboard_buddy.paths import KBPaths, clean_subprocess_env, save_state
 from keyboard_buddy.rime_api import CandidateItem, RimeLibrary
+from keyboard_buddy.version import __version__
 import engine as ibus_engine
 
 
 class TestM1M2(unittest.TestCase):
+    def test_version_source_is_used_by_ibus_assets(self):
+        self.assertEqual(__version__, "0.1.0")
+        with tempfile.TemporaryDirectory() as td:
+            paths = KBPaths.resolve(Path(td) / "kb-data")
+            sync_ibus_assets(REPO_ROOT, paths)
+            self.assertIn(f"<version>{__version__}</version>", paths.ibus_component_xml.read_text(encoding="utf-8"))
+            self.assertTrue((paths.ibus_dir / "py_modules" / "keyboard_buddy" / "version.py").is_file())
+
     def test_clean_subprocess_env_strips_pyinstaller_mei(self):
         old = os.environ.get("LD_LIBRARY_PATH")
         try:

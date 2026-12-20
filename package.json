@@ -3,11 +3,20 @@
   "version": "0.1.0",
   "private": true,
   "description": "Lightweight Rime-powered Chinese IME enhancement for Steam Deck's native keyboard",
+  "repository": "https://github.com/ZacharyQin/keyboard-buddy",
+  "license": "BSD-3-Clause",
   "type": "module",
   "packageManager": "pnpm@9.15.9",
   "scripts": {
     "build": "rollup -c",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "check:release": "node scripts/check-release.mjs",
+    "test": "node scripts/test.mjs",
+    "test:frontend": "node --experimental-strip-types --test tests/*.test.mjs",
+    "test:python": "python3 -m unittest discover -s tests -p 'test_*.py'",
+    "test:packaging": "python3 -m unittest discover -s tests -p 'test_packaging.py'",
+    "package": "python3 scripts/package-plugin.py",
+    "test:sources": "python3 scripts/test-sources.py"
   },
   "dependencies": {
     "@decky/api": "1.1.3",

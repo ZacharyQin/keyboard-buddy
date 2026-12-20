@@ -18,6 +18,8 @@ from ctypes import (
 from dataclasses import dataclass
 from pathlib import Path
 
+from .version import __version__
+
 RimeSessionId = c_size_t
 Bool = c_int
 
@@ -290,7 +292,7 @@ class RimeLibrary:
             str(user_data_dir).encode("utf-8"),
             b"Keyboard Buddy",
             b"keyboard-buddy",
-            b"0.1.0",
+            __version__.encode("ascii"),
             app_name.encode("utf-8"),
             b"",
         ]

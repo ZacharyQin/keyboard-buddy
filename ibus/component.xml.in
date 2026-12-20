@@ -5,14 +5,14 @@
   <exec>@LAUNCHER_PATH@ --ibus</exec>
   <version>@VERSION@</version>
   <author>ZacharyQin</author>
-  <license>UNLICENSED</license>
+  <license>BSD-3-Clause</license>
   <homepage></homepage>
   <textdomain>keyboard-buddy</textdomain>
   <engines>
     <engine>
       <name>pinyin</name>
       <language>zh</language>
-      <license>UNLICENSED</license>
+      <license>BSD-3-Clause</license>
       <author>ZacharyQin</author>
       <icon></icon>
       <layout>default</layout>

@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import platform
+import re
 import shutil
 import tarfile
 import tempfile
@@ -146,7 +147,9 @@ def download_and_install_runtime(
     paths: KBPaths,
     custom_url: str | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    custom_sha256: str | None = None,
 ) -> dict[str, Any]:
+    requested_custom_url = bool((custom_url or "").strip())
     manifest = load_runtime_manifest(plugin_dir)
     arch = current_arch_key()
     artifact = manifest.get("artifacts", {}).get(arch)
@@ -162,7 +165,15 @@ def download_and_install_runtime(
             raise ValueError("尚未配置 CDN 基础地址（cdnBaseUrl），请先填写 CDN URL 或导入本地离线包")
         url = f"{cdn_base.rstrip('/')}/{filename}"
 
-    expected_sha = "" if custom_url else str(artifact.get("sha256") or "")
+    if requested_custom_url:
+        supplied_sha = (custom_sha256 or "").strip().lower()
+        if supplied_sha and not re.fullmatch(r"[0-9a-f]{64}", supplied_sha):
+            raise ValueError("custom_sha256 must be a 64-character hexadecimal SHA-256 digest")
+        expected_sha = supplied_sha or str(artifact.get("sha256") or "").strip().lower()
+    else:
+        expected_sha = str(artifact.get("sha256") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        raise ValueError("Runtime manifest is missing a valid SHA-256 digest")
     expected_size = int(artifact.get("size") or 0)
 
     paths.data_dir.mkdir(parents=True, exist_ok=True)

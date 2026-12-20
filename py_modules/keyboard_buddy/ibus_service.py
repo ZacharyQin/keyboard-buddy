@@ -6,6 +6,7 @@ import shutil
 from typing import Any
 
 from .paths import KBPaths, ensure_owned_by_target_user, run_as_target_user
+from .version import __version__
 
 
 IBUS_UNIT = "ibus-gamescope.service"
@@ -19,7 +20,7 @@ def render_dropin_content(component_dir: Path) -> str:
     )
 
 
-def sync_ibus_assets(plugin_dir: Path, paths: KBPaths, version: str = "0.1.0") -> None:
+def sync_ibus_assets(plugin_dir: Path, paths: KBPaths, version: str = __version__) -> None:
     """Copy launcher, engine, and thin support package into ~/.local/share/keyboard-buddy/ibus."""
     paths.ibus_component_dir.mkdir(parents=True, exist_ok=True)
     pkg_dst = paths.ibus_dir / "py_modules" / "keyboard_buddy"
@@ -31,7 +32,7 @@ def sync_ibus_assets(plugin_dir: Path, paths: KBPaths, version: str = "0.1.0") -
     paths.ibus_engine.chmod(0o755)
 
     pkg_src = plugin_dir / "py_modules" / "keyboard_buddy"
-    for mod in ("__init__.py", "paths.py", "rime_api.py"):
+    for mod in ("__init__.py", "paths.py", "version.py", "rime_api.py"):
         shutil.copy2(pkg_src / mod, pkg_dst / mod)
 
     tpl = (plugin_dir / "ibus" / "component.xml.in").read_text(encoding="utf-8")
