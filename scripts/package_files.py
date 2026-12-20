@@ -48,13 +48,21 @@ def read_rules(root: Path) -> tuple[list[str], list[str]]:
 
 
 def matches_rule(name: str, rule: str) -> bool:
-    normalized = name.replace("\\", "/")
-    if fnmatch.fnmatchcase(normalized, rule) or PurePosixPath(normalized).match(rule):
-        return True
-    if rule.endswith("/**") and (normalized == rule[:-3].rstrip("/") or normalized.startswith(rule[:-2])):
-        return True
-    if rule.endswith("/") and (normalized == rule.rstrip("/") or normalized.startswith(rule)):
-        return True
+    normalized = name.replace("\\", "/").strip("/")
+    candidates = [rule]
+    if rule.startswith("**/"):
+        candidates.append(rule[3:])
+    for cand in candidates:
+        if fnmatch.fnmatchcase(normalized, cand) or PurePosixPath(normalized).match(cand):
+            return True
+        if cand.endswith("/**"):
+            stem = cand[:-3].rstrip("/")
+            if normalized == stem or normalized.startswith(stem + "/") or f"/{stem}/" in f"/{normalized}/":
+                return True
+        if cand.endswith("/"):
+            stem = cand.rstrip("/")
+            if normalized == stem or normalized.startswith(stem + "/"):
+                return True
     return False
 
 
@@ -81,33 +89,44 @@ def required(root: Path, name: str, rules: list[str]) -> Path:
     return path
 
 
-def tree_files(root: Path, directory: str, rules: list[str]) -> list[Path]:
-    base = root / directory
-    if not base.is_dir():
+def _walk_non_excluded(root: Path, base: Path, rules: list[str]) -> list[Path]:
+    if not base.exists() and not base.is_symlink():
+        return []
+    if base.is_symlink():
+        rel_base = base.relative_to(root).as_posix()
+        if not excluded(rel_base, rules):
+            raise ValueError(f"symlink is not allowed in archive tree: {base}")
         return []
     result: list[Path] = []
-    for path in sorted(base.rglob("*")):
-        if not path.is_file():
-            if path.is_symlink():
-                raise ValueError(f"symlink is not allowed in archive tree: {path}")
-            continue
-        name = safe_relative(path, root)
-        if not excluded(name, rules):
-            result.append(path)
+    for dirpath, dirnames, filenames in os.walk(base, topdown=True, followlinks=False):
+        cur = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            dp = cur / d
+            rel = dp.relative_to(root).as_posix()
+            if excluded(rel, rules) or excluded(rel + "/", rules):
+                continue
+            if dp.is_symlink():
+                raise ValueError(f"symlink is not allowed in archive tree: {dp}")
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for f in sorted(filenames):
+            fp = cur / f
+            rel = fp.relative_to(root).as_posix()
+            if excluded(rel, rules):
+                continue
+            safe_relative(fp, root)
+            if fp.is_file():
+                result.append(fp)
     return result
 
 
+def tree_files(root: Path, directory: str, rules: list[str]) -> list[Path]:
+    return _walk_non_excluded(root, root / directory, rules)
+
+
 def source_files(root: Path, global_rules: list[str]) -> list[Path]:
-    paths: list[Path] = []
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            if path.is_symlink():
-                raise ValueError(f"symlink is not allowed in source archive: {path}")
-            continue
-        name = safe_relative(path, root)
-        if not excluded(name, global_rules):
-            paths.append(path)
-    return paths
+    return _walk_non_excluded(root, root, global_rules + ["dist/**"])
 
 
 def validate_metadata(root: Path) -> tuple[str, dict]:

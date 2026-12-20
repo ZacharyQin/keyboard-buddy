@@ -56,10 +56,17 @@ export function ManagerPage() {
     <DialogBody
       className="kb-fullpage"
       style={{ height: "100%", boxSizing: "border-box", padding: "40px 0", overflow: "hidden" }}
-      onCancel={closeManager}
     >
       <KeyboardBuddyStyles />
-      <Focusable className="kb-page-frame" flow-children="row">
+      <Focusable
+        className="kb-page-frame"
+        flow-children="row"
+        onCancel={(event) => {
+          event?.stopPropagation?.();
+          event?.preventDefault?.();
+          closeManager();
+        }}
+      >
         <Focusable className="kb-page-nav" flow-children="column" aria-label={t("appName")}>
           <div className="kb-rail-brand">
             <h1 className="kb-rail-title">{t("appName")}</h1>
