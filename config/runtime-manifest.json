@@ -3,10 +3,16 @@
   "cdnBaseUrl": "",
   "artifacts": {
     "linux-x86_64": {
-      "version": "pending",
+      "version": "librime-1.19.0-r1",
+      "librimeVersion": "1.19.0",
       "filename": "librime-runtime-linux-x86_64.tar.gz",
-      "sha256": "",
-      "size": 0
+      "sha256": "f378aebbf444a26f6fb5870b813e91ba2a516a71b72d5aaf89af812c86a7c788",
+      "size": 6292566,
+      "mergedPlugins": [
+        "lua",
+        "octagram"
+      ],
+      "glibcBaseline": "2.39"
     }
   }
 }

@@ -1,0 +1,142 @@
+FROM docker.io/library/ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG LIBRIME_TAG=1.19.0
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    cmake \
+    curl \
+    git \
+    ninja-build \
+    patchelf \
+    pkg-config \
+    python3 \
+    libboost-dev \
+    libboost-regex-dev \
+    libgoogle-glog-dev \
+    libleveldb-dev \
+    liblua5.4-dev \
+    libmarisa-dev \
+    libopencc-dev \
+    opencc \
+    libyaml-cpp-dev \
+    zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work
+
+RUN git clone --depth 1 --branch "${LIBRIME_TAG}" https://github.com/rime/librime.git /work/librime \
+    && cd /work/librime \
+    && bash ./install-plugins.sh hchunhui/librime-lua lotem/librime-octagram \
+    && git clone --depth 1 https://github.com/rime/rime-prelude.git /work/rime-prelude \
+    && git clone --depth 1 https://github.com/rime/rime-essay.git /work/rime-essay
+
+RUN cmake -S /work/librime -B /work/build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/work/stage \
+    -DBUILD_MERGED_PLUGINS=ON \
+    -DBUILD_SHARED_LIBS=ON \
+    -DBUILD_TEST=OFF \
+    -DBUILD_SAMPLE=OFF \
+    -DENABLE_LOGGING=ON \
+    && cmake --build /work/build -j"$(nproc)" \
+    && cmake --install /work/build
+
+RUN python3 - << 'BUNDLE'
+import glob, json, os, re, shutil, subprocess
+
+OUT = "/out/runtime"
+LIB_DIR = os.path.join(OUT, "lib")
+SHARE_DIR = os.path.join(OUT, "share/rime-data")
+OPENCC_DIR = os.path.join(SHARE_DIR, "opencc")
+LIC_DIR = os.path.join(OUT, "LICENSES")
+
+for d in (LIB_DIR, SHARE_DIR, OPENCC_DIR, LIC_DIR):
+    os.makedirs(d, exist_ok=True)
+
+stage_lib = "/work/stage/lib"
+if not os.path.isdir(stage_lib):
+    stage_lib = "/work/stage/lib/x86_64-linux-gnu"
+
+for entry in os.listdir(stage_lib):
+    if entry.startswith("librime.so"):
+        src = os.path.join(stage_lib, entry)
+        dst = os.path.join(LIB_DIR, entry)
+        if os.path.islink(src):
+            os.symlink(os.readlink(src), dst)
+        elif os.path.isfile(src):
+            shutil.copy2(src, dst)
+
+SYSTEM_ALLOW = {
+    "linux-vdso.so.1",
+    "ld-linux-x86-64.so.2",
+    "libc.so.6",
+    "libm.so.6",
+    "libpthread.so.0",
+    "libdl.so.2",
+    "librt.so.1",
+    "libresolv.so.2",
+    "libgcc_s.so.1",
+    "libstdc++.so.6",
+}
+
+real_librime = os.path.realpath(os.path.join(LIB_DIR, "librime.so"))
+ldd_out = subprocess.check_output(["ldd", real_librime], text=True)
+bundled = []
+for line in ldd_out.splitlines():
+    m = re.search(r"^\s*(\S+)\s+=>\s+(\S+)\s+\(", line)
+    if not m:
+        continue
+    soname, path = m.group(1), m.group(2)
+    if soname in SYSTEM_ALLOW or not os.path.isfile(path):
+        continue
+    dst = os.path.join(LIB_DIR, soname)
+    if not os.path.exists(dst):
+        shutil.copy2(os.path.realpath(path), dst)
+        bundled.append(soname)
+
+for fn in sorted(os.listdir(LIB_DIR)):
+    fp = os.path.join(LIB_DIR, fn)
+    if os.path.isfile(fp) and not os.path.islink(fp):
+        os.chmod(fp, 0o755)
+        subprocess.check_call(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN", fp])
+        subprocess.check_call(["strip", "--strip-unneeded", fp])
+
+for pat in ("/work/rime-prelude/*.yaml", "/work/rime-essay/essay.txt"):
+    for p in glob.glob(pat):
+        shutil.copy2(p, os.path.join(SHARE_DIR, os.path.basename(p)))
+
+for p in glob.glob("/usr/share/opencc/*"):
+    if os.path.isfile(p):
+        shutil.copy2(p, os.path.join(OPENCC_DIR, os.path.basename(p)))
+
+license_sources = {
+    "librime-BSD-3-Clause.txt": "/work/librime/LICENSE",
+    "librime-lua-LICENSE.txt": "/work/librime/plugins/lua/LICENSE",
+    "librime-octagram-GPL-3.0.txt": "/work/librime/plugins/octagram/LICENSE",
+    "rime-prelude-LGPL-3.0.txt": "/work/rime-prelude/LICENSE",
+    "rime-essay-LGPL-3.0.txt": "/work/rime-essay/LICENSE",
+}
+for name, src in license_sources.items():
+    if os.path.isfile(src):
+        shutil.copy2(src, os.path.join(LIC_DIR, name))
+
+for pkg_dir in sorted(glob.glob("/usr/share/doc/lib*")):
+    base = os.path.basename(pkg_dir)
+    if any(k in base for k in ("opencc", "leveldb", "marisa", "yaml-cpp", "glog", "gflags", "lua5.4", "boost", "unwind", "snappy")):
+        cp = os.path.join(pkg_dir, "copyright")
+        if os.path.isfile(cp):
+            shutil.copy2(cp, os.path.join(LIC_DIR, f"{base}-copyright.txt"))
+
+meta = {
+    "librimeVersion": "1.19.0",
+    "arch": "linux-x86_64",
+    "glibcBaseline": "2.39",
+    "mergedPlugins": ["lua", "octagram"],
+    "bundledLibraries": sorted(bundled),
+}
+with open(os.path.join(OUT, "runtime-info.json"), "w", encoding="utf-8") as f:
+    json.dump(meta, f, indent=2, ensure_ascii=False)
+BUNDLE
