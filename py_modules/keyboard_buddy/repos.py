@@ -278,7 +278,8 @@ def run_rime_deploy_subprocess(plugin_dir: Path, paths: KBPaths, timeout: float 
         f"Path({str(paths.shared_data_dir)!r}), Path({str(paths.rime_user_dir)!r})); "
         "raise SystemExit(0 if ok else 2)"
     )
-    res = run_as_target_user([sys.executable, "-c", code], paths.user, timeout=timeout)
+    py_bin = shutil.which("python3") or "/usr/bin/python3"
+    res = run_as_target_user([py_bin, "-c", code], paths.user, timeout=timeout)
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
         raise RuntimeError(f"Rime 部署失败：{detail[-400:]}")

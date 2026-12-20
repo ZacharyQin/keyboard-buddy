@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from pathlib import Path
 import sys
 from typing import Any
@@ -291,7 +292,7 @@ class Plugin:
             "print(json.dumps(out, ensure_ascii=False))"
         )
         res = await asyncio.to_thread(
-            run_as_target_user, [sys.executable, "-c", script], paths.user, None, 15.0
+            run_as_target_user, [shutil.which("python3") or "/usr/bin/python3", "-c", script], paths.user, None, 15.0
         )
         if res.returncode != 0:
             raise RuntimeError((res.stderr or res.stdout or "试打查询失败").strip()[-300:])
