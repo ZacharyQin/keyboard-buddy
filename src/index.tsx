@@ -5,6 +5,7 @@ import { QuickPanel } from "./qam/QuickPanel";
 import { ManagerPage } from "./pages/ManagerPage";
 import { MANAGER_ROUTE } from "./navigation";
 import { useEffect } from "react";
+import { InputCoordinator, registerInputCoordinator } from "./swipe/InputCoordinator";
 
 function FullPageRoute() {
   useEffect(() => {
@@ -19,6 +20,8 @@ function FullPageRoute() {
 }
 
 export default definePlugin(() => {
+  const inputCoordinator = new InputCoordinator();
+  registerInputCoordinator(inputCoordinator);
   routerHook.addRoute(MANAGER_ROUTE, () => <FullPageRoute />);
-  return { name: "Keyboard Buddy", titleView: <div className={staticClasses.Title}>Keyboard Buddy</div>, icon: <FaKeyboard />, content: <QuickPanel />, onDismount() { routerHook.removeRoute(MANAGER_ROUTE); } };
+  return { name: "Keyboard Buddy", titleView: <div className={staticClasses.Title}>Keyboard Buddy</div>, icon: <FaKeyboard />, content: <QuickPanel />, onDismount() { inputCoordinator.dispose(); routerHook.removeRoute(MANAGER_ROUTE); } };
 });

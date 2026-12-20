@@ -18,6 +18,8 @@ export function QamDetailSheet({
   const titleKey =
     page === "repos"
       ? "pageReposTitle"
+      : page === "swipe"
+        ? "pageSwipeTitle"
       : page === "runtime"
         ? "pageRuntimeTitle"
         : page === "phrases"
@@ -32,6 +34,11 @@ export function QamDetailSheet({
           { label: t("qamCurrentSchema"), value: active?.name || t("commonNone") },
           { label: t("qamAddons"), value: state?.enabledAddons.length || 0 },
         ]
+      : page === "swipe"
+        ? [
+            { label: t("swipePinyinIndex"), value: state?.swipe?.pinyinSpellingsCount || 0 },
+            { label: t("swipeIpc"), value: state?.swipe?.ipcSocketReady ? t("qamReady") : t("qamNotReady") },
+          ]
       : page === "runtime"
         ? [
             { label: t("qamRuntime"), value: state?.runtime.librimeVersion || t("runtimeNotInstalled") },

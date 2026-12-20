@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getState } from "./backend";
 import type { PluginState } from "./types";
+import { notifySwipeStateChanged } from "./swipe/InputCoordinator";
 
 export function useManagerState() {
   const [state, setState] = useState<PluginState | null>(null);
@@ -12,7 +13,7 @@ export function useManagerState() {
   const refresh = useCallback(async () => {
     if (refreshInFlight.current) return;
     refreshInFlight.current = true;
-    try { const next = await getState(); if (alive.current) { setState(next); setError(""); } }
+    try { const next = await getState(); notifySwipeStateChanged(next); if (alive.current) { setState(next); setError(""); } }
     catch (e) { if (alive.current) setError(e instanceof Error ? e.message : String(e)); }
     finally { refreshInFlight.current = false; }
   }, []);
