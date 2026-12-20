@@ -1,0 +1,405 @@
+"""Opt-in downloadable bundles and the English swipe lexicon."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import time
+import urllib.request
+from typing import Any, Callable
+
+from .paths import (
+    KBPaths,
+    atomic_write_json,
+    create_ssl_context,
+    ensure_owned_by_target_user,
+    load_state,
+    save_state,
+)
+from .runtime import _safe_extract_tar, sha256_file
+
+
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def load_bundles_manifest(plugin_dir: Path) -> dict[str, Any]:
+    """Load the shipped opt-in bundle manifest."""
+    manifest_path = Path(plugin_dir) / "config" / "bundles-manifest.json"
+    return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+# Keep the singular spelling available for callers which use the manifest's name.
+load_bundle_manifest = load_bundles_manifest
+
+
+def _manifest_bundles(plugin_dir: Path) -> dict[str, dict[str, Any]]:
+    manifest = load_bundles_manifest(plugin_dir)
+    raw = manifest.get("bundles")
+    if not isinstance(raw, dict):
+        raise ValueError("bundles manifest has no bundles object")
+    result: dict[str, dict[str, Any]] = {}
+    for key, value in raw.items():
+        if not isinstance(value, dict):
+            continue
+        bundle_id = str(value.get("id") or key)
+        _validate_bundle_id(bundle_id)
+        result[bundle_id] = value
+    return result
+
+
+def _validate_bundle_id(bundle_id: str) -> str:
+    value = str(bundle_id or "").strip()
+    if not _BUNDLE_ID_RE.fullmatch(value) or value in {".", ".."}:
+        raise ValueError(f"Invalid bundle id: {bundle_id!r}")
+    return value
+
+
+def _validate_sha256(value: str, label: str, required: bool = True) -> str:
+    digest = str(value or "").strip().lower()
+    if digest or required:
+        if not _SHA256_RE.fullmatch(digest):
+            raise ValueError(f"{label} must be a 64-character hexadecimal SHA-256 digest")
+    return digest
+
+
+def _bundle_path(paths: KBPaths, bundle_id: str) -> Path:
+    safe_id = _validate_bundle_id(bundle_id)
+    raw_root = paths.bundles_dir
+    if raw_root.is_symlink():
+        raise ValueError("Unsafe bundle root: symbolic links are not allowed")
+    root = raw_root.resolve()
+    target = root / safe_id
+    resolved_target = target.resolve()
+    if resolved_target != target and (resolved_target.parent != root or target.is_symlink()):
+        # A bundle id may never redirect an operation through a symlink, even
+        # when that symlink happens to point at another child of the root.
+        raise ValueError(f"Unsafe bundle path: {bundle_id!r}")
+    return target
+
+
+def _bundle_entry(plugin_dir: Path, bundle_id: str) -> dict[str, Any]:
+    safe_id = _validate_bundle_id(bundle_id)
+    entry = _manifest_bundles(Path(plugin_dir)).get(safe_id)
+    if entry is None:
+        raise ValueError(f"Unknown bundle: {safe_id}")
+    return entry
+
+
+def _read_receipt(bundle_dir: Path) -> dict[str, Any]:
+    receipt_path = bundle_dir / ".installed.json"
+    if not receipt_path.is_file():
+        return {}
+    try:
+        raw = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def get_bundle_statuses(plugin_dir: Path, paths: KBPaths) -> list[dict[str, Any]]:
+    """Return manifest metadata combined with each local installation receipt."""
+    entries = _manifest_bundles(Path(plugin_dir))
+    state = load_state(paths)
+    enabled = {str(item) for item in (state.get("enabledBundles") or []) if isinstance(item, str)}
+    statuses: list[dict[str, Any]] = []
+    for bundle_id, entry in entries.items():
+        bundle_dir = _bundle_path(paths, bundle_id)
+        receipt = _read_receipt(bundle_dir) if bundle_dir.is_dir() else {}
+        # A payload on disk is the installation signal. The receipt enriches
+        # status and update checks but does not hide a payload when it is
+        # damaged or absent.
+        payload_path = bundle_dir / "en.json"
+        installed = bool(bundle_dir.is_dir() and payload_path.is_file() and not payload_path.is_symlink())
+        installed_sha = str(receipt.get("sha256") or "").strip().lower() if installed else ""
+        expected_sha = str(entry.get("sha256") or "").strip().lower()
+        statuses.append(
+            {
+                "id": bundle_id,
+                "kind": str(entry.get("kind") or ""),
+                "name": str(entry.get("name") or bundle_id),
+                "description": str(entry.get("description") or ""),
+                "license": str(entry.get("license") or ""),
+                "source": str(entry.get("source") or ""),
+                "installed": installed,
+                "enabled": bundle_id in enabled,
+                "version": str(receipt.get("version") or "") if installed else "",
+                "installedSha256": installed_sha,
+                "expectedVersion": str(entry.get("version") or ""),
+                "expectedSha256": expected_sha,
+                "expectedSize": int(entry.get("size") or 0),
+                "filename": str(entry.get("filename") or ""),
+                "wordCount": int(entry.get("wordCount") or 0),
+                "needsUpdate": bool(installed and installed_sha and expected_sha and installed_sha != expected_sha),
+            }
+        )
+    return statuses
+
+
+# Names used by older callers and by the plugin facade.
+list_bundle_statuses = get_bundle_statuses
+get_bundles_status = get_bundle_statuses
+
+
+def _validate_archive_contents(staging: Path, bundle_id: str) -> tuple[int, dict[str, Any]]:
+    """Validate a bundle's required payload and return its entry count and JSON."""
+    safe_id = _validate_bundle_id(bundle_id)
+    if safe_id != "swipe-en-lexicon":
+        raise ValueError(f"Unsupported bundle kind: {safe_id}")
+    payload_path = staging / "en.json"
+    if not payload_path.is_file() or payload_path.is_symlink():
+        raise ValueError("Invalid swipe-en-lexicon bundle: missing en.json")
+    try:
+        payload = json.loads(payload_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ValueError("Invalid swipe-en-lexicon bundle: en.json is not valid JSON") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("entries"), list):
+        raise ValueError("Invalid swipe-en-lexicon bundle: en.json requires an entries list")
+    return len(payload["entries"]), payload
+
+
+def install_bundle_archive(
+    archive_path: Path | str,
+    paths: KBPaths,
+    bundle_id: str = "swipe-en-lexicon",
+    expected_sha256: str = "",
+    version: str = "",
+) -> dict[str, Any]:
+    """Verify, validate, and atomically install one bundle archive."""
+    archive = Path(archive_path)
+    if not archive.is_file():
+        raise FileNotFoundError(f"Bundle archive not found: {archive}")
+    # Keep a runtime-style positional form working for callers that pass the
+    # expected digest as the third argument.
+    if expected_sha256 == "" and _SHA256_RE.fullmatch(str(bundle_id or "")):
+        expected_sha256, bundle_id = str(bundle_id), "swipe-en-lexicon"
+    safe_id = _validate_bundle_id(bundle_id)
+    expected = _validate_sha256(expected_sha256, "Bundle manifest SHA-256")
+    actual = sha256_file(archive)
+    if actual.lower() != expected:
+        raise ValueError(f"Bundle SHA-256 mismatch: expected {expected}, got {actual}")
+
+    bundle_root = paths.bundles_dir
+    bundle_root.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{safe_id}.stage-", dir=str(bundle_root)))
+    backup: Path | None = None
+    target = _bundle_path(paths, safe_id)
+    try:
+        # r:gz accepts the deterministic archives produced by the companion CLI.
+        import tarfile
+
+        with tarfile.open(archive, "r:gz") as tf:
+            _safe_extract_tar(tf, staging)
+        word_count, _payload = _validate_archive_contents(staging, safe_id)
+        atomic_write_json(
+            staging / ".installed.json",
+            {
+                "version": version or "custom",
+                "sha256": actual,
+                "installedAt": int(time.time()),
+                "wordCount": word_count,
+            },
+            paths.user,
+        )
+
+        if target.exists() or target.is_symlink():
+            backup = bundle_root / f".{safe_id}.old-{time.time_ns()}"
+            target.rename(backup)
+        staging.rename(target)
+        ensure_owned_by_target_user(target, paths.user)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        if backup and backup.exists() and not target.exists():
+            backup.rename(target)
+        raise
+    finally:
+        if backup and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+
+    state = load_state(paths)
+    save_state(paths, {"reloadEpoch": int(state.get("reloadEpoch") or 0) + 1})
+    return {"sha256": actual, "version": version or "custom", "wordCount": word_count}
+
+
+def import_local_bundle(
+    plugin_dir: Path,
+    paths: KBPaths,
+    bundle_id: str,
+    archive_path: Path | str,
+) -> dict[str, Any]:
+    """Import a local archive after checking against the shipped manifest."""
+    entry = _bundle_entry(Path(plugin_dir), bundle_id)
+    expected = _validate_sha256(str(entry.get("sha256") or ""), "Bundle manifest SHA-256")
+    return install_bundle_archive(
+        archive_path,
+        paths,
+        bundle_id,
+        expected_sha256=expected,
+        version=str(entry.get("version") or "local"),
+    )
+
+
+def download_and_install_bundle(
+    plugin_dir: Path,
+    paths: KBPaths,
+    bundle_id: str,
+    custom_url: str = "",
+    custom_sha256: str = "",
+    on_progress: Callable[[int, int], None] | None = None,
+) -> dict[str, Any]:
+    """Download a manifest bundle or a caller-supplied URL and install it."""
+    entry = _bundle_entry(Path(plugin_dir), bundle_id)
+    requested_custom_url = bool(str(custom_url or "").strip())
+    supplied_sha = str(custom_sha256 or "").strip().lower()
+    if requested_custom_url:
+        if supplied_sha and not _SHA256_RE.fullmatch(supplied_sha):
+            raise ValueError("custom_sha256 must be a 64-character hexadecimal SHA-256 digest")
+        expected = supplied_sha or _validate_sha256(str(entry.get("sha256") or ""), "Bundle manifest SHA-256")
+    else:
+        expected = _validate_sha256(str(entry.get("sha256") or ""), "Bundle manifest SHA-256")
+
+    state = load_state(paths)
+    manifest = load_bundles_manifest(Path(plugin_dir))
+    cdn_base = str(state.get("cdnBaseUrl") or manifest.get("cdnBaseUrl") or "").strip()
+    filename = str(entry.get("filename") or "")
+    url = str(custom_url or "").strip()
+    if not url:
+        if not cdn_base:
+            raise ValueError("尚未配置 CDN 基础地址（cdnBaseUrl），请先填写 CDN URL 或导入本地离线包")
+        if not filename:
+            raise ValueError(f"Bundle manifest is missing filename: {bundle_id}")
+        url = f"{cdn_base.rstrip('/')}/{filename}"
+
+    paths.data_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".bundle-dl-", suffix=".tar.gz", dir=str(paths.data_dir))
+    os.close(fd)
+    temp_path = Path(tmp_name)
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "KeyboardBuddy/0.1"})
+        with urllib.request.urlopen(request, timeout=60, context=create_ssl_context()) as response, temp_path.open("wb") as output:
+            total = int(response.headers.get("Content-Length") or entry.get("size") or 0)
+            downloaded = 0
+            while True:
+                chunk = response.read(128 * 1024)
+                if not chunk:
+                    break
+                output.write(chunk)
+                downloaded += len(chunk)
+                if on_progress:
+                    on_progress(downloaded, total)
+        return install_bundle_archive(
+            temp_path,
+            paths,
+            bundle_id,
+            expected_sha256=expected,
+            version=str(entry.get("version") or "custom"),
+        )
+    finally:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def install_bundle(
+    plugin_dir: Path,
+    paths: KBPaths,
+    bundle_id: str,
+    custom_url: str = "",
+    custom_sha256: str = "",
+    on_progress: Callable[[int, int], None] | None = None,
+) -> dict[str, Any]:
+    """Compatibility alias for the download-and-install operation."""
+    return download_and_install_bundle(plugin_dir, paths, bundle_id, custom_url, custom_sha256, on_progress)
+
+
+def remove_bundle(paths: KBPaths, bundle_id: str) -> None:
+    """Remove only the bundle directory below the configured bundles root."""
+    target = _bundle_path(paths, bundle_id)
+    root = paths.bundles_dir.resolve()
+    if target == root or target.parent != root:
+        raise ValueError(f"Unsafe bundle path: {bundle_id!r}")
+    if target.exists() or target.is_symlink():
+        if target.is_symlink() or not target.is_dir():
+            target.unlink()
+        else:
+            shutil.rmtree(target)
+        state = load_state(paths)
+        save_state(paths, {"reloadEpoch": int(state.get("reloadEpoch") or 0) + 1})
+
+
+def load_english_swipe_lexicon(paths: KBPaths) -> tuple[str, list[list[Any]]]:
+    """Load the installed English lexicon without retaining malformed entries."""
+    bundle_dir = _bundle_path(paths, "swipe-en-lexicon")
+    payload_path = bundle_dir / "en.json"
+    if not payload_path.is_file() or payload_path.is_symlink():
+        return "", []
+    try:
+        payload = json.loads(payload_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return "", []
+    entries = payload.get("entries") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        return "", []
+    receipt = _read_receipt(bundle_dir)
+    version = str(receipt.get("version") or payload.get("version") or "") if isinstance(payload, dict) else ""
+    clean: list[list[Any]] = []
+    for row in entries:
+        if not isinstance(row, list) or len(row) < 2:
+            continue
+        try:
+            clean.append([str(row[0]), int(row[1])])
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return version, clean
+
+
+def list_installed_bundle_licenses(paths: KBPaths) -> list[dict[str, str]]:
+    """Return text license files from installed bundles for the license screen."""
+    root = paths.bundles_dir
+    if not root.is_dir() or root.is_symlink():
+        return []
+    result: list[dict[str, str]] = []
+    for bundle_dir in sorted(root.iterdir(), key=lambda path: path.name):
+        if not bundle_dir.is_dir() or bundle_dir.is_symlink():
+            continue
+        licenses_dir = bundle_dir / "licenses"
+        if not licenses_dir.is_dir() or licenses_dir.is_symlink():
+            continue
+        base = licenses_dir.resolve()
+        for path in sorted(licenses_dir.rglob("*"), key=lambda item: item.as_posix()):
+            if not path.is_file() or path.is_symlink() or path.suffix.lower() not in {".txt", ".md"}:
+                continue
+            try:
+                resolved = path.resolve()
+                if resolved != base and base not in resolved.parents:
+                    continue
+                rel = path.relative_to(licenses_dir).as_posix()
+                result.append(
+                    {
+                        "name": f"{bundle_dir.name}/{rel}",
+                        "excerpt": path.read_text(encoding="utf-8", errors="replace")[:2400],
+                    }
+                )
+            except (OSError, ValueError):
+                continue
+    return result
+
+
+__all__ = [
+    "download_and_install_bundle",
+    "get_bundle_statuses",
+    "import_local_bundle",
+    "install_bundle",
+    "install_bundle_archive",
+    "list_bundle_statuses",
+    "list_installed_bundle_licenses",
+    "load_bundles_manifest",
+    "load_bundle_manifest",
+    "load_english_swipe_lexicon",
+    "remove_bundle",
+]

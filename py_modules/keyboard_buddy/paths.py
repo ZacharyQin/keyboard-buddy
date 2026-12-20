@@ -20,6 +20,11 @@ DEFAULT_STATE: dict[str, Any] = {
     "enabledAddons": [],
     "cdnBaseUrl": "",
     "reloadEpoch": 0,
+    "swipeEnabled": False,
+    "swipeTouchEnabled": True,
+    "swipePadsEnabled": False,
+    "swipeTrailEnabled": True,
+    "enabledBundles": ["swipe-en-lexicon"],
 }
 
 
@@ -65,6 +70,18 @@ class KBPaths:
     @property
     def runtime_dir(self) -> Path:
         return self.data_dir / "runtime"
+
+    @property
+    def bundles_dir(self) -> Path:
+        return self.data_dir / "bundles"
+
+    @property
+    def cache_dir(self) -> Path:
+        return self.data_dir / "cache"
+
+    @property
+    def pinyin_swipe_cache_file(self) -> Path:
+        return self.cache_dir / "pinyin-swipe-lexicon.json"
 
     @property
     def librime_so(self) -> Path:
@@ -130,6 +147,20 @@ class KBPaths:
     def ibus_registry_cache(self) -> Path:
         return self.user.home / ".cache" / "ibus" / "bus" / "registry"
 
+    @property
+    def ibus_socket_dir(self) -> Path:
+        override = os.environ.get("KB_RUNTIME_SOCK_DIR")
+        if override:
+            return Path(override)
+        runtime_dir = Path(f"/run/user/{self.user.uid}")
+        if runtime_dir.is_dir():
+            return runtime_dir / "keyboard-buddy"
+        return self.data_dir / "run"
+
+    @property
+    def ibus_socket_file(self) -> Path:
+        return self.ibus_socket_dir / "ibus.sock"
+
 
 def clean_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """Strip PyInstaller _MEI pollution when spawned from Decky PluginLoader."""
@@ -191,6 +222,7 @@ def atomic_write_json(path: Path, payload: dict[str, Any], user: UserIdentity | 
 
 def load_state(paths: KBPaths) -> dict[str, Any]:
     state = dict(DEFAULT_STATE)
+    state["enabledBundles"] = list(DEFAULT_STATE["enabledBundles"])
     if paths.state_file.is_file():
         try:
             raw = json.loads(paths.state_file.read_text(encoding="utf-8"))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Sequence
 
@@ -14,6 +15,7 @@ elif (HERE.parent / "py_modules").is_dir() and str(HERE.parent / "py_modules") n
     sys.path.insert(0, str(HERE.parent / "py_modules"))
 
 from keyboard_buddy.paths import KBPaths, load_state
+from keyboard_buddy.ibus_ipc import IbusControlServer
 from keyboard_buddy.rime_api import CandidateItem, RimeLibrary
 
 STEAM_OSK_PAGE_SIZE = 5
@@ -68,6 +70,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
     bus.connect("disconnected", lambda *_: loop.quit())
 
     active_engines: list["KeyboardBuddyEngine"] = []
+    focused_engine: "KeyboardBuddyEngine | None" = None
 
     class KeyboardBuddyEngine(IBus.Engine):
         __gtype_name__ = "KeyboardBuddyRimeEngine"
@@ -191,6 +194,8 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             self.register_properties(self._prop_list)
 
         def do_enable(self) -> None:
+            nonlocal focused_engine
+            focused_engine = self
             self._sync_state_if_changed()
             if self._enabled_flag:
                 self._ensure_session()
@@ -202,8 +207,19 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             self._hide_all()
 
         def do_focus_in(self) -> None:
+            nonlocal focused_engine
+            focused_engine = self
             self._sync_state_if_changed()
             self.register_properties(self._prop_list)
+
+        def do_destroy(self) -> None:
+            nonlocal focused_engine
+            if focused_engine is self:
+                focused_engine = None
+            try:
+                active_engines.remove(self)
+            except ValueError:
+                pass
 
         def do_focus_out(self) -> None:
             if self._session_id:
@@ -314,6 +330,81 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             self._flush_commit_and_ui(sid)
             return handled
 
+    def _ipc_engine() -> "KeyboardBuddyEngine | None":
+        if focused_engine is not None and focused_engine in active_engines:
+            return focused_engine
+        if active_engines:
+            return active_engines[-1]
+        return None
+
+    def _ipc_handler(request: dict) -> dict:
+        action = request.get("action")
+        if action == "ping":
+            eng = _ipc_engine()
+            if eng is not None:
+                eng._sync_state_if_changed()
+            return {
+                "ok": True,
+                "enabled": bool(eng is not None and eng._enabled_flag),
+                "schema": str(eng._schema_id if eng is not None else active_schema),
+                "hasFocusedEngine": focused_engine is not None and focused_engine in active_engines,
+            }
+
+        eng = _ipc_engine()
+        if action == "set_pinyin":
+            pinyin = request.get("pinyin")
+            if not isinstance(pinyin, str) or re.fullmatch(r"[a-z']{1,96}", pinyin) is None:
+                return {"ok": False, "via": "none", "preedit": "", "candidates": [], "error": "Invalid pinyin"}
+            pinyin = pinyin.strip("'")
+            if not pinyin or re.search(r"[a-z]", pinyin) is None:
+                return {"ok": False, "via": "none", "preedit": "", "candidates": [], "error": "Invalid pinyin"}
+            if eng is None:
+                return {"ok": False, "via": "none", "preedit": "", "candidates": [], "error": "IBus Rime engine is not active"}
+            eng._sync_state_if_changed()
+            if not eng._enabled_flag:
+                return {"ok": False, "via": "none", "preedit": "", "candidates": [], "error": "IBus Rime engine is not active"}
+            sid = eng._ensure_session()
+            rime.clear_composition(sid)
+            for ch in pinyin:
+                rime.process_key(sid, ord(ch), 0)
+            eng._flush_commit_and_ui(sid)
+            snap = rime.get_context_snapshot(sid)
+            return {
+                "ok": True,
+                "via": "ipc",
+                "preedit": snap.preedit,
+                "candidates": [candidate.text for candidate in snap.candidates],
+            }
+
+        if action == "commit_text":
+            text = request.get("text")
+            if not isinstance(text, str) or not text or len(text) > 2048:
+                return {"ok": False, "error": "Invalid text"}
+            if eng is None:
+                return {"ok": False, "error": "IBus Rime engine is not active"}
+            sid = eng._ensure_session()
+            rime.clear_composition(sid)
+            eng._hide_all()
+            eng.commit_text(IBus.Text.new_from_string(text))
+            return {"ok": True}
+
+        if action == "clear_composition":
+            if eng is not None:
+                if eng._session_id:
+                    rime.clear_composition(eng._session_id)
+                eng._hide_all()
+            return {"ok": True}
+
+        return {"ok": False, "error": "Unknown IPC action"}
+
+    socket_path = getattr(paths, "ibus_socket_file", paths.data_dir / "run" / "ibus.sock")
+    server = IbusControlServer(socket_path)
+
+    def _on_ipc_io(_source, _condition) -> bool:
+        return server.accept_and_handle_once(_ipc_handler)
+
+    GLib.io_add_watch(server.fileno(), GLib.IO_IN, _on_ipc_io)
+
     cfg_bus = bus.get_config()
     if cfg_bus is not None:
         def _on_cfg_changed(_cfg, section: str, name: str, _val) -> None:
@@ -330,4 +421,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
     factory.add_engine("pinyin", KeyboardBuddyEngine.__gtype__)
     if ibus_mode:
         bus.request_name("org.freedesktop.IBus.KeyboardBuddy", 0)
-    loop.run()
+    try:
+        loop.run()
+    finally:
+        server.close()

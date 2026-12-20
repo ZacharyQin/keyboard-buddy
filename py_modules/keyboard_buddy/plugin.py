@@ -8,7 +8,16 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from .bundles import (
+    download_and_install_bundle,
+    get_bundle_statuses,
+    import_local_bundle,
+    list_installed_bundle_licenses,
+    load_english_swipe_lexicon,
+    remove_bundle,
+)
 from .custom_phrase import delete_phrase, list_phrases, upsert_phrase
+from .ibus_ipc import is_ibus_socket_ready, send_ibus_command
 from .ibus_service import install_dropin, query_ibus_status, remove_dropin, sync_ibus_assets
 from .paths import KBPaths, load_state, run_as_target_user, save_state
 from .repos import (
@@ -25,6 +34,8 @@ from .runtime import (
     install_runtime_archive,
     remove_runtime,
 )
+from .swipe_lexicon import get_pinyin_swipe_entries
+from .version import __version__ as PLUGIN_VERSION
 
 
 class Plugin:
@@ -59,6 +70,11 @@ class Plugin:
             pass
         paths = self._paths()
         sync_ibus_assets(self._plugin_dir, paths)
+        ipc_src = self._plugin_dir / "py_modules" / "keyboard_buddy" / "ibus_ipc.py"
+        ipc_dst = paths.ibus_dir / "py_modules" / "keyboard_buddy" / "ibus_ipc.py"
+        if ipc_src.is_file() and ipc_src.resolve() != ipc_dst.resolve():
+            ipc_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ipc_src, ipc_dst)
         st = load_state(paths)
         if st.get("enabled") and paths.librime_so.is_file() and (paths.rime_user_dir / "build" / "default.yaml").is_file():
             await asyncio.to_thread(install_dropin, paths, False)
@@ -66,12 +82,42 @@ class Plugin:
     async def _unload(self) -> None:
         pass
 
+    def _swipe_state(self, paths: KBPaths, state: dict[str, Any], bundles: list[dict[str, Any]]) -> dict[str, Any]:
+        installed = any(item.get("id") == "swipe-en-lexicon" and item.get("installed") for item in bundles)
+        enabled_bundles = {str(item) for item in (state.get("enabledBundles") or []) if isinstance(item, str)}
+        try:
+            _version, pinyin_entries = get_pinyin_swipe_entries(paths)
+        except Exception:
+            pinyin_entries = []
+        return {
+            "enabled": bool(state.get("swipeEnabled", False)),
+            "touchEnabled": bool(state.get("swipeTouchEnabled", True)),
+            "padsEnabled": bool(state.get("swipePadsEnabled", False)),
+            "trailEnabled": bool(state.get("swipeTrailEnabled", True)),
+            "enLexiconInstalled": installed,
+            "enLexiconEnabled": "swipe-en-lexicon" in enabled_bundles,
+            "pinyinLexiconReady": bool(pinyin_entries),
+            "pinyinSpellingsCount": len(pinyin_entries),
+            "ipcSocketReady": is_ibus_socket_ready(paths.ibus_socket_file),
+        }
+
     async def get_state(self) -> dict[str, Any]:
         paths = self._paths()
         st = load_state(paths)
         rt = get_runtime_status(self._plugin_dir, paths)
         repos = list_catalog_with_status(self._plugin_dir, paths)
-        ibus_st = await asyncio.to_thread(query_ibus_status, paths)
+        try:
+            ibus_st = await asyncio.to_thread(query_ibus_status, paths)
+        except Exception:
+            ibus_st = {
+                "dropinInstalled": paths.systemd_dropin_file.is_file(),
+                "serviceActive": False,
+                "launcherReady": paths.ibus_launcher.is_file(),
+            }
+        try:
+            bundles = get_bundle_statuses(self._plugin_dir, paths)
+        except Exception:
+            bundles = []
         deployed = (paths.rime_user_dir / "build" / "default.yaml").is_file()
         phrases = list_phrases(paths)
         return {
@@ -86,12 +132,121 @@ class Plugin:
             "repositories": repos,
             "phraseCount": len(phrases),
             "task": dict(self._task),
+            "bundles": bundles,
+            "swipe": self._swipe_state(paths, st, bundles),
         }
 
     async def set_cdn_base_url(self, cdn_base_url: str) -> dict[str, Any]:
         paths = self._paths()
         save_state(paths, {"cdnBaseUrl": (cdn_base_url or "").strip()})
         return await self.get_state()
+
+    async def set_swipe_config(
+        self,
+        enabled: bool,
+        touch_enabled: bool = True,
+        pads_enabled: bool = False,
+        trail_enabled: bool = True,
+        en_lexicon_enabled: bool = True,
+    ) -> dict[str, Any]:
+        paths = self._paths()
+        state = load_state(paths)
+        enabled_bundles = [item for item in (state.get("enabledBundles") or []) if isinstance(item, str)]
+        enabled_bundles = list(dict.fromkeys(enabled_bundles))
+        if en_lexicon_enabled and "swipe-en-lexicon" not in enabled_bundles:
+            enabled_bundles.append("swipe-en-lexicon")
+        if not en_lexicon_enabled:
+            enabled_bundles = [item for item in enabled_bundles if item != "swipe-en-lexicon"]
+        save_state(
+            paths,
+            {
+                "swipeEnabled": bool(enabled),
+                "swipeTouchEnabled": bool(touch_enabled),
+                "swipePadsEnabled": bool(pads_enabled),
+                "swipeTrailEnabled": bool(trail_enabled),
+                "enabledBundles": enabled_bundles,
+            },
+        )
+        return await self.get_state()
+
+    async def install_bundle(self, bundle_id: str, custom_url: str = "", custom_sha256: str = "") -> dict[str, Any]:
+        async with self._bg_lock:
+            paths = self._paths()
+            self._set_task("running", "downloading", f"正在安装可选词库 {bundle_id}...", 5)
+
+            def _progress(done: int, total: int) -> None:
+                pct = int(done * 90 / total) if total > 0 else 50
+                self._set_task("running", "downloading", f"正在下载可选词库 ({done // 1024} KiB)...", pct)
+
+            try:
+                await asyncio.to_thread(
+                    download_and_install_bundle,
+                    self._plugin_dir,
+                    paths,
+                    bundle_id,
+                    custom_url.strip(),
+                    custom_sha256.strip(),
+                    _progress,
+                )
+                self._set_task("idle", "done", "可选词库安装完成", 100)
+            except Exception as exc:
+                self._set_task("error", "error", str(exc), 0)
+                raise
+        return await self.get_state()
+
+    async def import_local_bundle(self, bundle_id: str, archive_path: str) -> dict[str, Any]:
+        async with self._bg_lock:
+            paths = self._paths()
+            self._set_task("running", "verifying", "正在校验并导入本地可选词库...", 40)
+            try:
+                await asyncio.to_thread(import_local_bundle, self._plugin_dir, paths, bundle_id, Path(archive_path.strip()))
+                self._set_task("idle", "done", "本地可选词库导入完成", 100)
+            except Exception as exc:
+                self._set_task("error", "error", str(exc), 0)
+                raise
+        return await self.get_state()
+
+    async def remove_bundle(self, bundle_id: str) -> dict[str, Any]:
+        paths = self._paths()
+        await asyncio.to_thread(remove_bundle, paths, bundle_id)
+        state = load_state(paths)
+        enabled_bundles = [item for item in (state.get("enabledBundles") or []) if item != bundle_id]
+        save_state(paths, {"enabledBundles": enabled_bundles})
+        return await self.get_state()
+
+    async def get_swipe_lexicon(self, language: str) -> dict[str, Any]:
+        lang = str(language or "").strip().lower()
+        if lang == "en":
+            version, entries = load_english_swipe_lexicon(self._paths())
+            return {"language": "en", "ready": bool(entries), "version": version, "entries": entries}
+        if lang == "pinyin":
+            version, entries = await asyncio.to_thread(get_pinyin_swipe_entries, self._paths())
+            return {"language": "pinyin", "ready": bool(entries), "version": version, "entries": entries}
+        raise ValueError("language must be en or pinyin")
+
+    async def swipe_inject_pinyin(self, pinyin: str) -> dict[str, Any]:
+        result = await asyncio.to_thread(send_ibus_command, self._paths().ibus_socket_file, {"action": "set_pinyin", "pinyin": pinyin})
+        return {
+            "ok": bool(result.get("ok", False)),
+            "via": str(result.get("via") or "none"),
+            "preedit": str(result.get("preedit") or ""),
+            "candidates": [str(item) for item in (result.get("candidates") or [])],
+            **({"error": str(result["error"])} if result.get("error") else {}),
+        }
+
+    async def ibus_commit_text(self, text: str) -> dict[str, Any]:
+        result = await asyncio.to_thread(send_ibus_command, self._paths().ibus_socket_file, {"action": "commit_text", "text": text})
+        output = {"ok": bool(result.get("ok", False))}
+        if result.get("error"):
+            output["error"] = str(result["error"])
+        return output
+
+    async def ibus_clear_composition(self) -> dict[str, Any]:
+        result = await asyncio.to_thread(send_ibus_command, self._paths().ibus_socket_file, {"action": "clear_composition"})
+        output = {"ok": bool(result.get("ok", False))}
+        if result.get("error"):
+            output["error"] = str(result["error"])
+        return output
 
     async def set_enabled(self, enabled: bool) -> dict[str, Any]:
         paths = self._paths()
@@ -313,6 +468,7 @@ class Plugin:
                             "excerpt": fp.read_text(encoding="utf-8", errors="replace")[:2400],
                         }
                     )
+        runtime_files.extend(list_installed_bundle_licenses(paths))
         plugin_notices: list[dict[str, str]] = []
         notices_path = self._plugin_dir / "dist" / "notices.json"
         if notices_path.is_file():

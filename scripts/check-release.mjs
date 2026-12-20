@@ -35,6 +35,23 @@ for (const [arch, artifact] of Object.entries(manifest?.artifacts || {})) {
 }
 if (!manifest?.artifacts || Object.keys(manifest.artifacts).length === 0) fail("runtime-manifest.json has no artifacts");
 
+let bundlesManifest;
+try { bundlesManifest = JSON.parse(read("config/bundles-manifest.json")); } catch (error) { fail(`Invalid bundles-manifest.json: ${error.message}`); }
+const bundles = bundlesManifest?.bundles;
+if (!bundles || typeof bundles !== "object" || Array.isArray(bundles) || Object.keys(bundles).length === 0) {
+  fail("bundles-manifest.json has no bundles");
+} else {
+  for (const [bundleId, bundle] of Object.entries(bundles)) {
+    if (!bundle || typeof bundle !== "object") {
+      fail(`Bundle entry is invalid for ${bundleId}`);
+      continue;
+    }
+    if (!/^[0-9a-f]{64}$/i.test(String(bundle.sha256 || ""))) fail(`Invalid bundle SHA-256 for ${bundleId}`);
+    if (!Number.isInteger(bundle.size) || bundle.size <= 0) fail(`Bundle size must be positive for ${bundleId}`);
+    if (!bundle.filename || !bundle.version || !bundle.license) fail(`Bundle entry is incomplete for ${bundleId}`);
+  }
+}
+
 try {
   const recommended = JSON.parse(read("config/recommended-repos.json"));
   if (!Array.isArray(recommended.repositories) || recommended.repositories.length === 0) fail("recommended-repos.json has no repositories");

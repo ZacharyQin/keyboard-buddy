@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "cdnBaseUrl": "",
+  "bundles": {
+    "swipe-en-lexicon": {
+      "id": "swipe-en-lexicon",
+      "kind": "lexicon-bundle",
+      "name": "FrequencyWords 2018 English Swipe Lexicon",
+      "description": "Opt-in 10,003-word English swipe vocabulary with subtitle occurrence priors",
+      "license": "CC-BY-SA-4.0",
+      "source": "https://github.com/hermitdave/FrequencyWords/blob/525f9b560de45753a5ea01069454e72e9aa541c6/content/2018/en/en_50k.txt",
+      "version": "freqwords-2018-10k-r1",
+      "filename": "swipe-en-lexicon-v1.tar.gz",
+      "sha256": "0d05beb69be60df42230c2b9b62fea9bb6673618b720458fa9e195b84e8fccd5",
+      "size": 93857,
+      "wordCount": 10003
+    }
+  }
+}
