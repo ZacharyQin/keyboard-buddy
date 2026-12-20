@@ -87,37 +87,88 @@ function makeFakePadEnvironment(geometry) {
   let onAnalog;
   let onDown;
   let onUp;
+  const rootListeners = new Map();
+  const typedKeys = [];
+  const longPressedKeys = [];
   const root = {
     getBoundingClientRect: () => ({ x: 0, y: 0, width: 600, height: 165 }),
+    addEventListener(type, fn) {
+      rootListeners.set(type, fn);
+    },
+    removeEventListener(type, fn) {
+      if (rootListeners.get(type) === fn) rootListeners.delete(type);
+    },
   };
   const keyboard = {
     m_keyboardDiv: root,
     m_leftTrackpad: { x: 0, y: 0, active: false },
     m_rightTrackpad: { x: 0, y: 0, active: false },
-    state: { bLeftTrackpadDown: false, bRightTrackpadDown: false },
+    state: { bLeftTrackpadDown: false, bRightTrackpadDown: false, longPressRow: null, longPressCol: null },
+    TypeKey(el) {
+      typedKeys.push(el?.getAttribute?.("data-key") || "?");
+    },
+    StartLongPressTimer(el, source) {
+      longPressedKeys.push({ key: el?.getAttribute?.("data-key") || "?", source });
+    },
+    CancelLongPressTimer() {},
+    DismissLongPress() {},
+    ClearHoldTarget() {},
     m_trackpadInput: {
       RegisterForAnalog(cb) { onAnalog = cb; return { unregister() {} }; },
       RegisterForGamepadButtonDown(cb) { onDown = cb; return { unregister() {} }; },
       RegisterForGamepadButtonUp(cb) { onUp = cb; return { unregister() {} }; },
     },
   };
-  // Use real SteamUI v.pR enum values: LPAD_TOUCH=19, LPAD_CLICK=20, RPAD_TOUCH=21, RPAD_CLICK=22, LSTICK_TOUCH=17
   const binding = {
     id: 2,
     root,
     keyboard,
-    manager: { HandleVirtualKeyDown() {} },
+    manager: {
+      HandleVirtualKeyDown(txt) {
+        typedKeys.push(txt);
+      },
+    },
     padButtons: { left: 19, right: 21 },
+  };
+  const makeKeyDom = (dataKey, extended = false) => {
+    const el = {
+      getAttribute(name) {
+        return name === "data-key" ? dataKey : null;
+      },
+      hasAttribute(name) {
+        return name === "data-extended-chars" ? extended : false;
+      },
+      closest(sel) {
+        return sel === "[data-key]" ? el : null;
+      },
+    };
+    return el;
+  };
+  const fireVgp = (type, hand, keyEl) => {
+    let prevented = false;
+    let stopped = false;
+    const source = hand === "left" ? 5 : 6;
+    const ev = {
+      target: keyEl,
+      detail: { button: 0, source, is_repeat: false },
+      preventDefault() { prevented = true; },
+      stopImmediatePropagation() { stopped = true; },
+    };
+    rootListeners.get(type)?.(ev);
+    return { prevented, stopped };
   };
   return {
     binding,
     geometry,
     keyboard,
+    typedKeys,
+    longPressedKeys,
+    makeKeyDom,
     touchDown(hand, controller = 0) {
       const pad = hand === "left" ? 19 : 21;
       onDown({ button: pad, controllerIndex: controller });
     },
-    move(hand, pt, controller = 0) {
+    hoverMove(hand, pt, controller = 0) {
       const pad = hand === "left" ? 19 : 21;
       const state = hand === "left" ? keyboard.m_leftTrackpad : keyboard.m_rightTrackpad;
       state.active = true;
@@ -125,21 +176,24 @@ function makeFakePadEnvironment(geometry) {
       state.y = pt.y;
       onAnalog(pad, controller, 0.2, 0.1);
     },
-    rawFrame1BeforePeMount(hand, rawX, rawY, controller = 0) {
-      const pad = hand === "left" ? 19 : 21;
-      const state = hand === "left" ? keyboard.m_leftTrackpad : keyboard.m_rightTrackpad;
-      state.active = false;
-      onAnalog(pad, controller, rawX, rawY);
+    pressDown(hand, dataKey, { extended = false, trigger = false, controller = 0 } = {}) {
+      const el = makeKeyDom(dataKey, extended);
+      const res = fireVgp("vgp_onbuttondown", hand, el);
+      const btn = trigger ? (hand === "left" ? 7 : 8) : (hand === "left" ? 20 : 22);
+      onDown({ button: btn, controllerIndex: controller });
+      return { ...res, el };
+    },
+    pressUp(hand, keyEl, { trigger = false, controller = 0 } = {}) {
+      const res = keyEl ? fireVgp("vgp_onbuttonup", hand, keyEl) : { prevented: false, stopped: false };
+      const btn = trigger ? (hand === "left" ? 7 : 8) : (hand === "left" ? 20 : 22);
+      onUp({ button: btn, controllerIndex: controller });
+      return res;
     },
     touchUp(hand, controller = 0) {
       const pad = hand === "left" ? 19 : 21;
       const state = hand === "left" ? keyboard.m_leftTrackpad : keyboard.m_rightTrackpad;
       state.active = false;
       onUp({ button: pad, controllerIndex: controller });
-    },
-    pressButton(button, controller = 0) {
-      onDown({ button, controllerIndex: controller });
-      onUp({ button, controllerIndex: controller });
     },
   };
 }
@@ -157,7 +211,6 @@ test("feedback math handles quadratic curves, seg air-jumps, and swept key recta
 
 test("projectTrackpadAnalog maps Left (0-55%) and Right (45-100%) overlapping regions onto shared keyboard", () => {
   const kb = { x: 100, y: 400, width: 1000, height: 300 };
-  // Left pad full right edge (+1) reaches 55% (x = 650); Right pad full left edge (-1) reaches 45% (x = 550)
   assert.deepEqual(projectTrackpadAnalog("left", 1, 0, kb, 1), { x: 650, y: 550 });
   assert.deepEqual(projectTrackpadAnalog("right", -1, 0, kb, 1), { x: 550, y: 550 });
 });
@@ -201,7 +254,7 @@ test("touchscreen single-key tap passes through while key-exit swipe purges Valv
   capture.dispose();
 });
 
-test("dual-trackpad click aborts while multi-substroke cross-pad ping-pong synthesizes one word trace", async () => {
+test("Scheme B dual-trackpad: pure hover pre-aim never triggers swipe; Row_IME & single-key taps stay native", async () => {
   const geom = makeGeometry(1);
   const env = makeFakePadEnvironment(geom);
   const completed = [];
@@ -210,39 +263,98 @@ test("dual-trackpad click aborts while multi-substroke cross-pad ping-pong synth
     onComplete: tr => completed.push(tr),
   });
 
-  // 1. Point-and-click single-key session (LPAD_CLICK = 20) -> suppressed!
+  // 1. Pure capacitive hover across 4 keys without pressing -> zero swipe trace!
   env.touchDown("left");
-  env.move("left", centerOf(geom, "a"));
-  env.move("left", centerOf(geom, "f"));
-  env.pressButton(20);
+  env.hoverMove("left", centerOf(geom, "w"));
+  env.hoverMove("left", centerOf(geom, "e"));
+  env.hoverMove("left", centerOf(geom, "r"));
+  env.hoverMove("left", centerOf(geom, "t"));
   env.touchUp("left");
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(completed.length, 0);
+  assert.equal(env.typedKeys.length, 0);
 
-  // 2. Multi-substroke single-word ping-pong ("hello": R seg0 'h' -> lift -> Frame-1 L seg0 'e' -> lift -> R seg1 'l'->'o')
+  // 2. Native press on Row_IME candidate (`IME_LUT_Select_1`) passes straight through (prevented === false)
   env.touchDown("right");
-  env.move("right", centerOf(geom, "h"));
+  const candDown = env.pressDown("right", "IME_LUT_Select_1");
+  assert.equal(candDown.prevented, false);
+  env.pressUp("right", candDown.el);
   env.touchUp("right");
-  await new Promise(resolve => setTimeout(resolve, 12));
 
-  // Quick 1-frame tap on Left pad BEFORE Valve's Pe mounts m_leftTrackpad.active + capacitive LSTICK_TOUCH=17 ignored
+  // 3. Single-key in-place press & release on consonant 'h' defers KeyDown then fires native TypeKey('h')
+  env.touchDown("right");
+  env.hoverMove("right", centerOf(geom, "h"));
+  const hDown = env.pressDown("right", "h");
+  assert.equal(hDown.prevented, true);
+  env.pressUp("right", hDown.el);
+  env.touchUp("right");
+  assert.deepEqual(env.typedKeys, ["h"]);
+  assert.equal(completed.length, 0);
+
+  capture.dispose();
+});
+
+test("Scheme B dual-trackpad: multi-substroke press-drag & L2 trigger synthesize one bimanual word, and candidate press flushes handoff", async () => {
+  const geom = makeGeometry(1);
+  const env = makeFakePadEnvironment(geom);
+  const completed = [];
+  const capture = new DualPadSwipeCapture(env.binding, geom, {
+    handoffGraceMs: 120,
+    onComplete: tr => completed.push(tr),
+  });
+
+  // Right pad hovers 'h', clicks down (RPAD_CLICK=22), drags 'h' -> 'l' (seg 0), releases click
+  env.touchDown("right");
+  env.hoverMove("right", centerOf(geom, "h"));
+  const r0 = env.pressDown("right", "h");
+  env.hoverMove("right", centerOf(geom, "l"));
+  env.pressUp("right", r0.el);
+
+  // Within handoff window, Left pad hovers 'e', soft-pulls L2 (TRIGGER_LEFT=7) as tap (seg 0), releases
   env.touchDown("left");
-  env.rawFrame1BeforePeMount("left", -0.25, 0.7);
-  env.pressButton(17);
-  env.touchUp("left");
-  await new Promise(resolve => setTimeout(resolve, 12));
+  env.hoverMove("left", centerOf(geom, "e"));
+  const l0 = env.pressDown("left", "e", { extended: true, trigger: true });
+  env.pressUp("left", l0.el, { trigger: true });
 
-  // Right pad re-lands for seg 1 ('l' -> 'o')
-  env.touchDown("right");
-  env.move("right", centerOf(geom, "l"));
-  env.move("right", centerOf(geom, "o"));
-  env.touchUp("right");
-  await new Promise(resolve => setTimeout(resolve, 55));
+  // Right pad presses again on 'l' -> drags to 'o' (seg 1), releases click
+  env.hoverMove("right", centerOf(geom, "l"));
+  const r1 = env.pressDown("right", "l");
+  env.hoverMove("right", centerOf(geom, "o"));
+  env.pressUp("right", r1.el);
 
+  // Immediately pressing Space (" ") before 120ms timer expires flushes the swipe synchronously AND passes Space natively!
+  const sp = env.pressDown("left", " ");
+  assert.equal(sp.prevented, false);
   assert.equal(completed.length, 1);
+  assert.equal(env.typedKeys.length, 0);
   assert.equal(completed[0].points.left.length, 1);
   assert.equal(completed[0].points.left[0].seg, 0);
   assert.equal(completed[0].points.right[0].seg, 0);
   assert.equal(completed[0].points.right[completed[0].points.right.length - 1].seg, 1);
+
+  capture.dispose();
+});
+
+test("Scheme B dual-trackpad: holding >=430ms in place on data-extended-chars triggers native StartLongPressTimer", async () => {
+  const geom = makeGeometry(1);
+  const env = makeFakePadEnvironment(geom);
+  const completed = [];
+  const capture = new DualPadSwipeCapture(env.binding, geom, {
+    handoffGraceMs: 30,
+    onComplete: tr => completed.push(tr),
+  });
+
+  env.touchDown("left");
+  env.hoverMove("left", centerOf(geom, "e"));
+  const eDown = env.pressDown("left", "e", { extended: true });
+  assert.equal(eDown.prevented, true);
+  await new Promise(resolve => setTimeout(resolve, 460));
+  assert.deepEqual(env.longPressedKeys, [{ key: "e", source: 5 }]);
+  const eUp = env.pressUp("left", eDown.el);
+  assert.equal(eUp.prevented, false);
+  env.touchUp("left");
+  assert.equal(completed.length, 0);
+  assert.equal(env.typedKeys.length, 0);
+
   capture.dispose();
 });

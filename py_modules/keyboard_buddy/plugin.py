@@ -40,7 +40,7 @@ from .runtime import (
     remove_runtime,
 )
 from .swipe_decoder import SwipeDecoder
-from .swipe_lexicon import get_pinyin_swipe_entries
+from .swipe_lexicon import get_pinyin_phrase_skeletons, get_pinyin_swipe_entries
 from .version import __version__ as PLUGIN_VERSION
 
 
@@ -289,6 +289,11 @@ class Plugin:
                 "candidates": words,
             }
         if lang == "pinyin":
+            try:
+                ver_zh, phrases_zh, bigrams_zh = get_pinyin_phrase_skeletons(paths)
+                dec.set_mandarin_lexicon(ver_zh, phrases_zh, bigrams_zh)
+            except Exception:
+                pass
             cands = dec.decode_pinyin(trace, keys, top_k=6)
             paths_list = [c.text for c in cands]
             if not paths_list:

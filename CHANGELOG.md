@@ -1,19 +1,21 @@
 # Changelog
 
-## 0.1.0 (2026-12-20)
+## 0.1.0 (2026-12-21)
 
 ### English
 
 - Added a self-contained librime runtime manifest with SHA-256 verification.
 - Added dual-engine user-space IBus integration (`pinyin` + `xkb:us::eng`), Rime repository management and custom phrases.
-- Added zero-trigger tap-vs-swipe auto-recognition across touchscreen and dual trackpads, backed by a 2-cursor Prefix-Trie / Mandarin Syllable Loop-Trie decoder with `librime` Top-6 reranking over `ibus.sock`.
-- Added an opt-in English lexicon bundle manager, Decky quick access panel and full-page manager.
-- Added deterministic runtime/source packaging, release checks and CI gates.
+- Added touchscreen zero-trigger swipe detection and Scheme B dual-trackpad press-drag swiping (hover to aim, press pad/L2/R2 to glide across both halves while preserving native trackpad press candidate selection, single-key taps, and accented long-presses).
+- Unified Chinese and English swipe output onto Steam's native 5-slot `Row_IME` pre-selection bar without blind `Backspace` loops, and added seamless English word swiping directly on the Chinese keyboard.
+- Reinforced the C-scheme 2-cursor decoder with Rime phrase Pinyin skeleton Tries, syllable Bigram priors, J-hook trimming, Huber-anisotropic Gaussians, and a SHARK2 direction-cosine shape channel, while reserving a zero-framework `ctypes` `.so` C ABI slot for future neural CTC models.
+- Added an opt-in English lexicon bundle manager, Decky quick access panel, full-page manager, deterministic packaging and CI gates.
 
 ### 中文
 
 - 新增自包含 librime 运行时清单与 SHA-256 校验。
 - 新增用户态双引擎 IBus 集成（`pinyin` + `xkb:us::eng`）、Rime 词库管理和个人短语。
-- 新增触屏与双触控板免触发键点滑自动识别，配合 `ibus.sock` 后端双游标前缀树 / 普通话音节图束搜索解码与 `librime` Top-6 整句重排。
-- 新增可选英文词库包管理器、Decky 快捷面板与全屏管理页。
-- 新增确定性运行时/源码打包、发布门禁和 CI 流程。
+- 新增触屏免触发键点滑分流与双触控板 B 方案按压滑行（轻触悬停预瞄、按压微动或软扣 L2/R2 跨双板协同落笔，100% 保留双板原生按下选词、单键敲击与长按重音弹窗）。
+- 统一中英文滑行至 Steam 原生顶部 5 格 `Row_IME` 候选栏预选模式（彻底规避无 `SurroundingText` 盲发退格误删风险），并支持中文键盘下免切语言直接并排滑出英文词。
+- 大幅补强双游标 C 方案解码容错（Rime 真实词组拼音骨架前缀树 + 音节 Bigram 先验、首尾去钩裁剪、Huber 各向异性高斯与 SHARK2 方向余弦形状通道），同时预留零框架依赖的 `ctypes` 单 `.so` C ABI 打分插槽。
+- 新增可选英文词库包管理器、Decky 快捷面板、全屏管理页、确定性双包构建与发布门禁。

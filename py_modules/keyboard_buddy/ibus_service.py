@@ -45,6 +45,7 @@ _SYNCED_MODULES: tuple[str, ...] = (
     "ibus_ipc.py",
     "runtime.py",
     "bundles.py",
+    "swipe_lexicon.py",
     "swipe_decoder.py",
 )
 

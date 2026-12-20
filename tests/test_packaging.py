@@ -19,7 +19,7 @@ class TestPackaging(unittest.TestCase):
     def fixture(self):
         temp = tempfile.TemporaryDirectory()
         root = Path(temp.name) / "project"
-        shutil.copytree(REPO_ROOT, root, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "dist"))
+        shutil.copytree(REPO_ROOT, root, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "dist", "dist-runtime", "node_modules"))
         (root / "dist").mkdir()
         (root / "dist" / "index.js").write_text("console.log('keyboard-buddy');\n", encoding="utf-8")
         (root / "dist" / "notices.json").write_text("{\"entries\": []}\n", encoding="utf-8")

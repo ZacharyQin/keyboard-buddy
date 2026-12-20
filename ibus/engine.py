@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dual-engine Python IBus bridge (Rime Pinyin + English QuickPath) for SteamOS OSK."""
+"""Dual-engine Python IBus bridge (Rime Pinyin + English Pre-Select Row_IME) for SteamOS OSK."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 from typing import Any, Sequence
 
 HERE = Path(__file__).resolve().parent
@@ -19,9 +20,17 @@ from keyboard_buddy.bundles import load_english_swipe_lexicon
 from keyboard_buddy.ibus_ipc import IbusControlServer
 from keyboard_buddy.paths import KBPaths, load_state
 from keyboard_buddy.rime_api import CandidateItem, RimeLibrary
-from keyboard_buddy.swipe_decoder import DecodedCandidate, SwipeDecoder
+from keyboard_buddy.swipe_decoder import DecodedCandidate, SwipeDecoder, build_mandarin_syllable_trie
+from keyboard_buddy.swipe_lexicon import (
+    get_pinyin_phrase_skeletons,
+    get_rime_embedded_english_entries,
+)
 
 STEAM_OSK_PAGE_SIZE = 5
+
+
+def _is_ascii_word(text: str) -> bool:
+    return bool(text) and text.isascii() and any(ch.isalpha() for ch in text)
 
 
 def compute_steam_lookup_window(
@@ -46,7 +55,7 @@ def compute_steam_lookup_window(
 
 @dataclass(frozen=True)
 class PinyinRerankResult:
-    """Fused result across Top-K Mandarin syllable paths probed through librime."""
+    """Fused result across Mandarin syllable paths and optional bilingual English candidates."""
 
     best_pinyin: str
     override_page0: list[str]
@@ -72,8 +81,9 @@ def rerank_pinyin_paths_with_rime(
         if not words:
             continue
         n_syl = max(1, len([part for part in code.split("'") if part]))
-        full_hits = sum(1 for w in words[:STEAM_OSK_PAGE_SIZE] if len(w) >= n_syl)
-        bonus = 0.28 * full_hits
+        full_hits = sum(1 for w in words[:STEAM_OSK_PAGE_SIZE] if (not w.isascii() and len(w) >= n_syl))
+        top_full_bonus = 0.55 if (not words[0].isascii() and len(words[0]) >= n_syl) else 0.0
+        bonus = top_full_bonus + 0.24 * full_hits
         fused_cost = cand.cost - bonus
         evaluated.append((fused_cost, cand, words))
 
@@ -118,35 +128,149 @@ def rerank_pinyin_paths_with_rime(
     )
 
 
+def merge_bilingual_pinyin_candidates(
+    reranked: PinyinRerankResult | None,
+    py_paths: Sequence[DecodedCandidate],
+    en_cands: Sequence[DecodedCandidate],
+) -> PinyinRerankResult | None:
+    """Arbitrate Chinese + English swipe candidates on the Chinese keyboard without switching IME.
+
+    Slot policy:
+    - Pure English words (or strokes starting on i/u/v with no valid Chinese composition, or
+      where English geometry clearly beats fragmented Chinese syllables) take Slot 1 (`index 0`).
+    - Exact homographs / close bilingual ambiguities (`women` = 我们/women, `you` = 有/you,
+      `steam` vs coherent Chinese match) keep Chinese at Slot 1 and place English at Slot 2 (`index 1`).
+    - Pure Chinese strokes (`zhongguo`, `rengongzhineng`, `nihao`) reject mismatched English noise.
+    """
+    eligible_en = [c for c in en_cands if len(c.text) >= 3 and c.text.isalpha() and c.text.isascii()]
+    if not eligible_en:
+        return reranked
+
+    top_en = eligible_en[0]
+    en_len = max(3.0, float(len(top_en.text)))
+    en_norm_spatial = top_en.spatial_cost / en_len
+
+    # Case 0: No valid Mandarin Pinyin path / Rime candidate (e.g. words starting with v/i/u: "valve", "video", "input")
+    if reranked is None or not reranked.override_page0:
+        if en_norm_spatial > 1.45:
+            return None
+        en_words = [c.text for c in eligible_en[:15]]
+        return PinyinRerankResult(
+            best_pinyin="",
+            override_page0=en_words[:STEAM_OSK_PAGE_SIZE],
+            candidates=en_words,
+        )
+
+    best_py = next((p for p in py_paths if p.text.strip("'") == reranked.best_pinyin), py_paths[0] if py_paths else None)
+    if best_py is None:
+        return reranked
+
+    py_letters = best_py.text.replace("'", "")
+    py_len = max(2.0, float(len(py_letters)))
+    py_norm_spatial = best_py.spatial_cost / py_len
+
+    # Relevance gate: reject unrelated English words on pure Chinese gestures
+    if (
+        en_norm_spatial > 1.32
+        or top_en.spatial_cost > best_py.spatial_cost + 2.25
+        or en_norm_spatial > py_norm_spatial + 0.38
+    ):
+        return reranked
+
+    zh_top = reranked.override_page0[0]
+    zh_is_ascii = _is_ascii_word(zh_top)
+    n_syl = max(1, len([p for p in reranked.best_pinyin.split("'") if p]))
+    exact_homograph = (top_en.text.lower() == py_letters.lower())
+    zh_coherent = (not zh_is_ascii) and (len(zh_top) >= n_syl or n_syl == 1)
+
+    def _dedup_repeats(s: str) -> str:
+        out: list[str] = []
+        for ch in s:
+            if not out or out[-1] != ch:
+                out.append(ch)
+        return "".join(out)
+
+    double_letter_near_homograph = (not exact_homograph) and (_dedup_repeats(top_en.text.lower()) == _dedup_repeats(py_letters.lower()))
+
+    english_takes_slot1 = False
+    if zh_is_ascii:
+        english_takes_slot1 = True
+    elif not exact_homograph:
+        if (not zh_coherent) and top_en.spatial_cost <= best_py.spatial_cost + 0.90:
+            english_takes_slot1 = True
+        elif top_en.spatial_cost + 0.65 < best_py.spatial_cost and en_norm_spatial + 0.11 < py_norm_spatial:
+            english_takes_slot1 = True
+        elif double_letter_near_homograph and top_en.prior_cost + 0.35 < best_py.prior_cost and top_en.cost <= best_py.cost:
+            english_takes_slot1 = True
+
+    en_word = top_en.text
+    en_runner = eligible_en[1].text if (len(eligible_en) > 1 and eligible_en[1].spatial_cost <= top_en.spatial_cost + 0.85) else ""
+
+    existing_non_dup = [w for w in reranked.override_page0 if w.lower() != en_word.lower() and (not en_runner or w.lower() != en_runner.lower())]
+    all_non_dup = [w for w in reranked.candidates if w.lower() != en_word.lower() and (not en_runner or w.lower() != en_runner.lower())]
+
+    if english_takes_slot1:
+        merged_page0: list[str] = [en_word]
+        if existing_non_dup:
+            merged_page0.append(existing_non_dup[0])
+        if en_runner and len(merged_page0) < STEAM_OSK_PAGE_SIZE:
+            merged_page0.append(en_runner)
+        for w in existing_non_dup[1:]:
+            if len(merged_page0) >= STEAM_OSK_PAGE_SIZE:
+                break
+            merged_page0.append(w)
+    else:
+        # Chinese keeps Slot 1; English guaranteed Slot 2
+        if existing_non_dup:
+            merged_page0 = [existing_non_dup[0], en_word, *existing_non_dup[1:]]
+        else:
+            merged_page0 = [en_word]
+        merged_page0 = merged_page0[:STEAM_OSK_PAGE_SIZE]
+
+    merged_all = list(merged_page0)
+    for w in all_non_dup:
+        if w not in merged_all:
+            merged_all.append(w)
+    for c in eligible_en[1:5]:
+        if c.text not in merged_all and all(x.lower() != c.text.lower() for x in merged_all):
+            merged_all.append(c.text)
+
+    return PinyinRerankResult(
+        best_pinyin=reranked.best_pinyin,
+        override_page0=merged_page0[:STEAM_OSK_PAGE_SIZE],
+        candidates=merged_all[:15],
+    )
+
+
 class EnglishSwipeSession:
-    """Pure-Python state machine for iPhone QuickPath-style English direct-commit & replacement."""
+    """Zero-Backspace native `Row_IME` pre-selection session for English swipe input.
+
+    Avoids SteamOS's blind `OnDeleteSurroundingText` synthetic Backspace loop (`\\x02`) by staging
+    candidates in `Row_IME` first and committing cleanly on candidate tap/press, Space, punctuation,
+    or continuous next-word swipe.
+    """
 
     def __init__(self, page_size: int = STEAM_OSK_PAGE_SIZE):
         self.page_size = page_size
         self.candidates: list[str] = []
         self.page_no: int = 0
-        self.committed_word: str = ""
-        self.has_leading_space: bool = False
-        self.after_swipe_word: bool = False
+        self.after_committed_word: bool = False
 
     @property
     def has_menu(self) -> bool:
         return bool(self.candidates)
 
+    @property
+    def pending_word(self) -> str:
+        if not self.candidates:
+            return ""
+        idx = min(len(self.candidates) - 1, self.page_no * self.page_size)
+        return self.candidates[idx]
+
     def reset(self) -> None:
         self.candidates = []
         self.page_no = 0
-        self.committed_word = ""
-        self.has_leading_space = False
-        self.after_swipe_word = False
-
-    def dismiss_menu_for_typing(self) -> None:
-        """Dismiss candidate bar on manual keystroke without deleting the committed word."""
-        self.candidates = []
-        self.page_no = 0
-        self.committed_word = ""
-        self.has_leading_space = False
-        self.after_swipe_word = False
+        self.after_committed_word = False
 
     def lookup_window(self) -> tuple[list[str], int]:
         if not self.candidates:
@@ -163,7 +287,7 @@ class EnglishSwipeSession:
         )
 
     def begin_swipe(self, words: Sequence[str]) -> tuple[str, list[str], int]:
-        """Auto-commit top-1 (with smart leading space) and prepare 5-slot candidate window."""
+        """Auto-commit any prior pending swipe word, then stage the new 5-slot `Row_IME` window."""
         deduped: list[str] = []
         for raw in words:
             w = str(raw).strip()
@@ -171,37 +295,55 @@ class EnglishSwipeSession:
                 deduped.append(w)
         if not deduped:
             return "", [], 0
-        top = deduped[0]
-        prepend_space = self.after_swipe_word
-        commit_str = f" {top}" if prepend_space else top
-        self.committed_word = top
-        self.has_leading_space = prepend_space
-        self.after_swipe_word = True
+
+        auto_commit = ""
+        if self.candidates:
+            prev = self.candidates[0]
+            auto_commit = f" {prev}" if self.after_committed_word else prev
+            self.after_committed_word = True
+
         self.candidates = deduped[:15]
         self.page_no = 0
         entries, cursor_pos = self.lookup_window()
-        return commit_str, entries, cursor_pos
+        return auto_commit, entries, cursor_pos
 
-    def select_slot_on_page(self, slot: int) -> tuple[int, str] | None:
-        """Replace the auto-committed word with the clicked candidate slot."""
+    def select_slot_on_page(self, slot: int) -> str | None:
+        """Commit the clicked/pressed candidate slot with smart spacing and zero Backspaces."""
         if not self.candidates or not (0 <= slot < self.page_size):
             return None
         idx = self.page_no * self.page_size + slot
         if idx >= len(self.candidates):
             return None
         chosen = self.candidates[idx]
-        if chosen == self.committed_word:
-            delete_chars = 0
-            commit_str = ""
-        else:
-            delete_chars = len(self.committed_word)
-            commit_str = chosen
+        commit_str = f" {chosen}" if self.after_committed_word else chosen
         self.candidates = []
         self.page_no = 0
-        self.committed_word = ""
-        self.has_leading_space = False
-        self.after_swipe_word = True
-        return delete_chars, commit_str
+        self.after_committed_word = True
+        return commit_str
+
+    def commit_on_space(self) -> str | None:
+        """Commit the highlighted pending candidate plus trailing space when Space is pressed."""
+        if not self.candidates:
+            self.after_committed_word = False
+            return None
+        chosen = self.pending_word or self.candidates[0]
+        commit_str = f" {chosen} " if self.after_committed_word else f"{chosen} "
+        self.candidates = []
+        self.page_no = 0
+        self.after_committed_word = False
+        return commit_str
+
+    def flush_before_passthrough_key(self) -> str:
+        """Auto-commit pending top word right before letting punctuation/Enter/letter pass through."""
+        if not self.candidates:
+            self.after_committed_word = False
+            return ""
+        chosen = self.candidates[0]
+        commit_str = f" {chosen}" if self.after_committed_word else chosen
+        self.candidates = []
+        self.page_no = 0
+        self.after_committed_word = False
+        return commit_str
 
     def change_page(self, backward: bool) -> bool:
         if not self.candidates:
@@ -213,14 +355,14 @@ class EnglishSwipeSession:
         self.page_no = nxt
         return True
 
-    def handle_backspace(self) -> int | None:
-        """One-tap whole-word undo immediately after a swipe; returns deleted char count."""
-        if self.committed_word:
-            delete_chars = len(self.committed_word) + (1 if self.has_leading_space else 0)
-            self.reset()
-            return delete_chars
-        self.reset()
-        return None
+    def cancel_pending(self) -> bool:
+        """Dismiss pending `Row_IME` pre-selection on Backspace/Escape without deleting input text."""
+        if self.candidates:
+            self.candidates = []
+            self.page_no = 0
+            return True
+        self.after_committed_word = False
+        return False
 
 
 def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
@@ -240,8 +382,24 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
         rime.initialize(paths.shared_data_dir, paths.rime_user_dir)
         probe_sid = rime.create_session(schema_id=active_schema)
 
-    decoder = SwipeDecoder.for_paths(paths)
+    decoder = SwipeDecoder.for_paths(paths, preload_mandarin=False)
+    bilingual_en_decoder = SwipeDecoder(encoder=decoder.encoder)
     en_lex_sig: tuple[int, int, bool] = (-1, -1, False)
+    zh_lex_sig: tuple[int, int, str] = (-1, -1, "")
+    bi_en_sig: tuple[int, int, bool] = (-1, -1, False)
+
+    def _sync_mandarin_decoder() -> None:
+        nonlocal zh_lex_sig
+        cfg = load_state(paths)
+        try:
+            cp_mtime = paths.custom_phrase_file.stat().st_mtime_ns if paths.custom_phrase_file.is_file() else 0
+        except OSError:
+            cp_mtime = 0
+        sig = (int(cfg.get("reloadEpoch") or 0), cp_mtime, str(cfg.get("activeRepoId") or ""))
+        if sig != zh_lex_sig:
+            zh_lex_sig = sig
+            ver, phrases, bigrams = get_pinyin_phrase_skeletons(paths)
+            decoder.set_mandarin_lexicon(ver, phrases, bigrams)
 
     def _sync_english_decoder() -> bool:
         nonlocal en_lex_sig
@@ -261,9 +419,50 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 decoder.set_english_lexicon(ver or "v1", entries)
             else:
                 decoder.clear_english_lexicon()
-        return decoder._en_trie is not None
+        return decoder.has_english_lexicon
 
-    _sync_english_decoder()
+    def _sync_bilingual_english_decoder() -> SwipeDecoder:
+        """Return an English decoder for Chinese-mode mixed swiping (10k bundle or Rime en_dicts)."""
+        nonlocal bi_en_sig
+        if _sync_english_decoder():
+            return decoder
+        cfg = load_state(paths)
+        sig = (int(cfg.get("reloadEpoch") or 0), 0, False)
+        if sig != bi_en_sig or not bilingual_en_decoder.has_english_lexicon:
+            bi_en_sig = sig
+            ver, entries = get_rime_embedded_english_entries(paths)
+            bilingual_en_decoder.set_english_lexicon(ver, entries)
+        return bilingual_en_decoder
+
+    warmup_lock = threading.Lock()
+
+    def _bg_warmup_worker() -> None:
+        try:
+            cfg = load_state(paths)
+            try:
+                cp_mtime = paths.custom_phrase_file.stat().st_mtime_ns if paths.custom_phrase_file.is_file() else 0
+            except OSError:
+                cp_mtime = 0
+            sig = (int(cfg.get("reloadEpoch") or 0), cp_mtime, str(cfg.get("activeRepoId") or ""))
+            ver, phrases, bigrams = get_pinyin_phrase_skeletons(paths)
+            built_trie = build_mandarin_syllable_trie(ver, phrases, bigrams)
+
+            def _apply_on_main() -> bool:
+                nonlocal zh_lex_sig
+                with warmup_lock:
+                    decoder._zh_trie = built_trie
+                    decoder._zh_cache_key = (str(ver), len(phrases))
+                    zh_lex_sig = sig
+                _sync_english_decoder()
+                return False
+
+            GLib.idle_add(_apply_on_main)
+        except Exception:
+            pass
+
+    def _deferred_lexicon_warmup() -> bool:
+        threading.Thread(target=_bg_warmup_worker, name="kb-lexicon-warmup", daemon=True).start()
+        return False
 
     IBus.init()
     bus = IBus.Bus.new()
@@ -287,6 +486,9 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             self._session_id = 0
             self._last_input_was_swipe = False
             self._swipe_override_page0: list[str] | None = None
+            self._standalone_candidates: list[str] = []
+            self._standalone_page_no: int = 0
+            self._last_swipe_committed_ascii: bool = False
             self._prop_list = IBus.PropList()
             self._simp_prop = self._make_simp_prop()
             self._prop_list.append(self._simp_prop)
@@ -366,11 +568,47 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
         def _clear_swipe_flags(self) -> None:
             self._last_input_was_swipe = False
             self._swipe_override_page0 = None
+            self._standalone_candidates = []
+            self._standalone_page_no = 0
+
+        def _commit_swipe_token(self, token: str) -> None:
+            if not token:
+                return
+            is_asc = _is_ascii_word(token)
+            out = f" {token}" if (self._last_swipe_committed_ascii and is_asc) else token
+            self._last_swipe_committed_ascii = is_asc
+            self.commit_text(IBus.Text.new_from_string(out))
 
         def _hide_all(self) -> None:
             self.hide_preedit_text()
             self.hide_auxiliary_text()
             self.hide_lookup_table()
+
+        def _render_standalone_ui(self) -> None:
+            if not self._standalone_candidates:
+                self._hide_all()
+                return
+            self.hide_preedit_text()
+            start = self._standalone_page_no * STEAM_OSK_PAGE_SIZE
+            page_slice = [CandidateItem(w) for w in self._standalone_candidates[start : start + STEAM_OSK_PAGE_SIZE]]
+            is_last = (start + STEAM_OSK_PAGE_SIZE) >= len(self._standalone_candidates)
+            entries, cursor_pos = compute_steam_lookup_window(
+                page_slice,
+                page_no=self._standalone_page_no,
+                is_last_page=is_last,
+                highlighted_index=0,
+                page_size=STEAM_OSK_PAGE_SIZE,
+            )
+            if not entries:
+                self._hide_all()
+                return
+            self.hide_auxiliary_text()
+            lt = IBus.LookupTable.new(STEAM_OSK_PAGE_SIZE, 0, True, False)
+            lt.set_orientation(IBus.Orientation.HORIZONTAL)
+            for word in entries:
+                lt.append_candidate(IBus.Text.new_from_string(word))
+            lt.set_cursor_pos(cursor_pos)
+            self.update_lookup_table(lt, True)
 
         def _flush_commit_and_ui(self, sid: int) -> None:
             if rime is None or not sid:
@@ -379,6 +617,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             committed = rime.poll_commit(sid)
             if committed:
                 self._clear_swipe_flags()
+                self._last_swipe_committed_ascii = _is_ascii_word(committed)
                 self.commit_text(IBus.Text.new_from_string(committed))
 
             snap = rime.get_context_snapshot(sid)
@@ -418,26 +657,61 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             self.update_lookup_table(lt, True)
 
         def _select_slot_with_override(self, sid: int, slot: int) -> bool:
+            if self._standalone_candidates:
+                idx = self._standalone_page_no * STEAM_OSK_PAGE_SIZE + slot
+                if 0 <= idx < len(self._standalone_candidates):
+                    chosen = self._standalone_candidates[idx]
+                    self._clear_swipe_flags()
+                    self._hide_all()
+                    self._commit_swipe_token(chosen)
+                    return True
+                return False
+
             if rime is None or not sid:
                 return False
             snap = rime.get_context_snapshot(sid)
             if snap.page_no == 0 and self._swipe_override_page0 and 0 <= slot < len(self._swipe_override_page0):
                 chosen = self._swipe_override_page0[slot]
                 self._clear_swipe_flags()
-                for idx, item in enumerate(snap.candidates[:STEAM_OSK_PAGE_SIZE]):
-                    if item.text == chosen:
-                        handled = rime.select_candidate_on_page(sid, idx)
-                        self._flush_commit_and_ui(sid)
-                        return handled
-                # Alternate runner-up syllable path phrase not on winning path's page 0
+                if not _is_ascii_word(chosen):
+                    for idx, item in enumerate(snap.candidates[:STEAM_OSK_PAGE_SIZE]):
+                        if item.text == chosen:
+                            handled = rime.select_candidate_on_page(sid, idx)
+                            self._flush_commit_and_ui(sid)
+                            return handled
+                # Bilingual English candidate or runner-up syllable path phrase: commit WYSIWYG directly
                 rime.clear_composition(sid)
                 self._hide_all()
-                self.commit_text(IBus.Text.new_from_string(chosen))
+                self._commit_swipe_token(chosen)
                 return True
             self._clear_swipe_flags()
             handled = rime.select_candidate_on_page(sid, slot)
             self._flush_commit_and_ui(sid)
             return handled
+
+        def _flush_pending_previous_swipe(self, sid: int) -> None:
+            """Auto-commit any un-confirmed previous composition before staging the next swipe."""
+            if self._standalone_candidates:
+                idx = min(len(self._standalone_candidates) - 1, self._standalone_page_no * STEAM_OSK_PAGE_SIZE)
+                chosen = self._standalone_candidates[idx]
+                self._clear_swipe_flags()
+                self._commit_swipe_token(chosen)
+                return
+            if rime is not None and sid and rime.is_composing(sid):
+                snap = rime.get_context_snapshot(sid)
+                if snap.page_no == 0 and self._swipe_override_page0:
+                    chosen = self._swipe_override_page0[0]
+                    rime.clear_composition(sid)
+                    self._clear_swipe_flags()
+                    self._commit_swipe_token(chosen)
+                else:
+                    rime.commit_composition(sid)
+                    prev_commit = rime.poll_commit(sid)
+                    self._clear_swipe_flags()
+                    if prev_commit:
+                        self._last_swipe_committed_ascii = _is_ascii_word(prev_commit)
+                        self.commit_text(IBus.Text.new_from_string(prev_commit))
+                    rime.clear_composition(sid)
 
         def apply_pinyin_swipe(self, reranked: PinyinRerankResult) -> list[str]:
             if rime is None:
@@ -445,13 +719,16 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             sid = self._ensure_session()
             if not sid:
                 return []
-            # Continuous swipe auto-commit ("连滑顶字"): commit previous pending composition first
-            if rime.is_composing(sid):
-                rime.commit_composition(sid)
-                prev_commit = rime.poll_commit(sid)
-                if prev_commit:
-                    self.commit_text(IBus.Text.new_from_string(prev_commit))
-                rime.clear_composition(sid)
+
+            self._flush_pending_previous_swipe(sid)
+
+            if not reranked.best_pinyin:
+                # Pure-English gesture on Chinese keyboard (e.g. starting with v/i/u)
+                self._last_input_was_swipe = True
+                self._standalone_candidates = list(reranked.candidates or reranked.override_page0)
+                self._standalone_page_no = 0
+                self._render_standalone_ui()
+                return self._standalone_candidates[:STEAM_OSK_PAGE_SIZE]
 
             rime.set_input(sid, reranked.best_pinyin)
             self._last_input_was_swipe = True
@@ -481,6 +758,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             if rime is not None and self._session_id:
                 rime.clear_composition(self._session_id)
             self._clear_swipe_flags()
+            self._last_swipe_committed_ascii = False
             self._hide_all()
 
         def do_focus_in(self) -> None:
@@ -502,12 +780,14 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             if rime is not None and self._session_id:
                 rime.clear_composition(self._session_id)
             self._clear_swipe_flags()
+            self._last_swipe_committed_ascii = False
             self._hide_all()
 
         def do_reset(self) -> None:
             if rime is not None and self._session_id:
                 rime.clear_composition(self._session_id)
             self._clear_swipe_flags()
+            self._last_swipe_committed_ascii = False
             self._hide_all()
 
         def do_property_activate(self, prop_name: str, prop_state: int) -> None:
@@ -527,11 +807,16 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             if not self._enabled_flag or rime is None:
                 return
             sid = self._ensure_session()
-            if rime.is_composing(sid):
+            if self._standalone_candidates or rime.is_composing(sid):
                 self._select_slot_with_override(sid, int(index) % STEAM_OSK_PAGE_SIZE)
 
         def do_page_up(self) -> None:
             if not self._enabled_flag or rime is None:
+                return
+            if self._standalone_candidates:
+                if self._standalone_page_no > 0:
+                    self._standalone_page_no -= 1
+                    self._render_standalone_ui()
                 return
             sid = self._ensure_session()
             if rime.is_composing(sid):
@@ -541,6 +826,12 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
 
         def do_page_down(self) -> None:
             if not self._enabled_flag or rime is None:
+                return
+            if self._standalone_candidates:
+                max_p = max(0, (len(self._standalone_candidates) - 1) // STEAM_OSK_PAGE_SIZE)
+                if self._standalone_page_no < max_p:
+                    self._standalone_page_no += 1
+                    self._render_standalone_ui()
                 return
             sid = self._ensure_session()
             if rime.is_composing(sid):
@@ -563,42 +854,52 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             )
             has_mod = bool(state & ctrl_alt_super)
             sid = self._ensure_session()
+            has_standalone = bool(self._standalone_candidates)
             composing = rime.is_composing(sid)
 
-            if composing and not has_mod:
-                if keyval == IBus.KEY_BackSpace and self._last_input_was_swipe:
-                    rime.clear_composition(sid)
+            if (has_standalone or composing) and not has_mod:
+                if keyval == IBus.KEY_BackSpace and (self._last_input_was_swipe or has_standalone):
+                    if composing:
+                        rime.clear_composition(sid)
                     self._clear_swipe_flags()
                     self._hide_all()
                     return True
                 if keyval in (IBus.KEY_Page_Down, IBus.KEY_KP_Page_Down):
-                    self._swipe_override_page0 = None
-                    rime.change_page(sid, backward=False)
-                    self._flush_commit_and_ui(sid)
+                    self.do_page_down()
                     return True
                 if keyval in (IBus.KEY_Page_Up, IBus.KEY_KP_Page_Up):
-                    self._swipe_override_page0 = None
-                    rime.change_page(sid, backward=True)
-                    self._flush_commit_and_ui(sid)
+                    self.do_page_up()
                     return True
                 if IBus.KEY_1 <= keyval <= IBus.KEY_5:
                     slot = int(keyval - IBus.KEY_1)
                     return self._select_slot_with_override(sid, slot)
+                if keyval == IBus.KEY_space and (has_standalone or self._swipe_override_page0):
+                    return self._select_slot_with_override(sid, 0)
                 if keyval == IBus.KEY_Escape:
-                    rime.clear_composition(sid)
+                    if composing:
+                        rime.clear_composition(sid)
                     self._clear_swipe_flags()
                     self._hide_all()
                     return True
                 if keyval in (IBus.KEY_Return, IBus.KEY_KP_Enter):
+                    if has_standalone:
+                        return self._select_slot_with_override(sid, 0)
                     raw_txt = rime.get_input(sid)
                     rime.clear_composition(sid)
                     self._clear_swipe_flags()
                     self._hide_all()
                     if raw_txt:
+                        self._last_swipe_committed_ascii = _is_ascii_word(raw_txt)
                         self.commit_text(IBus.Text.new_from_string(raw_txt))
                     return True
 
+            if has_standalone and not has_mod and (0x21 <= keyval <= 0x7E):
+                # User started manual typing right after a standalone English swipe on Chinese keyboard
+                self._select_slot_with_override(sid, 0)
+                composing = False
+
             if not composing:
+                self._last_swipe_committed_ascii = False
                 if has_mod:
                     return False
                 if not (0x21 <= keyval <= 0x7E):
@@ -618,7 +919,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             return handled
 
     class KeyboardBuddyEnglishEngine(IBus.Engine):
-        """Native xkb:us::eng replacement: zero-latency tap passthrough + QuickPath swipe bar."""
+        """Native xkb:us::eng replacement: zero-latency tap passthrough + zero-Backspace Row_IME pre-select."""
 
         __gtype_name__ = "KeyboardBuddyEnglishEngine"
 
@@ -648,24 +949,20 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             self.update_lookup_table(lt, True)
 
         def apply_english_swipe(self, candidates: Sequence[str]) -> str:
-            commit_str, entries, _cursor = self._session.begin_swipe(candidates)
-            if not commit_str:
-                return ""
-            self.commit_text(IBus.Text.new_from_string(commit_str))
+            auto_commit, entries, _cursor = self._session.begin_swipe(candidates)
+            if auto_commit:
+                self.commit_text(IBus.Text.new_from_string(auto_commit))
             if entries:
                 self._render_lookup()
             else:
                 self._hide_all()
-            return self._session.committed_word
+            return self._session.pending_word
 
         def _select_slot(self, slot: int) -> bool:
-            action = self._session.select_slot_on_page(slot)
-            if action is None:
+            commit_str = self._session.select_slot_on_page(slot)
+            if commit_str is None:
                 return False
-            delete_chars, commit_str = action
             self._hide_all()
-            if delete_chars > 0:
-                self.delete_surrounding_text(-delete_chars, delete_chars)
             if commit_str:
                 self.commit_text(IBus.Text.new_from_string(commit_str))
             return True
@@ -718,7 +1015,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
         def do_process_key_event(self, keyval: int, keycode: int, state: int) -> bool:
             if state & IBus.ModifierType.RELEASE_MASK:
                 return False
-            if not self._session.has_menu and not self._session.committed_word and not self._session.after_swipe_word:
+            if not self._session.has_menu and not self._session.after_committed_word:
                 return False
 
             ctrl_alt_super = (
@@ -741,23 +1038,25 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 if IBus.KEY_1 <= keyval <= IBus.KEY_5 and keycode in (0, 2, 3, 4, 5, 6):
                     slot = int(keyval - IBus.KEY_1)
                     return self._select_slot(slot)
-                if keyval == IBus.KEY_Escape:
-                    self._session.dismiss_menu_for_typing()
+                if keyval == IBus.KEY_space:
+                    commit_str = self._session.commit_on_space()
+                    self._hide_all()
+                    if commit_str:
+                        self.commit_text(IBus.Text.new_from_string(commit_str))
+                    return True
+                if keyval in (IBus.KEY_BackSpace, IBus.KEY_Escape):
+                    self._session.cancel_pending()
                     self._hide_all()
                     return True
+                if keyval not in (IBus.KEY_Shift_L, IBus.KEY_Shift_R, IBus.KEY_Caps_Lock):
+                    flushed = self._session.flush_before_passthrough_key()
+                    self._hide_all()
+                    if flushed:
+                        self.commit_text(IBus.Text.new_from_string(flushed))
+                    return False
 
-            if not has_mod and keyval == IBus.KEY_BackSpace:
-                deleted = self._session.handle_backspace()
-                self._hide_all()
-                if deleted is not None and deleted > 0:
-                    self.delete_surrounding_text(-deleted, deleted)
-                    return True
-                return False
-
-            # Any normal key (letters, Space, Enter, punctuation) passes straight through to Steam OSK
-            if keyval not in (IBus.KEY_Shift_L, IBus.KEY_Shift_R, IBus.KEY_Caps_Lock):
-                self._session.dismiss_menu_for_typing()
-                self._hide_all()
+            if not has_mod and keyval not in (IBus.KEY_Shift_L, IBus.KEY_Shift_R, IBus.KEY_Caps_Lock):
+                self._session.after_committed_word = False
             return False
 
     def _active_pinyin_engine() -> "KeyboardBuddyPinyinEngine | None":
@@ -792,6 +1091,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 "focusedEngine": focused_kind,
                 "hasFocusedEngine": focused_kind != "none",
                 "englishEngineActive": en_eng is not None,
+                "encoder": decoder.encoder.name,
             }
 
         if action == "decode_swipe":
@@ -815,19 +1115,23 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 py_eng._sync_state_if_changed()
                 if not py_eng._enabled_flag:
                     return {"ok": False, "language": "pinyin", "candidates": [], "error": "IBus Rime engine is disabled"}
+
+                _sync_mandarin_decoder()
+                en_dec = _sync_bilingual_english_decoder()
                 py_paths = decoder.decode_pinyin(trace, keys, top_k=6)
-                if not py_paths:
-                    return {"ok": False, "language": "pinyin", "candidates": [], "error": "No valid Pinyin swipe path"}
+                en_cands = en_dec.decode_english(trace, keys, top_k=5)
+
                 py_eng._ensure_session()
-                reranked = rerank_pinyin_paths_with_rime(rime, probe_sid, py_paths)
-                if reranked is None:
-                    return {"ok": False, "language": "pinyin", "candidates": [], "error": "Rime returned no candidates"}
-                shown = py_eng.apply_pinyin_swipe(reranked)
+                reranked = rerank_pinyin_paths_with_rime(rime, probe_sid, py_paths) if py_paths else None
+                fused = merge_bilingual_pinyin_candidates(reranked, py_paths, en_cands)
+                if fused is None:
+                    return {"ok": False, "language": "pinyin", "candidates": [], "error": "No valid Pinyin or English swipe match"}
+                shown = py_eng.apply_pinyin_swipe(fused)
                 return {
                     "ok": True,
                     "language": "pinyin",
                     "committed": False,
-                    "pinyin": reranked.best_pinyin,
+                    "pinyin": fused.best_pinyin,
                     "paths": [p.text for p in py_paths],
                     "candidates": shown,
                 }
@@ -835,20 +1139,21 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             if req_lang == "en":
                 if not _sync_english_decoder():
                     return {"ok": False, "language": "en", "candidates": [], "error": "English swipe lexicon is not enabled"}
-                en_cands = decoder.decode_english(trace, keys, top_k=10)
+                en_cands = decoder.decode_english(trace, keys, top_k=12)
                 if not en_cands:
                     return {"ok": False, "language": "en", "candidates": [], "error": "No matching English swipe word"}
                 words = [c.text for c in en_cands]
-                committed = False
-                committed_word = words[0]
+                handled_by_ibus = False
+                pending_word = words[0]
                 if en_eng is not None:
-                    committed_word = en_eng.apply_english_swipe(words)
-                    committed = bool(committed_word)
+                    pending_word = en_eng.apply_english_swipe(words)
+                    handled_by_ibus = bool(pending_word)
                 return {
                     "ok": True,
                     "language": "en",
-                    "committed": committed,
-                    "word": committed_word,
+                    "committed": handled_by_ibus,
+                    "staged": handled_by_ibus,
+                    "word": pending_word,
                     "candidates": words,
                 }
 
@@ -869,8 +1174,8 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             sid = py_eng._ensure_session()
             rime.clear_composition(sid)
             rime.set_input(sid, pinyin)
+            py_eng._clear_swipe_flags()
             py_eng._last_input_was_swipe = True
-            py_eng._swipe_override_page0 = None
             py_eng._flush_commit_and_ui(sid)
             snap = rime.get_context_snapshot(sid)
             return {
@@ -891,6 +1196,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 sid = target_eng._ensure_session()
                 rime.clear_composition(sid)
                 target_eng._clear_swipe_flags()
+                target_eng._last_swipe_committed_ascii = False
             elif isinstance(target_eng, KeyboardBuddyEnglishEngine):
                 target_eng._session.reset()
             target_eng._hide_all()
@@ -898,9 +1204,8 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             return {"ok": True}
 
         if action == "clear_composition":
-            if py_eng is not None and rime is not None:
-                if py_eng._session_id:
-                    rime.clear_composition(py_eng._session_id)
+            if py_eng is not None and rime is not None and py_eng._session_id:
+                rime.clear_composition(py_eng._session_id)
                 py_eng._clear_swipe_flags()
                 py_eng._hide_all()
             if en_eng is not None:
@@ -908,19 +1213,24 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 en_eng._hide_all()
             return {"ok": True}
 
-        return {"ok": False, "error": "Unknown IPC action"}
+        return {"ok": False, "error": f"Unknown IPC action: {action}"}
 
-    socket_path = getattr(paths, "ibus_socket_file", paths.data_dir / "run" / "ibus.sock")
-    server = IbusControlServer(socket_path)
+    ipc_server: IbusControlServer | None = None
+    try:
+        socket_path = getattr(paths, "ibus_socket_file", paths.data_dir / "run" / "ibus.sock")
+        ipc_server = IbusControlServer(socket_path)
 
-    def _on_ipc_io(_source, _condition) -> bool:
-        return server.accept_and_handle_once(_ipc_handler)
+        def _on_ipc_io(_source: Any, _condition: Any) -> bool:
+            assert ipc_server is not None
+            return ipc_server.accept_and_handle_once(_ipc_handler)
 
-    GLib.io_add_watch(server.fileno(), GLib.IO_IN, _on_ipc_io)
+        GLib.io_add_watch(ipc_server.fileno(), GLib.IO_IN, _on_ipc_io)
+    except OSError:
+        ipc_server = None
 
     cfg_bus = bus.get_config()
     if cfg_bus is not None:
-        def _on_cfg_changed(_cfg, section: str, name: str, _val) -> None:
+        def _on_cfg_changed(_cfg: Any, section: str, name: str, _val: Any) -> None:
             if section == "engine/pinyin" and name == "InitSimplifiedChinese":
                 for eng in list(pinyin_engines):
                     try:
@@ -935,11 +1245,29 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
     factory.add_engine("xkb:us::eng", KeyboardBuddyEnglishEngine.__gtype__)
     if ibus_mode:
         bus.request_name("org.freedesktop.IBus.KeyboardBuddy", 0)
+    GLib.idle_add(_deferred_lexicon_warmup)
     try:
         loop.run()
     finally:
-        server.close()
+        if ipc_server is not None:
+            ipc_server.close()
         if rime is not None:
             if probe_sid:
                 rime.destroy_session(probe_sid)
             rime.finalize()
+
+
+__all__ = [
+    "EnglishSwipeSession",
+    "PinyinRerankResult",
+    "STEAM_OSK_PAGE_SIZE",
+    "compute_steam_lookup_window",
+    "merge_bilingual_pinyin_candidates",
+    "rerank_pinyin_paths_with_rime",
+    "run_ibus_engine",
+]
+
+
+if __name__ == "__main__":
+    default_data = Path(os.environ.get("KB_DATA_DIR") or (Path.home() / ".local" / "share" / "keyboard-buddy"))
+    run_ibus_engine(default_data, ibus_mode=("--ibus" in sys.argv))

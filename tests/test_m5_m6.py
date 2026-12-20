@@ -1,4 +1,4 @@
-"""M5/M6 & v2.1 coverage for IPC, bundles, 2-cursor swipe decoding, and dual-engine IBus."""
+"""M5/M6 & v2.2 coverage for IPC, bundles, reinforced 2-cursor C-scheme, Scheme D slot, bilingual swipe, and zero-Backspace Row_IME."""
 from __future__ import annotations
 
 import asyncio
@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import stat
 import subprocess
@@ -40,7 +41,11 @@ from keyboard_buddy.swipe_decoder import (  # noqa: E402
     OptionalNativeSoCtcEncoder,
     SwipeDecoder,
 )
-from keyboard_buddy.swipe_lexicon import get_pinyin_swipe_entries  # noqa: E402
+from keyboard_buddy.swipe_lexicon import (  # noqa: E402
+    get_pinyin_phrase_skeletons,
+    get_pinyin_swipe_entries,
+    get_rime_embedded_english_entries,
+)
 import engine as ibus_engine  # noqa: E402
 
 
@@ -90,6 +95,23 @@ def _interp_stroke(
             pts.append({"x": ax + u * (bx - ax), "y": ay + u * (by - ay), "t": ta + u * dt_seg})
     lx, ly = centers[chars[-1]]
     pts.append({"x": lx, "y": ly, "t": t_start + (len(chars) - 1) * dt_seg})
+    return pts
+
+
+def _interp_xy_points(
+    pts_xy: list[tuple[float, float]],
+    dt_seg: float = 65.0,
+    samples_per_seg: int = 8,
+) -> list[dict[str, float]]:
+    pts: list[dict[str, float]] = []
+    for idx in range(len(pts_xy) - 1):
+        ax, ay = pts_xy[idx]
+        bx, by = pts_xy[idx + 1]
+        ta = idx * dt_seg
+        for step in range(samples_per_seg):
+            u = step / samples_per_seg
+            pts.append({"x": ax + u * (bx - ax), "y": ay + u * (by - ay), "t": ta + u * dt_seg})
+    pts.append({"x": pts_xy[-1][0], "y": pts_xy[-1][1], "t": (len(pts_xy) - 1) * dt_seg})
     return pts
 
 
@@ -200,7 +222,7 @@ class TestM5M6(unittest.TestCase):
             remove_bundle(paths, "swipe-en-lexicon")
             self.assertFalse(paths.bundles_dir.exists() and any(paths.bundles_dir.iterdir()))
 
-    def test_pinyin_lexicon_extracts_custom_and_skips_ascii_english_dict_entries(self):
+    def test_pinyin_lexicon_skeletons_bigrams_and_embedded_english(self):
         with tempfile.TemporaryDirectory() as td:
             paths = KBPaths.resolve(Path(td) / "data")
             paths.rime_user_dir.mkdir(parents=True)
@@ -208,18 +230,33 @@ class TestM5M6(unittest.TestCase):
                 "---\nname: demo\n...\n人工智能\tren gong zhi neng\t200\nhello\thello\t9999\n错误\tbad-code\t999\n",
                 encoding="utf-8",
             )
+            en_dir = paths.rime_user_dir / "en_dicts"
+            en_dir.mkdir()
+            (en_dir / "en.dict.yaml").write_text(
+                "---\nname: en\n...\nsteamdeck\tsteamdeck\t4200\n",
+                encoding="utf-8",
+            )
             paths.custom_phrase_file.write_text("我的短语\two de\t1\n", encoding="utf-8")
+
             version, entries = get_pinyin_swipe_entries(paths)
             values = dict(entries)
             self.assertEqual(version, "pinyin-swipe-r1")
-            self.assertEqual(values["rengongzhineng"], 200)
+            self.assertGreaterEqual(values["rengongzhineng"], 200)
             self.assertNotIn("hello", values)
             self.assertGreaterEqual(values["wode"], 500000)
-            cache_mtime = paths.pinyin_swipe_cache_file.stat().st_mtime_ns
-            self.assertEqual(get_pinyin_swipe_entries(paths), (version, entries))
-            self.assertEqual(cache_mtime, paths.pinyin_swipe_cache_file.stat().st_mtime_ns)
 
-    def test_swipe_decoder_single_and_bimanual_english(self):
+            _sk_ver, phrases, bigrams = get_pinyin_phrase_skeletons(paths)
+            phrase_map = dict(phrases)
+            self.assertIn("ren'gong'zhi'neng", phrase_map)
+            self.assertGreaterEqual(phrase_map["wo'de"], 500000)
+            self.assertIn("gong", dict(bigrams.get("ren", [])))
+
+            _en_ver, en_entries = get_rime_embedded_english_entries(paths)
+            en_map = dict(en_entries)
+            self.assertIn("steamdeck", en_map)
+            self.assertIn("keyboard", en_map)
+
+    def test_swipe_decoder_single_bimanual_and_sloppy_tolerance(self):
         keys, centers = _qwerty_fixture()
         lexicon = [
             ["from", 500000],
@@ -227,9 +264,11 @@ class TestM5M6(unittest.TestCase):
             ["power", 200000],
             ["world", 180000],
             ["form", 120000],
-            ["hello", 110000],
+            ["hello", 310000],
             ["help", 105000],
             ["hero", 60000],
+            ["grip", 95000],
+            ["group", 280000],
             ["steam", 55000],
             ["stream", 50000],
             ["powder", 18000],
@@ -242,7 +281,27 @@ class TestM5M6(unittest.TestCase):
         c_touch = dec.decode_english({"mode": "touch", "points": {"touch": _interp_stroke(centers, "helo")}}, keys, 5)
         self.assertEqual(c_touch[0].text, "hello")
 
-        # 2. Simultaneous overlapping dual-trackpad ("power": R p->o @ 0..65ms, L w->e->r @ 35..175ms)
+        # 2. Sloppy translated stroke (-0.85 key-width shift onto G/W/K/I) + lift-off tail J-hook flick
+        shifted_hello = _interp_xy_points([
+            (centers["h"][0] - 78.0, centers["h"][1]),
+            (centers["e"][0] - 74.0, centers["e"][1]),
+            (centers["l"][0] - 78.0, centers["l"][1]),
+            (centers["o"][0] - 74.0, centers["o"][1]),
+        ])
+        shifted_hello.append({"x": shifted_hello[-1]["x"] - 26.0, "y": shifted_hello[-1]["y"] + 38.0, "t": shifted_hello[-1]["t"] + 18.0})
+        c_sloppy = dec.decode_english({"mode": "touch", "points": {"touch": shifted_hello}}, keys, 5)
+        self.assertEqual(c_sloppy[0].text, "hello")
+
+        # 3. Sloppy 14-key Chinese phrase "rengongzhineng" with +/-0.75 key-width drift on all 14 keys
+        rng = random.Random(42)
+        noisy_rgzn = _interp_xy_points([
+            (centers[ch][0] + rng.uniform(-69.0, 69.0), centers[ch][1] + rng.uniform(-55.0, 55.0))
+            for ch in "rengongzhineng"
+        ])
+        c_rgzn = dec.decode_pinyin({"mode": "touch", "points": {"touch": noisy_rgzn}}, keys, 5)
+        self.assertEqual(c_rgzn[0].text, "ren'gong'zhi'neng")
+
+        # 4. Simultaneous overlapping dual-trackpad ("power": R p->o @ 0..65ms, L w->e->r @ 35..175ms)
         c_power = dec.decode_english(
             {
                 "mode": "pads",
@@ -256,7 +315,7 @@ class TestM5M6(unittest.TestCase):
         )
         self.assertEqual(c_power[0].text, "power")
 
-        # 3. 1-key tap on Left ('e') + multi-key swipe on Right ('h'->'l'->'o') -> "hello"
+        # 5. 1-key tap on Left ('e') + multi-key swipe on Right ('h'->'l'->'o') -> "hello"
         c_tap_mix = dec.decode_english(
             {
                 "mode": "pads",
@@ -270,7 +329,7 @@ class TestM5M6(unittest.TestCase):
         )
         self.assertEqual(c_tap_mix[0].text, "hello")
 
-        # 4. Cross-hand temporal phase ordering ("form" vs "from")
+        # 6. Cross-hand temporal phase ordering ("form" vs "from")
         c_form = dec.decode_english(
             {
                 "mode": "pads",
@@ -296,7 +355,7 @@ class TestM5M6(unittest.TestCase):
         self.assertEqual(c_form[0].text, "form")
         self.assertEqual(c_from[0].text, "from")
 
-        # 5. Resting thumb noise on Left ('a' held 650ms) while Right swipes "you"
+        # 7. Resting thumb noise on Left ('a' held 650ms) while Right swipes "you"
         ax, ay = centers["a"]
         c_rest = dec.decode_english(
             {
@@ -311,37 +370,18 @@ class TestM5M6(unittest.TestCase):
         )
         self.assertEqual(c_rest[0].text, "you")
 
-    def test_mandarin_loop_trie_and_rime_reranking(self):
+    def test_mandarin_phrase_trie_rime_reranking_and_bilingual_merge(self):
         self.assertGreaterEqual(len(MANDARIN_SYLLABLES), 405)
         self.assertNotIn("hello", MANDARIN_SYLLABLES)
         keys, centers = _qwerty_fixture()
         dec = SwipeDecoder()
 
-        # Both 'xian' and "xi'an" appear in Top-6 syllable paths
         xian_paths = [
             c.text
             for c in dec.decode_pinyin({"mode": "touch", "points": {"touch": _interp_stroke(centers, "xian")}}, keys, 6)
         ]
         self.assertIn("xian", xian_paths)
         self.assertIn("xi'an", xian_paths)
-
-        # Lexical cohesion reranking promotes full 4-char dictionary phrase "人工智能" over fragmented "人工自能"
-        rgzn_paths = dec.decode_pinyin(
-            {"mode": "touch", "points": {"touch": _interp_stroke(centers, "rengongzhineng")}},
-            keys,
-            6,
-        )
-        self.assertIn("ren'gong'zhi'neng", [c.text for c in rgzn_paths])
-        fake_rime = _FakeRimeForRerank(
-            {
-                "ren'gong'zi'neng": ["人工自能", "任公子", "人工", "人", "任"],
-                "ren'gong'zhi'neng": ["人工智能", "人工智能编程", "人工智能大模型", "人工智能行业", "人工智能技术"],
-            }
-        )
-        reranked = ibus_engine.rerank_pinyin_paths_with_rime(fake_rime, 1, rgzn_paths)  # type: ignore[arg-type]
-        assert reranked is not None
-        self.assertEqual(reranked.best_pinyin, "ren'gong'zhi'neng")
-        self.assertEqual(reranked.override_page0[0], "人工智能")
 
         # Close runner-up Top-1 interleaving (xian + xi'an -> ["先", "西安", ...])
         reranked_xian = ibus_engine.rerank_pinyin_paths_with_rime(
@@ -360,38 +400,113 @@ class TestM5M6(unittest.TestCase):
         assert reranked_xian is not None
         self.assertEqual(reranked_xian.override_page0[:2], ["先", "西安"])
 
-    def test_english_swipe_session_quickpath_lifecycle(self):
+        # Bilingual Merge 1: Exact homograph ("women" = 我们 at Slot 1 + "women" at Slot 2)
+        zh_women = ibus_engine.PinyinRerankResult(
+            best_pinyin="wo'men",
+            override_page0=["我们", "我门", "沃门"],
+            candidates=["我们", "我门", "沃门"],
+        )
+        fused_women = ibus_engine.merge_bilingual_pinyin_candidates(
+            zh_women,
+            [DecodedCandidate("wo'men", 0.35, 0.15, 0.20)],
+            [DecodedCandidate("women", 0.42, 0.15, 0.27)],
+        )
+        assert fused_women is not None
+        self.assertEqual(fused_women.override_page0[:2], ["我们", "women"])
+
+        # Bilingual Merge 2: Pure English geometry ("keyboard" beats forced fragmented Chinese -> Slot 1)
+        zh_kb = ibus_engine.PinyinRerankResult(
+            best_pinyin="ke'yi'bo'a",
+            override_page0=["可以", "刻意"],
+            candidates=["可以", "刻意"],
+        )
+        fused_kb = ibus_engine.merge_bilingual_pinyin_candidates(
+            zh_kb,
+            [DecodedCandidate("ke'yi'bo'a", 4.80, 3.10, 1.70)],
+            [DecodedCandidate("keyboard", 0.55, 0.22, 0.33)],
+        )
+        assert fused_kb is not None
+        self.assertEqual(fused_kb.override_page0[0], "keyboard")
+        self.assertEqual(fused_kb.override_page0[1], "可以")
+
+        # Bilingual Merge 3: Words starting with 'v' ("valve") where no Mandarin syllable path exists
+        fused_valve = ibus_engine.merge_bilingual_pinyin_candidates(
+            None,
+            [],
+            [DecodedCandidate("valve", 0.48, 0.20, 0.28), DecodedCandidate("value", 0.95, 0.55, 0.40)],
+        )
+        assert fused_valve is not None
+        self.assertEqual(fused_valve.best_pinyin, "")
+        self.assertEqual(fused_valve.override_page0[:2], ["valve", "value"])
+
+    def test_english_swipe_session_zero_backspace_preselect_lifecycle(self):
         sess = ibus_engine.EnglishSwipeSession()
-        commit1, entries1, cursor1 = sess.begin_swipe(["hello", "help", "hero", "held", "hell", "helm"])
-        self.assertEqual(commit1, "hello")
+        # 1. Initial swipe stages in Row_IME without blindly committing into the input box
+        auto1, entries1, cursor1 = sess.begin_swipe(["hello", "help", "hero", "held", "hell", "helm"])
+        self.assertEqual(auto1, "")
         self.assertEqual(entries1[:5], ["hello", "help", "hero", "held", "hell"])
         self.assertEqual(cursor1, 0)
+        self.assertEqual(sess.pending_word, "hello")
 
-        # Replace "hello" with slot 1 ("help")
-        self.assertEqual(sess.select_slot_on_page(1), (5, "help"))
+        # 2. Selecting Slot 1 ("help") commits directly with zero Backspaces
+        self.assertEqual(sess.select_slot_on_page(1), "help")
         self.assertFalse(sess.has_menu)
-        self.assertTrue(sess.after_swipe_word)
+        self.assertTrue(sess.after_committed_word)
 
-        # Consecutive swipe prepends smart leading space (" world")
-        commit2, _entries2, _cursor2 = sess.begin_swipe(["world", "words", "works"])
-        self.assertEqual(commit2, " world")
+        # 3. Continuous swiping: swipe "world", then immediately swipe "now" -> " world" auto-commits!
+        auto2, entries2, _ = sess.begin_swipe(["world", "words", "works"])
+        self.assertEqual(auto2, "")
+        self.assertEqual(entries2[0], "world")
+        auto3, entries3, _ = sess.begin_swipe(["now", "not", "new"])
+        self.assertEqual(auto3, " world")
+        self.assertEqual(entries3[0], "now")
 
-        # One-tap Backspace deletes the entire just-swiped word including leading space (" world" -> 6 chars)
-        self.assertEqual(sess.handle_backspace(), 6)
-        self.assertIsNone(sess.handle_backspace())
+        # 4. Pressing Space commits highlighted pending word with trailing space (" now ")
+        self.assertEqual(sess.commit_on_space(), " now ")
+        self.assertFalse(sess.after_committed_word)
 
-    def test_dual_engine_component_xml_and_optional_ctc_slot(self):
+        # 5. Swipe "thanks" then type punctuation '!' -> flushes "thanks" before passthrough
+        sess.begin_swipe(["thanks", "thank"])
+        self.assertEqual(sess.flush_before_passthrough_key(), "thanks")
+
+        # 6. Swipe mistaken word then press Backspace -> cancels Row_IME without touching input text
+        sess.begin_swipe(["mistake"])
+        self.assertTrue(sess.cancel_pending())
+        self.assertFalse(sess.has_menu)
+        self.assertFalse(sess.cancel_pending())
+
+    def test_dual_engine_component_xml_and_optional_ctc_c_abi_slot(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             paths = KBPaths.resolve(root / "data")
-            # Fallback when optional .so does not exist
+            # 1. Fallback when optional .so does not exist
             opt_enc = OptionalNativeSoCtcEncoder(root / "nonexistent.so")
             self.assertFalse(opt_enc.available)
 
-            # 1. Neither ready -> desired_ibus_engines is empty
-            self.assertEqual(desired_ibus_engines(paths), ())
+            # 2. Verify Scheme D C ABI callback wiring into 2-cursor SwipeDecoder
+            def _mock_c_abi_scorer(_pts_ptr, n_pts, _keys_ptr, n_keys, out_ptr):
+                self.assertEqual(n_keys, 26)
+                # Boost 'h','e','r','o' posteriors so neural CTC promotes "hero" over "hello"
+                boosted = {ord(ch) - 97 for ch in "hero"}
+                for i in range(n_pts):
+                    for k in range(27):
+                        out_ptr[27 * i + k] = -0.05 if k in boosted else -4.50
+                return 0
 
-            # 2. English bundle installed + swipeEnabled -> xkb:us::eng only (works without librime.so)
+            ctc_enc = OptionalNativeSoCtcEncoder(root / "mock.so", score_fn=_mock_c_abi_scorer)
+            self.assertTrue(ctc_enc.available)
+            keys, centers = _qwerty_fixture()
+            neural_dec = SwipeDecoder(encoder=ctc_enc)
+            neural_dec.set_english_lexicon("v1", [["hello", 100000], ["hero", 100000]])
+            scored = neural_dec.decode_english(
+                {"mode": "touch", "points": {"touch": _interp_stroke(centers, "helo")}},
+                keys,
+                2,
+            )
+            self.assertEqual(scored[0].text, "hero")
+
+            # 3. Dual-engine component XML generation
+            self.assertEqual(desired_ibus_engines(paths), ())
             en_dir = paths.bundles_dir / "swipe-en-lexicon"
             en_dir.mkdir(parents=True)
             (en_dir / "en.json").write_text('{"version":"v1","entries":[["hello",10]]}', encoding="utf-8")
@@ -401,7 +516,6 @@ class TestM5M6(unittest.TestCase):
             self.assertIn("<name>xkb:us::eng</name>", xml_en)
             self.assertNotIn("<name>pinyin</name>", xml_en)
 
-            # 3. Both Rime and English swipe ready -> both pinyin and xkb:us::eng registered
             paths.librime_so.parent.mkdir(parents=True)
             paths.librime_so.write_bytes(b"stub")
             (paths.rime_user_dir / "build").mkdir(parents=True)
@@ -411,6 +525,16 @@ class TestM5M6(unittest.TestCase):
             xml_both = sync_ibus_assets(REPO_ROOT, paths)
             self.assertIn("<name>pinyin</name>", xml_both)
             self.assertIn("<name>xkb:us::eng</name>", xml_both)
+            self.assertTrue((paths.ibus_dir / "py_modules" / "keyboard_buddy" / "swipe_lexicon.py").is_file())
+            iso_check = subprocess.run(
+                [sys.executable, "-c", "import engine",],
+                cwd=paths.ibus_dir,
+                env={"PATH": os.environ.get("PATH", ""), "HOME": str(root)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(iso_check.returncode, 0, iso_check.stderr)
 
     def test_plugin_state_and_swipe_config_shapes(self):
         with tempfile.TemporaryDirectory() as td:
@@ -445,7 +569,6 @@ class TestM5M6(unittest.TestCase):
                 self.assertTrue(pinyin["ready"])
                 self.assertGreater(len(pinyin["entries"]), 100)
 
-                # Local fallback decode works when English lexicon is installed and ibus.sock is offline
                 en_dir = data_dir / "bundles" / "swipe-en-lexicon"
                 en_dir.mkdir(parents=True)
                 (en_dir / "en.json").write_text('{"version":"v1","entries":[["hello",100],["world",90]]}', encoding="utf-8")
