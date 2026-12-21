@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sys
 import threading
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 HERE = Path(__file__).resolve().parent
 if (HERE / "py_modules").is_dir() and str(HERE / "py_modules") not in sys.path:
@@ -20,7 +20,7 @@ from keyboard_buddy.bundles import load_english_swipe_lexicon
 from keyboard_buddy.ibus_ipc import IbusControlServer
 from keyboard_buddy.paths import KBPaths, load_state
 from keyboard_buddy.rime_api import CandidateItem, RimeLibrary
-from keyboard_buddy.swipe_decoder import DecodedCandidate, SwipeDecoder, build_mandarin_syllable_trie
+from keyboard_buddy.swipe_decoder import DecodedCandidate, KinematicStrokeEncoder, OptionalNativeSoCtcEncoder, SwipeDecoder, build_mandarin_syllable_trie
 from keyboard_buddy.swipe_lexicon import (
     get_pinyin_phrase_skeletons,
     get_rime_embedded_english_entries,
@@ -97,6 +97,7 @@ def rerank_pinyin_paths_with_rime(
     rime: RimeLibrary,
     probe_sid: int,
     paths: Sequence[DecodedCandidate],
+    known_phrase_fn: Callable[[str], bool] | None = None,
 ) -> PinyinRerankResult | None:
     """Probe up to Top-6 syllable paths in librime and fuse acoustic + lexical cohesion."""
     evaluated: list[tuple[float, DecodedCandidate, list[str]]] = []
@@ -119,8 +120,12 @@ def rerank_pinyin_paths_with_rime(
         )
         if n_syl >= 2:
             if not words[0].isascii() and top_cjk >= n_syl:
-                # True multi-syllable phrase cohesion at Rime Slot 1 (homophone-count neutral)
-                bonus = 0.68 + 0.08 * min(3, n_syl - 2)
+                if known_phrase_fn is not None and not known_phrase_fn(code):
+                    # Open multi-word sentence stitched by Rime Poet::MakeSentence
+                    bonus = 0.18 if n_syl >= 3 else 0.26
+                else:
+                    # True atomic multi-syllable dictionary entry at Rime Slot 1
+                    bonus = 0.72 + 0.12 * min(3, n_syl - 2)
             elif best_page_cjk >= n_syl:
                 bonus = 0.32
             else:
@@ -438,11 +443,39 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
 
     decoder = SwipeDecoder.for_paths(paths, preload_mandarin=False)
     bilingual_en_decoder = SwipeDecoder(encoder=decoder.encoder)
+    opt_so_path = paths.bundles_dir / "swipe-ctc-encoder" / "libkb_swipe_ctc.so"
+    try:
+        enc_so_sig: tuple[bool, int] = (opt_so_path.is_file(), opt_so_path.stat().st_mtime_ns if opt_so_path.is_file() else 0)
+    except OSError:
+        enc_so_sig = (False, 0)
     en_lex_sig: tuple[int, int, bool] = (-1, -1, False)
     zh_lex_sig: tuple[int, int, str] = (-1, -1, "")
     bi_en_sig: tuple[int, int, bool] = (-1, -1, False)
 
+    def _refresh_encoder_if_needed() -> None:
+        nonlocal enc_so_sig, zh_lex_sig
+        try:
+            exists = opt_so_path.is_file() and not opt_so_path.is_symlink()
+            mtime = opt_so_path.stat().st_mtime_ns if exists else 0
+        except OSError:
+            exists, mtime = False, 0
+        cur_sig = (exists, mtime)
+        if cur_sig == enc_so_sig:
+            return
+        enc_so_sig = cur_sig
+        kin = KinematicStrokeEncoder()
+        if exists:
+            ctc = OptionalNativeSoCtcEncoder(opt_so_path, fallback=kin)
+            new_enc = ctc if ctc.available else kin
+        else:
+            new_enc = kin
+        decoder.encoder = new_enc
+        decoder._use_native_ptrie = decoder.has_native_ptrie
+        bilingual_en_decoder.encoder = new_enc
+        zh_lex_sig = (-1, -1, "")
+
     def _sync_mandarin_decoder() -> None:
+        _refresh_encoder_if_needed()
         nonlocal zh_lex_sig
         cfg = load_state(paths)
         try:
@@ -452,11 +485,14 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
         sig = (int(cfg.get("reloadEpoch") or 0), cp_mtime, str(cfg.get("activeRepoId") or ""))
         if sig != zh_lex_sig:
             zh_lex_sig = sig
+            if decoder.has_native_ptrie and decoder.set_mandarin_dict_sources(paths):
+                return
             ver, phrases, bigrams = get_pinyin_phrase_skeletons(paths)
             decoder.set_mandarin_lexicon(ver, phrases, bigrams)
 
     def _sync_english_decoder() -> bool:
         nonlocal en_lex_sig
+        _refresh_encoder_if_needed()
         cfg = load_state(paths)
         enabled_bundles = {str(x) for x in (cfg.get("enabledBundles") or []) if isinstance(x, str)}
         want_en = bool(cfg.get("swipeEnabled", False)) and ("swipe-en-lexicon" in enabled_bundles)
@@ -498,6 +534,18 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             except OSError:
                 cp_mtime = 0
             sig = (int(cfg.get("reloadEpoch") or 0), cp_mtime, str(cfg.get("activeRepoId") or ""))
+            if decoder.has_native_ptrie:
+                def _apply_native_on_main() -> bool:
+                    nonlocal zh_lex_sig
+                    with warmup_lock:
+                        if decoder.set_mandarin_dict_sources(paths):
+                            zh_lex_sig = sig
+                    _sync_english_decoder()
+                    return False
+
+                GLib.idle_add(_apply_native_on_main)
+                return
+
             ver, phrases, bigrams = get_pinyin_phrase_skeletons(paths)
             built_trie = build_mandarin_syllable_trie(ver, phrases, bigrams)
 
@@ -505,6 +553,11 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 nonlocal zh_lex_sig
                 with warmup_lock:
                     decoder._zh_trie = built_trie
+                    decoder._zh_known_phrases = {
+                        str(row[0]).strip().lower().strip("'")
+                        for row in phrases
+                        if len(row) >= 2 and str(row[0]).strip()
+                    }
                     decoder._zh_cache_key = (str(ver), len(phrases))
                     zh_lex_sig = sig
                 _sync_english_decoder()
@@ -1324,7 +1377,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 en_cands = en_dec.decode_english(trace, keys, top_k=5)
 
                 py_eng._ensure_session()
-                reranked = rerank_pinyin_paths_with_rime(rime, probe_sid, py_paths) if py_paths else None
+                reranked = rerank_pinyin_paths_with_rime(rime, probe_sid, py_paths, known_phrase_fn=decoder.is_known_phrase) if py_paths else None
                 fused = merge_bilingual_pinyin_candidates(reranked, py_paths, en_cands)
                 if fused is None:
                     record_swipe_trace(

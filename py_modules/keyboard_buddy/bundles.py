@@ -112,7 +112,8 @@ def get_bundle_statuses(plugin_dir: Path, paths: KBPaths) -> list[dict[str, Any]
         # A payload on disk is the installation signal. The receipt enriches
         # status and update checks but does not hide a payload when it is
         # damaged or absent.
-        payload_path = bundle_dir / "en.json"
+        payload_name = "libkb_swipe_ctc.so" if bundle_id == "swipe-ctc-encoder" else "en.json"
+        payload_path = bundle_dir / payload_name
         installed = bool(bundle_dir.is_dir() and payload_path.is_file() and not payload_path.is_symlink())
         installed_sha = str(receipt.get("sha256") or "").strip().lower() if installed else ""
         expected_sha = str(entry.get("sha256") or "").strip().lower()
@@ -145,8 +146,16 @@ get_bundles_status = get_bundle_statuses
 
 
 def _validate_archive_contents(staging: Path, bundle_id: str) -> tuple[int, dict[str, Any]]:
-    """Validate a bundle's required payload and return its entry count and JSON."""
+    """Validate a bundle's required payload and return its entry count and metadata."""
     safe_id = _validate_bundle_id(bundle_id)
+    if safe_id == "swipe-ctc-encoder":
+        so_path = staging / "libkb_swipe_ctc.so"
+        if not so_path.is_file() or so_path.is_symlink():
+            raise ValueError("Invalid swipe-ctc-encoder bundle: missing libkb_swipe_ctc.so")
+        head = so_path.read_bytes()[:16]
+        if len(head) < 16 or not head.startswith(b"\x7fELF"):
+            raise ValueError("Invalid swipe-ctc-encoder bundle: libkb_swipe_ctc.so is not an ELF shared object")
+        return 0, {}
     if safe_id != "swipe-en-lexicon":
         raise ValueError(f"Unsupported bundle kind: {safe_id}")
     payload_path = staging / "en.json"

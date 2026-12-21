@@ -1,9 +1,9 @@
 """Build and cache compact Pinyin swipe phrase skeletons, syllable bigrams, and fallback English words."""
 from __future__ import annotations
 
-import math
-
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -15,8 +15,17 @@ from .paths import KBPaths, atomic_write_json, load_state
 _CODE_RE = re.compile(r"^[a-z]{2,24}$")
 _SYL_TOKEN_RE = re.compile(r"^[a-z]{1,6}$")
 _EN_WORD_RE = re.compile(r"^[a-z]{3,20}$")
-_SKIP_CN_DICT_PREFIXES = ("radical", "stroke", "melt_eng", "tencent", "ext")
-_SKIP_PHRASE_DICT_PREFIXES = ("radical", "stroke", "melt_eng")
+_NON_PINYIN_DICT_SUBSTRINGS = (
+    "radical",
+    "stroke",
+    "melt_eng",
+    "liangfen",
+    "cangjie",
+    "wubi",
+    "zhengma",
+    "double_pinyin",
+)
+_SKIP_CN_DICT_PREFIXES = (*_NON_PINYIN_DICT_SUBSTRINGS, "tencent", "ext")
 
 # Offline fallback keeps swipe input accurate even before a full Rime dictionary is installed.
 _BASELINE_WORDS = (
@@ -126,9 +135,38 @@ def _is_cn_pinyin_dict(path: Path) -> bool:
     if "en_dicts" in path.parts:
         return False
     lower = path.name.lower()
-    if any(lower.startswith(prefix) for prefix in _SKIP_CN_DICT_PREFIXES):
+    if any(sub in lower for sub in _SKIP_CN_DICT_PREFIXES):
         return False
     return lower.endswith(".dict.yaml")
+
+
+def _is_cn_phrase_dict(path: Path) -> bool:
+    if path.name == "custom_phrase.txt":
+        return True
+    if "en_dicts" in path.parts:
+        return False
+    lower = path.name.lower()
+    if any(sub in lower for sub in _NON_PINYIN_DICT_SUBSTRINGS):
+        return False
+    return lower.endswith(".dict.yaml")
+
+
+def list_mandarin_dict_files_and_sig(paths: KBPaths) -> tuple[list[str], str]:
+    """Return active Mandarin dictionary file paths and a deterministic cache signature."""
+    key = _cache_state_key(paths)
+    files = [p for p in _safe_files(paths, prefer_active_workspace=True) if _is_cn_phrase_dict(p)]
+    h = hashlib.sha256()
+    h.update(json.dumps(key, sort_keys=True).encode("utf-8"))
+    out_paths: list[str] = []
+    for p in files:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        p_str = p.as_posix()
+        out_paths.append(p_str)
+        h.update(f"{p_str}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+    return out_paths, f"ptrie-v4:{h.hexdigest()[:24]}"
 
 
 def _parse_file(path: Path, entries: dict[str, int]) -> None:
@@ -172,20 +210,9 @@ def _parse_file(path: Path, entries: dict[str, int]) -> None:
                 entries[code] = weight
 
 
-def _is_cn_phrase_dict(path: Path) -> bool:
-    if path.name == "custom_phrase.txt":
-        return True
-    if "en_dicts" in path.parts:
-        return False
-    lower = path.name.lower()
-    if any(lower.startswith(prefix) for prefix in _SKIP_PHRASE_DICT_PREFIXES):
-        return False
-    return lower.endswith(".dict.yaml")
-
-
 def _parse_annotated_phrases_and_chars(
     path: Path,
-    phrases: dict[str, int],
+    tier_phrases: dict[int, dict[str, int]],
     bigrams: dict[str, dict[str, int]],
     char_readings: dict[str, tuple[str, int]],
     surface_weights: dict[str, int],
@@ -193,7 +220,13 @@ def _parse_annotated_phrases_and_chars(
 ) -> None:
     if not _is_cn_phrase_dict(path):
         return
+    lower_name = path.name.lower()
     is_custom = path.name == "custom_phrase.txt"
+    is_char_dict = lower_name in ("8105.dict.yaml", "41448.dict.yaml")
+    is_supplement = lower_name in ("ext.dict.yaml", "others.dict.yaml")
+    tier = 1 if is_supplement else 0
+    dest_phrases = tier_phrases[tier]
+
     yaml_body = is_custom
     saw_unannotated = False
     in_columns = False
@@ -232,9 +265,8 @@ def _parse_annotated_phrases_and_chars(
                 continue
 
             col1 = parts[1].strip()
-            # Unannotated Rime format (`columns: [text, weight]`, e.g. tencent.dict.yaml: `怪物猎人\t100`)
             if not is_custom and len(parts) == 2 and col1.isdigit():
-                if 2 <= len(word_surface) <= 4:
+                if 2 <= len(word_surface) <= 6:
                     saw_unannotated = True
                 continue
 
@@ -264,28 +296,31 @@ def _parse_annotated_phrases_and_chars(
             if n_syl == 1 and len(word_surface) == 1:
                 s0 = syls[0]
                 if s0.isascii() and s0.isalpha() and len(s0) <= 6:
+                    eff_cw = (weight + 50) if is_char_dict else weight
                     prev = char_readings.get(word_surface)
-                    if prev is None or weight > prev[1]:
-                        char_readings[word_surface] = (s0, weight)
+                    if prev is None or eff_cw >= prev[1]:
+                        char_readings[word_surface] = (s0, eff_cw)
                 continue
 
-            if weight < 80 or not (2 <= n_syl <= 8):
+            if is_char_dict or weight < 80 or not (2 <= n_syl <= 8):
+                continue
+            if not is_custom and not (n_syl <= len(word_surface) <= n_syl + 1):
                 continue
             if not all(tok.isascii() and tok.isalpha() and len(tok) <= 6 for tok in syls):
                 continue
             total_chars = sum(len(tok) for tok in syls)
-            if not (2 <= total_chars <= 32):
+            if not (2 <= total_chars <= 36):
                 continue
 
-            if 2 <= len(word_surface) <= 3 and weight > surface_weights.get(word_surface, 0):
+            if tier == 0 and 2 <= len(word_surface) <= 3 and weight > surface_weights.get(word_surface, 0):
                 surface_weights[word_surface] = weight
 
             skeleton = "'".join(syls)
-            if weight > phrases.get(skeleton, 0):
-                phrases[skeleton] = weight
+            if weight > dest_phrases.get(skeleton, 0):
+                dest_phrases[skeleton] = weight
 
             if n_syl >= 2 and weight >= 60:
-                bg_add = min(weight, 50000)
+                bg_add = 120 if is_supplement else min(weight, 50000)
                 for idx in range(n_syl - 1):
                     a, b = syls[idx], syls[idx + 1]
                     row = bigrams.get(a)
@@ -300,7 +335,7 @@ def _parse_annotated_phrases_and_chars(
 
 def _infer_unannotated_phrases(
     path: Path,
-    phrases: dict[str, int],
+    unannotated_phrases: dict[str, int],
     bigrams: dict[str, dict[str, int]],
     char_readings: dict[str, tuple[str, int]],
     surface_weights: dict[str, int],
@@ -327,7 +362,7 @@ def _infer_unannotated_phrases(
                 continue
             word = parts[0].strip()
             wlen = len(word)
-            if not (2 <= wlen <= 4) or word.isascii():
+            if not (2 <= wlen <= 6) or word.isascii() or word[0] == "〇":
                 continue
             col1 = parts[1].strip()
             if not col1.isdigit():
@@ -341,7 +376,7 @@ def _infer_unannotated_phrases(
             ok = True
             for ch in word:
                 cr = char_readings.get(ch)
-                if cr is None:
+                if cr is None or cr[1] < 5:
                     ok = False
                     break
                 syls.append(cr[0])
@@ -349,37 +384,39 @@ def _infer_unannotated_phrases(
             if not ok:
                 continue
 
-            eff_wt = 0
-            if wlen == 4:
-                w_ab = surface_weights.get(word[:2], 0)
-                w_cd = surface_weights.get(word[2:], 0)
-                if w_ab > 0 and w_cd > 0:
-                    eff_wt = max(raw_wt, 500 + int(0.36 * math.sqrt(float(w_ab) * float(w_cd))))
-                else:
-                    w_abc = surface_weights.get(word[:3], 0)
-                    w_bcd = surface_weights.get(word[1:], 0)
-                    best_sub3 = max(w_abc, w_bcd)
-                    if best_sub3 >= 400 and min(char_wts) >= 150:
-                        eff_wt = max(raw_wt, 300 + int(0.18 * best_sub3))
-                    elif max(w_ab, w_cd) >= 5000 and min(char_wts) >= 350:
-                        eff_wt = max(raw_wt, 140 + int(0.012 * max(w_ab, w_cd)))
-            elif wlen == 3:
-                best_sub2 = max(surface_weights.get(word[:2], 0), surface_weights.get(word[1:], 0))
-                if best_sub2 >= 2000 and min(char_wts) >= 250:
-                    eff_wt = max(raw_wt, 250 + int(0.12 * best_sub2))
-            elif wlen == 2:
-                if char_wts[0] >= 500 and char_wts[1] >= 500:
-                    eff_wt = max(raw_wt, 120 + int(0.015 * math.sqrt(float(char_wts[0]) * float(char_wts[1]))))
+            sub2_hits = 0
+            best_sub = 0
+            for idx in range(wlen - 1):
+                sw2 = surface_weights.get(word[idx : idx + 2], 0)
+                if sw2 > 0:
+                    sub2_hits += 1
+                    if sw2 > best_sub:
+                        best_sub = sw2
+            for idx in range(wlen - 2):
+                sw3 = surface_weights.get(word[idx : idx + 3], 0)
+                if sw3 > best_sub:
+                    best_sub = sw3
 
-            if eff_wt < 130:
+            min_cw = min(char_wts)
+            mean_log = sum(math.log1p(cw) for cw in char_wts) / float(wlen)
+            if wlen == 2:
+                if min_cw < 500:
+                    continue
+                eff_wt = max(raw_wt, 120 + int(0.015 * math.sqrt(float(char_wts[0]) * float(char_wts[1]))))
+            else:
+                if sub2_hits == 0 and min_cw < 180:
+                    continue
+                eff_wt = int(raw_wt + 60.0 * mean_log + 220.0 * sub2_hits + 0.06 * min(best_sub, 12000))
+
+            if eff_wt < 140:
                 continue
 
             skeleton = "'".join(syls)
-            if eff_wt > phrases.get(skeleton, 0):
-                phrases[skeleton] = eff_wt
+            if eff_wt > unannotated_phrases.get(skeleton, 0):
+                unannotated_phrases[skeleton] = eff_wt
 
-            if eff_wt >= 220:
-                bg_add = min(eff_wt, 1500)
+            if eff_wt >= 320 and wlen <= 4:
+                bg_add = min(eff_wt // 4, 400)
                 for idx in range(wlen - 1):
                     a, b = syls[idx], syls[idx + 1]
                     row = bigrams.get(a)
@@ -436,12 +473,12 @@ def get_pinyin_swipe_entries(paths: KBPaths, max_entries: int = 12000) -> tuple[
 def get_pinyin_phrase_skeletons(
     paths: KBPaths,
     max_phrases: int = 64000,
-    max_bigrams_per_syl: int = 32,
+    max_bigrams_per_syl: int = 420,
 ) -> tuple[str, list[list[Any]], dict[str, list[list[Any]]]]:
-    """Return (version, phrase_skeleton_entries, syllable_bigram_table) with on-disk caching."""
+    """Return (version, phrase_skeleton_entries, syllable_bigram_table) with stratified multi-tier quotas."""
     key = _cache_state_key(paths)
     limit = max(256, int(max_phrases))
-    cache = paths.cache_dir / "pinyin-swipe-skeletons-v6.json"
+    cache = paths.cache_dir / "pinyin-swipe-skeletons-v7.json"
     if cache.is_file():
         try:
             payload = json.loads(cache.read_text(encoding="utf-8"))
@@ -455,11 +492,15 @@ def get_pinyin_phrase_skeletons(
                 for k, v in payload["bigrams"].items():
                     if isinstance(k, str) and isinstance(v, list):
                         bigrams_clean[k] = [item for item in v if isinstance(item, list) and len(item) >= 2]
-                return str(payload.get("version") or "pinyin-skeletons-v6"), phrases_clean[:limit], bigrams_clean
+                return str(payload.get("version") or "pinyin-skeletons-v7"), phrases_clean[:limit], bigrams_clean
         except (OSError, ValueError, TypeError, AttributeError):
             pass
 
-    phrases: dict[str, int] = {sk: wt for sk, wt in _BASELINE_PHRASE_SKELETONS}
+    tier_phrases: dict[int, dict[str, int]] = {
+        0: {sk: wt for sk, wt in _BASELINE_PHRASE_SKELETONS},
+        1: {},
+        2: {},
+    }
     bigrams: dict[str, dict[str, int]] = {}
     for sk, wt in _BASELINE_PHRASE_SKELETONS:
         syls = sk.split("'")
@@ -473,32 +514,70 @@ def get_pinyin_phrase_skeletons(
     for path in _safe_files(paths, prefer_active_workspace=True):
         _parse_annotated_phrases_and_chars(
             path,
-            phrases,
+            tier_phrases,
             bigrams,
             char_readings,
             surface_weights,
             unannotated_files,
         )
     for path in unannotated_files:
-        _infer_unannotated_phrases(path, phrases, bigrams, char_readings, surface_weights)
+        _infer_unannotated_phrases(path, tier_phrases[2], bigrams, char_readings, surface_weights)
 
     pinned_keys = {sk for sk, _wt in _BASELINE_PHRASE_SKELETONS}
-    by_bucket: dict[int, list[tuple[str, int]]] = {2: [], 3: [], 4: [], 5: []}
-    for sk, wt in phrases.items():
-        ns = sk.count("'") + 1
-        if ns < 2:
-            continue
-        b = 2 if ns == 2 else (3 if ns == 3 else (4 if ns == 4 else 5))
-        eff_wt = max(int(wt), 250000) if sk in pinned_keys else int(wt)
-        by_bucket[b].append((sk, eff_wt))
-    for b in by_bucket:
-        by_bucket[b].sort(key=lambda item: (-item[1], item[0]))
-    q2 = max(128, int(limit * 0.44))
-    q3 = max(64, int(limit * 0.22))
-    q4 = max(64, int(limit * 0.28))
-    q5 = max(32, limit - q2 - q3 - q4)
-    selected_phrases = by_bucket[2][:q2] + by_bucket[3][:q3] + by_bucket[4][:q4] + by_bucket[5][:q5]
-    selected_phrases.sort(key=lambda item: (-item[1], item[0]))
+    bucket_quotas = {
+        2: max(128, int(limit * 0.42)),
+        3: max(64, int(limit * 0.22)),
+        4: max(64, int(limit * 0.26)),
+    }
+    bucket_quotas[5] = max(32, limit - bucket_quotas[2] - bucket_quotas[3] - bucket_quotas[4])
+
+    # Normalize weights within each tier so supplement/unannotated synthetic scores never outrank core base phrases
+    chosen_map: dict[str, int] = {}
+    for b in (2, 3, 4, 5):
+        bq = bucket_quotas[b]
+        t0_rows: list[tuple[str, int]] = []
+        t1_rows: list[tuple[str, int]] = []
+        t2_rows: list[tuple[str, int]] = []
+        for sk, wt in tier_phrases[0].items():
+            ns = sk.count("'") + 1
+            if (ns == b) or (b == 5 and ns >= 5):
+                eff = max(int(wt), 250000) if sk in pinned_keys else int(wt)
+                t0_rows.append((sk, eff))
+        for sk, wt in tier_phrases[1].items():
+            if sk in tier_phrases[0]:
+                continue
+            ns = sk.count("'") + 1
+            if (ns == b) or (b == 5 and ns >= 5):
+                t1_rows.append((sk, min(1800, max(120, int(wt)))))
+        for sk, wt in tier_phrases[2].items():
+            if sk in tier_phrases[0] or sk in tier_phrases[1]:
+                continue
+            ns = sk.count("'") + 1
+            if (ns == b) or (b == 5 and ns >= 5):
+                # Rescale synthetic unannotated score into gentle supplement band [110..1400]
+                scaled = min(2800, max(200, 350 + int(240.0 * math.log1p(max(1, wt)))))
+                t2_rows.append((sk, scaled))
+
+        t0_rows.sort(key=lambda item: (-item[1], item[0]))
+        t1_rows.sort(key=lambda item: (-item[1], item[0]))
+        t2_rows.sort(key=lambda item: (-item[1], item[0]))
+
+        q_t0 = int(bq * 0.62)
+        q_t1 = int(bq * 0.18)
+        picked_0 = t0_rows[:q_t0]
+        rem_after_0 = bq - len(picked_0)
+        picked_1 = t1_rows[: max(q_t1, rem_after_0 // 2)]
+        rem_after_1 = bq - len(picked_0) - len(picked_1)
+        picked_2 = t2_rows[: max(0, rem_after_1)]
+        still_rem = bq - len(picked_0) - len(picked_1) - len(picked_2)
+        if still_rem > 0 and len(t0_rows) > len(picked_0):
+            picked_0.extend(t0_rows[len(picked_0) : len(picked_0) + still_rem])
+
+        for sk, wt in (*picked_0, *picked_1, *picked_2):
+            if wt > chosen_map.get(sk, 0):
+                chosen_map[sk] = wt
+
+    selected_phrases = sorted(chosen_map.items(), key=lambda item: (-item[1], item[0]))
     phrase_entries: list[list[Any]] = [[sk, wt] for sk, wt in selected_phrases[:limit]]
 
     compact_bigrams: dict[str, list[list[Any]]] = {}
@@ -508,7 +587,7 @@ def get_pinyin_phrase_skeletons(
         if top_next:
             compact_bigrams[prev_syl] = [[nxt, int(cnt)] for nxt, cnt in top_next]
 
-    version = f"pinyin-skeletons-v6:{key.get('reloadEpoch', 0)}:{len(phrase_entries)}"
+    version = f"pinyin-skeletons-v7:{key.get('reloadEpoch', 0)}:{len(phrase_entries)}"
     try:
         atomic_write_json(
             cache,
@@ -583,4 +662,5 @@ __all__ = [
     "get_pinyin_phrase_skeletons",
     "get_pinyin_swipe_entries",
     "get_rime_embedded_english_entries",
+    "list_mandarin_dict_files_and_sig",
 ]

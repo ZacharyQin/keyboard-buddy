@@ -19,15 +19,17 @@ Scheme D Reserved Slot (`OptionalNativeSoCtcEncoder`):
 """
 from __future__ import annotations
 
+import array
 import ctypes
 from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
 from typing import Any, Protocol, Sequence
+import weakref
 
 from .paths import KBPaths
-from .swipe_lexicon import _BASELINE_PHRASE_SKELETONS, get_pinyin_phrase_skeletons
+from .swipe_lexicon import _BASELINE_PHRASE_SKELETONS, get_pinyin_phrase_skeletons, list_mandarin_dict_files_and_sig
 
 
 _HIGH_FREQ_SYLLABLES: tuple[str, ...] = (
@@ -220,9 +222,9 @@ _HUBER_U2_SEG = 1.85
 _SHAPE_CHANNEL_WEIGHT = 0.90
 _TEMPORAL_GRACE_MS = 28.0
 _TEMPORAL_SCALE_MS = 42.0
-_LOOP_BOUNDARY_COST = 1.12
+_LOOP_BOUNDARY_COST = 0.62
 _PHRASE_LOOP_BOUNDARY_COST = 0.48
-_UNSEEN_BIGRAM_COST = 1.25
+_UNSEEN_BIGRAM_COST = 0.92
 
 
 def _aniso_anchor_cost(px: float, py: float, kx: float, ky: float) -> float:
@@ -542,18 +544,7 @@ class KinematicStrokeEncoder:
 
 
 class OptionalNativeSoCtcEncoder:
-    """Scheme D reserved slot: loads a self-contained precompiled Linux C ABI module via ctypes.
-
-    Expected C ABI (to be precompiled offline on `zachstation` without PyTorch/ONNX dependencies):
-      int kb_swipe_ctc_version(void); // returns 1
-      int kb_swipe_ctc_score_stream(
-          const float* pts_xyt_seg, // [n_pts * 4] normalized (x, y, t_ms, seg)
-          int n_pts,
-          const float* key_cxcyrxry, // [26 * 4] normalized (cx, cy, rx, ry)
-          int n_keys,
-          float* out_log_probs_27 // [n_pts * 27] log P(a..z, blank | frame)
-      ); // returns 0 on success
-    """
+    """Scheme D native C11 neural TCN-CTC encoder & frame-synchronous Prefix-Trie beam decoder."""
 
     name = "native-so-ctc-d-v1"
     ABI_VERSION = 1
@@ -568,6 +559,18 @@ class OptionalNativeSoCtcEncoder:
         self._fallback = fallback or KinematicStrokeEncoder()
         self._lib: ctypes.CDLL | None = None
         self._score_fn = score_fn
+        self._resample_fn: Any = None
+        self._trie_create_fn: Any = None
+        self._trie_destroy_fn: Any = None
+        self._decode_trie_fn: Any = None
+        self._ptrie_create_fn: Any = None
+        self._ptrie_destroy_fn: Any = None
+        self._ptrie_has_phrase_fn: Any = None
+        self._decode_ptrie_fn: Any = None
+        self._ptrie_handle: int = 0
+        self._ptrie_sig: str = ""
+        self._ptrie_finalizer: Any = None
+
         if self._score_fn is None and self.module_path.is_file() and not self.module_path.is_symlink():
             try:
                 cdll = ctypes.CDLL(str(self.module_path))
@@ -588,6 +591,99 @@ class OptionalNativeSoCtcEncoder:
                             ]
                             fn.restype = ctypes.c_int
                             self._score_fn = fn
+                        if hasattr(cdll, "kb_swipe_ctc_resample"):
+                            rfn = cdll.kb_swipe_ctc_resample
+                            rfn.argtypes = [
+                                ctypes.POINTER(ctypes.c_float),
+                                ctypes.c_int,
+                                ctypes.POINTER(ctypes.c_float),
+                                ctypes.c_int,
+                                ctypes.POINTER(ctypes.c_float),
+                                ctypes.c_int,
+                                ctypes.POINTER(ctypes.c_int),
+                                ctypes.POINTER(ctypes.c_float),
+                            ]
+                            rfn.restype = ctypes.c_int
+                            self._resample_fn = rfn
+                        if (
+                            hasattr(cdll, "kb_swipe_ctc_trie_create")
+                            and hasattr(cdll, "kb_swipe_ctc_trie_destroy")
+                            and hasattr(cdll, "kb_swipe_ctc_decode_trie")
+                        ):
+                            cfn = cdll.kb_swipe_ctc_trie_create
+                            cfn.argtypes = [
+                                ctypes.c_int,
+                                ctypes.POINTER(ctypes.c_int32),
+                                ctypes.POINTER(ctypes.c_float),
+                                ctypes.POINTER(ctypes.c_int32),
+                                ctypes.c_int,
+                                ctypes.POINTER(ctypes.c_int32),
+                                ctypes.c_int,
+                                ctypes.c_char_p,
+                                ctypes.POINTER(ctypes.c_float),
+                                ctypes.POINTER(ctypes.c_int32),
+                                ctypes.POINTER(ctypes.c_int32),
+                                ctypes.POINTER(ctypes.c_int32),
+                                ctypes.POINTER(ctypes.c_uint8),
+                                ctypes.c_int,
+                                ctypes.POINTER(ctypes.c_float),
+                                ctypes.POINTER(ctypes.c_float),
+                            ]
+                            cfn.restype = ctypes.c_void_p
+                            dfn = cdll.kb_swipe_ctc_trie_destroy
+                            dfn.argtypes = [ctypes.c_void_p]
+                            dfn.restype = None
+                            dec_fn = cdll.kb_swipe_ctc_decode_trie
+                            dec_fn.argtypes = [
+                                ctypes.c_void_p,
+                                ctypes.POINTER(ctypes.c_float),
+                                ctypes.c_int,
+                                ctypes.c_int,
+                                ctypes.c_int,
+                                ctypes.c_int,
+                                ctypes.c_float,
+                                ctypes.c_float,
+                                ctypes.c_int,
+                                ctypes.c_char_p,
+                                ctypes.POINTER(ctypes.c_float),
+                            ]
+                            dec_fn.restype = ctypes.c_int
+                            self._trie_create_fn = cfn
+                            self._trie_destroy_fn = dfn
+                            self._decode_trie_fn = dec_fn
+                        if (
+                            hasattr(cdll, "kb_swipe_ctc_ptrie_create")
+                            and hasattr(cdll, "kb_swipe_ctc_ptrie_destroy")
+                            and hasattr(cdll, "kb_swipe_ctc_ptrie_has_phrase")
+                            and hasattr(cdll, "kb_swipe_ctc_decode_ptrie")
+                        ):
+                            pcfn = cdll.kb_swipe_ctc_ptrie_create
+                            pcfn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+                            pcfn.restype = ctypes.c_void_p
+                            pdfn = cdll.kb_swipe_ctc_ptrie_destroy
+                            pdfn.argtypes = [ctypes.c_void_p]
+                            pdfn.restype = None
+                            phfn = cdll.kb_swipe_ctc_ptrie_has_phrase
+                            phfn.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+                            phfn.restype = ctypes.c_int
+                            pdec_fn = cdll.kb_swipe_ctc_decode_ptrie
+                            pdec_fn.argtypes = [
+                                ctypes.c_void_p,
+                                ctypes.POINTER(ctypes.c_float),
+                                ctypes.c_int,
+                                ctypes.c_int,
+                                ctypes.c_int,
+                                ctypes.c_float,
+                                ctypes.c_float,
+                                ctypes.c_int,
+                                ctypes.c_char_p,
+                                ctypes.POINTER(ctypes.c_float),
+                            ]
+                            pdec_fn.restype = ctypes.c_int
+                            self._ptrie_create_fn = pcfn
+                            self._ptrie_destroy_fn = pdfn
+                            self._ptrie_has_phrase_fn = phfn
+                            self._decode_ptrie_fn = pdec_fn
             except OSError:
                 self._lib = None
                 self._score_fn = None
@@ -595,6 +691,416 @@ class OptionalNativeSoCtcEncoder:
     @property
     def available(self) -> bool:
         return self._lib is not None or self._score_fn is not None
+
+    @property
+    def has_native_trie_decoder(self) -> bool:
+        return (
+            self._lib is not None
+            and self._score_fn is not None
+            and self._resample_fn is not None
+            and self._trie_create_fn is not None
+            and self._trie_destroy_fn is not None
+            and self._decode_trie_fn is not None
+        )
+
+    @property
+    def has_native_ptrie(self) -> bool:
+        return (
+            self._lib is not None
+            and self._score_fn is not None
+            and self._resample_fn is not None
+            and self._ptrie_create_fn is not None
+            and self._ptrie_destroy_fn is not None
+            and self._ptrie_has_phrase_fn is not None
+            and self._decode_ptrie_fn is not None
+        )
+
+    def configure_mandarin_ptrie(
+        self,
+        dict_files: Sequence[str],
+        cache_bin_path: Path | str | None = None,
+        cache_sig: str = "baseline",
+    ) -> bool:
+        if not self.has_native_ptrie:
+            return False
+        if self._ptrie_handle and self._ptrie_sig == cache_sig:
+            return True
+        files_b = "\n".join(str(p) for p in dict_files if p).encode("utf-8")
+        cache_b = str(cache_bin_path).encode("utf-8") if cache_bin_path else None
+        sig_b = str(cache_sig).encode("utf-8") if cache_sig else None
+        try:
+            new_handle = self._ptrie_create_fn(files_b, cache_b, sig_b)
+        except Exception:
+            return False
+        if not new_handle:
+            return False
+        if self._ptrie_finalizer is not None:
+            self._ptrie_finalizer()
+            self._ptrie_finalizer = None
+        handle_int = int(new_handle)
+        destroy_fn = self._ptrie_destroy_fn
+        lib_ref = self._lib
+
+        def _cleanup_ptrie(ptr_val: int, _keep_lib: Any = lib_ref) -> None:
+            destroy_fn(ctypes.c_void_p(ptr_val))
+
+        self._ptrie_handle = handle_int
+        self._ptrie_sig = cache_sig
+        self._ptrie_finalizer = weakref.finalize(self, _cleanup_ptrie, handle_int)
+        return True
+
+    def has_mandarin_phrase(self, skeleton: str) -> bool:
+        if not self.has_native_ptrie:
+            return False
+        if not self._ptrie_handle and not self.configure_mandarin_ptrie((), None, "baseline"):
+            return False
+        sk = str(skeleton or "").strip().lower().strip("'")
+        if not sk:
+            return False
+        try:
+            return bool(self._ptrie_has_phrase_fn(ctypes.c_void_p(self._ptrie_handle), sk.encode("utf-8")))
+        except Exception:
+            return False
+
+    def decode_mandarin_ptrie(
+        self,
+        raw_points: Sequence[dict[str, Any]],
+        layout: KeyLayout,
+        beam_width: int = 96,
+        top_k: int = 6,
+        max_syllables: int = 8,
+    ) -> list[DecodedCandidate] | None:
+        if not self.has_native_ptrie:
+            return None
+        if not self._ptrie_handle and not self.configure_mandarin_ptrie((), None, "baseline"):
+            return None
+        raw_arr, n_raw = self._pack_raw_points(raw_points, layout)
+        if n_raw < 2:
+            return []
+        keys_buf = self._make_keys_buf(layout)
+        raw_buf = (ctypes.c_float * len(raw_arr)).from_buffer(raw_arr)
+        frames_buf = (ctypes.c_float * (4 * 224))()
+        is_tap = ctypes.c_int(0)
+        path_len = ctypes.c_float(0.0)
+        try:
+            t_frames = int(
+                self._resample_fn(
+                    raw_buf,
+                    n_raw,
+                    keys_buf,
+                    26,
+                    frames_buf,
+                    224,
+                    ctypes.byref(is_tap),
+                    ctypes.byref(path_len),
+                )
+            )
+        except Exception:
+            return None
+        if t_frames <= 0 or is_tap.value != 0:
+            return []
+
+        lp_buf = (ctypes.c_float * (27 * t_frames))()
+        try:
+            rc = int(self._score_fn(frames_buf, t_frames, keys_buf, 26, lp_buf))
+        except Exception:
+            return None
+        if rc != 0:
+            return None
+
+        k_cap = max(1, int(top_k))
+        out_txt = ctypes.create_string_buffer(k_cap * 128)
+        out_costs = (ctypes.c_float * (k_cap * 3))()
+        try:
+            n_out = int(
+                self._decode_ptrie_fn(
+                    ctypes.c_void_p(self._ptrie_handle),
+                    lp_buf,
+                    t_frames,
+                    max(16, int(beam_width)),
+                    max(1, int(max_syllables)),
+                    0.55,
+                    0.75,
+                    k_cap,
+                    out_txt,
+                    out_costs,
+                )
+            )
+        except Exception:
+            return None
+        if n_out < 0:
+            return None
+
+        out: list[DecodedCandidate] = []
+        raw_bytes = out_txt.raw
+        for idx in range(n_out):
+            txt_b = raw_bytes[idx * 128 : (idx + 1) * 128].split(b"\x00", 1)[0]
+            text = txt_b.decode("utf-8", errors="replace")
+            if not text:
+                continue
+            tot = float(out_costs[3 * idx])
+            sp = float(out_costs[3 * idx + 1])
+            pr = float(out_costs[3 * idx + 2])
+            out.append(
+                DecodedCandidate(
+                    text=text,
+                    cost=round(tot, 4),
+                    spatial_cost=round(sp, 4),
+                    prior_cost=round(pr, 4),
+                )
+            )
+        return out
+
+    @staticmethod
+    def _make_keys_buf(layout: KeyLayout) -> ctypes.Array[ctypes.c_float]:
+        keys_buf = (ctypes.c_float * (4 * 26))()
+        for k in range(26):
+            off = 4 * k
+            keys_buf[off] = layout.centers[k][0]
+            keys_buf[off + 1] = layout.centers[k][1]
+            keys_buf[off + 2] = layout.radii[k][0]
+            keys_buf[off + 3] = layout.radii[k][1]
+        return keys_buf
+
+    @staticmethod
+    def _pack_raw_points(raw_points: Sequence[dict[str, Any]], layout: KeyLayout) -> tuple[array.array[float], int]:
+        unit = layout.key_unit
+        raw_arr = array.array("f")
+        last_t = 0.0
+        has_pt = False
+        n_pts = 0
+        for item in raw_points:
+            if not isinstance(item, dict):
+                continue
+            try:
+                x = float(item["x"]) / unit
+                y = float(item["y"]) / unit
+                t = float(item.get("t", item.get("time", last_t)))
+                seg = float(int(item.get("seg", 0)))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(t)):
+                continue
+            if not has_pt:
+                last_t = t
+                has_pt = True
+            elif t < last_t:
+                t = last_t
+            else:
+                last_t = t
+            raw_arr.extend((x, y, t, seg))
+            n_pts += 1
+        return raw_arr, n_pts
+
+    def _get_or_create_c_trie(self, trie: "_PrefixTrie") -> int | None:
+        if not self.has_native_trie_decoder or self._lib is None:
+            return None
+        lib_id = id(self._lib)
+        cached = trie._c_handles.get(lib_id)
+        if cached is not None:
+            return cached[0]
+
+        n_nodes = len(trie.children)
+        if n_nodes <= 0:
+            return None
+        ch_arr = array.array("i", [-1]) * (n_nodes * 26)
+        for u, cmap in enumerate(trie.children):
+            base = u * 26
+            for k, v in cmap.items():
+                ch_arr[base + k] = v
+
+        min_sub = array.array("f", [99.0]) * n_nodes
+        for u in range(n_nodes - 1, -1, -1):
+            best = min((c.prior_cost for c in trie.completions_at[u]), default=99.0)
+            for v in trie.children[u].values():
+                if min_sub[v] < best:
+                    best = min_sub[v]
+            min_sub[u] = 0.0 if best > 50.0 else best
+
+        comp_off = array.array("i", [0])
+        all_comps: list[_TrieCompletion] = []
+        for u in range(n_nodes):
+            all_comps.extend(trie.completions_at[u])
+            comp_off.append(len(all_comps))
+        n_comps = len(all_comps)
+        if n_comps <= 0:
+            return None
+
+        has_bg = bool(trie.bigram_costs)
+        if has_bg:
+            syl_set = set(trie.bigram_costs.keys())
+            for c in all_comps:
+                if c.first_syl:
+                    syl_set.add(c.first_syl)
+                if c.last_syl:
+                    syl_set.add(c.last_syl)
+            syl_list = sorted(syl_set)
+            syl_to_id = {s: i for i, s in enumerate(syl_list)}
+            n_syls = len(syl_list)
+            bg1 = array.array("f", [0.0]) * (n_syls * n_syls)
+            bg2 = array.array("f", [0.0]) * (n_syls * n_syls)
+            for i, ps in enumerate(syl_list):
+                row = trie.bigram_costs.get(ps) or {}
+                base = i * n_syls
+                for j, ns in enumerate(syl_list):
+                    bc = row.get(ns)
+                    bg1[base + j] = (_LOOP_BOUNDARY_COST + bc) if bc is not None else (_LOOP_BOUNDARY_COST + _UNSEEN_BIGRAM_COST)
+                    bg2[base + j] = (_PHRASE_LOOP_BOUNDARY_COST + bc) if bc is not None else (_PHRASE_LOOP_BOUNDARY_COST + 0.85)
+        else:
+            syl_to_id = {}
+            n_syls = 0
+            bg1 = array.array("f", [0.0])
+            bg2 = array.array("f", [0.0])
+
+        str_off = array.array("i", [0])
+        c_prior = array.array("f")
+        c_fs = array.array("i")
+        c_ls = array.array("i")
+        c_ns = array.array("i")
+        c_loop = array.array("B")
+        chunks: list[bytes] = []
+        pos = 0
+        for c in all_comps:
+            eb = c.text.encode("utf-8")
+            chunks.append(eb)
+            pos += len(eb)
+            str_off.append(pos)
+            c_prior.append(c.prior_cost)
+            c_fs.append(syl_to_id.get(c.first_syl, -1) if has_bg else -1)
+            c_ls.append(syl_to_id.get(c.last_syl, -1) if has_bg else -1)
+            c_ns.append(c.n_syl)
+            c_loop.append(1 if c.can_loop else 0)
+        pool = b"".join(chunks) or b"\x00"
+
+        ptr_i = lambda a: (ctypes.c_int32 * len(a)).from_buffer(a)
+        ptr_f = lambda a: (ctypes.c_float * len(a)).from_buffer(a)
+        ptr_b = lambda a: (ctypes.c_uint8 * len(a)).from_buffer(a)
+
+        handle = self._trie_create_fn(
+            n_nodes,
+            ptr_i(ch_arr),
+            ptr_f(min_sub),
+            ptr_i(comp_off),
+            n_comps,
+            ptr_i(str_off),
+            len(pool),
+            pool,
+            ptr_f(c_prior),
+            ptr_i(c_fs),
+            ptr_i(c_ls),
+            ptr_i(c_ns),
+            ptr_b(c_loop),
+            n_syls,
+            ptr_f(bg1) if n_syls > 0 else None,
+            ptr_f(bg2) if n_syls > 0 else None,
+        )
+        if not handle:
+            return None
+        destroy_fn = self._trie_destroy_fn
+        lib_ref = self._lib
+
+        def _cleanup(ptr_val: int, _keep_lib: Any = lib_ref) -> None:
+            destroy_fn(ctypes.c_void_p(ptr_val))
+
+        fin = weakref.finalize(trie, _cleanup, int(handle))
+        trie._c_handles[lib_id] = (int(handle), fin)
+        return int(handle)
+
+    def decode_single_native(
+        self,
+        raw_points: Sequence[dict[str, Any]],
+        layout: KeyLayout,
+        trie: "_PrefixTrie",
+        loop_syllables: bool,
+        beam_width: int,
+        top_k: int,
+        max_syllables: int = 8,
+    ) -> list[DecodedCandidate] | None:
+        if not self.has_native_trie_decoder:
+            return None
+        raw_arr, n_raw = self._pack_raw_points(raw_points, layout)
+        if n_raw < 2:
+            return []
+        keys_buf = self._make_keys_buf(layout)
+        raw_buf = (ctypes.c_float * len(raw_arr)).from_buffer(raw_arr)
+        frames_buf = (ctypes.c_float * (4 * 224))()
+        is_tap = ctypes.c_int(0)
+        path_len = ctypes.c_float(0.0)
+        try:
+            t_frames = int(
+                self._resample_fn(
+                    raw_buf,
+                    n_raw,
+                    keys_buf,
+                    26,
+                    frames_buf,
+                    224,
+                    ctypes.byref(is_tap),
+                    ctypes.byref(path_len),
+                )
+            )
+        except Exception:
+            return None
+        if t_frames <= 0 or is_tap.value != 0:
+            return []
+
+        lp_buf = (ctypes.c_float * (27 * t_frames))()
+        try:
+            rc = int(self._score_fn(frames_buf, t_frames, keys_buf, 26, lp_buf))
+        except Exception:
+            return None
+        if rc != 0:
+            return None
+
+        c_trie = self._get_or_create_c_trie(trie)
+        if not c_trie:
+            return None
+
+        k_cap = max(1, int(top_k))
+        out_txt = ctypes.create_string_buffer(k_cap * 128)
+        out_costs = (ctypes.c_float * (k_cap * 3))()
+        ac_scale = 0.55
+        pr_scale = 0.75 if loop_syllables else 0.45
+        try:
+            n_out = int(
+                self._decode_trie_fn(
+                    ctypes.c_void_p(c_trie),
+                    lp_buf,
+                    t_frames,
+                    1 if loop_syllables else 0,
+                    max(16, int(beam_width)),
+                    max(1, int(max_syllables)),
+                    ac_scale,
+                    pr_scale,
+                    k_cap,
+                    out_txt,
+                    out_costs,
+                )
+            )
+        except Exception:
+            return None
+        if n_out < 0:
+            return None
+
+        out: list[DecodedCandidate] = []
+        raw_bytes = out_txt.raw
+        for idx in range(n_out):
+            txt_b = raw_bytes[idx * 128 : (idx + 1) * 128].split(b"\x00", 1)[0]
+            text = txt_b.decode("utf-8", errors="replace")
+            if not text:
+                continue
+            tot = float(out_costs[3 * idx])
+            sp = float(out_costs[3 * idx + 1])
+            pr = float(out_costs[3 * idx + 2])
+            out.append(
+                DecodedCandidate(
+                    text=text,
+                    cost=round(tot, 4),
+                    spatial_cost=round(sp, 4),
+                    prior_cost=round(pr, 4),
+                )
+            )
+        return out
 
     def encode_stream(
         self,
@@ -606,6 +1112,70 @@ class OptionalNativeSoCtcEncoder:
         if base is None or self._score_fn is None or not base.points:
             return base
 
+        keys_buf = self._make_keys_buf(layout)
+
+        # When backed by the real C .so resampler, score dense uniform frames first so dilated
+        # TCN receptive fields stay calibrated on 2-cursor dual-trackpad streams too.
+        if self._resample_fn is not None:
+            raw_arr, n_raw = self._pack_raw_points(raw_points, layout)
+            if n_raw >= 1:
+                raw_buf = (ctypes.c_float * len(raw_arr)).from_buffer(raw_arr)
+                frames_buf = (ctypes.c_float * (4 * 224))()
+                is_tap = ctypes.c_int(0)
+                plen = ctypes.c_float(0.0)
+                try:
+                    t_frames = int(
+                        self._resample_fn(
+                            raw_buf,
+                            n_raw,
+                            keys_buf,
+                            26,
+                            frames_buf,
+                            224,
+                            ctypes.byref(is_tap),
+                            ctypes.byref(plen),
+                        )
+                    )
+                    if t_frames > 0:
+                        lp_dense = (ctypes.c_float * (27 * t_frames))()
+                        if int(self._score_fn(frames_buf, t_frames, keys_buf, 26, lp_dense)) == 0:
+                            dense_pts = [
+                                (
+                                    float(frames_buf[4 * t]),
+                                    float(frames_buf[4 * t + 1]),
+                                    float(frames_buf[4 * t + 2]),
+                                    int(round(float(frames_buf[4 * t + 3]))),
+                                )
+                                for t in range(t_frames)
+                            ]
+                            dense_rows = [
+                                tuple(float(lp_dense[27 * t + c]) for c in range(27))
+                                for t in range(t_frames)
+                            ]
+                            wp_rows: list[tuple[float, ...]] = []
+                            for wp in base.points:
+                                best_t = min(
+                                    range(t_frames),
+                                    key=lambda ti: (
+                                        (0.0 if dense_pts[ti][3] == wp.seg else 25.0)
+                                        + _dist_sq(wp.x, wp.y, dense_pts[ti][0], dense_pts[ti][1])
+                                        + 1e-5 * abs(wp.t - dense_pts[ti][2])
+                                    ),
+                                )
+                                wp_rows.append(dense_rows[best_t])
+                            return EncodedStream(
+                                hand=base.hand,
+                                points=base.points,
+                                is_tap=base.is_tap,
+                                is_long_rest=base.is_long_rest,
+                                num_segments=base.num_segments,
+                                path_length=base.path_length,
+                                duration_ms=base.duration_ms,
+                                key_posteriors=tuple(wp_rows),
+                            )
+                except Exception:
+                    return base
+
         m = len(base.points)
         pts_buf = (ctypes.c_float * (4 * m))()
         for i, wp in enumerate(base.points):
@@ -615,14 +1185,6 @@ class OptionalNativeSoCtcEncoder:
             pts_buf[off + 2] = wp.t
             pts_buf[off + 3] = float(wp.seg)
 
-        keys_buf = (ctypes.c_float * (4 * 26))()
-        for k in range(26):
-            off = 4 * k
-            keys_buf[off] = layout.centers[k][0]
-            keys_buf[off + 1] = layout.centers[k][1]
-            keys_buf[off + 2] = layout.radii[k][0]
-            keys_buf[off + 3] = layout.radii[k][1]
-
         out_buf = (ctypes.c_float * (27 * m))()
         try:
             rc = int(self._score_fn(pts_buf, m, keys_buf, 26, out_buf))
@@ -631,11 +1193,7 @@ class OptionalNativeSoCtcEncoder:
         if rc != 0:
             return base
 
-        rows: list[tuple[float, ...]] = []
-        for i in range(m):
-            base_idx = 27 * i
-            row = tuple(float(out_buf[base_idx + c]) for c in range(27))
-            rows.append(row)
+        rows = [tuple(float(out_buf[27 * i + c]) for c in range(27)) for i in range(m)]
         return EncodedStream(
             hand=base.hand,
             points=base.points,
@@ -663,13 +1221,14 @@ class _TrieCompletion:
 class _PrefixTrie:
     """Compact flat-array Prefix-Trie supporting multiple homographic Mandarin segmentations."""
 
-    __slots__ = ("children", "completions_at", "bigram_costs", "version")
+    __slots__ = ("children", "completions_at", "bigram_costs", "version", "_c_handles", "__weakref__")
 
     def __init__(self, version: str = ""):
         self.version = version
         self.children: list[dict[int, int]] = [{}]
         self.completions_at: list[tuple[_TrieCompletion, ...]] = [()]
         self.bigram_costs: dict[str, dict[str, float]] = {}
+        self._c_handles: dict[int, tuple[int, Any]] = {}
 
     def insert(
         self,
@@ -767,19 +1326,31 @@ def build_mandarin_syllable_trie(
     trie = _PrefixTrie(version=version)
 
     # 1. Insert all 411 closed Mandarin syllables (all eligible for open-sentence looping)
+    _umlaut_aliases = {"nv": "nu", "lv": "lu", "nve": "nue", "lve": "lue"}
     for syl, prior_cost in MANDARIN_SYLLABLE_PRIORS.items():
-        trie.insert(
-            syl,
-            _TrieCompletion(
-                text=syl,
-                prior_cost=prior_cost,
-                first_syl=syl,
-                last_syl=syl,
-                n_syl=1,
-                can_loop=True,
-            ),
-            max_per_node=3,
+        comp = _TrieCompletion(
+            text=syl,
+            prior_cost=prior_cost,
+            first_syl=syl,
+            last_syl=syl,
+            n_syl=1,
+            can_loop=True,
         )
+        trie.insert(syl, comp, max_per_node=3)
+        alias_raw = _umlaut_aliases.get(syl)
+        if alias_raw:
+            trie.insert(
+                alias_raw,
+                _TrieCompletion(
+                    text=syl,
+                    prior_cost=prior_cost + 0.10,
+                    first_syl=syl,
+                    last_syl=syl,
+                    n_syl=1,
+                    can_loop=True,
+                ),
+                max_per_node=3,
+            )
 
     # 2. Insert real Rime multi-syllable phrase skeletons
     source_phrases: Sequence[Sequence[Any]] = (
@@ -829,18 +1400,30 @@ def build_mandarin_syllable_trie(
                 two_syl_rank += 1
             prior_cost = 1.45 * (1.0 - (lf / m_log))
             can_loop = (n_syl == 2)
-        trie.insert(
-            raw_letters,
-            _TrieCompletion(
-                text=skeleton,
-                prior_cost=prior_cost,
-                first_syl=syls[0],
-                last_syl=syls[-1],
-                n_syl=n_syl,
-                can_loop=can_loop,
-            ),
-            max_per_node=3,
+        p_comp = _TrieCompletion(
+            text=skeleton,
+            prior_cost=prior_cost,
+            first_syl=syls[0],
+            last_syl=syls[-1],
+            n_syl=n_syl,
+            can_loop=can_loop,
         )
+        trie.insert(raw_letters, p_comp, max_per_node=3)
+        if any(s in _umlaut_aliases for s in syls):
+            alias_letters = "".join(_umlaut_aliases.get(s, s) for s in syls)
+            if alias_letters != raw_letters:
+                trie.insert(
+                    alias_letters,
+                    _TrieCompletion(
+                        text=skeleton,
+                        prior_cost=prior_cost + 0.10,
+                        first_syl=syls[0],
+                        last_syl=syls[-1],
+                        n_syl=n_syl,
+                        can_loop=can_loop,
+                    ),
+                    max_per_node=3,
+                )
 
     # 3. Populate syllable Bigram transition cost table
     bg_costs: dict[str, dict[str, float]] = {}
@@ -1394,6 +1977,9 @@ class SwipeDecoder:
         self._en_cache_key: tuple[str, int] = ("", 0)
         self._zh_trie: _PrefixTrie = _DEFAULT_MANDARIN_TRIE
         self._zh_cache_key: tuple[str, int] = ("default", 0)
+        self._zh_known_phrases: set[str] = {sk for sk, _wt in _BASELINE_PHRASE_SKELETONS}
+        self._use_native_ptrie: bool = isinstance(self.encoder, OptionalNativeSoCtcEncoder) and self.encoder.has_native_ptrie
+        self._lazy_zh_paths: KBPaths | None = None
 
     @classmethod
     def for_paths(cls, paths: KBPaths, preload_mandarin: bool = True) -> "SwipeDecoder":
@@ -1404,13 +1990,20 @@ class SwipeDecoder:
             ctc = OptionalNativeSoCtcEncoder(opt_so, fallback=kinematic)
             if ctc.available:
                 dec = cls(encoder=ctc)
+        dec._lazy_zh_paths = paths
         if preload_mandarin:
             try:
+                if dec.has_native_ptrie and dec.set_mandarin_dict_sources(paths):
+                    return dec
                 ver, phrases, bigrams = get_pinyin_phrase_skeletons(paths)
                 dec.set_mandarin_lexicon(ver, phrases, bigrams)
             except Exception:
                 pass
         return dec
+
+    @property
+    def has_native_ptrie(self) -> bool:
+        return isinstance(self.encoder, OptionalNativeSoCtcEncoder) and self.encoder.has_native_ptrie
 
     @property
     def has_english_lexicon(self) -> bool:
@@ -1427,17 +2020,57 @@ class SwipeDecoder:
         self._en_trie = None
         self._en_cache_key = ("", 0)
 
+    def set_mandarin_dict_sources(self, paths: KBPaths) -> bool:
+        self._lazy_zh_paths = paths
+        if not isinstance(self.encoder, OptionalNativeSoCtcEncoder) or not self.encoder.has_native_ptrie:
+            return False
+        dict_files, sig = list_mandarin_dict_files_and_sig(paths)
+        try:
+            paths.cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_bin: Path | None = paths.cache_dir / "pinyin-ptrie-v4.bin"
+        except OSError:
+            cache_bin = None
+        ok = self.encoder.configure_mandarin_ptrie(dict_files, cache_bin, sig)
+        if ok:
+            self._use_native_ptrie = True
+        return ok
+
     def set_mandarin_lexicon(
         self,
         version: str,
         phrase_entries: Sequence[Sequence[Any]],
         bigram_table: dict[str, list[list[Any]]] | None = None,
     ) -> None:
+        self._use_native_ptrie = False
         key = (str(version), len(phrase_entries))
         if self._zh_cache_key == key:
             return
         self._zh_trie = build_mandarin_syllable_trie(version, phrase_entries, bigram_table)
+        self._zh_known_phrases = {
+            str(row[0]).strip().lower().strip("'")
+            for row in phrase_entries
+            if len(row) >= 2 and str(row[0]).strip()
+        }
         self._zh_cache_key = key
+
+    def _ensure_python_zh_trie(self) -> None:
+        if self._zh_cache_key != ("default", 0) or self._lazy_zh_paths is None:
+            return
+        try:
+            ver, phrases, bigrams = get_pinyin_phrase_skeletons(self._lazy_zh_paths)
+            keep_native = self._use_native_ptrie
+            self.set_mandarin_lexicon(ver, phrases, bigrams)
+            self._use_native_ptrie = keep_native
+        except Exception:
+            pass
+
+    def is_known_phrase(self, skeleton: str) -> bool:
+        sk = str(skeleton or "").strip().lower().strip("'")
+        if not sk or "'" not in sk:
+            return False
+        if isinstance(self.encoder, OptionalNativeSoCtcEncoder) and self.encoder.has_native_ptrie and self._use_native_ptrie:
+            return self.encoder.has_mandarin_phrase(sk)
+        return sk in self._zh_known_phrases
 
     def _encode_trace_streams(
         self,
@@ -1466,6 +2099,27 @@ class SwipeDecoder:
             return "pads", []
         return "pads", streams
 
+    @staticmethod
+    def _extract_single_raw_stream(trace: dict[str, Any]) -> list[dict[str, Any]] | None:
+        mode = str(trace.get("mode") or "touch").strip().lower()
+        points_obj = trace.get("points")
+        if not isinstance(points_obj, dict):
+            return []
+        if mode == "touch":
+            raw_touch = points_obj.get("touch")
+            return raw_touch if isinstance(raw_touch, list) else []
+        raw_l = points_obj.get("left")
+        raw_r = points_obj.get("right")
+        has_l = isinstance(raw_l, list) and len(raw_l) > 0
+        has_r = isinstance(raw_r, list) and len(raw_r) > 0
+        if has_l and has_r:
+            return None
+        if has_l:
+            return raw_l
+        if has_r:
+            return raw_r
+        return []
+
     def decode_english(
         self,
         trace: dict[str, Any],
@@ -1477,6 +2131,22 @@ class SwipeDecoder:
         layout = KeyLayout.from_payload(keys)
         if layout is None:
             return []
+        if isinstance(self.encoder, OptionalNativeSoCtcEncoder) and self.encoder.has_native_trie_decoder:
+            single_raw = self._extract_single_raw_stream(trace)
+            if single_raw is not None:
+                if not single_raw:
+                    return []
+                native_res = self.encoder.decode_single_native(
+                    single_raw,
+                    layout,
+                    self._en_trie,
+                    loop_syllables=False,
+                    beam_width=48,
+                    top_k=top_k,
+                    max_syllables=1,
+                )
+                if native_res is not None:
+                    return native_res
         _mode, streams = self._encode_trace_streams(trace, layout)
         if not streams:
             return []
@@ -1508,6 +2178,34 @@ class SwipeDecoder:
         layout = KeyLayout.from_payload(keys)
         if layout is None:
             return []
+        if isinstance(self.encoder, OptionalNativeSoCtcEncoder):
+            single_raw = self._extract_single_raw_stream(trace)
+            if single_raw is not None:
+                if not single_raw:
+                    return []
+                if self._use_native_ptrie and self.encoder.has_native_ptrie:
+                    ptrie_res = self.encoder.decode_mandarin_ptrie(
+                        single_raw,
+                        layout,
+                        beam_width=96,
+                        top_k=top_k,
+                        max_syllables=8,
+                    )
+                    if ptrie_res is not None:
+                        return ptrie_res
+                if self.encoder.has_native_trie_decoder:
+                    native_res = self.encoder.decode_single_native(
+                        single_raw,
+                        layout,
+                        self._zh_trie,
+                        loop_syllables=True,
+                        beam_width=96,
+                        top_k=top_k,
+                        max_syllables=8,
+                    )
+                    if native_res is not None:
+                        return native_res
+        self._ensure_python_zh_trie()
         _mode, streams = self._encode_trace_streams(trace, layout)
         if not streams:
             return []

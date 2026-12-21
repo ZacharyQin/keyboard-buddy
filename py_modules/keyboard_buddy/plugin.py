@@ -97,7 +97,8 @@ class Plugin:
         except Exception:
             pass
         paths = self._paths()
-        asyncio.create_task(asyncio.to_thread(get_pinyin_phrase_skeletons, paths))
+        if not (paths.bundles_dir / "swipe-ctc-encoder" / "libkb_swipe_ctc.so").is_file():
+            asyncio.create_task(asyncio.to_thread(get_pinyin_phrase_skeletons, paths))
         await self._reconcile_ibus(paths, force_restart=False)
 
     async def _unload(self) -> None:
@@ -340,8 +341,9 @@ class Plugin:
             }
         if lang == "pinyin":
             try:
-                ver_zh, phrases_zh, bigrams_zh = get_pinyin_phrase_skeletons(paths)
-                dec.set_mandarin_lexicon(ver_zh, phrases_zh, bigrams_zh)
+                if not (dec.has_native_ptrie and dec.set_mandarin_dict_sources(paths)):
+                    ver_zh, phrases_zh, bigrams_zh = get_pinyin_phrase_skeletons(paths)
+                    dec.set_mandarin_lexicon(ver_zh, phrases_zh, bigrams_zh)
             except Exception:
                 pass
             cands = dec.decode_pinyin(trace, keys, top_k=6)

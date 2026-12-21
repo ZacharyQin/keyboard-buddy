@@ -14,6 +14,19 @@
       "sha256": "0d05beb69be60df42230c2b9b62fea9bb6673618b720458fa9e195b84e8fccd5",
       "size": 93857,
       "wordCount": 10003
+    },
+    "swipe-ctc-encoder": {
+      "id": "swipe-ctc-encoder",
+      "kind": "ctc-encoder-bundle",
+      "name": "Neural TCN-CTC Swipe Acoustic Encoder (Linux x86_64)",
+      "description": "Opt-in zero-dependency AVX2 C11 neural CTC encoder and full-dictionary P-Trie beam decoder trained on swipe.futo.org",
+      "license": "BSD-3-Clause AND MIT",
+      "source": "https://huggingface.co/datasets/futo-org/swipe.futo.org",
+      "version": "tcn-ctc-d-v2",
+      "filename": "swipe-ctc-encoder-linux-x86_64-v1.tar.gz",
+      "sha256": "9639e89c1577f39f045f5aad09682de42b612f03beccb02053417d3773e4c066",
+      "size": 1736803,
+      "wordCount": 0
     }
   }
 }

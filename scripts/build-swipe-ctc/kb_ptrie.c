@@ -1,0 +1,1275 @@
+/*
+ * Keyboard Buddy — Syllable-Factorized Full-Dictionary Mandarin Phrase Trie & CTC Beam Decoder
+ *
+ * Indexes 100% of 2..6-syllable phrases across active Rime dictionaries (base, ext, others,
+ * tencent, custom_phrase) in ~45 MiB CSR memory with binary disk caching, nu/nv & lu/lv fuzzy
+ * Pinyin, and P-Trie-constrained nasal-coda tolerance.
+ *
+ * Target ABI: Linux x86_64, pure C11, GLIBC_2.14-max (zero libm / libstdc++ / pthread deps).
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PT_MAX_SYLS 432
+#define PT_MAX_LNODES 600
+#define PT_MAX_PHRASE_LEN 6
+#define PT_MAX_DECODE_SYLS 8
+#define PT_BLANK_IDX 26
+#define PT_NUM_CLASSES 27
+#define PT_NEG_INF (-1.0e18f)
+#define PT_NO_PRIOR 0xFFFFu
+
+/* ---------------- GLIBC_2.2.5-only inline math ---------------- */
+
+static inline float pt_expf(float x) {
+    if (x > 87.0f) x = 87.0f;
+    if (x < -87.0f) x = -87.0f;
+    float z = x * 1.4426950408889634f;
+    int k = z >= 0.0f ? (int)(z + 0.5f) : (int)(z - 0.5f);
+    float fk = (float)k;
+    float r = x - fk * 0.693145751953125f - fk * 1.428606765330187e-6f;
+    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666668f + r * 0.008333334f))));
+    union { uint32_t u; float f; } scale;
+    scale.u = (uint32_t)((k + 127) << 23);
+    return p * scale.f;
+}
+
+static inline float pt_logf(float x) {
+    if (x <= 1.0e-37f) return -85.195648f;
+    union { float f; uint32_t u; } v = { x };
+    int e = (int)((v.u >> 23) & 0xFFu) - 127;
+    v.u = (v.u & 0x007FFFFFu) | 0x3F800000u;
+    float m = v.f;
+    if (m > 1.41421356f) { m *= 0.5f; e += 1; }
+    float t = (m - 1.0f) / (m + 1.0f);
+    float t2 = t * t;
+    float poly = 1.0f + t2 * (0.33333334f + t2 * (0.2f + t2 * (0.14285715f + t2 * 0.11111111f)));
+    return (float)e * 0.6931471805599453f + 2.0f * t * poly;
+}
+
+static inline float pt_log1pf(float x) {
+    return pt_logf(1.0f + (x > 0.0f ? x : 0.0f));
+}
+
+static inline float pt_logaddexp(float a, float b) {
+    if (a <= -1.0e15f) return b;
+    if (b <= -1.0e15f) return a;
+    float hi = a > b ? a : b;
+    float lo = a > b ? b : a;
+    float d = lo - hi;
+    if (d < -30.0f) return hi;
+    return hi + pt_logf(1.0f + pt_expf(d));
+}
+
+static inline uint16_t prior_to_q12(float p) {
+    if (p < 0.0f) return PT_NO_PRIOR;
+    if (p > 15.0f) p = 15.0f;
+    uint32_t q = (uint32_t)(p * 4096.0f + 0.5f);
+    if (q >= PT_NO_PRIOR) q = PT_NO_PRIOR - 1u;
+    return (uint16_t)q;
+}
+
+static inline float q12_to_prior(uint16_t q) {
+    return q == PT_NO_PRIOR ? -1.0f : ((float)q * (1.0f / 4096.0f));
+}
+
+/* ---------------- Canonical Mandarin Syllable Table ---------------- */
+
+static const char* const kMandarinSyllables[] = {
+    "a","ai","an","ang","ao",
+    "ba","bai","ban","bang","bao","bei","ben","beng","bi","bian","biao","bie","bin","bing","bo","bu",
+    "ca","cai","can","cang","cao","ce","cen","ceng","cha","chai","chan","chang","chao","che","chen","cheng","chi","chong","chou","chu","chua","chuai","chuan","chuang","chui","chun","chuo","ci","cong","cou","cu","cuan","cui","cun","cuo",
+    "da","dai","dan","dang","dao","de","dei","den","deng","di","dia","dian","diao","die","ding","diu","dong","dou","du","duan","dui","dun","duo",
+    "e","ei","en","eng","er",
+    "fa","fan","fang","fei","fen","feng","fo","fou","fu",
+    "ga","gai","gan","gang","gao","ge","gei","gen","geng","gong","gou","gu","gua","guai","guan","guang","gui","gun","guo",
+    "ha","hai","han","hang","hao","he","hei","hen","heng","hong","hou","hu","hua","huai","huan","huang","hui","hun","huo",
+    "ji","jia","jian","jiang","jiao","jie","jin","jing","jiong","jiu","ju","juan","jue","jun",
+    "ka","kai","kan","kang","kao","ke","kei","ken","keng","kong","kou","ku","kua","kuai","kuan","kuang","kui","kun","kuo",
+    "la","lai","lan","lang","lao","le","lei","leng","li","lia","lian","liang","liao","lie","lin","ling","liu","lo","long","lou","lu","luan","lue","lun","luo","lv","lve",
+    "ma","mai","man","mang","mao","me","mei","men","meng","mi","mian","miao","mie","min","ming","mo","mou","mu",
+    "na","nai","nan","nang","nao","ne","nei","nen","neng","ni","nian","niang","niao","nie","nin","ning","niu","nong","nou","nu","nuan","nue","nuo","nv","nve",
+    "o","ou",
+    "pa","pai","pan","pang","pao","pei","pen","peng","pi","pian","piao","pie","pin","ping","po","pou","pu",
+    "qi","qia","qian","qiang","qiao","qie","qin","qing","qiong","qiu","qu","quan","que","qun",
+    "ran","rang","rao","re","ren","reng","ri","rong","rou","ru","rua","ruan","rui","run","ruo",
+    "sa","sai","san","sang","sao","se","sen","seng","sha","shai","shan","shang","shao","she","shei","shen","sheng","shi","shou","shu","shua","shuai","shuan","shuang","shui","shun","shuo","si","song","sou","su","suan","sui","sun","suo",
+    "ta","tai","tan","tang","tao","te","teng","ti","tian","tiao","tie","ting","tong","tou","tu","tuan","tui","tun","tuo",
+    "wa","wai","wan","wang","wei","wen","weng","wo","wu",
+    "xi","xia","xian","xiang","xiao","xie","xin","xing","xiong","xiu","xu","xuan","xue","xun",
+    "ya","yan","yang","yao","ye","yi","yin","ying","yo","yong","you","yu","yuan","yue","yun",
+    "za","zai","zan","zang","zao","ze","zei","zen","zeng","zha","zhai","zhan","zhang","zhao","zhe","zhei","zhen","zheng","zhi","zhong","zhou","zhu","zhua","zhuai","zhuan","zhuang","zhui","zhun","zhuo","zi","zong","zou","zu","zuan","zui","zun","zuo"
+};
+#define NUM_CANON_SYLS ((int)(sizeof(kMandarinSyllables) / sizeof(kMandarinSyllables[0])))
+
+static const char* const kHighFreqSyls[] = {
+    "de","shi","yi","bu","you","zhi","le","zai","ren","wo","ta","zhe","ge","shang","men","lai","dao","shuo","guo","wei","zi","zhong","ni",
+    "hao","xian","xi","an","gong","neng","jing","hua","xue","sheng","dian","nao","jian","pan","shu","ru","fa","kai","guan","she","yong","hu",
+    "jin","tian","ming","peng","zuo","jia","xiao","da","duo","shao","hen","hai","mei","dou","hui","ke","yao","qu","kan","xiang","zhao","cheng",
+    "zhang","wang","li","liu","chen","yang","huang","wu","zhou","xu","sun","ma","zhu","lin","he","gao","luo","zheng","liang","xie","song","tang",
+    "han","feng","yu","dong","wan","qian","bai","ling","san","si","qi","ba","jiu","nian","yue","ri","fen","miao","xin","wen","zhen","chang",
+    "kuai","man","di","duan","fang","bian","ti","jie","yuan","yin","zen","me","na","shen","bei","nan","wai","nei","hou","suo","er"
+};
+
+static const char* const kRareSyls[] = {
+    "cen","ceng","chua","chuai","chuo","dei","den","dia","diu","ei","eng","fo","fou","gei","hei","kei","lia","lo","nou","o","pou","rua",
+    "sen","seng","shei","shua","shuai","yo","zei","zhei","zhua","zhuai"
+};
+
+typedef struct {
+    uint32_t edge_start;
+    uint16_t edge_count;
+    uint16_t prior_q12;
+    uint16_t min_sub_q12;
+    uint16_t depth;
+} PNode; /* 12 bytes */
+
+typedef struct {
+    uint32_t target;
+    uint16_t syl_id;
+    uint16_t pad;
+} PEdge; /* 8 bytes */
+
+typedef struct {
+    int n_syls;
+    char syl_str[PT_MAX_SYLS][8];
+    uint8_t syl_len[PT_MAX_SYLS];
+    uint8_t syl_last_ch[PT_MAX_SYLS];
+    float syl_prior[PT_MAX_SYLS];
+    int16_t fuzzy_uv[PT_MAX_SYLS];
+    int16_t fuzzy_nasal[PT_MAX_SYLS];
+    int16_t fuzzy_retro[PT_MAX_SYLS];
+
+    int n_lnodes;
+    int16_t l_children[PT_MAX_LNODES][26];
+    int16_t l_syl_id[PT_MAX_LNODES];
+
+    uint32_t n_pnodes;
+    uint32_t n_pedges;
+    PNode* pnodes;
+    PEdge* pedges;
+
+    /* Dense syllable transition cost [n_syls * n_syls] */
+    float bigram_cost[PT_MAX_SYLS * PT_MAX_SYLS];
+} KbSylPhraseTrie;
+
+static int find_syl_id(const KbSylPhraseTrie* tr, const char* s, int len) {
+    int lo = 0, hi = tr->n_syls - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        int mlen = (int)tr->syl_len[mid];
+        int cmp = memcmp(tr->syl_str[mid], s, (size_t)(len < mlen ? len : mlen));
+        if (cmp == 0) cmp = mlen - len;
+        if (cmp == 0) return mid;
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return -1;
+}
+
+static void init_syllable_ltrie(KbSylPhraseTrie* tr) {
+    tr->n_syls = NUM_CANON_SYLS;
+    for (int i = 0; i < PT_MAX_LNODES; ++i) {
+        for (int c = 0; c < 26; ++c) tr->l_children[i][c] = -1;
+        tr->l_syl_id[i] = -1;
+    }
+    tr->n_lnodes = 1;
+
+    for (int i = 0; i < tr->n_syls; ++i) {
+        const char* s = kMandarinSyllables[i];
+        int sl = (int)strlen(s);
+        memcpy(tr->syl_str[i], s, (size_t)sl + 1u);
+        tr->syl_len[i] = (uint8_t)sl;
+        tr->syl_last_ch[i] = (uint8_t)(s[sl - 1] - 'a');
+        tr->fuzzy_uv[i] = -1;
+        tr->fuzzy_nasal[i] = -1;
+        tr->fuzzy_retro[i] = -1;
+
+        float pr = 0.46f;
+        if (sl == 1) pr = 1.38f;
+        for (size_t h = 0; h < sizeof(kHighFreqSyls) / sizeof(kHighFreqSyls[0]); ++h) {
+            if (strcmp(s, kHighFreqSyls[h]) == 0) { pr = 0.16f; break; }
+        }
+        for (size_t r = 0; r < sizeof(kRareSyls) / sizeof(kRareSyls[0]); ++r) {
+            if (strcmp(s, kRareSyls[r]) == 0) { pr = 1.18f; break; }
+        }
+        tr->syl_prior[i] = pr;
+
+        int u = 0;
+        for (int k = 0; k < sl; ++k) {
+            int c = s[k] - 'a';
+            int nxt = tr->l_children[u][c];
+            if (nxt < 0) {
+                nxt = tr->n_lnodes++;
+                tr->l_children[u][c] = (int16_t)nxt;
+            }
+            u = nxt;
+        }
+        tr->l_syl_id[u] = (int16_t)i;
+    }
+
+    /* Populate nu->nv, lu->lv, nue->nve, lue->lve & nasal coda twins (*an<->*ang, *en<->*eng, *in<->*ing) */
+    const char* uv_pairs[][2] = {
+        {"nu", "nv"}, {"lu", "lv"}, {"nue", "nve"}, {"lue", "lve"},
+        {"nv", "nu"}, {"lv", "lu"}, {"nve", "nue"}, {"lve", "lue"}
+    };
+    for (int p = 0; p < 8; ++p) {
+        int a = find_syl_id(tr, uv_pairs[p][0], (int)strlen(uv_pairs[p][0]));
+        int b = find_syl_id(tr, uv_pairs[p][1], (int)strlen(uv_pairs[p][1]));
+        if (a >= 0 && b >= 0) tr->fuzzy_uv[a] = (int16_t)b;
+    }
+
+    for (int i = 0; i < tr->n_syls; ++i) {
+        const char* s = tr->syl_str[i];
+        int sl = (int)tr->syl_len[i];
+        char cand[10];
+        if (sl >= 2 && s[sl - 1] == 'n' && (s[sl - 2] == 'a' || s[sl - 2] == 'e' || s[sl - 2] == 'i')) {
+            memcpy(cand, s, (size_t)sl);
+            cand[sl] = 'g';
+            cand[sl + 1] = '\0';
+            int tid = find_syl_id(tr, cand, sl + 1);
+            if (tid >= 0) tr->fuzzy_nasal[i] = (int16_t)tid;
+        } else if (sl >= 3 && s[sl - 2] == 'n' && s[sl - 1] == 'g' &&
+                   (s[sl - 3] == 'a' || s[sl - 3] == 'e' || s[sl - 3] == 'i')) {
+            memcpy(cand, s, (size_t)(sl - 1));
+            cand[sl - 1] = '\0';
+            int tid = find_syl_id(tr, cand, sl - 1);
+            if (tid >= 0) tr->fuzzy_nasal[i] = (int16_t)tid;
+        }
+        /* Collinear 'h' / flat-tongue z,c,s -> zh,ch,sh inside dictionary phrases */
+        if (sl >= 2 && (s[0] == 'z' || s[0] == 'c' || s[0] == 's') && s[1] != 'h') {
+            cand[0] = s[0];
+            cand[1] = 'h';
+            memcpy(cand + 2, s + 1, (size_t)(sl - 1));
+            cand[sl + 1] = '\0';
+            int rtid = find_syl_id(tr, cand, sl + 1);
+            if (rtid >= 0) tr->fuzzy_retro[i] = (int16_t)rtid;
+        }
+    }
+}
+
+static inline uint32_t ptrie_find_child(const KbSylPhraseTrie* tr, uint32_t pnode, uint16_t syl_id) {
+    const PNode* pn = &tr->pnodes[pnode];
+    int lo = 0, hi = (int)pn->edge_count - 1;
+    const PEdge* base = tr->pedges + pn->edge_start;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        uint16_t ms = base[mid].syl_id;
+        if (ms == syl_id) return base[mid].target;
+        if (ms < syl_id) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return 0;
+}
+
+/* ---------------- Fast UTF-8 & Rime Dictionary Parser ---------------- */
+
+static int next_utf8_cp(const char** ptr, const char* end, uint32_t* out_cp) {
+    const uint8_t* p = (const uint8_t*)(*ptr);
+    const uint8_t* e = (const uint8_t*)end;
+    if (p >= e) return 0;
+    uint8_t b0 = p[0];
+    if (b0 < 0x80u) {
+        *out_cp = b0;
+        *ptr += 1;
+        return 1;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && (e - p) >= 2) {
+        *out_cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[1] & 0x3Fu);
+        *ptr += 2;
+        return 1;
+    }
+    if ((b0 & 0xF0u) == 0xE0u && (e - p) >= 3) {
+        *out_cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(p[1] & 0x3Fu) << 6) | (uint32_t)(p[2] & 0x3Fu);
+        *ptr += 3;
+        return 1;
+    }
+    if ((b0 & 0xF8u) == 0xF0u && (e - p) >= 4) {
+        *out_cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(p[1] & 0x3Fu) << 12) |
+                  ((uint32_t)(p[2] & 0x3Fu) << 6) | (uint32_t)(p[3] & 0x3Fu);
+        *ptr += 4;
+        return 1;
+    }
+    *out_cp = b0;
+    *ptr += 1;
+    return 1;
+}
+
+static int parse_nonneg_int(const char* s, const char* end, uint32_t* out_val) {
+    while (s < end && (*s == ' ' || *s == '\r')) s++;
+    if (s >= end || *s < '0' || *s > '9') return 0;
+    uint64_t v = 0;
+    while (s < end && *s >= '0' && *s <= '9') {
+        v = v * 10u + (uint64_t)(*s - '0');
+        if (v > 2000000000ULL) v = 2000000000ULL;
+        s++;
+    }
+    while (s < end && (*s == ' ' || *s == '\r')) s++;
+    if (s != end) return 0;
+    *out_val = (uint32_t)v;
+    return 1;
+}
+
+typedef struct {
+    uint16_t syls[PT_MAX_PHRASE_LEN];
+    uint16_t prior_q12;
+    uint16_t len;
+} RawPhraseRec; /* 16 bytes */
+
+typedef struct {
+    RawPhraseRec* data;
+    size_t count;
+    size_t cap;
+} PhraseVec;
+
+static int pvec_push(PhraseVec* v, const uint16_t* syls, int len, uint16_t prior_q12) {
+    if (v->count >= v->cap) {
+        size_t ncap = v->cap ? (v->cap * 2u) : (1u << 19);
+        RawPhraseRec* nd = (RawPhraseRec*)realloc(v->data, sizeof(RawPhraseRec) * ncap);
+        if (!nd) return -1;
+        v->data = nd;
+        v->cap = ncap;
+    }
+    RawPhraseRec* r = &v->data[v->count++];
+    memset(r->syls, 0, sizeof(r->syls));
+    for (int i = 0; i < len; ++i) r->syls[i] = syls[i];
+    r->len = (uint16_t)len;
+    r->prior_q12 = prior_q12;
+    return 0;
+}
+
+static int radix_sort_phrases(RawPhraseRec* arr, size_t n) {
+    if (n <= 1) return 0;
+    RawPhraseRec* tmp = (RawPhraseRec*)malloc(sizeof(RawPhraseRec) * n);
+    if (!tmp) return -1;
+    size_t cnt[PT_MAX_SYLS + 2];
+
+    /* Least-significant position PT_MAX_PHRASE_LEN - 1 down to 0; missing positions use sentinel 0, real syl_id + 1 */
+    RawPhraseRec* src = arr;
+    RawPhraseRec* dst = tmp;
+    for (int pos = PT_MAX_PHRASE_LEN - 1; pos >= 0; --pos) {
+        memset(cnt, 0, sizeof(cnt));
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t key = (pos < (int)src[i].len) ? (uint16_t)(src[i].syls[pos] + 1u) : 0u;
+            cnt[key + 1u]++;
+        }
+        for (int k = 1; k <= PT_MAX_SYLS + 1; ++k) cnt[k] += cnt[k - 1];
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t key = (pos < (int)src[i].len) ? (uint16_t)(src[i].syls[pos] + 1u) : 0u;
+            dst[cnt[key]++] = src[i];
+        }
+        RawPhraseRec* sw = src; src = dst; dst = sw;
+    }
+    if (src != arr) memcpy(arr, src, sizeof(RawPhraseRec) * n);
+    free(tmp);
+    return 0;
+}
+
+/* 2-char base word open-addressing set (power of 2 = 524,288 slots = 4 MiB) */
+#define PAIR_SET_CAP (1u << 19)
+static void pair_set_add(uint64_t* set, uint32_t cp0, uint32_t cp1) {
+    uint64_t key = (((uint64_t)cp0 << 32) | (uint64_t)cp1) + 1ULL;
+    uint32_t pos = (uint32_t)((key * 11400714819323198485ULL) >> (64 - 19));
+    for (uint32_t step = 0; step < 64u; ++step) {
+        uint32_t idx = (pos + step) & (PAIR_SET_CAP - 1u);
+        if (set[idx] == 0ULL || set[idx] == key) {
+            set[idx] = key;
+            return;
+        }
+    }
+}
+
+static int pair_set_has(const uint64_t* set, uint32_t cp0, uint32_t cp1) {
+    uint64_t key = (((uint64_t)cp0 << 32) | (uint64_t)cp1) + 1ULL;
+    uint32_t pos = (uint32_t)((key * 11400714819323198485ULL) >> (64 - 19));
+    for (uint32_t step = 0; step < 64u; ++step) {
+        uint32_t idx = (pos + step) & (PAIR_SET_CAP - 1u);
+        if (set[idx] == key) return 1;
+        if (set[idx] == 0ULL) return 0;
+    }
+    return 0;
+}
+
+static int parse_pinyin_code(
+    const KbSylPhraseTrie* tr,
+    const char* s,
+    const char* end,
+    uint16_t* out_syls,
+    int max_syls
+) {
+    int n = 0;
+    const char* p = s;
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\'' || *p == '\r')) p++;
+        if (p >= end) break;
+        char tok[12];
+        int tl = 0;
+        while (p < end && *p != ' ' && *p != '\'' && *p != '\r' && *p != '\t') {
+            uint8_t b = (uint8_t)p[0];
+            if (b == 0xC3u && (p + 1) < end && (uint8_t)p[1] == 0xBCu) { /* UTF-8 'ü' */
+                if (tl < 10) tok[tl++] = 'v';
+                p += 2;
+                continue;
+            }
+            char ch = *p++;
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+            if (ch < 'a' || ch > 'z') return -1;
+            if (tl >= 8) return -1;
+            tok[tl++] = ch;
+        }
+        if (tl == 0) continue;
+        if (n >= max_syls) return -1;
+        int sid = find_syl_id(tr, tok, tl);
+        if (sid < 0) return -1;
+        out_syls[n++] = (uint16_t)sid;
+    }
+    return n;
+}
+
+static int path_ends_with(const char* path, int plen, const char* suffix) {
+    int sl = (int)strlen(suffix);
+    return plen >= sl && memcmp(path + plen - sl, suffix, (size_t)sl) == 0;
+}
+
+static int path_contains(const char* path, int plen, const char* needle) {
+    int nl = (int)strlen(needle);
+    for (int i = 0; i + nl <= plen; ++i) {
+        if (memcmp(path + i, needle, (size_t)nl) == 0) return 1;
+    }
+    return 0;
+}
+
+static int build_ptrie_from_dict_files(KbSylPhraseTrie* tr, const char* dict_files_nl) {
+    int16_t* bmp_syl = (int16_t*)malloc(sizeof(int16_t) * 65536u);
+    uint32_t* bmp_wt = (uint32_t*)calloc(65536u, sizeof(uint32_t));
+    uint64_t* pair_set = (uint64_t*)calloc(PAIR_SET_CAP, sizeof(uint64_t));
+    float* bg_counts = (float*)calloc(PT_MAX_SYLS * PT_MAX_SYLS, sizeof(float));
+    if (!bmp_syl || !bmp_wt || !pair_set || !bg_counts) {
+        free(bmp_syl); free(bmp_wt); free(pair_set); free(bg_counts);
+        return -1;
+    }
+    for (int i = 0; i < 65536; ++i) bmp_syl[i] = -1;
+
+    PhraseVec pvec = { NULL, 0, 0 };
+
+    /* Always seed all 412 single syllables into P-Trie at depth 1 */
+    for (int i = 0; i < tr->n_syls; ++i) {
+        uint16_t s1 = (uint16_t)i;
+        if (pvec_push(&pvec, &s1, 1, prior_to_q12(tr->syl_prior[i])) != 0) goto fail;
+    }
+
+    /* Seed core baseline phrases so empty/minimal tests still work */
+    static const struct { const char* sk; float pr; } kBaseline[] = {
+        {"ni'hao", 0.14f}, {"xie'xie", 0.18f}, {"zai'jian", 0.20f}, {"zhong'guo", 0.16f},
+        {"ren'gong'zhi'neng", 0.22f}, {"ji'qi'xue'xi", 0.28f}, {"wo'men", 0.14f},
+        {"shen'me", 0.15f}, {"ke'yi", 0.15f}, {"xian'zai", 0.16f}, {"xi'an", 0.26f}
+    };
+    for (size_t b = 0; b < sizeof(kBaseline) / sizeof(kBaseline[0]); ++b) {
+        uint16_t syls[PT_MAX_PHRASE_LEN];
+        int ns = parse_pinyin_code(tr, kBaseline[b].sk, kBaseline[b].sk + strlen(kBaseline[b].sk), syls, PT_MAX_PHRASE_LEN);
+        if (ns >= 2) {
+            pvec_push(&pvec, syls, ns, prior_to_q12(kBaseline[b].pr));
+            for (int i = 0; i + 1 < ns; ++i) bg_counts[syls[i] * PT_MAX_SYLS + syls[i + 1]] += 25000.0f;
+        }
+    }
+
+    /* Two passes over dict_files_nl:
+       Pass 0: annotated files + custom_phrase.txt (populates bmp_syl, bmp_wt, pair_set, base/ext phrases, bigrams)
+       Pass 1: unannotated 2-col files (e.g. tencent.dict.yaml, uses bmp_syl + pair_set) */
+    for (int pass = 0; pass < 2; ++pass) {
+        const char* cur_p = dict_files_nl ? dict_files_nl : "";
+        while (*cur_p) {
+            const char* nl = strchr(cur_p, '\n');
+            int plen = nl ? (int)(nl - cur_p) : (int)strlen(cur_p);
+            while (plen > 0 && (cur_p[plen - 1] == '\r' || cur_p[plen - 1] == ' ')) plen--;
+            if (plen <= 0 || plen >= 1020) {
+                if (!nl) break;
+                cur_p = nl + 1;
+                continue;
+            }
+            char fpath[1024];
+            memcpy(fpath, cur_p, (size_t)plen);
+            fpath[plen] = '\0';
+            if (nl) cur_p = nl + 1; else cur_p += plen;
+
+            if (path_contains(fpath, plen, "/en_dicts/") ||
+                path_contains(fpath, plen, "melt_eng") ||
+                path_contains(fpath, plen, "radical") ||
+                path_contains(fpath, plen, "stroke") ||
+                path_contains(fpath, plen, "liangfen") ||
+                path_contains(fpath, plen, "cangjie") ||
+                path_contains(fpath, plen, "wubi") ||
+                path_contains(fpath, plen, "zhengma") ||
+                path_contains(fpath, plen, "double_pinyin")) {
+                continue;
+            }
+            int is_custom = path_ends_with(fpath, plen, "custom_phrase.txt");
+            int is_base = path_ends_with(fpath, plen, "base.dict.yaml");
+            int is_char_dict = path_ends_with(fpath, plen, "8105.dict.yaml") || path_ends_with(fpath, plen, "41448.dict.yaml");
+
+            FILE* fp = fopen(fpath, "rb");
+            if (!fp) continue;
+            if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); continue; }
+            long fsz = ftell(fp);
+            if (fsz <= 0 || fsz > 120000000L || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); continue; }
+            char* fbuf = (char*)malloc((size_t)fsz + 1u);
+            if (!fbuf) { fclose(fp); continue; }
+            size_t nread = fread(fbuf, 1, (size_t)fsz, fp);
+            fclose(fp);
+            fbuf[nread] = '\0';
+
+            int yaml_body = is_custom ? 1 : 0;
+            const char* lp = fbuf;
+            const char* fend = fbuf + nread;
+
+            while (lp < fend) {
+                const char* lend = (const char*)memchr(lp, '\n', (size_t)(fend - lp));
+                if (!lend) lend = fend;
+                const char* ls = lp;
+                const char* le = lend;
+                lp = (lend < fend) ? (lend + 1) : fend;
+                while (ls < le && (*ls == ' ' || *ls == '\r' || *ls == '\t')) ls++;
+                while (le > ls && (le[-1] == ' ' || le[-1] == '\r')) le--;
+                if (ls >= le || *ls == '#') continue;
+                if (!yaml_body) {
+                    if ((le - ls) == 3 && memcmp(ls, "...", 3) == 0) yaml_body = 1;
+                    continue;
+                }
+                if ((le - ls) >= 3 && memcmp(ls, "---", 3) == 0) continue;
+
+                const char* tab1 = (const char*)memchr(ls, '\t', (size_t)(le - ls));
+                if (!tab1) continue;
+                const char* tab2 = (const char*)memchr(tab1 + 1, '\t', (size_t)(le - (tab1 + 1)));
+
+                /* Decode UTF-8 codepoints of surface word [ls .. tab1) */
+                uint32_t cps[8];
+                int n_cp = 0;
+                int all_ascii = 1;
+                const char* wp = ls;
+                while (wp < tab1 && n_cp < 8) {
+                    uint32_t cp = 0;
+                    next_utf8_cp(&wp, tab1, &cp);
+                    if (cp >= 0x80u) all_ascii = 0;
+                    cps[n_cp++] = cp;
+                }
+                if (wp < tab1 || n_cp < 1 || (all_ascii && !is_custom)) continue;
+
+                const char* col1_s = tab1 + 1;
+                const char* col1_e = tab2 ? tab2 : le;
+                uint32_t unannot_wt = 0;
+                int is_unannotated = (!is_custom && !tab2 && parse_nonneg_int(col1_s, col1_e, &unannot_wt));
+
+                if (pass == 0 && !is_unannotated) {
+                    uint32_t wt = is_custom ? 500000u : 100u;
+                    if (tab2) {
+                        uint32_t parsed_w = 100u;
+                        if (parse_nonneg_int(tab2 + 1, le, &parsed_w)) wt = is_custom ? (parsed_w > 500000u ? parsed_w : 500000u) : parsed_w;
+                    }
+                    uint16_t syls[PT_MAX_PHRASE_LEN];
+                    int ns = parse_pinyin_code(tr, col1_s, col1_e, syls, PT_MAX_PHRASE_LEN);
+                    if (ns == 1 && n_cp == 1 && cps[0] < 65536u) {
+                        uint32_t eff_cw = is_char_dict ? (wt + 50u) : wt;
+                        if (bmp_syl[cps[0]] < 0 || eff_cw >= bmp_wt[cps[0]]) {
+                            bmp_syl[cps[0]] = (int16_t)syls[0];
+                            bmp_wt[cps[0]] = eff_cw > 0 ? eff_cw : 1u;
+                        }
+                        continue;
+                    }
+                    if (ns < 2 || ns > PT_MAX_PHRASE_LEN || is_char_dict) continue;
+                    if (!is_custom && (n_cp < ns || n_cp > ns + 1)) continue;
+
+                    if (is_base && n_cp == 2) {
+                        pair_set_add(pair_set, cps[0], cps[1]);
+                    }
+
+                    float pr;
+                    if (is_custom) {
+                        pr = 0.05f;
+                    } else if (is_base) {
+                        float lf = pt_log1pf((float)wt);
+                        if (ns == 2) {
+                            /* Preserve true Zipfian log-frequency slope across 2-char words */
+                            float deficit = 13.8f - lf;
+                            if (deficit < 0.0f) deficit = 0.0f;
+                            pr = 0.08f + 0.42f * deficit;
+                            if (pr > 2.65f) pr = 2.65f;
+                        } else {
+                            float ratio = lf / 14.5f;
+                            if (ratio > 1.0f) ratio = 1.0f;
+                            pr = 0.10f + 0.95f * (1.0f - ratio);
+                        }
+                    } else {
+                        /* ext.dict.yaml / others.dict.yaml (flat wt=100 -> score by char/subword familiarity) */
+                        float c_lf_sum = 0.0f;
+                        for (int ci = 0; ci < n_cp; ++ci) {
+                            uint32_t cw = (cps[ci] < 65536u) ? bmp_wt[cps[ci]] : 20u;
+                            c_lf_sum += pt_log1pf((float)(cw > 0 ? cw : 20u));
+                        }
+                        float mean_lf = c_lf_sum / (float)n_cp;
+                        float norm = (mean_lf - 4.5f) / 7.5f;
+                        if (norm < 0.0f) norm = 0.0f;
+                        if (norm > 1.0f) norm = 1.0f;
+                        int has_pair = 0;
+                        for (int ci = 0; ci + 1 < n_cp; ++ci) {
+                            if (pair_set_has(pair_set, cps[ci], cps[ci + 1])) { has_pair = 1; break; }
+                        }
+                        if (ns == 2) {
+                            pr = 2.28f + 0.32f * (1.0f - norm);
+                        } else {
+                            pr = 0.60f + 0.42f * (1.0f - norm) - (has_pair ? 0.08f : 0.0f);
+                        }
+                    }
+                    if (pvec_push(&pvec, syls, ns, prior_to_q12(pr)) != 0) { free(fbuf); goto fail; }
+
+                    float bg_add = is_base ? (wt > 40000u ? 40000.0f : (float)(wt > 20u ? wt : 20u)) : 120.0f;
+                    for (int i = 0; i + 1 < ns; ++i) {
+                        bg_counts[syls[i] * PT_MAX_SYLS + syls[i + 1]] += bg_add;
+                    }
+                } else if (pass == 1 && is_unannotated && n_cp >= 2 && n_cp <= PT_MAX_PHRASE_LEN) {
+                    if (cps[0] == 0x3007u) continue; /* skip '〇' numeric tables */
+                    uint16_t syls[PT_MAX_PHRASE_LEN];
+                    int ok = 1;
+                    float c_lf_sum = 0.0f;
+                    for (int ci = 0; ci < n_cp; ++ci) {
+                        if (cps[ci] >= 65536u || bmp_syl[cps[ci]] < 0 || bmp_wt[cps[ci]] < 5u) {
+                            ok = 0;
+                            break;
+                        }
+                        syls[ci] = (uint16_t)bmp_syl[cps[ci]];
+                        c_lf_sum += pt_log1pf((float)bmp_wt[cps[ci]]);
+                    }
+                    if (!ok) continue;
+                    int n_pairs = 0;
+                    for (int ci = 0; ci + 1 < n_cp; ++ci) {
+                        if (pair_set_has(pair_set, cps[ci], cps[ci + 1])) n_pairs++;
+                    }
+                    float mean_lf = c_lf_sum / (float)n_cp;
+                    float norm = (mean_lf - 5.0f) / 7.5f;
+                    if (norm < 0.0f) norm = 0.0f;
+                    if (norm > 1.0f) norm = 1.0f;
+                    float pr = (n_cp == 2)
+                        ? (2.28f + 0.32f * (1.0f - norm))
+                        : (0.94f + 0.34f * (1.0f - norm) - 0.10f * (float)(n_pairs > 2 ? 2 : n_pairs));
+                    if (n_cp >= 3 && pr < 0.74f) pr = 0.74f;
+                    if (pvec_push(&pvec, syls, n_cp, prior_to_q12(pr)) != 0) { free(fbuf); goto fail; }
+                }
+            }
+            free(fbuf);
+        }
+    }
+
+    /* Finalize dense 413x413 bigram transition cost matrix */
+    for (int i = 0; i < tr->n_syls; ++i) {
+        float max_lf = 1.0f;
+        for (int j = 0; j < tr->n_syls; ++j) {
+            float c = bg_counts[i * PT_MAX_SYLS + j];
+            if (c > 0.0f) {
+                float lf = pt_log1pf(c);
+                if (lf > max_lf) max_lf = lf;
+            }
+        }
+        for (int j = 0; j < tr->n_syls; ++j) {
+            float c = bg_counts[i * PT_MAX_SYLS + j];
+            if (c > 0.0f) {
+                tr->bigram_cost[i * PT_MAX_SYLS + j] = 0.28f + 0.54f * (1.0f - pt_log1pf(c) / max_lf);
+            } else {
+                tr->bigram_cost[i * PT_MAX_SYLS + j] = 1.05f;
+            }
+        }
+    }
+
+    /* Radix-sort and deduplicate all collected phrases */
+    if (radix_sort_phrases(pvec.data, pvec.count) != 0) goto fail;
+    size_t uniq = 0;
+    for (size_t i = 0; i < pvec.count; ++i) {
+        if (uniq > 0 && pvec.data[i].len == pvec.data[uniq - 1].len &&
+            memcmp(pvec.data[i].syls, pvec.data[uniq - 1].syls, sizeof(uint16_t) * pvec.data[i].len) == 0) {
+            if (pvec.data[i].prior_q12 < pvec.data[uniq - 1].prior_q12) {
+                pvec.data[uniq - 1].prior_q12 = pvec.data[i].prior_q12;
+            }
+        } else {
+            pvec.data[uniq++] = pvec.data[i];
+        }
+    }
+
+    /* Count exact number of distinct prefix nodes across sorted phrases */
+    size_t max_nodes = 2u;
+    uint16_t prev_p[PT_MAX_PHRASE_LEN] = {0};
+    int prev_len = 0;
+    for (size_t i = 0; i < uniq; ++i) {
+        int lcp = 0;
+        int cur_len = (int)pvec.data[i].len;
+        int lim = cur_len < prev_len ? cur_len : prev_len;
+        while (lcp < lim && pvec.data[i].syls[lcp] == prev_p[lcp]) lcp++;
+        max_nodes += (size_t)(cur_len - lcp);
+        memcpy(prev_p, pvec.data[i].syls, sizeof(uint16_t) * (size_t)cur_len);
+        prev_len = cur_len;
+    }
+
+    /* Build BFS/level-ordered CSR P-Trie via recursive interval partition over sorted array */
+    tr->pnodes = (PNode*)malloc(sizeof(PNode) * max_nodes);
+    tr->pedges = (PEdge*)malloc(sizeof(PEdge) * max_nodes);
+    if (!tr->pnodes || !tr->pedges) goto fail;
+
+    typedef struct { size_t start; size_t end; uint32_t node_id; uint16_t depth; } SpanTask;
+    SpanTask* queue = (SpanTask*)malloc(sizeof(SpanTask) * max_nodes);
+    if (!queue) goto fail;
+
+    tr->pnodes[0].edge_start = 0;
+    tr->pnodes[0].edge_count = 0;
+    tr->pnodes[0].prior_q12 = PT_NO_PRIOR;
+    tr->pnodes[0].min_sub_q12 = PT_NO_PRIOR;
+    tr->pnodes[0].depth = 0;
+
+    uint32_t n_nodes = 1;
+    uint32_t n_edges = 0;
+    size_t q_head = 0, q_tail = 0;
+    queue[q_tail++] = (SpanTask){ 0, uniq, 0, 0 };
+
+    while (q_head < q_tail) {
+        SpanTask tk = queue[q_head++];
+        size_t pos = tk.start;
+        uint16_t d = tk.depth;
+        if (pos < tk.end && pvec.data[pos].len == d) {
+            tr->pnodes[tk.node_id].prior_q12 = pvec.data[pos].prior_q12;
+            pos++;
+        }
+        uint32_t e_start = n_edges;
+        uint16_t e_cnt = 0;
+        while (pos < tk.end) {
+            uint16_t sid = pvec.data[pos].syls[d];
+            size_t next_pos = pos + 1;
+            while (next_pos < tk.end && pvec.data[next_pos].syls[d] == sid) next_pos++;
+            uint32_t child_id = n_nodes++;
+            tr->pnodes[child_id].edge_start = 0;
+            tr->pnodes[child_id].edge_count = 0;
+            tr->pnodes[child_id].prior_q12 = PT_NO_PRIOR;
+            tr->pnodes[child_id].min_sub_q12 = PT_NO_PRIOR;
+            tr->pnodes[child_id].depth = (uint16_t)(d + 1u);
+
+            tr->pedges[n_edges].syl_id = sid;
+            tr->pedges[n_edges].pad = 0;
+            tr->pedges[n_edges].target = child_id;
+            n_edges++;
+            e_cnt++;
+            queue[q_tail++] = (SpanTask){ pos, next_pos, child_id, (uint16_t)(d + 1u) };
+            pos = next_pos;
+        }
+        tr->pnodes[tk.node_id].edge_start = e_start;
+        tr->pnodes[tk.node_id].edge_count = e_cnt;
+    }
+    free(queue);
+
+    /* Bottom-up admissible A* min_sub_q12 */
+    tr->n_pnodes = n_nodes;
+    tr->n_pedges = n_edges;
+    for (int64_t u = (int64_t)n_nodes - 1; u >= 0; --u) {
+        uint16_t best = tr->pnodes[u].prior_q12;
+        uint32_t es = tr->pnodes[u].edge_start;
+        uint16_t ec = tr->pnodes[u].edge_count;
+        for (uint16_t k = 0; k < ec; ++k) {
+            uint32_t v = tr->pedges[es + k].target;
+            if (tr->pnodes[v].min_sub_q12 < best) best = tr->pnodes[v].min_sub_q12;
+        }
+        tr->pnodes[u].min_sub_q12 = best;
+    }
+
+    free(pvec.data);
+    free(bmp_syl); free(bmp_wt); free(pair_set); free(bg_counts);
+    return 0;
+
+fail:
+    free(pvec.data);
+    free(bmp_syl); free(bmp_wt); free(pair_set); free(bg_counts);
+    free(tr->pnodes); tr->pnodes = NULL;
+    free(tr->pedges); tr->pedges = NULL;
+    return -1;
+}
+
+/* ---------------- Binary Disk Cache ('KBPT' v1) ---------------- */
+
+static int load_ptrie_cache(KbSylPhraseTrie* tr, const char* cache_path, const char* sig) {
+    if (!cache_path || !cache_path[0] || !sig) return -1;
+    FILE* f = fopen(cache_path, "rb");
+    if (!f) return -1;
+    char magic[4];
+    uint32_t ver = 0, sig_len = 0, n_nodes = 0, n_edges = 0, n_syls = 0;
+    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "KBPT", 4) != 0 ||
+        fread(&ver, 4, 1, f) != 1 || ver != 4u ||
+        fread(&sig_len, 4, 1, f) != 1 || sig_len != (uint32_t)strlen(sig) || sig_len > 1024u) {
+        fclose(f);
+        return -1;
+    }
+    char f_sig[1025];
+    if (sig_len > 0 && fread(f_sig, 1, sig_len, f) != sig_len) { fclose(f); return -1; }
+    if (sig_len > 0 && memcmp(f_sig, sig, sig_len) != 0) { fclose(f); return -1; }
+    if (fread(&n_syls, 4, 1, f) != 1 || (int)n_syls != tr->n_syls ||
+        fread(&n_nodes, 4, 1, f) != 1 || n_nodes == 0 ||
+        fread(&n_edges, 4, 1, f) != 1) {
+        fclose(f);
+        return -1;
+    }
+    tr->pnodes = (PNode*)malloc(sizeof(PNode) * n_nodes);
+    tr->pedges = (PEdge*)malloc(sizeof(PEdge) * (n_edges > 0 ? n_edges : 1u));
+    if (!tr->pnodes || !tr->pedges) {
+        free(tr->pnodes); tr->pnodes = NULL;
+        free(tr->pedges); tr->pedges = NULL;
+        fclose(f);
+        return -1;
+    }
+    if (fread(tr->pnodes, sizeof(PNode), n_nodes, f) != n_nodes ||
+        (n_edges > 0 && fread(tr->pedges, sizeof(PEdge), n_edges, f) != n_edges) ||
+        fread(tr->bigram_cost, sizeof(float), PT_MAX_SYLS * PT_MAX_SYLS, f) != PT_MAX_SYLS * PT_MAX_SYLS) {
+        free(tr->pnodes); tr->pnodes = NULL;
+        free(tr->pedges); tr->pedges = NULL;
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    tr->n_pnodes = n_nodes;
+    tr->n_pedges = n_edges;
+    return 0;
+}
+
+static void save_ptrie_cache(const KbSylPhraseTrie* tr, const char* cache_path, const char* sig) {
+    if (!cache_path || !cache_path[0] || !sig || strlen(cache_path) > 980u) return;
+    char tmp_path[1024];
+    int cl = (int)strlen(cache_path);
+    memcpy(tmp_path, cache_path, (size_t)cl);
+    memcpy(tmp_path + cl, ".tmp", 5);
+    FILE* f = fopen(tmp_path, "wb");
+    if (!f) return;
+    uint32_t ver = 4u, sig_len = (uint32_t)strlen(sig), n_syls = (uint32_t)tr->n_syls;
+    int ok = (fwrite("KBPT", 1, 4, f) == 4 &&
+              fwrite(&ver, 4, 1, f) == 1 &&
+              fwrite(&sig_len, 4, 1, f) == 1 &&
+              (sig_len == 0 || fwrite(sig, 1, sig_len, f) == sig_len) &&
+              fwrite(&n_syls, 4, 1, f) == 1 &&
+              fwrite(&tr->n_pnodes, 4, 1, f) == 1 &&
+              fwrite(&tr->n_pedges, 4, 1, f) == 1 &&
+              fwrite(tr->pnodes, sizeof(PNode), tr->n_pnodes, f) == tr->n_pnodes &&
+              (tr->n_pedges == 0 || fwrite(tr->pedges, sizeof(PEdge), tr->n_pedges, f) == tr->n_pedges) &&
+              fwrite(tr->bigram_cost, sizeof(float), PT_MAX_SYLS * PT_MAX_SYLS, f) == PT_MAX_SYLS * PT_MAX_SYLS);
+    fclose(f);
+    if (ok) {
+        rename(tmp_path, cache_path);
+    } else {
+        remove(tmp_path);
+    }
+}
+
+void kb_swipe_ctc_ptrie_destroy(void* ptr) {
+    if (!ptr) return;
+    KbSylPhraseTrie* tr = (KbSylPhraseTrie*)ptr;
+    free(tr->pnodes);
+    free(tr->pedges);
+    free(tr);
+}
+
+void* kb_swipe_ctc_ptrie_create(
+    const char* dict_files_newline_sep,
+    const char* cache_bin_path,
+    const char* cache_sig
+) {
+    KbSylPhraseTrie* tr = (KbSylPhraseTrie*)calloc(1, sizeof(KbSylPhraseTrie));
+    if (!tr) return NULL;
+    init_syllable_ltrie(tr);
+    if (cache_bin_path && cache_bin_path[0] && cache_sig &&
+        load_ptrie_cache(tr, cache_bin_path, cache_sig) == 0) {
+        return tr;
+    }
+    if (build_ptrie_from_dict_files(tr, dict_files_newline_sep) != 0) {
+        kb_swipe_ctc_ptrie_destroy(tr);
+        return NULL;
+    }
+    if (cache_bin_path && cache_bin_path[0] && cache_sig) {
+        save_ptrie_cache(tr, cache_bin_path, cache_sig);
+    }
+    return tr;
+}
+
+int kb_swipe_ctc_ptrie_has_phrase(const void* ptr, const char* skeleton) {
+    if (!ptr || !skeleton) return 0;
+    const KbSylPhraseTrie* tr = (const KbSylPhraseTrie*)ptr;
+    uint16_t syls[16];
+    int ns = parse_pinyin_code(tr, skeleton, skeleton + strlen(skeleton), syls, 16);
+    if (ns < 2 || ns > PT_MAX_PHRASE_LEN) return 0;
+    uint32_t u = 0;
+    for (int i = 0; i < ns; ++i) {
+        u = ptrie_find_child(tr, u, syls[i]);
+        if (u == 0) return 0;
+    }
+    return tr->pnodes[u].prior_q12 != PT_NO_PRIOR ? 1 : 0;
+}
+
+/* ---------------- Frame-Synchronous (L-Trie x P-Trie) CTC Beam Search ---------------- */
+
+typedef struct {
+    uint32_t p_node;
+    uint16_t l_node;
+    uint8_t n_syls;
+    int8_t last_char;
+    uint8_t used;
+    uint8_t after_loop;
+    uint16_t syls[PT_MAX_DECODE_SYLS];
+    float pb;
+    float pnb;
+    float pc;
+    float sort_score;
+} PtBeamState;
+
+static inline uint64_t pt_hash_state(uint16_t l_node, uint32_t p_node, uint8_t n_syls, const uint16_t* syls) {
+    uint64_t h = 1469598103934665603ULL;
+    h ^= (uint64_t)l_node | ((uint64_t)p_node << 16);
+    h *= 1099511628211ULL;
+    h ^= (uint64_t)n_syls;
+    h *= 1099511628211ULL;
+    for (uint8_t i = 0; i < n_syls; ++i) {
+        h ^= (uint64_t)syls[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+typedef struct {
+    PtBeamState* slots;
+    int cap;
+    int count;
+    int* active_idx;
+} PtBeamTable;
+
+static int pt_table_init(PtBeamTable* bt, int cap_pow2) {
+    bt->cap = cap_pow2;
+    bt->count = 0;
+    bt->slots = (PtBeamState*)calloc((size_t)cap_pow2, sizeof(PtBeamState));
+    bt->active_idx = (int*)malloc(sizeof(int) * (size_t)cap_pow2);
+    if (!bt->slots || !bt->active_idx) {
+        free(bt->slots); free(bt->active_idx);
+        return -1;
+    }
+    return 0;
+}
+
+static void pt_table_clear(PtBeamTable* bt) {
+    for (int i = 0; i < bt->count; ++i) bt->slots[bt->active_idx[i]].used = 0;
+    bt->count = 0;
+}
+
+static void pt_table_free(PtBeamTable* bt) {
+    free(bt->slots);
+    free(bt->active_idx);
+}
+
+static void pt_table_upsert(
+    PtBeamTable* bt,
+    uint16_t l_node,
+    uint32_t p_node,
+    uint8_t n_syls,
+    const uint16_t* syls,
+    uint8_t after_loop,
+    float add_pb,
+    float add_pnb,
+    float pc,
+    int8_t last_char
+) {
+    if (bt->count * 2 >= bt->cap) return;
+    uint64_t h = pt_hash_state(l_node, p_node, n_syls, syls);
+    int mask = bt->cap - 1;
+    int pos = (int)(h & (uint64_t)mask);
+    while (bt->slots[pos].used) {
+        PtBeamState* s = &bt->slots[pos];
+        if (s->l_node == l_node && s->p_node == p_node && s->n_syls == n_syls &&
+            (n_syls == 0 || memcmp(s->syls, syls, sizeof(uint16_t) * n_syls) == 0)) {
+            s->pb = pt_logaddexp(s->pb, add_pb);
+            s->pnb = pt_logaddexp(s->pnb, add_pnb);
+            if (pc < s->pc) {
+                s->pc = pc;
+                s->after_loop = after_loop;
+            }
+            return;
+        }
+        pos = (pos + 1) & mask;
+    }
+    PtBeamState* dst = &bt->slots[pos];
+    dst->used = 1;
+    dst->l_node = l_node;
+    dst->p_node = p_node;
+    dst->n_syls = n_syls;
+    dst->last_char = last_char;
+    dst->after_loop = after_loop;
+    if (n_syls > 0) memcpy(dst->syls, syls, sizeof(uint16_t) * n_syls);
+    dst->pb = add_pb;
+    dst->pnb = add_pnb;
+    dst->pc = pc;
+    bt->active_idx[bt->count++] = pos;
+}
+
+static void pt_sort_indices(PtBeamState* slots, int* idx_arr, int n) {
+    static const int gaps[] = { 701, 301, 132, 57, 23, 10, 4, 1 };
+    for (int gi = 0; gi < 8; ++gi) {
+        int gap = gaps[gi];
+        for (int i = gap; i < n; ++i) {
+            int tmp = idx_arr[i];
+            float sc = slots[tmp].sort_score;
+            int j = i;
+            while (j >= gap && slots[idx_arr[j - gap]].sort_score > sc) {
+                idx_arr[j] = idx_arr[j - gap];
+                j -= gap;
+            }
+            idx_arr[j] = tmp;
+        }
+    }
+}
+
+typedef struct {
+    char text[128];
+    float total;
+    float spatial;
+    float prior;
+} PtHarvest;
+
+int kb_swipe_ctc_decode_ptrie(
+    const void* ptrie_ptr,
+    const float* log_probs_27,
+    int T,
+    int beam_width,
+    int max_syllables,
+    float acoustic_scale,
+    float prior_scale,
+    int top_k,
+    char* out_texts_buf,
+    float* out_costs_3
+) {
+    if (!ptrie_ptr || !log_probs_27 || T <= 0 || beam_width <= 0 || top_k <= 0 || !out_texts_buf || !out_costs_3) {
+        return -1;
+    }
+    const KbSylPhraseTrie* tr = (const KbSylPhraseTrie*)ptrie_ptr;
+    if (beam_width > 256) beam_width = 256;
+    if (max_syllables > PT_MAX_DECODE_SYLS) max_syllables = PT_MAX_DECODE_SYLS;
+
+    PtBeamTable nxt;
+    if (pt_table_init(&nxt, 16384) != 0) return -2;
+
+    PtBeamState* cur = (PtBeamState*)malloc(sizeof(PtBeamState) * (size_t)beam_width);
+    if (!cur) { pt_table_free(&nxt); return -2; }
+
+    int cur_n = 1;
+    memset(&cur[0], 0, sizeof(PtBeamState));
+    cur[0].p_node = 0;
+    cur[0].l_node = 0;
+    cur[0].n_syls = 0;
+    cur[0].last_char = -1;
+    cur[0].after_loop = 0;
+    cur[0].pb = 0.0f;
+    cur[0].pnb = PT_NEG_INF;
+    cur[0].pc = 0.0f;
+
+    for (int t = 0; t < T; ++t) {
+        const float* lp = log_probs_27 + t * PT_NUM_CLASSES;
+        const float lp_blank = lp[PT_BLANK_IDX];
+        pt_table_clear(&nxt);
+
+        for (int bi = 0; bi < cur_n; ++bi) {
+            const PtBeamState* s = &cur[bi];
+            float ptot = pt_logaddexp(s->pb, s->pnb);
+
+            /* 1. Blank -> stay */
+            pt_table_upsert(&nxt, s->l_node, s->p_node, s->n_syls, s->syls, s->after_loop,
+                            ptot + lp_blank, PT_NEG_INF, s->pc, s->last_char);
+
+            /* 2. Repeat last_char -> stay */
+            if (s->last_char >= 0 && s->pnb > -1.0e15f) {
+                pt_table_upsert(&nxt, s->l_node, s->p_node, s->n_syls, s->syls, s->after_loop,
+                                PT_NEG_INF, s->pnb + lp[(int)s->last_char], s->pc, s->last_char);
+            }
+
+            /* 3. Advance inside L-Trie (syllable letter trie) */
+            const int16_t* lrow = tr->l_children[s->l_node];
+            for (int c = 0; c < 26; ++c) {
+                if (lp[c] < -8.5f && t > 0) continue;
+                int16_t lv = lrow[c];
+                if (lv < 0) continue;
+                float src = (c == (int)s->last_char) ? s->pb : ptot;
+                if (src <= -1.0e15f) continue;
+                float ext_pnb = src + lp[c];
+
+                /* Keep partial syllable state alive so longer syllables (dan->dang, xi->xian) can continue */
+                pt_table_upsert(&nxt, (uint16_t)lv, s->p_node, s->n_syls, s->syls, s->after_loop,
+                                PT_NEG_INF, ext_pnb, s->pc, (int8_t)c);
+
+                int16_t exact_sid = tr->l_syl_id[lv];
+                if (exact_sid >= 0 && (int)s->n_syls < max_syllables) {
+                    int16_t cands[4] = { exact_sid, tr->fuzzy_uv[exact_sid], tr->fuzzy_retro[exact_sid], tr->fuzzy_nasal[exact_sid] };
+                    float fpens[4] = { 0.0f, 0.10f, 0.34f, 0.74f };
+                    int allow_root[4] = { 1, 1, 0, 0 };
+
+                    for (int fk = 0; fk < 4; ++fk) {
+                        int16_t csid = cands[fk];
+                        if (csid < 0) continue;
+                        if (!allow_root[fk] && s->p_node == 0) continue;
+
+                        uint32_t pv = ptrie_find_child(tr, s->p_node, (uint16_t)csid);
+                        if (pv == 0) continue;
+
+                        float step_pc = s->pc + fpens[fk];
+                        if (s->p_node == 0 && s->n_syls > 0) {
+                            uint16_t prev_sid = s->syls[s->n_syls - 1];
+                            step_pc += tr->bigram_cost[(size_t)prev_sid * PT_MAX_SYLS + (size_t)csid];
+                        }
+
+                        uint16_t nsyl_arr[PT_MAX_DECODE_SYLS];
+                        if (s->n_syls > 0) memcpy(nsyl_arr, s->syls, sizeof(uint16_t) * s->n_syls);
+                        nsyl_arr[s->n_syls] = (uint16_t)csid;
+                        uint8_t next_ns = (uint8_t)(s->n_syls + 1u);
+
+                        /* Note: keep acoustic last_char == c (the actual letter swiped, e.g. 'u' for fuzzy nu->nv!)
+                           so trailing frames lingering on that key collapse via CTC repeat! */
+
+                        /* Branch A: Continue inside multi-syllable dictionary P-Trie */
+                        if (tr->pnodes[pv].edge_count > 0 || tr->pnodes[pv].prior_q12 != PT_NO_PRIOR) {
+                            pt_table_upsert(&nxt, 0, pv, next_ns, nsyl_arr, 0,
+                                            PT_NEG_INF, ext_pnb, step_pc, (int8_t)c);
+                        }
+
+                        /* Branch B: Word-boundary loop back to root p_node=0 for multi-word / OOV sequences */
+                        if (allow_root[fk] && tr->pnodes[pv].prior_q12 != PT_NO_PRIOR && tr->pnodes[pv].depth <= 3u) {
+                            float word_pr = q12_to_prior(tr->pnodes[pv].prior_q12);
+                            float loop_pen = (tr->pnodes[pv].depth == 1u) ? 0.94f : 0.40f;
+                            pt_table_upsert(&nxt, 0, 0, next_ns, nsyl_arr, 1,
+                                            PT_NEG_INF, ext_pnb, step_pc + word_pr + loop_pen, (int8_t)c);
+                        }
+                    }
+                }
+            }
+        }
+
+        int n_cand = nxt.count;
+        for (int i = 0; i < n_cand; ++i) {
+            PtBeamState* st = &nxt.slots[nxt.active_idx[i]];
+            float ac_nll = -pt_logaddexp(st->pb, st->pnb);
+            float lookahead = 0.0f;
+            if (st->p_node > 0) {
+                uint16_t mq = tr->pnodes[st->p_node].min_sub_q12;
+                if (mq != PT_NO_PRIOR) lookahead = q12_to_prior(mq);
+            } else if (st->l_node > 0) {
+                lookahead = 0.22f;
+            }
+            st->sort_score = acoustic_scale * ac_nll + prior_scale * (st->pc + lookahead);
+        }
+
+        pt_sort_indices(nxt.slots, nxt.active_idx, n_cand);
+        cur_n = 0;
+        int main_quota = (beam_width * 58) / 100;
+        if (main_quota < 16) main_quota = beam_width;
+        /* Pass 1: Top states overall, capping identical (p_node, l_node) to 2 */
+        for (int i = 0; i < n_cand && cur_n < main_quota; ++i) {
+            PtBeamState* st = &nxt.slots[nxt.active_idx[i]];
+            int dup = 0;
+            for (int j = 0; j < cur_n; ++j) {
+                if (cur[j].p_node == st->p_node && cur[j].l_node == st->l_node) {
+                    if (++dup >= 2) break;
+                }
+            }
+            if (dup >= 2) continue;
+            cur[cur_n++] = *st;
+            st->used = 2; /* mark selected */
+        }
+        /* Pass 2: Protected slots for active in-dictionary phrase states (p_node > 0), then fill remaining */
+        for (int i = 0; i < n_cand && cur_n < beam_width; ++i) {
+            PtBeamState* st = &nxt.slots[nxt.active_idx[i]];
+            if (st->used == 2 || st->p_node == 0) continue;
+            int dup = 0;
+            for (int j = 0; j < cur_n; ++j) {
+                if (cur[j].p_node == st->p_node && cur[j].l_node == st->l_node) { dup = 1; break; }
+            }
+            if (dup) continue;
+            cur[cur_n++] = *st;
+            st->used = 2;
+        }
+        for (int i = 0; i < n_cand && cur_n < beam_width; ++i) {
+            PtBeamState* st = &nxt.slots[nxt.active_idx[i]];
+            if (st->used == 2) continue;
+            cur[cur_n++] = *st;
+            st->used = 2;
+        }
+    }
+
+    /* Harvest valid completed candidates at end of frame T - 1 */
+    int max_harv = cur_n * 2 + 16;
+    PtHarvest* harv = (PtHarvest*)malloc(sizeof(PtHarvest) * (size_t)max_harv);
+    int n_harv = 0;
+
+    for (int bi = 0; bi < cur_n; ++bi) {
+        const PtBeamState* s = &cur[bi];
+        if (s->l_node != 0 || s->n_syls == 0) continue;
+
+        float final_pc = -1.0f;
+        if (s->p_node == 0 && s->after_loop) {
+            /* Undo the trailing loop_pen since stroke ended cleanly right after this word */
+            final_pc = s->pc - 0.40f;
+            if (final_pc < 0.0f) final_pc = 0.0f;
+        } else if (s->p_node > 0 && tr->pnodes[s->p_node].prior_q12 != PT_NO_PRIOR) {
+            final_pc = s->pc + q12_to_prior(tr->pnodes[s->p_node].prior_q12);
+        }
+        if (final_pc < 0.0f) continue;
+
+        char buf[128];
+        int pos = 0;
+        for (int i = 0; i < (int)s->n_syls; ++i) {
+            uint16_t sid = s->syls[i];
+            int sl = (int)tr->syl_len[sid];
+            if (i > 0 && pos + 1 < 127) buf[pos++] = '\'';
+            if (pos + sl >= 127) break;
+            memcpy(buf + pos, tr->syl_str[sid], (size_t)sl);
+            pos += sl;
+        }
+        buf[pos] = '\0';
+        if (pos == 0) continue;
+
+        float sp = acoustic_scale * (-pt_logaddexp(s->pb, s->pnb));
+        float pr = prior_scale * final_pc;
+        float tot = sp + pr;
+
+        int found = -1;
+        for (int hi = 0; hi < n_harv; ++hi) {
+            if (strcmp(harv[hi].text, buf) == 0) { found = hi; break; }
+        }
+        if (found >= 0) {
+            if (tot < harv[found].total) {
+                harv[found].total = tot; harv[found].spatial = sp; harv[found].prior = pr;
+            }
+        } else if (n_harv < max_harv) {
+            memcpy(harv[n_harv].text, buf, (size_t)pos + 1u);
+            harv[n_harv].total = tot; harv[n_harv].spatial = sp; harv[n_harv].prior = pr;
+            n_harv++;
+        }
+    }
+
+    for (int i = 1; i < n_harv; ++i) {
+        PtHarvest key = harv[i];
+        int j = i - 1;
+        while (j >= 0 && (harv[j].total > key.total ||
+               (harv[j].total == key.total && strcmp(harv[j].text, key.text) > 0))) {
+            harv[j + 1] = harv[j];
+            j--;
+        }
+        harv[j + 1] = key;
+    }
+
+    int out_n = n_harv < top_k ? n_harv : top_k;
+    for (int i = 0; i < out_n; ++i) {
+        memcpy(out_texts_buf + i * 128, harv[i].text, 128);
+        out_costs_3[3 * i + 0] = harv[i].total;
+        out_costs_3[3 * i + 1] = harv[i].spatial;
+        out_costs_3[3 * i + 2] = harv[i].prior;
+    }
+
+    free(harv);
+    free(cur);
+    pt_table_free(&nxt);
+    return out_n;
+}

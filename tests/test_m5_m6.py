@@ -536,6 +536,63 @@ class TestM5M6(unittest.TestCase):
             )
             self.assertEqual(iso_check.returncode, 0, iso_check.stderr)
 
+    def test_swipe_ctc_encoder_bundle_validation_and_native_fastpath(self):
+        from keyboard_buddy.bundles import get_bundle_statuses
+
+        builder = _load_builder()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = KBPaths.resolve(root / "data")
+            staging = root / "ctc-src"
+            (staging / "licenses").mkdir(parents=True)
+            (staging / "libkb_swipe_ctc.so").write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 64)
+            (staging / "licenses" / "FUTO-MIT.txt").write_text("MIT notice", encoding="utf-8")
+            archive = root / "ctc.tar.gz"
+            builder.build_bundle(staging, archive)
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+
+            installed = install_bundle_archive(
+                archive,
+                paths,
+                bundle_id="swipe-ctc-encoder",
+                expected_sha256=digest,
+                version="tcn-ctc-d-v1",
+            )
+            self.assertEqual(installed["version"], "tcn-ctc-d-v1")
+            statuses = {b["id"]: b for b in get_bundle_statuses(REPO_ROOT, paths)}
+            self.assertIn("swipe-ctc-encoder", statuses)
+            self.assertTrue(statuses["swipe-ctc-encoder"]["installed"])
+            lic_names = [x["name"] for x in list_installed_bundle_licenses(paths)]
+            self.assertIn("swipe-ctc-encoder/FUTO-MIT.txt", lic_names)
+
+            bad_src = root / "bad-ctc"
+            bad_src.mkdir()
+            (bad_src / "libkb_swipe_ctc.so").write_bytes(b"not-an-elf-file-at-all")
+            bad_tar = root / "bad-ctc.tar.gz"
+            builder.build_bundle(bad_src, bad_tar)
+            bad_sha = hashlib.sha256(bad_tar.read_bytes()).hexdigest()
+            with self.assertRaises(ValueError):
+                install_bundle_archive(bad_tar, paths, bundle_id="swipe-ctc-encoder", expected_sha256=bad_sha)
+
+            remove_bundle(paths, "swipe-ctc-encoder")
+            statuses_after = {b["id"]: b for b in get_bundle_statuses(REPO_ROOT, paths)}
+            self.assertFalse(statuses_after["swipe-ctc-encoder"]["installed"])
+
+            real_so = REPO_ROOT / "dist-runtime" / "swipe-ctc-encoder" / "libkb_swipe_ctc.so"
+            if real_so.is_file():
+                enc = OptionalNativeSoCtcEncoder(real_so)
+                self.assertTrue(enc.available)
+                self.assertTrue(enc.has_native_trie_decoder)
+                dec = SwipeDecoder(encoder=enc)
+                keys, centers = _qwerty_fixture()
+                dec.set_english_lexicon("v1", [["hello", 300000], ["world", 250000], ["power", 200000]])
+                en_out = dec.decode_english({"mode": "touch", "points": {"touch": _interp_stroke(centers, "helo")}}, keys, 3)
+                self.assertEqual(en_out[0].text, "hello")
+                zh_out = dec.decode_pinyin({"mode": "touch", "points": {"touch": _interp_stroke(centers, "nihao")}}, keys, 3)
+                self.assertEqual(zh_out[0].text, "ni'hao")
+                tap_out = dec.decode_english({"mode": "touch", "points": {"touch": _interp_stroke(centers, "h")}}, keys, 3)
+                self.assertEqual(tap_out, [])
+
     def test_plugin_state_and_swipe_config_shapes(self):
         with tempfile.TemporaryDirectory() as td:
             sock_dir = Path(td) / "sock"
@@ -595,6 +652,108 @@ class TestM5M6(unittest.TestCase):
                     os.environ.pop("KB_RUNTIME_SOCK_DIR", None)
                 else:
                     os.environ["KB_RUNTIME_SOCK_DIR"] = old
+
+    def test_stratified_lexicon_and_native_ptrie_generalization(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = KBPaths.resolve(Path(td))
+            cn_dir = paths.rime_user_dir / "cn_dicts"
+            cn_dir.mkdir(parents=True)
+            (cn_dir / "8105.dict.yaml").write_text(
+                "---\nname: 8105\nversion: '1'\n...\n"
+                "弹\tdan\t800\n丸\twan\t600\n论\tlun\t900\n破\tpo\t950\n"
+                "猎\tlie\t700\n天\ttian\t2000\n使\tshi\t1500\n魔\tmo\t900\n女\tnv\t1800\n"
+                "黑\thei\t1600\n手\tshou\t2200\n党\tdang\t1100\n",
+                encoding="utf-8",
+            )
+            (cn_dir / "base.dict.yaml").write_text(
+                "---\nname: base\nversion: '1'\n...\n"
+                "弹丸\tdan wan\t1200\n论破\tlun po\t400\n"
+                "天使\ttian shi\t9500\n魔女\tmo nv\t4800\n"
+                "黑手\thei shou\t2400\n黑手党\thei shou dang\t5200\n",
+                encoding="utf-8",
+            )
+            (cn_dir / "tencent.dict.yaml").write_text(
+                "---\nname: tencent\nversion: '1'\ncolumns:\n  - text\n  - weight\n...\n"
+                "弹丸论破\t102\n猎天使魔女\t105\n",
+                encoding="utf-8",
+            )
+            # Shape reverse-lookup dict must never pollute Pinyin char readings or phrases
+            (paths.rime_user_dir / "liangfen.dict.yaml").write_text(
+                "---\nname: liangfen\nversion: '1'\n...\n女\thengpie\t999999\n",
+                encoding="utf-8",
+            )
+
+            ver, phrases, bigrams = get_pinyin_phrase_skeletons(paths, max_phrases=2048)
+            self.assertTrue(ver.startswith("pinyin-skeletons-v7:"))
+            phrase_keys = {row[0] for row in phrases}
+            self.assertIn("hei'shou'dang", phrase_keys)
+            self.assertIn("dan'wan'lun'po", phrase_keys)
+            self.assertIn("lie'tian'shi'mo'nv", phrase_keys)
+            self.assertNotIn("heng'pie", phrase_keys)
+            self.assertIn("nv", dict(bigrams.get("mo", [])))
+
+            # Pure-Python nu -> nv swipe alias check
+            py_dec = SwipeDecoder()
+            py_dec.set_mandarin_lexicon(ver, phrases, bigrams)
+            keys, centers = _qwerty_fixture()
+            py_monu = py_dec.decode_pinyin(
+                {"mode": "touch", "points": {"touch": _interp_stroke(centers, "monu")}},
+                keys,
+                top_k=5,
+            )
+            self.assertIn("mo'nv", [c.text for c in py_monu])
+
+            # Native C11 full-dictionary P-Trie + KBPT cache + nu->nv + known_phrase check
+            real_so = REPO_ROOT / "dist-runtime" / "swipe-ctc-encoder" / "libkb_swipe_ctc.so"
+            if real_so.is_file():
+                bdir = paths.bundles_dir / "swipe-ctc-encoder"
+                bdir.mkdir(parents=True)
+                shutil.copy2(real_so, bdir / "libkb_swipe_ctc.so")
+                c_dec = SwipeDecoder.for_paths(paths)
+                self.assertTrue(c_dec.has_native_ptrie)
+                self.assertTrue((paths.cache_dir / "pinyin-ptrie-v4.bin").is_file())
+                self.assertTrue(c_dec.is_known_phrase("dan'wan'lun'po"))
+                self.assertTrue(c_dec.is_known_phrase("lie'tian'shi'mo'nv"))
+                self.assertTrue(c_dec.is_known_phrase("hei'shou'dang"))
+                self.assertFalse(c_dec.is_known_phrase("shou'wang'xia'neng"))
+                c_monu = c_dec.decode_pinyin(
+                    {"mode": "touch", "points": {"touch": _interp_stroke(centers, "monu")}},
+                    keys,
+                    top_k=5,
+                )
+                self.assertEqual(c_monu[0].text, "mo'nv")
+
+            # Verify rerank_pinyin_paths_with_rime uses known_phrase_fn instead of penalizing prefix-sharing words
+            class _PrefixWordRime:
+                def __init__(self) -> None:
+                    self.code = ""
+                def clear_composition(self, _sid: int) -> None:
+                    self.code = ""
+                def set_input(self, _sid: int, code: str) -> bool:
+                    self.code = code
+                    return True
+                def get_context_snapshot(self, _sid: int):
+                    from keyboard_buddy.rime_api import CandidateItem, ContextSnapshot
+                    mapping = {
+                        "dan'wan'lun'po": ["弹丸论破", "弹丸", "但愿"],
+                        "da'nan'lu'mo": ["大南路摸", "大南", "大男"],
+                    }
+                    cands = [CandidateItem(text=w, comment="") for w in mapping.get(self.code, [])]
+                    return ContextSnapshot(True, self.code, len(self.code), 5, 0, True, 0, cands)
+
+            known = {"dan'wan'lun'po"}
+            rr = ibus_engine.rerank_pinyin_paths_with_rime(
+                _PrefixWordRime(),  # type: ignore[arg-type]
+                1,
+                [
+                    ibus_engine.DecodedCandidate("da'nan'lu'mo", cost=3.50, spatial_cost=2.50, prior_cost=1.00),
+                    ibus_engine.DecodedCandidate("dan'wan'lun'po", cost=3.95, spatial_cost=2.95, prior_cost=1.00),
+                ],
+                known_phrase_fn=lambda sk: sk in known,
+            )
+            self.assertIsNotNone(rr)
+            self.assertEqual(rr.best_pinyin, "dan'wan'lun'po")
+            self.assertEqual(rr.override_page0[0], "弹丸论破")
 
     def test_release_check_accepts_bundle_manifest(self):
         node_bin = shutil.which("node") or str(Path.home() / ".local" / "bin" / "node")
