@@ -83,8 +83,8 @@ class Plugin:
 
     async def _reconcile_ibus(self, paths: KBPaths, force_restart: bool = False) -> None:
         engines = desired_ibus_engines(paths)
-        sync_ibus_assets(self._plugin_dir, paths, engine_names=engines)
         if self._data_dir_override is not None:
+            sync_ibus_assets(self._plugin_dir, paths, engine_names=engines)
             return
         need_restart = force_restart or (bool(engines) and not is_ibus_socket_ready(paths.ibus_socket_file))
         await asyncio.to_thread(reconcile_ibus_deployment, self._plugin_dir, paths, need_restart)
@@ -97,6 +97,7 @@ class Plugin:
         except Exception:
             pass
         paths = self._paths()
+        asyncio.create_task(asyncio.to_thread(get_pinyin_phrase_skeletons, paths))
         await self._reconcile_ibus(paths, force_restart=False)
 
     async def _unload(self) -> None:
@@ -309,6 +310,14 @@ class Plugin:
             cands = dec.decode_english(trace, keys, top_k=8)
             words = [c.text for c in cands]
             if not words:
+                record_swipe_trace(
+                    paths,
+                    language="en",
+                    trace=trace,
+                    keys=keys,
+                    candidates=[],
+                    accept_via="unmatched",
+                )
                 return {"ok": False, "via": "none", "language": "en", "committed": False, "candidates": [], "error": "No matching English swipe word"}
             record_swipe_trace(
                 paths,
@@ -338,6 +347,16 @@ class Plugin:
             cands = dec.decode_pinyin(trace, keys, top_k=6)
             paths_list = [c.text for c in cands]
             if not paths_list:
+                record_swipe_trace(
+                    paths,
+                    language="pinyin",
+                    trace=trace,
+                    keys=keys,
+                    candidates=[],
+                    decoded_pinyin="",
+                    decoded_paths=[],
+                    accept_via="unmatched",
+                )
                 return {"ok": False, "via": "none", "language": "pinyin", "committed": False, "candidates": [], "error": "No valid Pinyin swipe path"}
             record_swipe_trace(
                 paths,

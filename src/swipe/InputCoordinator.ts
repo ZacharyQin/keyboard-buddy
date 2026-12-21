@@ -5,6 +5,7 @@ import { KeyboardFeedback, type FeedbackKey } from "./feedback.ts";
 import {
   DualPadSwipeCapture,
   extractSwipeGeometry,
+  refreshSwipeGeometryIfMoved,
   isPinyinKeyboardLayout,
   isSensitiveInputContext,
   NativeTouchCapture,
@@ -148,10 +149,12 @@ export class InputCoordinator {
       return;
     }
     const isPinyinMode = () => isPinyinKeyboardLayout(entry.binding, entry.cachedLanguage);
+    const syncGeometry = () => this.syncEntryGeometry(entry);
     if (swipe.touchEnabled && !entry.touch) {
       entry.touch = new NativeTouchCapture(entry.binding, entry.geometry, {
         feedback: this.feedbackFactory(entry),
         isPinyinMode,
+        syncGeometry,
         onComplete: trace => void this.complete(entry, trace),
       });
     } else if (!swipe.touchEnabled && entry.touch) {
@@ -162,12 +165,24 @@ export class InputCoordinator {
       entry.pads = new DualPadSwipeCapture(entry.binding, entry.geometry, {
         feedback: this.feedbackFactory(entry),
         isPinyinMode,
+        syncGeometry,
         onComplete: trace => void this.complete(entry, trace),
       });
     } else if (!swipe.padsEnabled && entry.pads) {
       entry.pads.dispose();
       entry.pads = undefined;
     }
+  }
+
+  private syncEntryGeometry(entry: BindingEntry): SwipeGeometry {
+    const refreshed = refreshSwipeGeometryIfMoved(entry.binding.root, entry.geometry, entry.feedbackKeys);
+    if (refreshed && refreshed.geometry !== entry.geometry) {
+      entry.geometry = refreshed.geometry;
+      entry.feedbackKeys = refreshed.feedbackKeys;
+      entry.touch?.setGeometry(refreshed.geometry);
+      entry.pads?.setGeometry(refreshed.geometry);
+    }
+    return entry.geometry;
   }
 
   private disposeEntry(entry: BindingEntry): void {
@@ -230,6 +245,7 @@ export class InputCoordinator {
           right: trace.points.right.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time), seg: p.seg ?? 0 })),
         },
       };
+      this.syncEntryGeometry(entry);
       const result = await swipeDecodeTrace(language, compactTrace, entry.geometry.keys);
       if (generation !== this.generation || !this.state?.swipe?.enabled || !result.ok) return;
 

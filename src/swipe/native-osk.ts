@@ -340,6 +340,63 @@ export function extractSwipeGeometry(root: HTMLElement): SwipeGeometryResult | u
 }
 
 /**
+ * O(1)-fast-path live geometry check: detects SteamOS top/bottom floating jumps (e.g. y: 545 -> 345)
+ * that do not change width/height and therefore do not fire ResizeObserver.
+ */
+export function refreshSwipeGeometryIfMoved(
+  root: HTMLElement,
+  current: SwipeGeometry,
+  feedbackKeys?: FeedbackKey[],
+): SwipeGeometryResult | undefined {
+  if (feedbackKeys && feedbackKeys.length === 26) {
+    const anchor = feedbackKeys[0];
+    if (anchor?.element && typeof anchor.element.getBoundingClientRect === "function") {
+      const r0 = anchor.element.getBoundingClientRect();
+      if (r0.width <= 0 || r0.height <= 0) return undefined;
+      if (
+        Math.abs(r0.x - anchor.rect.x) < 0.5 &&
+        Math.abs(r0.y - anchor.rect.y) < 0.5 &&
+        Math.abs(r0.width - anchor.rect.width) < 0.5 &&
+        Math.abs(r0.height - anchor.rect.height) < 0.5
+      ) {
+        return { geometry: current, feedbackKeys };
+      }
+      const nextKeys: KeyGeometry[] = [];
+      const nextFeedback: FeedbackKey[] = [];
+      for (let idx = 0; idx < feedbackKeys.length; idx++) {
+        const item = feedbackKeys[idx];
+        const r = item.element.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return undefined;
+        const keyName =
+          current.keys[idx]?.key ||
+          (typeof item.element.getAttribute === "function" ? item.element.getAttribute("data-key")?.toLowerCase() : "") ||
+          "";
+        if (!/^[a-z]$/.test(keyName)) return undefined;
+        const g: KeyGeometry = { key: keyName, x: r.x, y: r.y, width: r.width, height: r.height };
+        nextKeys.push(g);
+        nextFeedback.push({ element: item.element, rect: g });
+      }
+      const widths = nextKeys.map(k => k.width).sort((a, b) => a - b);
+      const medianWidth = widths[Math.floor(widths.length / 2)] || current.medianWidth || 60;
+      const scales = computeCoordinateScales(root);
+      return {
+        geometry: {
+          keys: nextKeys,
+          medianWidth,
+          touchScale: scales.touchScale,
+          rectToViewportScale: scales.rectToViewportScale,
+        },
+        feedbackKeys: nextFeedback,
+      };
+    }
+  }
+  if (typeof root?.querySelectorAll === "function") {
+    return extractSwipeGeometry(root);
+  }
+  return { geometry: current, feedbackKeys: feedbackKeys ?? [] };
+}
+
+/**
  * Mirrors Valve's `Pe` TouchpadPointerContainer 55%/55% keyboard projection:
  * - LeftTrackpad:  left = kb.x,               width = 0.55 * kb.width (0% ~ 55%)
  * - RightTrackpad: left = kb.x + 0.45 * kb.w, width = 0.55 * kb.width (45% ~ 100%)
@@ -465,9 +522,13 @@ export function watchKeyboards(
       resize?.observe(root);
       if (keyboard.m_keyboardDiv && keyboard.m_keyboardDiv !== root) resize?.observe(keyboard.m_keyboardDiv);
       view?.addEventListener("resize", geometryChanged);
+      root.addEventListener?.("transitionend", geometryChanged);
+      root.addEventListener?.("animationend", geometryChanged);
       const cleanup = () => {
         resize?.disconnect();
         view?.removeEventListener("resize", geometryChanged);
+        root.removeEventListener?.("transitionend", geometryChanged);
+        root.removeEventListener?.("animationend", geometryChanged);
       };
       bindings.set(root, { binding, cleanup, checkGeometry: geometryChanged });
       attached(binding);
@@ -697,6 +758,7 @@ export interface TouchCaptureOptions {
   feedback?: CaptureFeedback | (() => CaptureFeedback | undefined);
   longPressDelayMs?: number;
   isPinyinMode?: () => boolean;
+  syncGeometry?: () => SwipeGeometry | undefined;
   onComplete(trace: InputTrace): void;
 }
 
@@ -810,6 +872,9 @@ export class NativeTouchCapture {
     const target = touch.target as HTMLElement | null;
     if (findExtendedPopupElement(target)) return;
 
+    const synced = this.options.syncGeometry?.() ?? refreshSwipeGeometryIfMoved(this.binding.root, this.geometry)?.geometry;
+    if (synced) this.geometry = synced;
+
     const now = performance.now();
     const pt = this.mapTouch(touch, now);
     const keyEl =
@@ -880,7 +945,15 @@ export class NativeTouchCapture {
     const pt = this.mapTouch(touch);
     const pts = seq.trace.points.touch;
     const prev = pts[pts.length - 1];
-    seq.pathLength += Math.hypot(pt.x - prev.x, pt.y - prev.y);
+    const stepDist = Math.hypot(pt.x - prev.x, pt.y - prev.y);
+    if (stepDist < 0.75 && pt.time - prev.time < 12) {
+      if (seq.claimed) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
+    seq.pathLength += stepDist;
     pts.push(pt);
     const hit = hitKeyAt(this.geometry, pt.x, pt.y);
     if (hit) seq.visitedKeys.add(hit.key);
@@ -973,6 +1046,7 @@ export interface PadCaptureOptions {
   handoffGraceMs?: number;
   longPressDelayMs?: number;
   isPinyinMode?: () => boolean;
+  syncGeometry?: () => SwipeGeometry | undefined;
   onComplete(trace: InputTrace): void;
 }
 
@@ -1328,6 +1402,10 @@ export class DualPadSwipeCapture {
       return;
     }
 
+    if (!this.handPressed.left && !this.handPressed.right) {
+      const synced = this.options.syncGeometry?.() ?? refreshSwipeGeometryIfMoved(this.binding.root, this.geometry)?.geometry;
+      if (synced) this.geometry = synced;
+    }
     const lower = rawKey.toLowerCase();
     const keyGeom =
       this.geometry.keys.find(item => item.key === lower) ||
@@ -1384,6 +1462,10 @@ export class DualPadSwipeCapture {
     if (pHand) {
       if (down) {
         if (!this.handPressed[pHand]) {
+          if (!this.handPressed.left && !this.handPressed.right) {
+            const synced = this.options.syncGeometry?.() ?? refreshSwipeGeometryIfMoved(this.binding.root, this.geometry)?.geometry;
+            if (synced) this.geometry = synced;
+          }
           const hover = this.currentHoverCoords(pHand);
           const hit = hover ? hitKeyAt(this.geometry, hover.x, hover.y) : undefined;
           if (hit) {

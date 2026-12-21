@@ -94,30 +94,39 @@ def render_dropin_content(component_dir: Path) -> str:
     )
 
 
-def sync_ibus_assets(
+def _copy_file_track_change(src: Path, dst: Path) -> bool:
+    if src.resolve() == dst.resolve():
+        return False
+    src_bytes = src.read_bytes()
+    old_bytes = dst.read_bytes() if dst.is_file() else None
+    shutil.copy2(src, dst)
+    return old_bytes != src_bytes
+
+
+def _sync_ibus_assets_with_diff(
     plugin_dir: Path,
     paths: KBPaths,
     version: str = __version__,
     engine_names: Sequence[str] | None = None,
-) -> str:
-    """Copy launcher, engine, and thin support package into ~/.local/share/keyboard-buddy/ibus."""
+) -> tuple[str, bool]:
     paths.ibus_component_dir.mkdir(parents=True, exist_ok=True)
     pkg_dst = paths.ibus_dir / "py_modules" / "keyboard_buddy"
     pkg_dst.mkdir(parents=True, exist_ok=True)
 
-    if (plugin_dir / "ibus" / "launcher.py").resolve() != paths.ibus_launcher.resolve():
-        shutil.copy2(plugin_dir / "ibus" / "launcher.py", paths.ibus_launcher)
+    changed = False
+    if _copy_file_track_change(plugin_dir / "ibus" / "launcher.py", paths.ibus_launcher):
+        changed = True
     paths.ibus_launcher.chmod(0o755)
-    if (plugin_dir / "ibus" / "engine.py").resolve() != paths.ibus_engine.resolve():
-        shutil.copy2(plugin_dir / "ibus" / "engine.py", paths.ibus_engine)
+    if _copy_file_track_change(plugin_dir / "ibus" / "engine.py", paths.ibus_engine):
+        changed = True
     paths.ibus_engine.chmod(0o755)
 
     pkg_src = plugin_dir / "py_modules" / "keyboard_buddy"
     for mod in _SYNCED_MODULES:
         src_file = pkg_src / mod
         dst_file = pkg_dst / mod
-        if src_file.is_file() and src_file.resolve() != dst_file.resolve():
-            shutil.copy2(src_file, dst_file)
+        if src_file.is_file() and _copy_file_track_change(src_file, dst_file):
+            changed = True
 
     active_names = tuple(engine_names) if engine_names is not None else desired_ibus_engines(paths)
     tpl = (plugin_dir / "ibus" / "component.xml.in").read_text(encoding="utf-8")
@@ -126,8 +135,22 @@ def sync_ibus_assets(
         .replace("@VERSION@", version)
         .replace("@ENGINES_XML@", render_engines_xml(active_names))
     )
+    old_xml = paths.ibus_component_xml.read_text(encoding="utf-8") if paths.ibus_component_xml.is_file() else ""
+    if old_xml != rendered:
+        changed = True
     paths.ibus_component_xml.write_text(rendered, encoding="utf-8")
     ensure_owned_by_target_user(paths.data_dir, paths.user)
+    return rendered, changed
+
+
+def sync_ibus_assets(
+    plugin_dir: Path,
+    paths: KBPaths,
+    version: str = __version__,
+    engine_names: Sequence[str] | None = None,
+) -> str:
+    """Copy launcher, engine, and thin support package into ~/.local/share/keyboard-buddy/ibus."""
+    rendered, _changed = _sync_ibus_assets_with_diff(plugin_dir, paths, version=version, engine_names=engine_names)
     return rendered
 
 
@@ -156,7 +179,7 @@ def remove_dropin(paths: KBPaths, restart_service: bool = True) -> dict[str, Any
             paths.ibus_registry_cache.unlink()
         except OSError:
             pass
-    return reload_and_maybe_restart(paths, restart_service=restart_service)
+    return reload_and_maybe_restart(paths, restart_service=True)
 
 
 def reconcile_ibus_deployment(
@@ -165,14 +188,12 @@ def reconcile_ibus_deployment(
     force_restart: bool = False,
 ) -> dict[str, Any]:
     """Ensure keyboard-buddy.xml and ibus-gamescope drop-in match current Rime + Swipe state."""
-    old_xml = paths.ibus_component_xml.read_text(encoding="utf-8") if paths.ibus_component_xml.is_file() else ""
     engines = desired_ibus_engines(paths)
-    new_xml = sync_ibus_assets(plugin_dir, paths, engine_names=engines)
-    xml_changed = old_xml != new_xml
+    _new_xml, assets_changed = _sync_ibus_assets_with_diff(plugin_dir, paths, engine_names=engines)
     dropin_present = paths.systemd_dropin_file.is_file()
 
     if engines:
-        should_restart = force_restart or xml_changed or (not dropin_present)
+        should_restart = force_restart or assets_changed or (not dropin_present)
         return install_dropin(paths, restart_service=should_restart)
     if dropin_present:
         return remove_dropin(paths, restart_service=True)

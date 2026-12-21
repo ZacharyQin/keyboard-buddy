@@ -11,6 +11,7 @@ import {
   isSensitiveInputContext,
   NativeTouchCapture,
   projectTrackpadAnalog,
+  refreshSwipeGeometryIfMoved,
   TRACKPAD_POPUP_BREAKOUT_RAW_Y,
 } from "../src/swipe/native-osk.ts";
 
@@ -703,4 +704,63 @@ test("SteamUI capital-U Unregister() & in-place setGeometry() survive Row_IME he
   // Disposing must call SteamUI's capital-U Unregister() on all 3 trackpad subscriptions without throwing!
   capture.dispose();
   assert.deepEqual(env.envUnregistered, { analog: 1, down: 1, up: 1 });
+});
+
+test("Live -200px SteamOS keyboard float syncs geometry on touchstart without ResizeObserver, and deduplicates <0.75px touch jitter", () => {
+  const geomDocked = makeGeometry(1); // y = 0..100
+  const env = makeFakeTouchEnvironment(geomDocked);
+
+  // Build 26 live feedbackKeys initially at y + 545, then jump keyboard up by -200px (to y + 345) without ResizeObserver!
+  let yOffset = 545;
+  const feedbackKeys = geomDocked.keys.map(k => ({
+    rect: { ...k, y: k.y + 545 },
+    element: {
+      getBoundingClientRect: () => ({ x: k.x, y: k.y + yOffset, width: k.width, height: k.height }),
+    },
+  }));
+  let currentGeom = {
+    ...geomDocked,
+    keys: feedbackKeys.map(fk => ({ ...fk.rect })),
+  };
+  let currentFb = feedbackKeys;
+
+  // Move keyboard up -200px (exact SteamOS top/bottom float behavior from Trace #0)
+  yOffset = 345;
+
+  const completed = [];
+  const capture = new NativeTouchCapture(env.binding, currentGeom, {
+    syncGeometry: () => {
+      const res = refreshSwipeGeometryIfMoved(env.binding.root, currentGeom, currentFb);
+      if (res) {
+        currentGeom = res.geometry;
+        currentFb = res.feedbackKeys;
+      }
+      return currentGeom;
+    },
+    onComplete: tr => completed.push(tr),
+  });
+
+  // Touch at shifted y=345 coordinates WITH a border target (no [data-key] on target, relying 100% on live hitKeyAt!)
+  const borderTarget = { closest: () => null };
+  const nKey = geomDocked.keys.find(k => k.key === "n");
+  const iKey = geomDocked.keys.find(k => k.key === "i");
+  const oKey = geomDocked.keys.find(k => k.key === "o");
+  const nPt = { x: nKey.x + 28, y: nKey.y + 345 + 25 };
+  const iPt = { x: iKey.x + 28, y: iKey.y + 345 + 25 };
+  const oPt = { x: oKey.x + 28, y: oKey.y + 345 + 25 };
+
+  env.fire("touchstart", [{ identifier: 9, clientX: nPt.x, clientY: nPt.y, target: borderTarget }], [{ identifier: 9, clientX: nPt.x, clientY: nPt.y, target: borderTarget }]);
+  env.fire("touchmove", [{ identifier: 9, clientX: iPt.x, clientY: iPt.y, target: borderTarget }], [{ identifier: 9, clientX: iPt.x, clientY: iPt.y, target: borderTarget }]);
+  // Burst of 5 sub-0.5px stationary jitter frames within <12ms must be deduplicated
+  for (let j = 0; j < 5; j++) {
+    env.fire("touchmove", [{ identifier: 9, clientX: iPt.x + 0.2, clientY: iPt.y + 0.1, target: borderTarget }], [{ identifier: 9, clientX: iPt.x + 0.2, clientY: iPt.y + 0.1, target: borderTarget }]);
+  }
+  env.fire("touchmove", [{ identifier: 9, clientX: oPt.x, clientY: oPt.y, target: borderTarget }], [{ identifier: 9, clientX: oPt.x, clientY: oPt.y, target: borderTarget }]);
+  env.fire("touchend", [], [{ identifier: 9, clientX: oPt.x, clientY: oPt.y, target: borderTarget }]);
+
+  assert.equal(completed.length, 1);
+  assert.equal(currentGeom.keys.find(k => k.key === "q").y, 345);
+  assert.equal(completed[0].points.touch.length, 4, "5 micro-jitter frames must be deduplicated");
+
+  capture.dispose();
 });

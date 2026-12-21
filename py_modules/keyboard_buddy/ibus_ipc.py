@@ -11,7 +11,7 @@ import threading
 from typing import Any, Callable
 
 
-MAX_MESSAGE_BYTES = 16 * 1024
+MAX_MESSAGE_BYTES = 256 * 1024
 _BACKLOG = 8
 Handler = Callable[[dict[str, Any]], dict[str, Any]]
 
@@ -59,19 +59,19 @@ class IbusControlServer:
             newline = data.find(b"\n")
             if newline >= 0:
                 if newline > MAX_MESSAGE_BYTES:
-                    raise ValueError("IPC request exceeds 16 KiB")
+                    raise ValueError("IPC request exceeds 256 KiB")
                 return bytes(data[:newline])
             if len(data) > MAX_MESSAGE_BYTES:
-                raise ValueError("IPC request exceeds 16 KiB")
+                raise ValueError("IPC request exceeds 256 KiB")
         if len(data) > MAX_MESSAGE_BYTES:
-            raise ValueError("IPC request exceeds 16 KiB")
+            raise ValueError("IPC request exceeds 256 KiB")
         return bytes(data)
 
     @staticmethod
     def _response(payload: dict[str, Any]) -> bytes:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(body) > MAX_MESSAGE_BYTES:
-            return b'{"ok":false,"error":"IPC response exceeds 16 KiB"}\n'
+            return b'{"ok":false,"error":"IPC response exceeds 256 KiB"}\n'
         return body + b"\n"
 
     def accept_and_handle_once(self, handler_fn: Handler) -> bool:
@@ -83,7 +83,7 @@ class IbusControlServer:
         except OSError:
             return False
         try:
-            conn.settimeout(1.2)
+            conn.settimeout(4.5)
             try:
                 raw = self._read_request(conn)
                 if not raw:
@@ -143,12 +143,12 @@ class IbusControlServer:
             pass
 
 
-def send_ibus_command(socket_path: Path | str, payload: dict[str, Any], timeout: float = 1.2) -> dict[str, Any]:
+def send_ibus_command(socket_path: Path | str, payload: dict[str, Any], timeout: float = 4.5) -> dict[str, Any]:
     """Send one command, returning a structured error when the service is unavailable."""
     try:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(body) > MAX_MESSAGE_BYTES:
-            return {"ok": False, "error": "IPC request exceeds 16 KiB"}
+            return {"ok": False, "error": "IPC request exceeds 256 KiB"}
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(timeout)
             conn.connect(str(socket_path))
@@ -163,7 +163,7 @@ def send_ibus_command(socket_path: Path | str, payload: dict[str, Any], timeout:
                 if newline >= 0:
                     line = bytes(response[:newline])
                     if len(line) > MAX_MESSAGE_BYTES:
-                        return {"ok": False, "error": "IPC response exceeds 16 KiB"}
+                        return {"ok": False, "error": "IPC response exceeds 256 KiB"}
                     value = json.loads(line.decode("utf-8"))
                     if isinstance(value, dict):
                         return value

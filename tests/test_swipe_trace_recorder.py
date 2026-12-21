@@ -277,5 +277,158 @@ class TestSwipeTraceRecorder(unittest.TestCase):
             self.assertTrue((paths.ibus_dir / "py_modules" / "keyboard_buddy" / "swipe_trace_recorder.py").is_file())
 
 
+    def test_large_ipc_payload_and_unmatched_trace_persistence(self) -> None:
+        from keyboard_buddy.ibus_ipc import IbusControlServer, send_ibus_command
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = Path(tmp) / "ibus.sock"
+            srv = IbusControlServer(sock_path)
+            srv.start_threaded(lambda req: {"ok": True, "pts": len(req["trace"]["points"]["touch"])})
+            try:
+                # 520 touch points + 26 keys (~26 KiB > legacy 16 KiB limit)
+                keys = make_qwerty_keys()
+                big_pts = [{"x": 120.5 + (i % 40) * 8.2, "y": 360.25, "t": i * 10, "seg": 0} for i in range(520)]
+                res = send_ibus_command(
+                    sock_path,
+                    {"action": "decode_swipe", "language": "pinyin", "trace": {"mode": "touch", "points": {"touch": big_pts}}, "keys": keys},
+                )
+                self.assertTrue(res.get("ok"), res)
+                self.assertEqual(res.get("pts"), 520)
+            finally:
+                srv.stop()
+
+            # Unmatched trace still lands on disk with accept_via="unmatched" when recording is enabled
+            data_dir = Path(tmp) / "kb"
+            plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+            asyncio.run(plugin.set_swipe_trace_recording(True))
+            en_dir = data_dir / "bundles" / "swipe-en-lexicon"
+            en_dir.mkdir(parents=True)
+            (en_dir / "en.json").write_text('{"version":"v1","entries":[["zebra",100]]}', encoding="utf-8")
+            # Far-off coordinates around 'p' that cannot match "zebra"
+            miss_res = plugin._local_decode_fallback(
+                KBPaths.resolve(data_dir),
+                "en",
+                {"mode": "touch", "points": {"touch": [{"x": 620.0, "y": 350.0, "t": 0, "seg": 0}, {"x": 580.0, "y": 350.0, "t": 80, "seg": 0}]}},
+                keys,
+            )
+            self.assertFalse(miss_res["ok"])
+            lines = KBPaths.resolve(data_dir).swipe_traces_file.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            rec = json.loads(lines[0])
+            self.assertEqual(rec["accept_via"], "unmatched")
+            self.assertEqual(rec["candidates"], [])
+
+    def test_unannotated_monster_hunter_lexicon_decode_and_nihao_rerank_cohesion(self) -> None:
+        from engine import rerank_pinyin_paths_with_rime
+        from keyboard_buddy.rime_api import CandidateItem, ContextSnapshot
+        from keyboard_buddy.swipe_decoder import DecodedCandidate, SwipeDecoder
+        from keyboard_buddy.swipe_lexicon import get_pinyin_phrase_skeletons
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "kb"
+            paths = KBPaths.resolve(data_dir)
+            cn_dir = paths.rime_user_dir / "cn_dicts"
+            cn_dir.mkdir(parents=True)
+
+            (cn_dir / "8105.dict.yaml").write_text(
+                "---\nname: 8105\n...\n怪\tguai\t1200\n物\twu\t4500\n猎\tlie\t1400\n人\tren\t9800\n",
+                encoding="utf-8",
+            )
+            (cn_dir / "base.dict.yaml").write_text(
+                "---\nname: base\n...\n怪物\tguai wu\t230980\n猎人\tlie ren\t100715\n你好\tni hao\t332885\n",
+                encoding="utf-8",
+            )
+            (cn_dir / "tencent.dict.yaml").write_text(
+                "---\nname: tencent\ncolumns:\n  - text\n  - weight\n...\n怪物猎人\t100\n",
+                encoding="utf-8",
+            )
+
+            ver, phrases, bigrams = get_pinyin_phrase_skeletons(paths)
+            phrase_map = dict(phrases)
+            self.assertIn("guai'wu'lie'ren", phrase_map)
+            self.assertGreater(phrase_map["guai'wu'lie'ren"], 1000)
+
+            # Decode a 440-point continuous 12-letter touch swipe for "guaiwulieren" ("怪物猎人")
+            dec = SwipeDecoder()
+            dec.set_mandarin_lexicon(ver, phrases, bigrams)
+            keys = make_qwerty_keys()
+            centers = {
+                item["key"]: (item["x"] + 0.5 * item["width"], item["y"] + 0.5 * item["height"])
+                for item in keys
+            }
+            target_seq = "guaiwulieren"
+            pts = []
+            t_ms = 0
+            for idx in range(len(target_seq) - 1):
+                ax, ay = centers[target_seq[idx]]
+                bx, by = centers[target_seq[idx + 1]]
+                for step in range(40):
+                    r = step / 40.0
+                    pts.append({"x": ax + (bx - ax) * r, "y": ay + (by - ay) * r, "t": t_ms, "seg": 0})
+                    t_ms += 9
+            ex, ey = centers[target_seq[-1]]
+            pts.append({"x": ex, "y": ey, "t": t_ms + 25, "seg": 0})
+
+            decoded = dec.decode_pinyin({"mode": "touch", "points": {"touch": pts}}, keys, top_k=6)
+            self.assertTrue(decoded, "12-letter 440-point swipe must not be pruned by spatial ceiling")
+            self.assertEqual(decoded[0].text, "guai'wu'lie'ren")
+
+            # Rime rerank cohesion regression: ni'hao (with emoji 👋 & single chars on Page 0) must beat niao ("鸟") and ji'hao ("记号")!
+            class FakeRimeForCohesion:
+                def __init__(self) -> None:
+                    self.code = ""
+
+                def clear_composition(self, _sid: int) -> None:
+                    self.code = ""
+
+                def set_input(self, _sid: int, code: str) -> bool:
+                    self.code = code
+                    return True
+
+                def get_context_snapshot(self, _sid: int) -> ContextSnapshot:
+                    table = {
+                        "ni'hao": ["你好", "👋", "拟好", "你", "尼"],
+                        "niao": ["鸟", "尿", "袅", "茑", "脲"],
+                        "ji'hao": ["记号", "极好", "系好", "机号", "几号"],
+                    }
+                    words = table.get(self.code, ["?"])
+                    return ContextSnapshot(
+                        is_composing=True,
+                        preedit=self.code,
+                        cursor_pos=len(self.code),
+                        page_size=5,
+                        page_no=0,
+                        is_last_page=True,
+                        highlighted_index=0,
+                        candidates=[CandidateItem(text=w, comment='') for w in words],
+                    )
+
+            fake_rime = FakeRimeForCohesion()
+            # Case A: Trace #0 real scores (ni'hao=0.5598 vs niao=0.9416)
+            res_a = rerank_pinyin_paths_with_rime(
+                fake_rime,  # type: ignore[arg-type]
+                1,
+                [
+                    DecodedCandidate(text="ni'hao", cost=0.5598, spatial_cost=0.2344, prior_cost=0.3255),
+                    DecodedCandidate(text="niao", cost=0.9416, spatial_cost=0.5216, prior_cost=0.4200),
+                ],
+            )
+            self.assertIsNotNone(res_a)
+            self.assertEqual(res_a.best_pinyin, "ni'hao")
+            self.assertEqual(res_a.override_page0[0], "你好")
+
+            # Case B: Trace #1 real scores (ni'hao=1.2830 vs ji'hao=1.8285)
+            res_b = rerank_pinyin_paths_with_rime(
+                fake_rime,  # type: ignore[arg-type]
+                1,
+                [
+                    DecodedCandidate(text="ni'hao", cost=1.2830, spatial_cost=0.9575, prior_cost=0.3255),
+                    DecodedCandidate(text="ji'hao", cost=1.8285, spatial_cost=1.3060, prior_cost=0.5225),
+                ],
+            )
+            self.assertIsNotNone(res_b)
+            self.assertEqual(res_b.best_pinyin, "ni'hao")
+            self.assertEqual(res_b.override_page0[0], "你好")
+
 if __name__ == "__main__":
     unittest.main()

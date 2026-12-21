@@ -112,9 +112,22 @@ def rerank_pinyin_paths_with_rime(
         if not words:
             continue
         n_syl = max(1, len([part for part in code.split("'") if part]))
-        full_hits = sum(1 for w in words[:STEAM_OSK_PAGE_SIZE] if (not w.isascii() and len(w) >= n_syl))
-        top_full_bonus = 0.55 if (not words[0].isascii() and len(words[0]) >= n_syl) else 0.0
-        bonus = top_full_bonus + 0.24 * full_hits
+        top_cjk = sum(1 for ch in words[0] if "\u4e00" <= ch <= "\u9fff")
+        best_page_cjk = max(
+            (sum(1 for ch in w if "\u4e00" <= ch <= "\u9fff") for w in words[:STEAM_OSK_PAGE_SIZE]),
+            default=0,
+        )
+        if n_syl >= 2:
+            if not words[0].isascii() and top_cjk >= n_syl:
+                # True multi-syllable phrase cohesion at Rime Slot 1 (homophone-count neutral)
+                bonus = 0.68 + 0.08 * min(3, n_syl - 2)
+            elif best_page_cjk >= n_syl:
+                bonus = 0.32
+            else:
+                shortfall = max(1, n_syl - max(top_cjk, 1))
+                bonus = -0.52 * shortfall
+        else:
+            bonus = 0.30 if (not words[0].isascii() and top_cjk >= 1) else 0.0
         fused_cost = cand.cost - bonus
         evaluated.append((fused_cost, cand, words))
 
@@ -1314,6 +1327,17 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 reranked = rerank_pinyin_paths_with_rime(rime, probe_sid, py_paths) if py_paths else None
                 fused = merge_bilingual_pinyin_candidates(reranked, py_paths, en_cands)
                 if fused is None:
+                    record_swipe_trace(
+                        paths,
+                        language="pinyin",
+                        trace=trace,
+                        keys=keys,
+                        candidates=[],
+                        decoded_pinyin="",
+                        decoded_paths=[p.text for p in py_paths],
+                        ibus_sensitive=py_eng._sensitive_context,
+                        accept_via="unmatched",
+                    )
                     return {"ok": False, "language": "pinyin", "candidates": [], "error": "No valid Pinyin or English swipe match"}
                 shown = py_eng.apply_pinyin_swipe(fused)
                 tid = record_swipe_trace(
@@ -1341,6 +1365,15 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                     return {"ok": False, "language": "en", "candidates": [], "error": "English swipe lexicon is not enabled"}
                 en_cands = decoder.decode_english(trace, keys, top_k=12)
                 if not en_cands:
+                    record_swipe_trace(
+                        paths,
+                        language="en",
+                        trace=trace,
+                        keys=keys,
+                        candidates=[],
+                        ibus_sensitive=bool(en_eng._sensitive_context) if en_eng is not None else False,
+                        accept_via="unmatched",
+                    )
                     return {"ok": False, "language": "en", "candidates": [], "error": "No matching English swipe word"}
                 words = [c.text for c in en_cands]
                 handled_by_ibus = False

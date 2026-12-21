@@ -221,6 +221,7 @@ _SHAPE_CHANNEL_WEIGHT = 0.90
 _TEMPORAL_GRACE_MS = 28.0
 _TEMPORAL_SCALE_MS = 42.0
 _LOOP_BOUNDARY_COST = 1.12
+_PHRASE_LOOP_BOUNDARY_COST = 0.48
 _UNSEEN_BIGRAM_COST = 1.25
 
 
@@ -332,7 +333,7 @@ class KinematicStrokeEncoder:
 
     name = "kinematic-c-v2.2"
 
-    def __init__(self, max_waypoints: int = 28, resample_step: float = 0.30):
+    def __init__(self, max_waypoints: int = 40, resample_step: float = 0.28):
         self.max_waypoints = max(8, int(max_waypoints))
         self.resample_step = max(0.12, float(resample_step))
 
@@ -368,7 +369,7 @@ class KinematicStrokeEncoder:
             trimmed = parsed
             path_len = raw_len
 
-        step = max(self.resample_step, path_len / 56.0)
+        step = max(self.resample_step, path_len / 128.0)
         resampled: list[tuple[float, float, float]] = [trimmed[0]]
         carry = 0.0
         for idx in range(1, len(trimmed)):
@@ -452,7 +453,7 @@ class KinematicStrokeEncoder:
                 last_kept_x, last_kept_y, _ = smoothed[idx]
 
         selected.append((m - 1, 1.18, False))
-        cap = max(2, budget)
+        cap = max(2, max(budget, min(48, int(20 + 0.65 * path_len))) if budget >= self.max_waypoints else budget)
         if len(selected) > cap:
             interior = selected[1:-1]
             interior.sort(key=lambda item: item[1], reverse=True)
@@ -710,15 +711,16 @@ class _PrefixTrie:
         existing.sort(key=lambda c: (c.prior_cost, c.n_syl, c.text))
         self.completions_at[node] = tuple(existing[:max_per_node])
 
-    def transition_cost(self, prev_last_syl: str, next_first_syl: str) -> float:
+    def transition_cost(self, prev_last_syl: str, next_first_syl: str, next_n_syl: int = 1) -> float:
         if not prev_last_syl:
             return 0.0
+        base_loop = _PHRASE_LOOP_BOUNDARY_COST if next_n_syl >= 2 else _LOOP_BOUNDARY_COST
         row = self.bigram_costs.get(prev_last_syl)
         if row is not None:
             bc = row.get(next_first_syl)
             if bc is not None:
-                return _LOOP_BOUNDARY_COST + bc
-        return _LOOP_BOUNDARY_COST + _UNSEEN_BIGRAM_COST
+                return base_loop + bc
+        return base_loop + (0.85 if next_n_syl >= 2 else _UNSEEN_BIGRAM_COST)
 
 
 def build_english_trie(version: str, entries: Sequence[Sequence[Any]]) -> _PrefixTrie:
@@ -826,7 +828,7 @@ def build_mandarin_syllable_trie(
             if n_syl == 2:
                 two_syl_rank += 1
             prior_cost = 1.45 * (1.0 - (lf / m_log))
-            can_loop = (n_syl == 2 and two_syl_rank <= 6000)
+            can_loop = (n_syl == 2)
         trie.insert(
             raw_letters,
             _TrieCompletion(
@@ -957,9 +959,24 @@ class _StreamCostTable:
             node_term = w_mid * _aniso_node_cost(p_to.x, p_to.y, nx, ny)
 
         corridor_term = 0.0
+        seg_d2 = _dist_sq(px, py, nx, ny)
+        sub_arc_len = 0.0
+        prev_wx, prev_wy = p_from.x, p_from.y
         for m_idx in range(i_from + 1, i_to):
             pm = pts[m_idx]
+            sub_arc_len += math.hypot(pm.x - prev_wx, pm.y - prev_wy)
+            prev_wx, prev_wy = pm.x, pm.y
             corridor_term += pm.weight * _point_to_seg_aniso_cost(pm.x, pm.y, px, py, nx, ny)
+            if (pm.dwell or pm.weight >= 0.88) and seg_d2 >= 4.0:
+                if _dist_sq(pm.x, pm.y, px, py) > 1.30 and _dist_sq(pm.x, pm.y, nx, ny) > 1.30:
+                    corridor_term += 0.34 * pm.weight
+        if i_to > i_from + 1:
+            sub_arc_len += math.hypot(p_to.x - prev_wx, p_to.y - prev_wy)
+            chord_len = math.hypot(p_to.x - p_from.x, p_to.y - p_from.y)
+            ref_span = max(chord_len, math.sqrt(seg_d2))
+            folded_excess = sub_arc_len - ref_span - 0.38
+            if folded_excess > 0.0:
+                corridor_term += 1.15 * min(4.0, folded_excess)
 
         # SHARK2 translation- & scale-invariant direction cosine shape channel
         shape_term = 0.0
@@ -1069,7 +1086,7 @@ def _decode_single_stream_trie(
         for comp in completions_at[node]:
             if not comp.can_loop or (sn + comp.n_syl) > max_syllables:
                 continue
-            trans = trie.transition_cost(prev_syl, comp.first_syl)
+            trans = trie.transition_cost(prev_syl, comp.first_syl, comp.n_syl)
             new_pc = pc + comp.prior_cost + trans
             joined = f"{prefix}'{comp.text}" if prefix else comp.text
             lst = (0, wp_idx, joined)
@@ -1106,7 +1123,7 @@ def _decode_single_stream_trie(
                 if loop_syllables:
                     if (sn + comp.n_syl) > max_syllables:
                         continue
-                    trans = trie.transition_cost(prev_syl, comp.first_syl)
+                    trans = trie.transition_cost(prev_syl, comp.first_syl, comp.n_syl)
                     full_pc = pc + comp.prior_cost + trans
                     out_txt = f"{prefix}'{comp.text}" if prefix else comp.text
                 else:
@@ -1121,7 +1138,8 @@ def _decode_single_stream_trie(
         beam = dict(sorted(beam.items(), key=lambda kv: kv[1][0] + kv[1][1])[:beam_width])
     _harvest(beam)
 
-    max_jump = max(4, min(9, (m // 2) + 2))
+    max_jump = max(4, min(11, (m // 3) + 3))
+    max_spatial_cost = max(32.0, 18.0 + 1.45 * table.stream.path_length)
     for _depth in range(2, max_depth + 1):
         if not beam:
             break
@@ -1143,7 +1161,7 @@ def _decode_single_stream_trie(
                         continue
                     step = table.step_cost(last_k, key_idx, idx, j)
                     new_sc = sc + step
-                    if new_sc > 30.0:
+                    if new_sc > max_spatial_cost:
                         continue
                     _expand_loops(nxt_beam, child_node, j, prefix, new_sc, pc, key_idx, prev_syl, sn)
 
@@ -1228,7 +1246,7 @@ def _decode_dual_stream_trie(
         for comp in completions_at[node]:
             if not comp.can_loop or (sn + comp.n_syl) > max_syllables:
                 continue
-            trans = trie.transition_cost(prev_syl, comp.first_syl)
+            trans = trie.transition_cost(prev_syl, comp.first_syl, comp.n_syl)
             npc = pc + comp.prior_cost + trans
             joined = f"{prefix}'{comp.text}" if prefix else comp.text
             lsk = (0, il, ir, joined)
@@ -1266,7 +1284,7 @@ def _decode_dual_stream_trie(
                 if loop_syllables:
                     if (sn + comp.n_syl) > max_syllables:
                         continue
-                    trans = trie.transition_cost(prev_syl, comp.first_syl)
+                    trans = trie.transition_cost(prev_syl, comp.first_syl, comp.n_syl)
                     full_pc = pc + comp.prior_cost + trans
                     out_text = f"{prefix}'{comp.text}" if prefix else comp.text
                 else:
@@ -1281,8 +1299,9 @@ def _decode_dual_stream_trie(
         beam = dict(sorted(beam.items(), key=lambda kv: kv[1][0] + kv[1][1])[:beam_width])
     _harvest(beam)
 
-    jump_l = max(3, min(8, (m_l // 2) + 2))
-    jump_r = max(3, min(8, (m_r // 2) + 2))
+    jump_l = max(3, min(10, (m_l // 3) + 3))
+    jump_r = max(3, min(10, (m_r // 3) + 3))
+    max_dual_sc = max(36.0, 20.0 + 1.45 * (left_table.stream.path_length + right_table.stream.path_length))
 
     for _depth in range(2, max_depth + 1):
         if not beam:
@@ -1299,7 +1318,7 @@ def _decode_dual_stream_trie(
                     if step_l <= 12.5:
                         t_l = pts_l[0].t
                         new_sc = sc + step_l + _temporal_order_penalty(lt, t_l)
-                        if new_sc <= 34.0:
+                        if new_sc <= max_dual_sc:
                             _put(nxt_beam, child_node, 0, ir, prefix, new_sc, pc, key_idx, kr, t_l, prev_syl, sn)
                 else:
                     hi_l = min(m_l - 1, il + jump_l)
@@ -1314,7 +1333,7 @@ def _decode_dual_stream_trie(
                             step_l = left_table.step_cost(kl, key_idx, il, jl)
                             t_l = pts_l[jl].t
                             new_sc = sc + step_l + _temporal_order_penalty(lt, t_l)
-                            if new_sc <= 34.0:
+                            if new_sc <= max_dual_sc:
                                 _put(nxt_beam, child_node, jl, ir, prefix, new_sc, pc, key_idx, kr, t_l, prev_syl, sn)
 
                 if ir < 0:
@@ -1322,7 +1341,7 @@ def _decode_dual_stream_trie(
                     if step_r <= 12.5:
                         t_r = pts_r[0].t
                         new_sc = sc + step_r + _temporal_order_penalty(lt, t_r)
-                        if new_sc <= 34.0:
+                        if new_sc <= max_dual_sc:
                             _put(nxt_beam, child_node, il, 0, prefix, new_sc, pc, kl, key_idx, t_r, prev_syl, sn)
                 else:
                     hi_r = min(m_r - 1, ir + jump_r)
@@ -1337,7 +1356,7 @@ def _decode_dual_stream_trie(
                             step_r = right_table.step_cost(kr, key_idx, ir, jr)
                             t_r = pts_r[jr].t
                             new_sc = sc + step_r + _temporal_order_penalty(lt, t_r)
-                            if new_sc <= 34.0:
+                            if new_sc <= max_dual_sc:
                                 _put(nxt_beam, child_node, il, jr, prefix, new_sc, pc, kl, key_idx, t_r, prev_syl, sn)
 
         if not nxt_beam:
@@ -1492,14 +1511,16 @@ class SwipeDecoder:
         _mode, streams = self._encode_trace_streams(trace, layout)
         if not streams:
             return []
+        total_path = sum(s.path_length for s in streams)
+        long_phrase = total_path >= 24.0
         if len(streams) == 1:
             return _decode_single_stream_trie(
                 _StreamCostTable(streams[0], layout),
                 self._zh_trie,
                 loop_syllables=True,
-                beam_width=64,
+                beam_width=88 if long_phrase else 64,
                 top_k=top_k,
-                max_depth=26,
+                max_depth=32 if long_phrase else 26,
                 max_syllables=8,
             )
         return _decode_dual_stream_trie(
@@ -1507,9 +1528,9 @@ class SwipeDecoder:
             _StreamCostTable(streams[1], layout),
             self._zh_trie,
             loop_syllables=True,
-            beam_width=60,
+            beam_width=80 if long_phrase else 60,
             top_k=top_k,
-            max_depth=26,
+            max_depth=32 if long_phrase else 26,
             max_syllables=8,
         )
 

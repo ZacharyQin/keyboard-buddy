@@ -192,9 +192,9 @@ class TestM5M6(unittest.TestCase):
                 self.skipTest(f"Unix socket bind unavailable: {exc}")
             server.start_threaded(lambda _request: {"ok": True})
             try:
-                response = send_ibus_command(socket_path, {"text": "x" * (16 * 1024)})
+                response = send_ibus_command(socket_path, {"text": "x" * (256 * 1024)})
                 self.assertFalse(response["ok"])
-                self.assertIn("16 KiB", response["error"])
+                self.assertIn("256 KiB", response["error"])
             finally:
                 server.stop()
 

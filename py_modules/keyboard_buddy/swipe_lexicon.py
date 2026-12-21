@@ -1,6 +1,8 @@
 """Build and cache compact Pinyin swipe phrase skeletons, syllable bigrams, and fallback English words."""
 from __future__ import annotations
 
+import math
+
 import json
 import os
 from pathlib import Path
@@ -14,6 +16,7 @@ _CODE_RE = re.compile(r"^[a-z]{2,24}$")
 _SYL_TOKEN_RE = re.compile(r"^[a-z]{1,6}$")
 _EN_WORD_RE = re.compile(r"^[a-z]{3,20}$")
 _SKIP_CN_DICT_PREFIXES = ("radical", "stroke", "melt_eng", "tencent", "ext")
+_SKIP_PHRASE_DICT_PREFIXES = ("radical", "stroke", "melt_eng")
 
 # Offline fallback keeps swipe input accurate even before a full Rime dictionary is installed.
 _BASELINE_WORDS = (
@@ -169,16 +172,32 @@ def _parse_file(path: Path, entries: dict[str, int]) -> None:
                 entries[code] = weight
 
 
-def _parse_phrase_skeletons_and_bigrams(
+def _is_cn_phrase_dict(path: Path) -> bool:
+    if path.name == "custom_phrase.txt":
+        return True
+    if "en_dicts" in path.parts:
+        return False
+    lower = path.name.lower()
+    if any(lower.startswith(prefix) for prefix in _SKIP_PHRASE_DICT_PREFIXES):
+        return False
+    return lower.endswith(".dict.yaml")
+
+
+def _parse_annotated_phrases_and_chars(
     path: Path,
     phrases: dict[str, int],
     bigrams: dict[str, dict[str, int]],
+    char_readings: dict[str, tuple[str, int]],
+    surface_weights: dict[str, int],
+    unannotated_files: list[Path],
 ) -> None:
-    if not _is_cn_pinyin_dict(path):
+    if not _is_cn_phrase_dict(path):
         return
     is_custom = path.name == "custom_phrase.txt"
-    is_huge_supplement = path.name.lower() in ("tencent.dict.yaml", "ext.dict.yaml")
     yaml_body = is_custom
+    saw_unannotated = False
+    in_columns = False
+    header_cols: list[str] = []
     try:
         fh = path.open("r", encoding="utf-8", errors="replace")
     except OSError:
@@ -188,17 +207,37 @@ def _parse_phrase_skeletons_and_bigrams(
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
-            if not is_custom and line == "...":
-                yaml_body = True
+            if not yaml_body and not is_custom:
+                if line == "...":
+                    yaml_body = True
+                    if header_cols and "code" not in header_cols:
+                        unannotated_files.append(path)
+                        return
+                    continue
+                if line.startswith("columns:"):
+                    in_columns = True
+                elif in_columns:
+                    if line.startswith("-"):
+                        header_cols.append(line.lstrip("-").strip().lower())
+                    else:
+                        in_columns = False
                 continue
-            if not yaml_body or line.startswith("---"):
+            if line.startswith("---"):
                 continue
             parts = line.split("\t")
             if len(parts) < 2:
                 continue
             word_surface = parts[0].strip()
-            if not is_custom and word_surface.isascii():
+            if not word_surface or (not is_custom and word_surface.isascii()):
                 continue
+
+            col1 = parts[1].strip()
+            # Unannotated Rime format (`columns: [text, weight]`, e.g. tencent.dict.yaml: `怪物猎人\t100`)
+            if not is_custom and len(parts) == 2 and col1.isdigit():
+                if 2 <= len(word_surface) <= 4:
+                    saw_unannotated = True
+                continue
+
             if is_custom:
                 weight = 500000
                 if len(parts) >= 3:
@@ -214,16 +253,23 @@ def _parse_phrase_skeletons_and_bigrams(
                         continue
                 else:
                     weight = 100
-                if weight < 80:
-                    continue
-            raw_code = parts[1].strip().lower()
+
+            raw_code = col1.lower()
             if "ü" in raw_code:
                 raw_code = raw_code.replace("ü", "v")
             if "'" in raw_code:
                 raw_code = raw_code.replace("'", " ")
             syls = raw_code.split()
             n_syl = len(syls)
-            if not (2 <= n_syl <= 8):
+            if n_syl == 1 and len(word_surface) == 1:
+                s0 = syls[0]
+                if s0.isascii() and s0.isalpha() and len(s0) <= 6:
+                    prev = char_readings.get(word_surface)
+                    if prev is None or weight > prev[1]:
+                        char_readings[word_surface] = (s0, weight)
+                continue
+
+            if weight < 80 or not (2 <= n_syl <= 8):
                 continue
             if not all(tok.isascii() and tok.isalpha() and len(tok) <= 6 for tok in syls):
                 continue
@@ -231,13 +277,110 @@ def _parse_phrase_skeletons_and_bigrams(
             if not (2 <= total_chars <= 32):
                 continue
 
+            if 2 <= len(word_surface) <= 3 and weight > surface_weights.get(word_surface, 0):
+                surface_weights[word_surface] = weight
+
             skeleton = "'".join(syls)
             if weight > phrases.get(skeleton, 0):
                 phrases[skeleton] = weight
 
-            if len(syls) >= 2 and weight >= 60:
+            if n_syl >= 2 and weight >= 60:
                 bg_add = min(weight, 50000)
-                for idx in range(len(syls) - 1):
+                for idx in range(n_syl - 1):
+                    a, b = syls[idx], syls[idx + 1]
+                    row = bigrams.get(a)
+                    if row is None:
+                        bigrams[a] = {b: bg_add}
+                    else:
+                        row[b] = row.get(b, 0) + bg_add
+
+    if saw_unannotated:
+        unannotated_files.append(path)
+
+
+def _infer_unannotated_phrases(
+    path: Path,
+    phrases: dict[str, int],
+    bigrams: dict[str, dict[str, int]],
+    char_readings: dict[str, tuple[str, int]],
+    surface_weights: dict[str, int],
+) -> None:
+    if not char_readings:
+        return
+    yaml_body = False
+    try:
+        fh = path.open("r", encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    with fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line == "...":
+                yaml_body = True
+                continue
+            if not yaml_body or line.startswith("---"):
+                continue
+            parts = line.split("\t")
+            if len(parts) != 2:
+                continue
+            word = parts[0].strip()
+            wlen = len(word)
+            if not (2 <= wlen <= 4) or word.isascii():
+                continue
+            col1 = parts[1].strip()
+            if not col1.isdigit():
+                continue
+            raw_wt = int(col1)
+            if raw_wt < 80:
+                continue
+
+            syls: list[str] = []
+            char_wts: list[int] = []
+            ok = True
+            for ch in word:
+                cr = char_readings.get(ch)
+                if cr is None:
+                    ok = False
+                    break
+                syls.append(cr[0])
+                char_wts.append(cr[1])
+            if not ok:
+                continue
+
+            eff_wt = 0
+            if wlen == 4:
+                w_ab = surface_weights.get(word[:2], 0)
+                w_cd = surface_weights.get(word[2:], 0)
+                if w_ab > 0 and w_cd > 0:
+                    eff_wt = max(raw_wt, 500 + int(0.36 * math.sqrt(float(w_ab) * float(w_cd))))
+                else:
+                    w_abc = surface_weights.get(word[:3], 0)
+                    w_bcd = surface_weights.get(word[1:], 0)
+                    best_sub3 = max(w_abc, w_bcd)
+                    if best_sub3 >= 400 and min(char_wts) >= 150:
+                        eff_wt = max(raw_wt, 300 + int(0.18 * best_sub3))
+                    elif max(w_ab, w_cd) >= 5000 and min(char_wts) >= 350:
+                        eff_wt = max(raw_wt, 140 + int(0.012 * max(w_ab, w_cd)))
+            elif wlen == 3:
+                best_sub2 = max(surface_weights.get(word[:2], 0), surface_weights.get(word[1:], 0))
+                if best_sub2 >= 2000 and min(char_wts) >= 250:
+                    eff_wt = max(raw_wt, 250 + int(0.12 * best_sub2))
+            elif wlen == 2:
+                if char_wts[0] >= 500 and char_wts[1] >= 500:
+                    eff_wt = max(raw_wt, 120 + int(0.015 * math.sqrt(float(char_wts[0]) * float(char_wts[1]))))
+
+            if eff_wt < 130:
+                continue
+
+            skeleton = "'".join(syls)
+            if eff_wt > phrases.get(skeleton, 0):
+                phrases[skeleton] = eff_wt
+
+            if eff_wt >= 220:
+                bg_add = min(eff_wt, 1500)
+                for idx in range(wlen - 1):
                     a, b = syls[idx], syls[idx + 1]
                     row = bigrams.get(a)
                     if row is None:
@@ -292,13 +435,13 @@ def get_pinyin_swipe_entries(paths: KBPaths, max_entries: int = 12000) -> tuple[
 
 def get_pinyin_phrase_skeletons(
     paths: KBPaths,
-    max_phrases: int = 36000,
-    max_bigrams_per_syl: int = 28,
+    max_phrases: int = 64000,
+    max_bigrams_per_syl: int = 32,
 ) -> tuple[str, list[list[Any]], dict[str, list[list[Any]]]]:
     """Return (version, phrase_skeleton_entries, syllable_bigram_table) with on-disk caching."""
     key = _cache_state_key(paths)
     limit = max(256, int(max_phrases))
-    cache = paths.cache_dir / "pinyin-swipe-skeletons-v4.json"
+    cache = paths.cache_dir / "pinyin-swipe-skeletons-v6.json"
     if cache.is_file():
         try:
             payload = json.loads(cache.read_text(encoding="utf-8"))
@@ -312,7 +455,7 @@ def get_pinyin_phrase_skeletons(
                 for k, v in payload["bigrams"].items():
                     if isinstance(k, str) and isinstance(v, list):
                         bigrams_clean[k] = [item for item in v if isinstance(item, list) and len(item) >= 2]
-                return str(payload.get("version") or "pinyin-skeletons-v2"), phrases_clean[:limit], bigrams_clean
+                return str(payload.get("version") or "pinyin-skeletons-v6"), phrases_clean[:limit], bigrams_clean
         except (OSError, ValueError, TypeError, AttributeError):
             pass
 
@@ -324,8 +467,20 @@ def get_pinyin_phrase_skeletons(
             row = bigrams.setdefault(syls[idx], {})
             row[syls[idx + 1]] = row.get(syls[idx + 1], 0) + wt
 
+    char_readings: dict[str, tuple[str, int]] = {}
+    surface_weights: dict[str, int] = {}
+    unannotated_files: list[Path] = []
     for path in _safe_files(paths, prefer_active_workspace=True):
-        _parse_phrase_skeletons_and_bigrams(path, phrases, bigrams)
+        _parse_annotated_phrases_and_chars(
+            path,
+            phrases,
+            bigrams,
+            char_readings,
+            surface_weights,
+            unannotated_files,
+        )
+    for path in unannotated_files:
+        _infer_unannotated_phrases(path, phrases, bigrams, char_readings, surface_weights)
 
     pinned_keys = {sk for sk, _wt in _BASELINE_PHRASE_SKELETONS}
     by_bucket: dict[int, list[tuple[str, int]]] = {2: [], 3: [], 4: [], 5: []}
@@ -338,9 +493,9 @@ def get_pinyin_phrase_skeletons(
         by_bucket[b].append((sk, eff_wt))
     for b in by_bucket:
         by_bucket[b].sort(key=lambda item: (-item[1], item[0]))
-    q2 = max(128, int(limit * 0.48))
+    q2 = max(128, int(limit * 0.44))
     q3 = max(64, int(limit * 0.22))
-    q4 = max(64, int(limit * 0.24))
+    q4 = max(64, int(limit * 0.28))
     q5 = max(32, limit - q2 - q3 - q4)
     selected_phrases = by_bucket[2][:q2] + by_bucket[3][:q3] + by_bucket[4][:q4] + by_bucket[5][:q5]
     selected_phrases.sort(key=lambda item: (-item[1], item[0]))
@@ -353,7 +508,7 @@ def get_pinyin_phrase_skeletons(
         if top_next:
             compact_bigrams[prev_syl] = [[nxt, int(cnt)] for nxt, cnt in top_next]
 
-    version = f"pinyin-skeletons-v2:{key.get('reloadEpoch', 0)}:{len(phrase_entries)}"
+    version = f"pinyin-skeletons-v6:{key.get('reloadEpoch', 0)}:{len(phrase_entries)}"
     try:
         atomic_write_json(
             cache,
