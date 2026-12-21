@@ -4,6 +4,7 @@ import { crossesKey, smoothPath } from "../src/swipe/feedback.ts";
 import {
   computeCoordinateScales,
   DualPadSwipeCapture,
+  isSensitiveInputContext,
   NativeTouchCapture,
   projectTrackpadAnalog,
 } from "../src/swipe/native-osk.ts";
@@ -357,4 +358,48 @@ test("Scheme B dual-trackpad: holding >=430ms in place on data-extended-chars tr
   assert.equal(env.typedKeys.length, 0);
 
   capture.dispose();
+});
+
+test("isSensitiveInputContext detects password DOM inputs, VirtualKeyboardManager props, and webkit-text-security", () => {
+  const geom = makeGeometry(1);
+  const env = makeFakePadEnvironment(geom);
+  assert.equal(isSensitiveInputContext(env.binding), false);
+
+  // 1) VirtualKeyboardManager m_ActiveElementProps password flags
+  env.binding.manager.m_ActiveElementProps = { bIsPassword: true };
+  assert.equal(isSensitiveInputContext(env.binding), true);
+
+  env.binding.manager.m_ActiveElementProps = { type: "password" };
+  assert.equal(isSensitiveInputContext(env.binding), true);
+
+  env.binding.manager.m_ActiveElementProps = { autocomplete: "one-time-code" };
+  assert.equal(isSensitiveInputContext(env.binding), true);
+
+  env.binding.manager.m_ActiveElementProps = { type: "text" };
+  assert.equal(isSensitiveInputContext(env.binding), false);
+
+  // 2) ownerDocument.activeElement password / autocomplete / webkit-text-security
+  env.binding.root.ownerDocument = { nodeType: 9, activeElement: null };
+  env.binding.root.ownerDocument.activeElement = { type: "password", getAttribute: () => "password" };
+  assert.equal(isSensitiveInputContext(env.binding), true);
+
+  env.binding.root.ownerDocument.activeElement = {
+    type: "text",
+    getAttribute: name => (name === "autocomplete" ? "current-password" : null),
+  };
+  assert.equal(isSensitiveInputContext(env.binding), true);
+
+  env.binding.root.ownerDocument.activeElement = {
+    type: "text",
+    style: { webkitTextSecurity: "disc" },
+    getAttribute: () => null,
+  };
+  assert.equal(isSensitiveInputContext(env.binding), true);
+
+  env.binding.root.ownerDocument.activeElement = {
+    type: "text",
+    style: { webkitTextSecurity: "none" },
+    getAttribute: () => null,
+  };
+  assert.equal(isSensitiveInputContext(env.binding), false);
 });

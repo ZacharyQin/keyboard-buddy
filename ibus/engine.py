@@ -2,7 +2,7 @@
 """Dual-engine Python IBus bridge (Rime Pinyin + English Pre-Select Row_IME) for SteamOS OSK."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
@@ -25,12 +25,42 @@ from keyboard_buddy.swipe_lexicon import (
     get_pinyin_phrase_skeletons,
     get_rime_embedded_english_entries,
 )
+from keyboard_buddy.swipe_trace_recorder import record_swipe_trace, update_trace_outcome
 
 STEAM_OSK_PAGE_SIZE = 5
 
 
 def _is_ascii_word(text: str) -> bool:
     return bool(text) and text.isascii() and any(ch.isalpha() for ch in text)
+
+
+def is_ibus_content_sensitive(
+    purpose: int,
+    hints: int,
+    purpose_enum: Any = None,
+    hints_enum: Any = None,
+) -> bool:
+    """Return True when IBus InputPurpose/InputHints marks password, PIN, private, or hidden input."""
+    pw_val = int(getattr(purpose_enum, "PASSWORD", 8))
+    pin_val = int(getattr(purpose_enum, "PIN", 9))
+    sensitive_purposes = {pw_val, pin_val}
+    hidden_mask = int(getattr(hints_enum, "HIDDEN_TEXT", 1 << 7)) | int(getattr(hints_enum, "PRIVATE", 1 << 9))
+    return (int(purpose) in sensitive_purposes) or bool(int(hints) & hidden_mask)
+
+
+def resolve_accepted_skeleton(
+    word: str,
+    skeleton_map: dict[str, str] | None = None,
+    fallback_pinyin: str = "",
+) -> str:
+    clean = str(word or "").strip()
+    if not clean:
+        return ""
+    if skeleton_map and clean in skeleton_map:
+        return skeleton_map[clean]
+    if _is_ascii_word(clean):
+        return clean.lower()
+    return str(fallback_pinyin or "").strip("'")
 
 
 def compute_steam_lookup_window(
@@ -60,6 +90,7 @@ class PinyinRerankResult:
     best_pinyin: str
     override_page0: list[str]
     candidates: list[str]
+    word_skeletons: dict[str, str] = field(default_factory=dict)
 
 
 def rerank_pinyin_paths_with_rime(
@@ -115,8 +146,12 @@ def rerank_pinyin_paths_with_rime(
             seen.add(w)
 
     merged_all = list(override)
-    for _fused, _cand, words in evaluated:
+    word_skeletons: dict[str, str] = {}
+    for _fused, cand, words in evaluated:
+        sk = cand.text.strip("'")
         for w in words:
+            if w and w not in word_skeletons:
+                word_skeletons[w] = w.lower() if _is_ascii_word(w) else sk
             if w not in seen:
                 merged_all.append(w)
                 seen.add(w)
@@ -125,6 +160,7 @@ def rerank_pinyin_paths_with_rime(
         best_pinyin=best_cand.text.strip("'"),
         override_page0=override[:STEAM_OSK_PAGE_SIZE],
         candidates=merged_all[:15],
+        word_skeletons=word_skeletons,
     )
 
 
@@ -159,6 +195,7 @@ def merge_bilingual_pinyin_candidates(
             best_pinyin="",
             override_page0=en_words[:STEAM_OSK_PAGE_SIZE],
             candidates=en_words,
+            word_skeletons={w: w.lower() for w in en_words},
         )
 
     best_py = next((p for p in py_paths if p.text.strip("'") == reranked.best_pinyin), py_paths[0] if py_paths else None)
@@ -235,10 +272,14 @@ def merge_bilingual_pinyin_candidates(
         if c.text not in merged_all and all(x.lower() != c.text.lower() for x in merged_all):
             merged_all.append(c.text)
 
+    merged_skeletons = dict(reranked.word_skeletons)
+    for c in eligible_en[:5]:
+        merged_skeletons[c.text] = c.text.lower()
     return PinyinRerankResult(
         best_pinyin=reranked.best_pinyin,
         override_page0=merged_page0[:STEAM_OSK_PAGE_SIZE],
         candidates=merged_all[:15],
+        word_skeletons=merged_skeletons,
     )
 
 
@@ -489,6 +530,12 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             self._standalone_candidates: list[str] = []
             self._standalone_page_no: int = 0
             self._last_swipe_committed_ascii: bool = False
+            self._sensitive_context: bool = False
+            self._pending_trace_id: str | None = None
+            self._pending_trace_skeletons: dict[str, str] = {}
+            self._pending_trace_pinyin: str = ""
+            self._pending_accept_meta: tuple[int | None, str] = (None, "slot")
+            self._last_committed_trace_id: str | None = None
             self._prop_list = IBus.PropList()
             self._simp_prop = self._make_simp_prop()
             self._prop_list.append(self._simp_prop)
@@ -571,6 +618,57 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             self._standalone_candidates = []
             self._standalone_page_no = 0
 
+        def _clear_trace_tracking(self) -> None:
+            self._pending_trace_id = None
+            self._pending_trace_skeletons = {}
+            self._pending_trace_pinyin = ""
+            self._pending_accept_meta = (None, "slot")
+            self._last_committed_trace_id = None
+
+        def attach_recorded_trace(
+            self,
+            trace_id: str | None,
+            word_skeletons: dict[str, str] | None = None,
+            fallback_pinyin: str = "",
+        ) -> None:
+            self._pending_trace_id = trace_id
+            self._pending_trace_skeletons = dict(word_skeletons or {})
+            self._pending_trace_pinyin = str(fallback_pinyin or "")
+            self._pending_accept_meta = (None, "slot")
+            self._last_committed_trace_id = None
+
+        def _accept_pending_trace(self, chosen: str, slot: int | None, via: str) -> None:
+            tid = self._pending_trace_id
+            if not tid:
+                return
+            clean = str(chosen or "").strip()
+            sk = resolve_accepted_skeleton(clean, self._pending_trace_skeletons, self._pending_trace_pinyin)
+            update_trace_outcome(
+                paths,
+                tid,
+                accepted_word=clean or None,
+                accepted_skeleton=sk or None,
+                accepted_slot=slot,
+                accept_via=via,
+            )
+            self._pending_trace_id = None
+            self._pending_trace_skeletons = {}
+            self._pending_trace_pinyin = ""
+            self._pending_accept_meta = (None, "slot")
+            self._last_committed_trace_id = tid
+
+        def _reject_pending_trace(self, via: str = "cancel_pending") -> None:
+            tid = self._pending_trace_id
+            self._clear_trace_tracking()
+            if tid:
+                update_trace_outcome(paths, tid, accept_via=via, rejected=True)
+
+        def _reject_last_committed_trace(self) -> None:
+            tid = self._last_committed_trace_id
+            self._last_committed_trace_id = None
+            if tid:
+                update_trace_outcome(paths, tid, rejected=True)
+
         def _commit_swipe_token(self, token: str) -> None:
             if not token:
                 return
@@ -616,6 +714,8 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 return
             committed = rime.poll_commit(sid)
             if committed:
+                p_slot, p_via = self._pending_accept_meta
+                self._accept_pending_trace(committed, p_slot, p_via)
                 self._clear_swipe_flags()
                 self._last_swipe_committed_ascii = _is_ascii_word(committed)
                 self.commit_text(IBus.Text.new_from_string(committed))
@@ -656,11 +756,12 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             lt.set_cursor_pos(cursor_pos)
             self.update_lookup_table(lt, True)
 
-        def _select_slot_with_override(self, sid: int, slot: int) -> bool:
+        def _select_slot_with_override(self, sid: int, slot: int, via: str = "slot") -> bool:
             if self._standalone_candidates:
                 idx = self._standalone_page_no * STEAM_OSK_PAGE_SIZE + slot
                 if 0 <= idx < len(self._standalone_candidates):
                     chosen = self._standalone_candidates[idx]
+                    self._accept_pending_trace(chosen, idx, via)
                     self._clear_swipe_flags()
                     self._hide_all()
                     self._commit_swipe_token(chosen)
@@ -676,14 +777,17 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 if not _is_ascii_word(chosen):
                     for idx, item in enumerate(snap.candidates[:STEAM_OSK_PAGE_SIZE]):
                         if item.text == chosen:
+                            self._pending_accept_meta = (slot, via)
                             handled = rime.select_candidate_on_page(sid, idx)
                             self._flush_commit_and_ui(sid)
                             return handled
                 # Bilingual English candidate or runner-up syllable path phrase: commit WYSIWYG directly
+                self._accept_pending_trace(chosen, slot, via)
                 rime.clear_composition(sid)
                 self._hide_all()
                 self._commit_swipe_token(chosen)
                 return True
+            self._pending_accept_meta = (snap.page_no * STEAM_OSK_PAGE_SIZE + slot, via)
             self._clear_swipe_flags()
             handled = rime.select_candidate_on_page(sid, slot)
             self._flush_commit_and_ui(sid)
@@ -694,6 +798,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             if self._standalone_candidates:
                 idx = min(len(self._standalone_candidates) - 1, self._standalone_page_no * STEAM_OSK_PAGE_SIZE)
                 chosen = self._standalone_candidates[idx]
+                self._accept_pending_trace(chosen, idx, "next_swipe")
                 self._clear_swipe_flags()
                 self._commit_swipe_token(chosen)
                 return
@@ -701,12 +806,15 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 snap = rime.get_context_snapshot(sid)
                 if snap.page_no == 0 and self._swipe_override_page0:
                     chosen = self._swipe_override_page0[0]
+                    self._accept_pending_trace(chosen, 0, "next_swipe")
                     rime.clear_composition(sid)
                     self._clear_swipe_flags()
                     self._commit_swipe_token(chosen)
                 else:
                     rime.commit_composition(sid)
                     prev_commit = rime.poll_commit(sid)
+                    if prev_commit:
+                        self._accept_pending_trace(prev_commit, 0, "next_swipe")
                     self._clear_swipe_flags()
                     if prev_commit:
                         self._last_swipe_committed_ascii = _is_ascii_word(prev_commit)
@@ -754,9 +862,14 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 self._ensure_session()
             self.register_properties(self._prop_list)
 
+        def do_set_content_type(self, purpose: int, hints: int) -> None:
+            self._sensitive_context = is_ibus_content_sensitive(purpose, hints, IBus.InputPurpose, IBus.InputHints)
+
         def do_disable(self) -> None:
             if rime is not None and self._session_id:
                 rime.clear_composition(self._session_id)
+            self._sensitive_context = False
+            self._clear_trace_tracking()
             self._clear_swipe_flags()
             self._last_swipe_committed_ascii = False
             self._hide_all()
@@ -769,6 +882,8 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
 
         def do_destroy(self) -> None:
             nonlocal focused_engine
+            self._sensitive_context = False
+            self._clear_trace_tracking()
             if focused_engine is self:
                 focused_engine = None
             try:
@@ -779,6 +894,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
         def do_focus_out(self) -> None:
             if rime is not None and self._session_id:
                 rime.clear_composition(self._session_id)
+            self._clear_trace_tracking()
             self._clear_swipe_flags()
             self._last_swipe_committed_ascii = False
             self._hide_all()
@@ -786,6 +902,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
         def do_reset(self) -> None:
             if rime is not None and self._session_id:
                 rime.clear_composition(self._session_id)
+            self._clear_trace_tracking()
             self._clear_swipe_flags()
             self._last_swipe_committed_ascii = False
             self._hide_all()
@@ -859,6 +976,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
 
             if (has_standalone or composing) and not has_mod:
                 if keyval == IBus.KEY_BackSpace and (self._last_input_was_swipe or has_standalone):
+                    self._reject_pending_trace("cancel_pending")
                     if composing:
                         rime.clear_composition(sid)
                     self._clear_swipe_flags()
@@ -872,10 +990,11 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                     return True
                 if IBus.KEY_1 <= keyval <= IBus.KEY_5:
                     slot = int(keyval - IBus.KEY_1)
-                    return self._select_slot_with_override(sid, slot)
+                    return self._select_slot_with_override(sid, slot, via="slot")
                 if keyval == IBus.KEY_space and (has_standalone or self._swipe_override_page0):
-                    return self._select_slot_with_override(sid, 0)
+                    return self._select_slot_with_override(sid, 0, via="space")
                 if keyval == IBus.KEY_Escape:
+                    self._reject_pending_trace("cancel_pending")
                     if composing:
                         rime.clear_composition(sid)
                     self._clear_swipe_flags()
@@ -883,8 +1002,9 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                     return True
                 if keyval in (IBus.KEY_Return, IBus.KEY_KP_Enter):
                     if has_standalone:
-                        return self._select_slot_with_override(sid, 0)
+                        return self._select_slot_with_override(sid, 0, via="enter")
                     raw_txt = rime.get_input(sid)
+                    self._accept_pending_trace(raw_txt, None, "enter")
                     rime.clear_composition(sid)
                     self._clear_swipe_flags()
                     self._hide_all()
@@ -895,16 +1015,23 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
 
             if has_standalone and not has_mod and (0x21 <= keyval <= 0x7E):
                 # User started manual typing right after a standalone English swipe on Chinese keyboard
-                self._select_slot_with_override(sid, 0)
+                self._select_slot_with_override(sid, 0, via="passthrough")
+                self._last_committed_trace_id = None
                 composing = False
 
             if not composing:
                 self._last_swipe_committed_ascii = False
+                if not has_mod and keyval == IBus.KEY_BackSpace and self._last_committed_trace_id:
+                    self._reject_last_committed_trace()
+                    return False
+                if not has_mod and keyval not in (IBus.KEY_Shift_L, IBus.KEY_Shift_R, IBus.KEY_Caps_Lock):
+                    self._last_committed_trace_id = None
                 if has_mod:
                     return False
                 if not (0x21 <= keyval <= 0x7E):
                     return False
 
+            self._last_committed_trace_id = None
             self._clear_swipe_flags()
             rime_mask = 0
             if state & IBus.ModifierType.SHIFT_MASK:
@@ -927,7 +1054,47 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             super().__init__(**kwargs)
             self._session = EnglishSwipeSession(page_size=STEAM_OSK_PAGE_SIZE)
             self._prop_list = IBus.PropList()
+            self._sensitive_context: bool = False
+            self._pending_trace_id: str | None = None
+            self._last_committed_trace_id: str | None = None
             english_engines.append(self)
+
+        def _clear_trace_tracking(self) -> None:
+            self._pending_trace_id = None
+            self._last_committed_trace_id = None
+
+        def attach_recorded_trace(self, trace_id: str | None) -> None:
+            self._pending_trace_id = trace_id
+            self._last_committed_trace_id = None
+
+        def _accept_pending_trace(self, chosen: str, slot: int | None, via: str) -> None:
+            tid = self._pending_trace_id
+            if not tid:
+                return
+            clean = str(chosen or "").strip()
+            sk = resolve_accepted_skeleton(clean)
+            update_trace_outcome(
+                paths,
+                tid,
+                accepted_word=clean or None,
+                accepted_skeleton=sk or None,
+                accepted_slot=slot,
+                accept_via=via,
+            )
+            self._pending_trace_id = None
+            self._last_committed_trace_id = tid
+
+        def _reject_pending_trace(self, via: str = "cancel_pending") -> None:
+            tid = self._pending_trace_id
+            self._clear_trace_tracking()
+            if tid:
+                update_trace_outcome(paths, tid, accept_via=via, rejected=True)
+
+        def _reject_last_committed_trace(self) -> None:
+            tid = self._last_committed_trace_id
+            self._last_committed_trace_id = None
+            if tid:
+                update_trace_outcome(paths, tid, rejected=True)
 
         def _hide_all(self) -> None:
             self.hide_preedit_text()
@@ -951,6 +1118,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
         def apply_english_swipe(self, candidates: Sequence[str]) -> str:
             auto_commit, entries, _cursor = self._session.begin_swipe(candidates)
             if auto_commit:
+                self._accept_pending_trace(auto_commit, 0, "next_swipe")
                 self.commit_text(IBus.Text.new_from_string(auto_commit))
             if entries:
                 self._render_lookup()
@@ -958,23 +1126,31 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 self._hide_all()
             return self._session.pending_word
 
-        def _select_slot(self, slot: int) -> bool:
+        def _select_slot(self, slot: int, via: str = "slot") -> bool:
+            actual_idx = self._session.page_no * STEAM_OSK_PAGE_SIZE + slot
             commit_str = self._session.select_slot_on_page(slot)
             if commit_str is None:
                 return False
+            self._accept_pending_trace(commit_str, actual_idx, via)
             self._hide_all()
             if commit_str:
                 self.commit_text(IBus.Text.new_from_string(commit_str))
             return True
 
+        def do_set_content_type(self, purpose: int, hints: int) -> None:
+            self._sensitive_context = is_ibus_content_sensitive(purpose, hints, IBus.InputPurpose, IBus.InputHints)
+
         def do_enable(self) -> None:
             nonlocal focused_engine
             focused_engine = self
             self._session.reset()
+            self._clear_trace_tracking()
             self._hide_all()
             self.register_properties(self._prop_list)
 
         def do_disable(self) -> None:
+            self._sensitive_context = False
+            self._clear_trace_tracking()
             self._session.reset()
             self._hide_all()
 
@@ -984,15 +1160,19 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             self.register_properties(self._prop_list)
 
         def do_focus_out(self) -> None:
+            self._clear_trace_tracking()
             self._session.reset()
             self._hide_all()
 
         def do_reset(self) -> None:
+            self._clear_trace_tracking()
             self._session.reset()
             self._hide_all()
 
         def do_destroy(self) -> None:
             nonlocal focused_engine
+            self._sensitive_context = False
+            self._clear_trace_tracking()
             if focused_engine is self:
                 focused_engine = None
             try:
@@ -1002,7 +1182,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
 
         def do_candidate_clicked(self, index: int, button: int, state: int) -> None:
             if self._session.has_menu:
-                self._select_slot(int(index) % STEAM_OSK_PAGE_SIZE)
+                self._select_slot(int(index) % STEAM_OSK_PAGE_SIZE, via="slot")
 
         def do_page_up(self) -> None:
             if self._session.change_page(backward=True):
@@ -1015,7 +1195,7 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
         def do_process_key_event(self, keyval: int, keycode: int, state: int) -> bool:
             if state & IBus.ModifierType.RELEASE_MASK:
                 return False
-            if not self._session.has_menu and not self._session.after_committed_word:
+            if not self._session.has_menu and not self._session.after_committed_word and not self._last_committed_trace_id:
                 return False
 
             ctrl_alt_super = (
@@ -1037,14 +1217,17 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 # Steam OSK Row_IME candidate click sends keyval '1'..'5' with keycode == slot + 2
                 if IBus.KEY_1 <= keyval <= IBus.KEY_5 and keycode in (0, 2, 3, 4, 5, 6):
                     slot = int(keyval - IBus.KEY_1)
-                    return self._select_slot(slot)
+                    return self._select_slot(slot, via="slot")
                 if keyval == IBus.KEY_space:
+                    slot_idx = self._session.page_no * STEAM_OSK_PAGE_SIZE
                     commit_str = self._session.commit_on_space()
                     self._hide_all()
                     if commit_str:
+                        self._accept_pending_trace(commit_str, slot_idx, "space")
                         self.commit_text(IBus.Text.new_from_string(commit_str))
                     return True
                 if keyval in (IBus.KEY_BackSpace, IBus.KEY_Escape):
+                    self._reject_pending_trace("cancel_pending")
                     self._session.cancel_pending()
                     self._hide_all()
                     return True
@@ -1052,11 +1235,17 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                     flushed = self._session.flush_before_passthrough_key()
                     self._hide_all()
                     if flushed:
+                        self._accept_pending_trace(flushed, 0, "passthrough")
+                        self._last_committed_trace_id = None
                         self.commit_text(IBus.Text.new_from_string(flushed))
                     return False
 
+            if not has_mod and keyval == IBus.KEY_BackSpace and self._last_committed_trace_id:
+                self._reject_last_committed_trace()
+
             if not has_mod and keyval not in (IBus.KEY_Shift_L, IBus.KEY_Shift_R, IBus.KEY_Caps_Lock):
                 self._session.after_committed_word = False
+                self._last_committed_trace_id = None
             return False
 
     def _active_pinyin_engine() -> "KeyboardBuddyPinyinEngine | None":
@@ -1127,6 +1316,17 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 if fused is None:
                     return {"ok": False, "language": "pinyin", "candidates": [], "error": "No valid Pinyin or English swipe match"}
                 shown = py_eng.apply_pinyin_swipe(fused)
+                tid = record_swipe_trace(
+                    paths,
+                    language="pinyin",
+                    trace=trace,
+                    keys=keys,
+                    candidates=fused.candidates or shown,
+                    decoded_pinyin=fused.best_pinyin,
+                    decoded_paths=[p.text for p in py_paths],
+                    ibus_sensitive=py_eng._sensitive_context,
+                )
+                py_eng.attach_recorded_trace(tid, fused.word_skeletons, fused.best_pinyin)
                 return {
                     "ok": True,
                     "language": "pinyin",
@@ -1148,6 +1348,20 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 if en_eng is not None:
                     pending_word = en_eng.apply_english_swipe(words)
                     handled_by_ibus = bool(pending_word)
+                tid = record_swipe_trace(
+                    paths,
+                    language="en",
+                    trace=trace,
+                    keys=keys,
+                    candidates=words,
+                    ibus_sensitive=bool(en_eng._sensitive_context) if en_eng is not None else False,
+                    accepted_word=None if handled_by_ibus else words[0],
+                    accepted_skeleton=None if handled_by_ibus else words[0].lower(),
+                    accepted_slot=None if handled_by_ibus else 0,
+                    accept_via=None if handled_by_ibus else "ipc_unstaged",
+                )
+                if handled_by_ibus and en_eng is not None:
+                    en_eng.attach_recorded_trace(tid)
                 return {
                     "ok": True,
                     "language": "en",
@@ -1206,11 +1420,20 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
         if action == "clear_composition":
             if py_eng is not None and rime is not None and py_eng._session_id:
                 rime.clear_composition(py_eng._session_id)
+                py_eng._clear_trace_tracking()
                 py_eng._clear_swipe_flags()
                 py_eng._hide_all()
             if en_eng is not None:
+                en_eng._clear_trace_tracking()
                 en_eng._session.reset()
                 en_eng._hide_all()
+            return {"ok": True}
+
+        if action == "clear_trace_state":
+            for item in list(pinyin_engines):
+                item._clear_trace_tracking()
+            for item in list(english_engines):
+                item._clear_trace_tracking()
             return {"ok": True}
 
         return {"ok": False, "error": f"Unknown IPC action: {action}"}
@@ -1262,6 +1485,8 @@ __all__ = [
     "PinyinRerankResult",
     "STEAM_OSK_PAGE_SIZE",
     "compute_steam_lookup_window",
+    "is_ibus_content_sensitive",
+    "resolve_accepted_skeleton",
     "merge_bilingual_pinyin_candidates",
     "rerank_pinyin_paths_with_rime",
     "run_ibus_engine",

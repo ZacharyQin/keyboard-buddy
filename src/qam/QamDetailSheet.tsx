@@ -38,6 +38,7 @@ export function QamDetailSheet({
         ? [
             { label: t("swipePinyinIndex"), value: state?.swipe?.pinyinSpellingsCount || 0 },
             { label: t("swipeIpc"), value: state?.swipe?.ipcSocketReady ? t("qamReady") : t("qamNotReady") },
+            { label: t("swipeTraceShort"), value: `${state?.swipe?.traceCount ?? 0}/${state?.swipe?.traceMaxCount ?? 5000}` },
           ]
       : page === "runtime"
         ? [

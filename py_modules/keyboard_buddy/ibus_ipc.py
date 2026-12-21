@@ -169,6 +169,8 @@ def send_ibus_command(socket_path: Path | str, payload: dict[str, Any], timeout:
                         return value
                     return {"ok": False, "error": "IPC response must be an object"}
             return {"ok": False, "error": "IPC response was incomplete"}
+    except OSError as exc:
+        return {"ok": False, "transportError": True, "error": str(exc) or exc.__class__.__name__}
     except Exception as exc:
         return {"ok": False, "error": str(exc) or exc.__class__.__name__}
 

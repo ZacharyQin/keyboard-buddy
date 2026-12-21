@@ -47,6 +47,7 @@ _SYNCED_MODULES: tuple[str, ...] = (
     "bundles.py",
     "swipe_lexicon.py",
     "swipe_decoder.py",
+    "swipe_trace_recorder.py",
 )
 
 
@@ -89,7 +90,7 @@ def render_dropin_content(component_dir: Path) -> str:
     return (
         "[Service]\n"
         f"Environment=IBUS_COMPONENT_PATH={component_dir}:/usr/share/ibus/component\n"
-        "ExecStartPre=-/usr/bin/rm -f %h/.cache/ibus/bus/registry\n"
+        "ExecStartPre=-/usr/bin/rm -f %h/.cache/ibus/bus/registry %t/keyboard-buddy/ibus.sock\n"
     )
 
 

@@ -1,6 +1,6 @@
 import { Focusable } from "@decky/ui";
 import { useEffect, useState } from "react";
-import { importLocalBundle, installBundle, removeBundle, setSwipeConfig } from "../backend";
+import { clearSwipeTraces, importLocalBundle, installBundle, removeBundle, setSwipeConfig, setSwipeTraceRecording } from "../backend";
 import { ActionButton, Card, confirmDestructive, StatusPill, TextInputField, ToggleRow } from "../components";
 import { t } from "../i18n";
 import type { PluginState } from "../types";
@@ -19,6 +19,7 @@ export function SwipePage({ state, runAction }: { state: PluginState | null; run
     void runAction(() => setSwipeConfig(enabled, touch, pads, trail, en));
   const shaOkay = !sha.trim() || isValidSha256(sha);
   const remove = () => confirmDestructive({ title: t("swipeRemoveTitle"), description: t("swipeRemoveDesc"), okText: t("swipeRemove"), cancelText: t("commonCancel"), onConfirm: () => void runAction(() => removeBundle(BUNDLE_ID)) });
+  const clearTraces = () => confirmDestructive({ title: t("swipeTraceClearTitle"), description: t("swipeTraceClearDesc"), okText: t("swipeTraceClear"), cancelText: t("commonCancel"), onConfirm: () => void runAction(() => clearSwipeTraces()) });
   return (
     <>
       <Card title={t("swipeMaster")}>
@@ -30,6 +31,22 @@ export function SwipePage({ state, runAction }: { state: PluginState | null; run
           <StatusPill ok={Boolean(swipe?.pinyinLexiconReady)}>{t("swipePinyinIndex")} · {swipe?.pinyinSpellingsCount || 0}</StatusPill>
           <StatusPill ok={Boolean(swipe?.ipcSocketReady)}>{t("swipeIpc")} · {swipe?.ipcSocketReady ? t("qamReady") : t("qamNotReady")}</StatusPill>
         </Focusable>
+      </Card>
+
+      <Card title={t("swipeTraceTitle")}>
+        <ToggleRow
+          title={t("swipeTraceEnable")}
+          description={t("swipeTraceDesc")}
+          checked={Boolean(swipe?.traceRecordingEnabled)}
+          disabled={!state}
+          onChange={next => void runAction(() => setSwipeTraceRecording(next))}
+        />
+        <Focusable style={{ display: "flex", gap: 7, flexWrap: "wrap", marginTop: 10, alignItems: "center" }} flow-children="row">
+          <StatusPill ok={!swipe?.traceCapReached}>{t("swipeTraceCount", { count: swipe?.traceCount ?? 0, max: swipe?.traceMaxCount ?? 5000 })}</StatusPill>
+          <ActionButton disabled={!swipe?.traceCount} onClick={clearTraces}>{t("swipeTraceClear")}</ActionButton>
+        </Focusable>
+        {swipe?.traceCapReached && <div className="kb-list-desc" style={{ marginTop: 6, color: "var(--kb-coral)" }}>{t("swipeTraceCapHint")}</div>}
+        {swipe?.traceFilePath && <div className="kb-list-desc" style={{ marginTop: 6, wordBreak: "break-all" }}>{t("swipeTracePath", { path: swipe.traceFilePath })}</div>}
       </Card>
 
       <Card title={t("swipeEnglishTitle")}>

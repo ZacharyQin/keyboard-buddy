@@ -71,6 +71,12 @@ export interface SwipeSettingsState {
   pinyinLexiconReady: boolean;
   pinyinSpellingsCount: number;
   ipcSocketReady: boolean;
+  traceRecordingEnabled?: boolean;
+  traceCount?: number;
+  traceMaxCount?: number;
+  traceCapReached?: boolean;
+  traceBytes?: number;
+  traceFilePath?: string;
 }
 
 export interface SwipeLexiconPayload {

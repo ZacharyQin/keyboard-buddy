@@ -198,6 +198,63 @@ function discoverDocuments(): Document[] {
   return [...documents];
 }
 
+function isSensitiveElement(el: unknown): boolean {
+  const rec = asRecord(el);
+  if (!rec) return false;
+  try {
+    const getAttr = typeof rec.getAttribute === "function" ? (name: string) => rec.getAttribute(name) : undefined;
+    const rawType = String(rec.type ?? getAttr?.("type") ?? "").trim().toLowerCase();
+    if (rawType === "password") return true;
+    const rawAuto = String(rec.autocomplete ?? getAttr?.("autocomplete") ?? "").trim().toLowerCase();
+    if (rawAuto.includes("password") || rawAuto.includes("one-time-code")) return true;
+    if (String(getAttr?.("data-password") ?? "").trim().toLowerCase() === "true") return true;
+    const styleSec = String(asRecord(rec.style)?.webkitTextSecurity ?? "").trim().toLowerCase();
+    if (styleSec && styleSec !== "none") return true;
+    const view = asRecord(rec.ownerDocument)?.defaultView;
+    if (view && typeof view.getComputedStyle === "function" && rec.nodeType === 1) {
+      const cssSec = String(view.getComputedStyle(rec)?.getPropertyValue?.("-webkit-text-security") ?? "")
+        .trim()
+        .toLowerCase();
+      if (cssSec && cssSec !== "none") return true;
+    }
+  } catch {
+    /* ignore cross-frame DOM access errors */
+  }
+  return false;
+}
+
+function isSensitivePropsRecord(target: unknown): boolean {
+  const rec = asRecord(target);
+  if (!rec) return false;
+  if (rec.bIsPassword === true || rec.isPassword === true) return true;
+  for (const key of ["type", "inputType", "strInputType"]) {
+    if (String(rec[key] ?? "").trim().toLowerCase() === "password") return true;
+  }
+  const auto = String(rec.autocomplete ?? "").trim().toLowerCase();
+  if (auto.includes("password") || auto.includes("one-time-code")) return true;
+  if (rec.m_elInput && isSensitiveElement(rec.m_elInput)) return true;
+  return false;
+}
+
+export function isSensitiveInputContext(binding: KeyboardBinding): boolean {
+  try {
+    const mgr = asRecord(binding.manager);
+    if (mgr) {
+      if (isSensitivePropsRecord(mgr.m_ActiveElementProps)) return true;
+      if (isSensitivePropsRecord(mgr.m_currentVirtualKeyboardRef)) return true;
+    }
+    const docs = new Set<Document>(discoverDocuments());
+    const owner = binding.root?.ownerDocument;
+    if (owner && owner.nodeType === 9) docs.add(owner);
+    for (const doc of docs) {
+      if (doc?.activeElement && isSensitiveElement(doc.activeElement)) return true;
+    }
+  } catch {
+    /* default false only when no sensitive signal is present */
+  }
+  return false;
+}
+
 export function computeCoordinateScales(root: HTMLElement): { touchScale: number; rectToViewportScale: number } {
   const view = root.ownerDocument?.defaultView;
   if (!view || typeof view.getComputedStyle !== "function") return { touchScale: 1, rectToViewportScale: 1 };

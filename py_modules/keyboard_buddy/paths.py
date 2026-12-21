@@ -24,6 +24,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "swipeTouchEnabled": True,
     "swipePadsEnabled": False,
     "swipeTrailEnabled": True,
+    "swipeTraceRecordingEnabled": False,
     "enabledBundles": ["swipe-en-lexicon"],
 }
 
@@ -78,6 +79,14 @@ class KBPaths:
     @property
     def cache_dir(self) -> Path:
         return self.data_dir / "cache"
+
+    @property
+    def traces_dir(self) -> Path:
+        return self.data_dir / "traces"
+
+    @property
+    def swipe_traces_file(self) -> Path:
+        return self.traces_dir / "swipe-traces-v1.jsonl"
 
     @property
     def pinyin_swipe_cache_file(self) -> Path:

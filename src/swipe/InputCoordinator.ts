@@ -5,6 +5,7 @@ import { KeyboardFeedback, type FeedbackKey } from "./feedback.ts";
 import {
   DualPadSwipeCapture,
   extractSwipeGeometry,
+  isSensitiveInputContext,
   NativeTouchCapture,
   watchKeyboards,
   type InputTrace,
@@ -174,6 +175,7 @@ export class InputCoordinator {
 
       const compactTrace = {
         mode: trace.mode,
+        sensitive: isSensitiveInputContext(entry.binding),
         points: {
           touch: trace.points.touch.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time), seg: p.seg ?? 0 })),
           left: trace.points.left.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time), seg: p.seg ?? 0 })),

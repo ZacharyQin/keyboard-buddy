@@ -25,9 +25,18 @@ export const removeCustomPhrase = callable<[word: string, code: string], PhraseI
 export const previewCandidates = callable<[pinyin: string, traditional?: boolean], PreviewResult>("preview_candidates");
 export const getLicenses = callable<[], LicenseInfo>("get_licenses");
 export const setSwipeConfig = callable<
-  [enabled: boolean, touch_enabled?: boolean, pads_enabled?: boolean, trail_enabled?: boolean, en_lexicon_enabled?: boolean],
+  [
+    enabled: boolean,
+    touch_enabled?: boolean,
+    pads_enabled?: boolean,
+    trail_enabled?: boolean,
+    en_lexicon_enabled?: boolean,
+    trace_recording_enabled?: boolean | null,
+  ],
   PluginState
 >("set_swipe_config");
+export const setSwipeTraceRecording = callable<[enabled: boolean], PluginState>("set_swipe_trace_recording");
+export const clearSwipeTraces = callable<[], PluginState>("clear_swipe_traces");
 export const installBundle = callable<[bundle_id: string, custom_url?: string, custom_sha256?: string], PluginState>("install_bundle");
 export const importLocalBundle = callable<[bundle_id: string, archive_path: string], PluginState>("import_local_bundle");
 export const removeBundle = callable<[bundle_id: string], PluginState>("remove_bundle");

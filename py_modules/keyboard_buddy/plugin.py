@@ -40,6 +40,11 @@ from .runtime import (
     remove_runtime,
 )
 from .swipe_decoder import SwipeDecoder
+from .swipe_trace_recorder import (
+    clear_recorded_traces,
+    get_trace_recording_stats,
+    record_swipe_trace,
+)
 from .swipe_lexicon import get_pinyin_phrase_skeletons, get_pinyin_swipe_entries
 from .version import __version__ as PLUGIN_VERSION
 
@@ -104,6 +109,7 @@ class Plugin:
             _version, pinyin_entries = get_pinyin_swipe_entries(paths)
         except Exception:
             pinyin_entries = []
+        trace_stats = get_trace_recording_stats(paths)
         return {
             "enabled": bool(state.get("swipeEnabled", False)),
             "touchEnabled": bool(state.get("swipeTouchEnabled", True)),
@@ -114,6 +120,12 @@ class Plugin:
             "pinyinLexiconReady": bool(pinyin_entries),
             "pinyinSpellingsCount": len(pinyin_entries),
             "ipcSocketReady": is_ibus_socket_ready(paths.ibus_socket_file),
+            "traceRecordingEnabled": bool(state.get("swipeTraceRecordingEnabled", False)),
+            "traceCount": int(trace_stats["count"]),
+            "traceMaxCount": int(trace_stats["maxCount"]),
+            "traceCapReached": bool(trace_stats["capReached"]),
+            "traceBytes": int(trace_stats["bytes"]),
+            "traceFilePath": str(trace_stats["filePath"]),
         }
 
     async def get_state(self) -> dict[str, Any]:
@@ -163,6 +175,7 @@ class Plugin:
         pads_enabled: bool = False,
         trail_enabled: bool = True,
         en_lexicon_enabled: bool = True,
+        trace_recording_enabled: bool | None = None,
     ) -> dict[str, Any]:
         paths = self._paths()
         state = load_state(paths)
@@ -172,17 +185,34 @@ class Plugin:
             enabled_bundles.append("swipe-en-lexicon")
         if not en_lexicon_enabled:
             enabled_bundles = [item for item in enabled_bundles if item != "swipe-en-lexicon"]
-        save_state(
-            paths,
-            {
-                "swipeEnabled": bool(enabled),
-                "swipeTouchEnabled": bool(touch_enabled),
-                "swipePadsEnabled": bool(pads_enabled),
-                "swipeTrailEnabled": bool(trail_enabled),
-                "enabledBundles": enabled_bundles,
-            },
-        )
+        updates: dict[str, Any] = {
+            "swipeEnabled": bool(enabled),
+            "swipeTouchEnabled": bool(touch_enabled),
+            "swipePadsEnabled": bool(pads_enabled),
+            "swipeTrailEnabled": bool(trail_enabled),
+            "enabledBundles": enabled_bundles,
+        }
+        if trace_recording_enabled is not None:
+            updates["swipeTraceRecordingEnabled"] = bool(trace_recording_enabled)
+        save_state(paths, updates)
+        if trace_recording_enabled is False and is_ibus_socket_ready(paths.ibus_socket_file):
+            await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "clear_trace_state"})
         await self._reconcile_ibus(paths, force_restart=False)
+        return await self.get_state()
+
+    async def set_swipe_trace_recording(self, enabled: bool) -> dict[str, Any]:
+        paths = self._paths()
+        want = bool(enabled)
+        save_state(paths, {"swipeTraceRecordingEnabled": want})
+        if not want and is_ibus_socket_ready(paths.ibus_socket_file):
+            await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "clear_trace_state"})
+        return await self.get_state()
+
+    async def clear_swipe_traces(self) -> dict[str, Any]:
+        paths = self._paths()
+        await asyncio.to_thread(clear_recorded_traces, paths)
+        if is_ibus_socket_ready(paths.ibus_socket_file):
+            await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "clear_trace_state"})
         return await self.get_state()
 
     def _enable_bundle_flag(self, paths: KBPaths, bundle_id: str) -> None:
@@ -280,6 +310,17 @@ class Plugin:
             words = [c.text for c in cands]
             if not words:
                 return {"ok": False, "via": "none", "language": "en", "committed": False, "candidates": [], "error": "No matching English swipe word"}
+            record_swipe_trace(
+                paths,
+                language="en",
+                trace=trace,
+                keys=keys,
+                candidates=words,
+                accepted_word=words[0],
+                accepted_skeleton=words[0].lower(),
+                accepted_slot=0,
+                accept_via="local_fallback",
+            )
             return {
                 "ok": True,
                 "via": "local",
@@ -298,6 +339,16 @@ class Plugin:
             paths_list = [c.text for c in cands]
             if not paths_list:
                 return {"ok": False, "via": "none", "language": "pinyin", "committed": False, "candidates": [], "error": "No valid Pinyin swipe path"}
+            record_swipe_trace(
+                paths,
+                language="pinyin",
+                trace=trace,
+                keys=keys,
+                candidates=[],
+                decoded_pinyin=paths_list[0],
+                decoded_paths=paths_list,
+                accept_via="local_fallback",
+            )
             return {
                 "ok": True,
                 "via": "local",
@@ -340,7 +391,7 @@ class Plugin:
                 }
             # If IPC engine is up and explicitly rejected (e.g. no match), only fallback when English engine wasn't registered yet
             err_msg = str(res.get("error") or "")
-            if lang != "en" or "not active" not in err_msg:
+            if not res.get("transportError") and (lang != "en" or "not active" not in err_msg):
                 return {
                     "ok": False,
                     "via": "ipc",

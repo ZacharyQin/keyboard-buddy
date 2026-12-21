@@ -22,6 +22,8 @@ dist/*.zip
 test-results/**
 coverage/**
 
+traces/**
+
 [runtime]
 tests/**
 scripts/**

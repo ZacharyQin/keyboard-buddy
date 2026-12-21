@@ -1,8 +1,8 @@
 import { Focusable } from "@decky/ui";
 import { useState } from "react";
 import { FaBook, FaCommentAlt, FaExpand, FaFileAlt, FaHandPointer, FaMicrochip, FaVial } from "react-icons/fa";
-import { setEnabled, setSwipeConfig } from "../backend";
-import { ActionButton, Card, ErrorBanner, MetricGrid, StatusPill, ToggleRow } from "../components";
+import { clearSwipeTraces, setEnabled, setSwipeConfig, setSwipeTraceRecording } from "../backend";
+import { ActionButton, Card, confirmDestructive, ErrorBanner, MetricGrid, StatusPill, ToggleRow } from "../components";
 import { t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
 import { openManager } from "../navigation";
@@ -62,6 +62,30 @@ export function QuickPanel() {
           disabled={!state}
           onChange={(next) => void runAction(() => setSwipeConfig(next, state?.swipe?.touchEnabled ?? true, state?.swipe?.padsEnabled ?? false, state?.swipe?.trailEnabled ?? true, state?.swipe?.enLexiconEnabled ?? true))}
         />
+        <ToggleRow
+          title={t("swipeTraceEnable")}
+          description={t("swipeTraceQamDesc", { count: state?.swipe?.traceCount ?? 0, max: state?.swipe?.traceMaxCount ?? 5000 })}
+          checked={Boolean(state?.swipe?.traceRecordingEnabled)}
+          disabled={!state}
+          onChange={(next) => void runAction(() => setSwipeTraceRecording(next))}
+        />
+        {(state?.swipe?.traceCount ?? 0) > 0 && (
+          <div style={{ marginTop: 8 }}>
+            <ActionButton
+              onClick={() =>
+                confirmDestructive({
+                  title: t("swipeTraceClearTitle"),
+                  description: t("swipeTraceClearDesc"),
+                  okText: t("swipeTraceClear"),
+                  cancelText: t("commonCancel"),
+                  onConfirm: () => void runAction(() => clearSwipeTraces()),
+                })
+              }
+            >
+              {t("swipeTraceClear")} ({state?.swipe?.traceCount ?? 0})
+            </ActionButton>
+          </div>
+        )}
         {state?.task.status === "running" && (
           <>
             <div className="kb-progress">

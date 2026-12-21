@@ -9,6 +9,7 @@
 - Added touchscreen zero-trigger swipe detection and Scheme B dual-trackpad press-drag swiping (hover to aim, press pad/L2/R2 to glide across both halves while preserving native trackpad press candidate selection, single-key taps, and accented long-presses).
 - Unified Chinese and English swipe output onto Steam's native 5-slot `Row_IME` pre-selection bar without blind `Backspace` loops, and added seamless English word swiping directly on the Chinese keyboard.
 - Reinforced the C-scheme 2-cursor decoder with Rime phrase Pinyin skeleton Tries, syllable Bigram priors, J-hook trimming, Huber-anisotropic Gaussians, and a SHARK2 direction-cosine shape channel, while reserving a zero-framework `ctypes` `.so` C ABI slot for future neural CTC models.
+- Added an opt-in local swipe fine-tuning trace recorder (`swipe-traces-v1.jsonl`, off by default, 5,000-record cap, automatic password/hidden-field circuit breaker, and native `Row_IME` accepted-word & post-commit backspace label backfill).
 - Added an opt-in English lexicon bundle manager, Decky quick access panel, full-page manager, deterministic packaging and CI gates.
 
 ### 中文
@@ -18,4 +19,5 @@
 - 新增触屏免触发键点滑分流与双触控板 B 方案按压滑行（轻触悬停预瞄、按压微动或软扣 L2/R2 跨双板协同落笔，100% 保留双板原生按下选词、单键敲击与长按重音弹窗）。
 - 统一中英文滑行至 Steam 原生顶部 5 格 `Row_IME` 候选栏预选模式（彻底规避无 `SurroundingText` 盲发退格误删风险），并支持中文键盘下免切语言直接并排滑出英文词。
 - 大幅补强双游标 C 方案解码容错（Rime 真实词组拼音骨架前缀树 + 音节 Bigram 先验、首尾去钩裁剪、Huber 各向异性高斯与 SHARK2 方向余弦形状通道），同时预留零框架依赖的 `ctypes` 单 `.so` C ABI 打分插槽。
+- 新增默认关闭的本地滑行微调样本录制器（`swipe-traces-v1.jsonl`，保留双板 B 方案分段 `seg`、原生 `Row_IME` 选词与退格负样本自动回填、密码/隐藏输入框双重自动熔断与 5,000 条上限保护）。
 - 新增可选英文词库包管理器、Decky 快捷面板、全屏管理页、确定性双包构建与发布门禁。
