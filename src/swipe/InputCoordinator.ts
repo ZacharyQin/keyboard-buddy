@@ -103,9 +103,10 @@ export class InputCoordinator {
       this.bindings.delete(binding.id);
       return;
     }
-    this.disposeEntry(old);
     old.geometry = extracted.geometry;
     old.feedbackKeys = extracted.feedbackKeys;
+    old.touch?.setGeometry(extracted.geometry);
+    old.pads?.setGeometry(extracted.geometry);
     this.reconcileEntry(old);
   }
 
@@ -170,10 +171,20 @@ export class InputCoordinator {
   }
 
   private disposeEntry(entry: BindingEntry): void {
-    entry.touch?.dispose();
+    const touch = entry.touch;
+    const pads = entry.pads;
     entry.touch = undefined;
-    entry.pads?.dispose();
     entry.pads = undefined;
+    try {
+      touch?.dispose();
+    } catch {
+      /* isolate listener cleanup */
+    }
+    try {
+      pads?.dispose();
+    } catch {
+      /* isolate listener cleanup */
+    }
   }
 
   private teardown(): void {

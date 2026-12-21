@@ -6,7 +6,7 @@
 
 - Added a self-contained librime runtime manifest with SHA-256 verification.
 - Added dual-engine user-space IBus integration (`pinyin` + `xkb:us::eng`), Rime repository management and custom phrases.
-- Added touchscreen zero-trigger swipe detection and Scheme B dual-trackpad press-drag swiping (hover to aim, press pad/L2/R2 to glide across both halves while preserving native trackpad press candidate selection and single-key taps), with multi-slot (`TOUCH`/`LPAD`/`RPAD`) long-press cleanup, Pinyin-mode accent popup suppression, 850ms English accent delay, and glide-out popup-to-swipe reversal.
+- Added touchscreen zero-trigger swipe detection and Scheme B dual-trackpad press-drag swiping (hover to aim, press pad/L2/R2 to glide across both halves while preserving native trackpad press candidate selection and single-key taps), with Route 2 unified 900ms delayed native top-bar popups across all 26 `[a-z]` keys (`[ # | D | d ]`, accents, secondary symbols) plus vertical-pull trackpad breakout (`|ΔrawY| >= 0.42`), off-bar touch glide breakout, and in-place `Row_IME` resize survival (`Unregister` subscription cleanup).
 - Unified Chinese and English swipe output onto Steam's native 5-slot `Row_IME` pre-selection bar without blind `Backspace` loops, and added seamless English word swiping directly on the Chinese keyboard.
 - Reinforced the C-scheme 2-cursor decoder with Rime phrase Pinyin skeleton Tries, syllable Bigram priors, J-hook trimming, Huber-anisotropic Gaussians, and a SHARK2 direction-cosine shape channel, while reserving a zero-framework `ctypes` `.so` C ABI slot for future neural CTC models.
 - Added an opt-in local swipe fine-tuning trace recorder (`swipe-traces-v1.jsonl`, off by default, 5,000-record cap, automatic password/hidden-field circuit breaker, and native `Row_IME` accepted-word & post-commit backspace label backfill).
@@ -16,7 +16,7 @@
 
 - 新增自包含 librime 运行时清单与 SHA-256 校验。
 - 新增用户态双引擎 IBus 集成（`pinyin` + `xkb:us::eng`）、Rime 词库管理和个人短语。
-- 新增触屏免触发键点滑分流与双触控板 B 方案按压滑行（轻触悬停预瞄、按压微动或软扣 L2/R2 跨双板协同落笔，100% 保留双板原生按下选词与单键敲击），并实现起笔防误弹音标 A+B 增强（修复 `TOUCH`/`LPAD`/`RPAD` 三槽位清理、中文模式彻底屏蔽字母音标弹窗、英文模式延迟至 850ms 且已弹音标后跨键滑出自动收起无缝转滑行）。
+- 新增触屏免触发键点滑分流与双触控板 B 方案按压滑行（轻触悬停预瞄、按压微动或软扣 L2/R2 跨双板协同落笔，100% 保留双板原生按下选词与单键敲击），并实现路线 2 长按上方横条与滑行共存机制（全语种 26 键统一延迟至 900ms 弹出原生满血锁框横条如 `[ # | D | d ]`，0~899ms 内零弹窗任意方向起滑，按满 900ms 弹窗后支持双板纵向破框 `|ΔrawY| >= 0.42` 与触屏滑出横条无缝转入滑行，并修复 `Row_IME` 候选栏伸缩时的原位几何更新与 `Unregister` 句柄清理）。
 - 统一中英文滑行至 Steam 原生顶部 5 格 `Row_IME` 候选栏预选模式（彻底规避无 `SurroundingText` 盲发退格误删风险），并支持中文键盘下免切语言直接并排滑出英文词。
 - 大幅补强双游标 C 方案解码容错（Rime 真实词组拼音骨架前缀树 + 音节 Bigram 先验、首尾去钩裁剪、Huber 各向异性高斯与 SHARK2 方向余弦形状通道），同时预留零框架依赖的 `ctypes` 单 `.so` C ABI 打分插槽。
 - 新增默认关闭的本地滑行微调样本录制器（`swipe-traces-v1.jsonl`，保留双板 B 方案分段 `seg`、原生 `Row_IME` 选词与退格负样本自动回填、密码/隐藏输入框双重自动熔断与 5,000 条上限保护）。

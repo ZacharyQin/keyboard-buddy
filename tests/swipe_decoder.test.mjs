@@ -2,14 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { crossesKey, smoothPath } from "../src/swipe/feedback.ts";
 import {
+  acquireLongPressDelayHook,
   computeCoordinateScales,
   DualPadSwipeCapture,
   ENGLISH_EXTENDED_LONG_PRESS_MS,
+  EXTENDED_LONG_PRESS_MS,
   isPinyinKeyboardLayout,
-  REAL_ACCENT_KEYS,
   isSensitiveInputContext,
   NativeTouchCapture,
   projectTrackpadAnalog,
+  TRACKPAD_POPUP_BREAKOUT_RAW_Y,
 } from "../src/swipe/native-osk.ts";
 
 function makeGeometry(touchScale = 1) {
@@ -96,6 +98,7 @@ function makeFakePadEnvironment(geometry) {
   const longPressedKeys = [];
   const canceledSources = [];
   const dismissedSources = [];
+  const envUnregistered = { analog: 0, down: 0, up: 0 };
   const root = {
     getBoundingClientRect: () => ({ x: 0, y: 0, width: 600, height: 165 }),
     addEventListener(type, fn) {
@@ -124,9 +127,9 @@ function makeFakePadEnvironment(geometry) {
     },
     ClearHoldTarget() {},
     m_trackpadInput: {
-      RegisterForAnalog(cb) { onAnalog = cb; return { unregister() {} }; },
-      RegisterForGamepadButtonDown(cb) { onDown = cb; return { unregister() {} }; },
-      RegisterForGamepadButtonUp(cb) { onUp = cb; return { unregister() {} }; },
+      RegisterForAnalog(cb) { onAnalog = cb; return { Unregister() { envUnregistered.analog++; } }; },
+      RegisterForGamepadButtonDown(cb) { onDown = cb; return { Unregister() { envUnregistered.down++; } }; },
+      RegisterForGamepadButtonUp(cb) { onUp = cb; return { Unregister() { envUnregistered.up++; } }; },
     },
   };
   const binding = {
@@ -175,18 +178,19 @@ function makeFakePadEnvironment(geometry) {
     longPressedKeys,
     canceledSources,
     dismissedSources,
+    envUnregistered,
     makeKeyDom,
     touchDown(hand, controller = 0) {
       const pad = hand === "left" ? 19 : 21;
       onDown({ button: pad, controllerIndex: controller });
     },
-    hoverMove(hand, pt, controller = 0) {
+    hoverMove(hand, pt, controller = 0, rawX = 0.2, rawY = 0.1) {
       const pad = hand === "left" ? 19 : 21;
       const state = hand === "left" ? keyboard.m_leftTrackpad : keyboard.m_rightTrackpad;
       state.active = true;
       state.x = pt.x;
       state.y = pt.y;
-      onAnalog(pad, controller, 0.2, 0.1);
+      onAnalog(pad, controller, rawX, rawY);
     },
     pressDown(hand, dataKey, { extended = false, trigger = false, controller = 0 } = {}) {
       const el = makeKeyDom(dataKey, extended);
@@ -347,8 +351,67 @@ test("Scheme B dual-trackpad: multi-substroke press-drag & L2 trigger synthesize
   capture.dispose();
 });
 
-test("Scheme A+B: Pinyin mode suppresses [a-z] accent popups indefinitely while allowing long-pause swipe & tap", async () => {
-  assert.equal(ENGLISH_EXTENDED_LONG_PRESS_MS, 850);
+test("Route 2 acquireLongPressDelayHook: delays [a-z] StartLongPressTimer to 900ms, preserves Backspace 450ms/repeat, and restores cleanly", async () => {
+  assert.equal(EXTENDED_LONG_PRESS_MS, 900);
+  assert.equal(ENGLISH_EXTENDED_LONG_PRESS_MS, 900);
+  assert.equal(TRACKPAD_POPUP_BREAKOUT_RAW_Y, 0.42);
+
+  const origCalls = [];
+  const expiredSources = [];
+  const slots = [
+    { holdTarget: null, nTimer: null },
+    { holdTarget: null, nTimer: null },
+    { holdTarget: null, nTimer: null },
+  ];
+  let committed = 0;
+  const origFn = function (el, src, isRepeat = false) {
+    origCalls.push({ key: el?.getAttribute?.("data-key"), src, isRepeat });
+  };
+  const kb = {
+    StartLongPressTimer: origFn,
+    LongPressSlot(src) {
+      return slots[src === 5 ? 1 : src === 6 ? 2 : 0];
+    },
+    LongPressTimerExpired(src) {
+      expiredSources.push(src);
+    },
+    CommitLongPressState() {
+      committed++;
+    },
+  };
+
+  const release1 = acquireLongPressDelayHook(kb, () => 65);
+  const release2 = acquireLongPressDelayHook(kb, () => 65);
+  assert.notEqual(kb.StartLongPressTimer, origFn);
+
+  // Non-alpha key (Backspace) and repeat calls bypass hook and call native StartLongPressTimer immediately
+  const bsEl = { getAttribute: name => (name === "data-key" ? "Backspace" : null) };
+  const dEl = { getAttribute: name => (name === "data-key" ? "d" : null) };
+  kb.StartLongPressTimer(bsEl, 0, false);
+  kb.StartLongPressTimer(dEl, 0, true);
+  assert.deepEqual(origCalls, [
+    { key: "Backspace", src: 0, isRepeat: false },
+    { key: "d", src: 0, isRepeat: true },
+  ]);
+
+  // Alphabet key 'd' (non-repeat) does NOT call 450ms origFn; it schedules delayed LongPressTimerExpired!
+  kb.StartLongPressTimer(dEl, 0, false);
+  assert.equal(origCalls.length, 2);
+  assert.equal(slots[0].holdTarget, dEl);
+  assert.ok(committed >= 1);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(expiredSources.length, 0);
+  await new Promise(resolve => setTimeout(resolve, 55));
+  assert.deepEqual(expiredSources, [0]);
+
+  // Reference-counted restoration
+  release1();
+  assert.notEqual(kb.StartLongPressTimer, origFn);
+  release2();
+  assert.equal(kb.StartLongPressTimer, origFn);
+});
+
+test("Route 2 Dual-Trackpad: 0~899ms zero popup on 'd' & 'n' (including upward d->e & n->i swipes) in both Pinyin & English", async () => {
   const geom = makeGeometry(1);
   const env = makeFakePadEnvironment(geom);
   env.keyboard.state.standardLayout = { layout: 2, locToken: "#KeyboardLayout_Chinese_Simplified" };
@@ -357,92 +420,104 @@ test("Scheme A+B: Pinyin mode suppresses [a-z] accent popups indefinitely while 
   const completed = [];
   const capture = new DualPadSwipeCapture(env.binding, geom, {
     handoffGraceMs: 20,
-    longPressDelayMs: 60,
     onComplete: tr => completed.push(tr),
   });
 
-  // Hold 'e' (extended) far past longPressDelayMs -> ZERO accent popup in Pinyin mode, then glide 'e' -> 'r' -> 't'!
+  // 1) Hold 'd' for 480ms (> native 450ms, < Route 2 900ms) -> ZERO popup, then drag STRAIGHT UP 'd' -> 'e' ("的")!
   env.touchDown("left");
-  env.hoverMove("left", centerOf(geom, "e"));
-  const eDown = env.pressDown("left", "e", { extended: true });
-  await new Promise(resolve => setTimeout(resolve, 110));
-  assert.equal(env.longPressedKeys.length, 0);
+  env.hoverMove("left", centerOf(geom, "d"), 0, -0.1, 0.0);
+  const dDown = env.pressDown("left", "d", { extended: true });
+  await new Promise(resolve => setTimeout(resolve, 480));
+  assert.equal(env.longPressedKeys.length, 0, "480ms hold on 'd' must never pop [ # | D | d ] under 900ms Route 2 threshold");
 
-  env.hoverMove("left", centerOf(geom, "r"));
-  env.hoverMove("left", centerOf(geom, "t"));
-  env.pressUp("left", eDown.el);
-  await new Promise(resolve => setTimeout(resolve, 40));
-
+  env.hoverMove("left", centerOf(geom, "e"), 0, -0.1, 0.45);
+  env.pressUp("left", dDown.el);
+  await new Promise(resolve => setTimeout(resolve, 35));
   assert.equal(completed.length, 1);
+  assert.equal(env.typedKeys.length, 0);
+
+  // 2) Right trackpad hold 'n' -> drag UP 'n' -> 'i' ("你") without popup trap
+  env.touchDown("right");
+  env.hoverMove("right", centerOf(geom, "n"), 0, 0.05, -0.45);
+  const nDown = env.pressDown("right", "n", { extended: true });
+  env.hoverMove("right", centerOf(geom, "i"), 0, 0.25, 0.45);
+  env.pressUp("right", nDown.el);
+  await new Promise(resolve => setTimeout(resolve, 35));
+  assert.equal(completed.length, 2);
   assert.equal(env.typedKeys.length, 0);
   assert.equal(env.longPressedKeys.length, 0);
 
   capture.dispose();
 });
 
-test("Scheme A+B English mode: delays accent popup to 850ms, selects [parent-row] accent, OR reverses into swipe on glide-out", async () => {
+test("Route 2 Dual-Trackpad >=900ms: keeps full-precision locked top bar ([ # | D | d ]) in Pinyin & English, AND breaks out into swipe on vertical |ΔrawY| >= 0.42", async () => {
   const geom = makeGeometry(1);
   const env = makeFakePadEnvironment(geom);
-  env.keyboard.state.standardLayout = { layout: 0, locToken: "#KeyboardLayout_English" };
-  assert.equal(isPinyinKeyboardLayout(env.binding), false);
+  env.keyboard.state.standardLayout = { layout: 2, locToken: "#KeyboardLayout_Chinese_Simplified" };
 
-  // Verify default 850ms threshold does NOT pop up at 460ms
-  const completedDefault = [];
-  const capDefault = new DualPadSwipeCapture(env.binding, geom, {
-    handoffGraceMs: 20,
-    onComplete: tr => completedDefault.push(tr),
-  });
-  env.touchDown("left");
-  env.hoverMove("left", centerOf(geom, "e"));
-  const d0 = env.pressDown("left", "e", { extended: true });
-  await new Promise(resolve => setTimeout(resolve, 470));
-  assert.equal(env.longPressedKeys.length, 0, "460ms pause must not trigger accent popup under 850ms English threshold");
-  env.hoverMove("left", centerOf(geom, "r"));
-  env.pressUp("left", d0.el);
-  await new Promise(resolve => setTimeout(resolve, 35));
-  assert.equal(completedDefault.length, 1);
-  capDefault.dispose();
-
-  // Fast-timer verification of (1) genuine [parent-row] accent selection and (2) Scheme A glide-out reversal + 3-slot cleanup
   const completed = [];
   const capture = new DualPadSwipeCapture(env.binding, geom, {
     handoffGraceMs: 20,
-    longPressDelayMs: 60,
+    longPressDelayMs: 55,
     onComplete: tr => completed.push(tr),
   });
 
-  // (1) Hold >= delay -> popup opens -> hover [parent-row] "é" -> release -> types "é" & purges slot 5
-  env.hoverMove("left", centerOf(geom, "e"));
-  const e1 = env.pressDown("left", "e", { extended: true });
-  await new Promise(resolve => setTimeout(resolve, 90));
-  assert.deepEqual(env.longPressedKeys, [{ key: "e", source: 5 }]);
-  const accentEl = {
-    getAttribute: name => (name === "data-key" ? "é" : "0"),
-    hasAttribute: name => name === "parent-row" || name === "parent-col" || name === "data-key",
-    closest: sel => (sel === "[parent-row]" || sel === "[data-key]" ? accentEl : null),
-  };
-  env.keyboard.m_leftTrackpad.lastElement = accentEl;
-  env.hoverMove("left", { x: centerOf(geom, "e").x, y: centerOf(geom, "e").y - 45 });
-  env.pressUp("left", e1.el);
-  env.keyboard.m_leftTrackpad.lastElement = undefined;
-  assert.deepEqual(env.typedKeys, ["é"]);
-  assert.equal(completed.length, 0);
+  // (1) Hold 'd' >= delay in Pinyin mode -> native locked top bar opens! Horizontal slide (|ΔrawY| = 0.05 < 0.42) selects '#' cleanly without double-typing
+  env.touchDown("left");
+  env.hoverMove("left", centerOf(geom, "d"), 0, -0.1, 0.10);
+  const d1 = env.pressDown("left", "d", { extended: true });
+  await new Promise(resolve => setTimeout(resolve, 85));
+  assert.deepEqual(env.longPressedKeys, [{ key: "d", source: 5 }]);
 
-  // (2) Scheme A Reversal: Hold >= delay -> popup opens -> user glides across 'e' -> 'r' -> 't' (not on [parent-row]) -> dismisses slots [0,5,6] & completes swipe!
+  const hashPopupEl = {
+    getAttribute: name => (name === "data-key" ? "#" : "1"),
+    hasAttribute: name => name === "parent-row" || name === "parent-col" || name === "data-key",
+    closest: sel => (sel === "[parent-row]" || sel === "[data-key]" ? hashPopupEl : null),
+  };
+  env.keyboard.m_leftTrackpad.lastElement = hashPopupEl;
+  env.hoverMove("left", { x: centerOf(geom, "d").x - 48, y: centerOf(geom, "d").y - 45 }, 0, -0.45, 0.15);
+  const upRes = env.pressUp("left", d1.el);
+  assert.equal(upRes.prevented, true);
+  assert.deepEqual(env.typedKeys, ["#"]);
+  assert.equal(completed.length, 0);
+  assert.ok(env.dismissedSources.includes(5));
+
+  // (2) Vertical Breakout: Hold 'd' >= delay -> popup opens & clamps m_leftTrackpad onto [parent-row] -> pull thumb vertically (rawY: 0.12 -> -0.38, |ΔrawY| = 0.50 >= 0.42) -> breaks out, purges [0,5,6], projects unclamped coords & completes swipe!
   env.typedKeys.length = 0;
   env.longPressedKeys.length = 0;
   env.dismissedSources.length = 0;
-  env.hoverMove("left", centerOf(geom, "e"));
-  const e2 = env.pressDown("left", "e", { extended: true });
-  await new Promise(resolve => setTimeout(resolve, 90));
-  assert.deepEqual(env.longPressedKeys, [{ key: "e", source: 5 }]);
+  env.keyboard.state.rgLongPress = [
+    { longPressRow: null, longPressCol: null },
+    { longPressRow: null, longPressCol: null },
+    { longPressRow: null, longPressCol: null },
+  ];
 
-  env.hoverMove("left", centerOf(geom, "r"));
-  env.hoverMove("left", centerOf(geom, "t"));
-  assert.ok(env.dismissedSources.includes(0) && env.dismissedSources.includes(5) && env.dismissedSources.includes(6));
+  env.hoverMove("left", centerOf(geom, "d"), 0, -0.15, 0.12);
+  const d2 = env.pressDown("left", "d", { extended: true });
+  await new Promise(resolve => setTimeout(resolve, 85));
+  assert.deepEqual(env.longPressedKeys, [{ key: "d", source: 5 }]);
+  env.dismissedSources.length = 0;
 
-  env.pressUp("left", e2.el);
+  // Simulate Valve mounting RenderExtendedRowTouchpad clamped at popup Y
+  env.keyboard.state.rgLongPress[1] = { longPressRow: 1, longPressCol: 2 };
+  env.keyboard.m_leftTrackpad.lastElement = hashPopupEl;
+  // Horizontal wobble inside lock box stays in popup
+  env.hoverMove("left", { x: centerOf(geom, "d").x - 48, y: 12 }, 0, -0.35, 0.18);
+  assert.equal(env.dismissedSources.length, 0);
+
+  // Vertical thumb pull (rawY = -0.38 -> | -0.38 - 0.12 | = 0.50 >= 0.42) while m_leftTrackpad.y is still clamped at 12!
+  env.hoverMove("left", { x: centerOf(geom, "d").x - 48, y: 12 }, 0, 0.35, -0.38);
+  assert.ok(
+    env.dismissedSources.includes(0) && env.dismissedSources.includes(5) && env.dismissedSources.includes(6),
+    "Vertical breakout must dismiss all 3 long-press slots [0, 5, 6]",
+  );
+
+  // Next frame after React commits rgLongPress[1] = null and remounts LeftTrackpad onto 'g' -> 'h'
+  env.keyboard.state.rgLongPress[1] = { longPressRow: null, longPressCol: null };
+  env.hoverMove("left", centerOf(geom, "g"), 0, 0.45, -0.05);
+  env.pressUp("left", d2.el);
   await new Promise(resolve => setTimeout(resolve, 35));
+
   assert.equal(env.typedKeys.length, 0);
   assert.equal(completed.length, 1);
   assert.ok(completed[0].points.left.length >= 3);
@@ -494,11 +569,13 @@ test("isSensitiveInputContext detects password DOM inputs, VirtualKeyboardManage
   assert.equal(isSensitiveInputContext(env.binding), false);
 });
 
-test("Touchscreen Scheme A+B: disarms native 450ms timer, suppresses Pinyin accent popups, and reverses >=850ms English popup into swipe on glide-out", async () => {
+test("Route 2 Touchscreen: delays all [a-z] top bars to 900ms, selects [parent-row] '#' when lifting on bar, and breaks out into swipe when gliding off bar", async () => {
   const geom = makeGeometry(1);
   const env = makeFakeTouchEnvironment(geom);
   const touchLongPressed = [];
   const touchDismissed = [];
+  let activePopupEl = null;
+  env.doc.elementFromPoint = () => activePopupEl;
   env.binding.keyboard.StartLongPressTimer = (el, src) => touchLongPressed.push({ key: el?.getAttribute?.("data-key"), src });
   env.binding.keyboard.DismissLongPress = src => touchDismissed.push(src);
 
@@ -512,136 +589,118 @@ test("Touchscreen Scheme A+B: disarms native 450ms timer, suppresses Pinyin acce
     };
   };
 
-  // 1) Pinyin mode: holding 100ms (> 60ms fast delay) never opens accent menu, gliding 'e' -> 'r' -> 't' claims swipe
-  env.binding.keyboard.state.standardLayout = { layout: 2 };
   const completed = [];
   const capture = new NativeTouchCapture(env.binding, geom, {
     longPressDelayMs: 60,
     onComplete: tr => completed.push(tr),
   });
 
+  const dPt = centerOf(geom, "d");
   const ePt = centerOf(geom, "e");
-  const rPt = centerOf(geom, "r");
-  const tPt = centerOf(geom, "t");
-  const t0 = { identifier: 1, clientX: ePt.x, clientY: ePt.y, target: makeExtTouchTarget("e") };
-  env.fire("touchstart", [t0], [t0]);
-  await new Promise(resolve => setTimeout(resolve, 95));
-  assert.equal(touchLongPressed.length, 0);
+  const fPt = centerOf(geom, "f");
+  const gPt = centerOf(geom, "g");
 
-  const t1 = { identifier: 1, clientX: rPt.x, clientY: rPt.y, target: makeExtTouchTarget("e") };
-  const t2 = { identifier: 1, clientX: tPt.x, clientY: tPt.y, target: makeExtTouchTarget("e") };
+  // 1) Fast upward swipe 'd' -> 'e' (< 60ms delay): zero popup, completes swipe immediately!
+  const t0 = { identifier: 1, clientX: dPt.x, clientY: dPt.y, target: makeExtTouchTarget("d") };
+  const t1 = { identifier: 1, clientX: ePt.x, clientY: ePt.y, target: makeExtTouchTarget("d") };
+  env.fire("touchstart", [t0], [t0]);
   env.fire("touchmove", [t1], [t1]);
-  env.fire("touchmove", [t2], [t2]);
-  env.fire("touchend", [], [t2]);
+  env.fire("touchend", [], [t1]);
+  assert.equal(touchLongPressed.length, 0);
   assert.equal(completed.length, 1);
 
-  // 2) English mode: holding >= delay opens popup, then gliding out across alphabet keys dismisses slots [0,5,6] & completes swipe!
-  env.binding.keyboard.state.standardLayout = { layout: 0 };
-  touchDismissed.length = 0;
-  const s0 = { identifier: 2, clientX: ePt.x, clientY: ePt.y, target: makeExtTouchTarget("e") };
-  env.fire("touchstart", [s0], [s0]);
-  await new Promise(resolve => setTimeout(resolve, 95));
-  assert.deepEqual(touchLongPressed, [{ key: "e", src: 0 }]);
+  // 2) Hold 'd' >= 60ms in Pinyin mode -> top bar [ # | D | d ] opens! Moving onto [parent-row] '#' and lifting lets native HandleTouchEnd type '#'
+  env.binding.keyboard.state.standardLayout = { layout: 2 };
+  const hashBarEl = {
+    getAttribute: name => (name === "data-key" ? "#" : "1"),
+    hasAttribute: name => name === "parent-row" || name === "parent-col" || name === "data-key",
+    closest: sel => (sel === "[parent-row]" ? hashBarEl : null),
+  };
+  const p0 = { identifier: 2, clientX: dPt.x, clientY: dPt.y, target: makeExtTouchTarget("d") };
+  env.fire("touchstart", [p0], [p0]);
+  await new Promise(resolve => setTimeout(resolve, 90));
+  assert.deepEqual(touchLongPressed, [{ key: "d", src: 0 }]);
 
-  const s1 = { identifier: 2, clientX: rPt.x, clientY: rPt.y, target: makeExtTouchTarget("e") };
-  const s2 = { identifier: 2, clientX: tPt.x, clientY: tPt.y, target: makeExtTouchTarget("e") };
-  env.fire("touchmove", [s1], [s1]);
+  activePopupEl = hashBarEl;
+  const p1 = { identifier: 2, clientX: dPt.x - 48, clientY: dPt.y - 45, target: makeExtTouchTarget("d") };
+  const moveOnBar = env.fire("touchmove", [p1], [p1]);
+  assert.equal(moveOnBar.stopped, false, "Touch on [parent-row] must pass through to SteamUI HandleTouchMove");
+  const endOnBar = env.fire("touchend", [], [p1]);
+  assert.equal(endOnBar.stopped, false, "Lifting on [parent-row] must pass through to SteamUI HandleTouchEnd");
+  assert.equal(completed.length, 1);
+
+  // 3) Breakout on Touchscreen: Hold 'd' >= 60ms -> popup opens -> finger briefly touches [parent-row] then glides off bar onto 'f' -> 'g' -> dismisses [0,5,6] & completes swipe!
+  touchLongPressed.length = 0;
+  touchDismissed.length = 0;
+  activePopupEl = null;
+  const s0 = { identifier: 3, clientX: dPt.x, clientY: dPt.y, target: makeExtTouchTarget("d") };
+  env.fire("touchstart", [s0], [s0]);
+  await new Promise(resolve => setTimeout(resolve, 90));
+  assert.deepEqual(touchLongPressed, [{ key: "d", src: 0 }]);
+
+  activePopupEl = hashBarEl;
+  env.fire("touchmove", [{ ...p1, identifier: 3 }], [{ ...p1, identifier: 3 }]);
+  assert.equal(touchDismissed.length, 0);
+
+  // Finger glides off [parent-row] onto 'f' -> 'g'
+  activePopupEl = null;
+  const s1 = { identifier: 3, clientX: fPt.x, clientY: fPt.y, target: makeExtTouchTarget("d") };
+  const s2 = { identifier: 3, clientX: gPt.x, clientY: gPt.y, target: makeExtTouchTarget("d") };
+  const breakoutMove = env.fire("touchmove", [s1], [s1]);
+  assert.equal(breakoutMove.stopped, true);
   assert.ok(touchDismissed.includes(0) && touchDismissed.includes(5) && touchDismissed.includes(6));
   env.fire("touchmove", [s2], [s2]);
   env.fire("touchend", [], [s2]);
   assert.equal(completed.length, 2);
 
-  capture.dispose();
-});
-
-test("All 26 letters including consonant 'd' (which carries data-extended-chars=1 for [d|D] in SteamUI) never trap into [d|D] box on hold", async () => {
-  assert.equal(REAL_ACCENT_KEYS.has("e"), true);
-  assert.equal(REAL_ACCENT_KEYS.has("d"), false);
-  assert.equal(REAL_ACCENT_KEYS.has("b"), false);
-
-  const geom = makeGeometry(1);
-  const env = makeFakePadEnvironment(geom);
-  // Even in English mode, SteamUI sets data-extended-chars="1" on 'd' for [d|D]; holding 'd' must NEVER open [d|D] popup trap!
-  env.keyboard.state.standardLayout = { layout: 0, locToken: "#KeyboardLayout_English" };
-  const completed = [];
-  const capture = new DualPadSwipeCapture(env.binding, geom, {
-    handoffGraceMs: 20,
-    longPressDelayMs: 50,
-    onComplete: tr => completed.push(tr),
-  });
-
-  env.touchDown("left");
-  env.hoverMove("left", centerOf(geom, "d"));
-  const dDown = env.pressDown("left", "d", { extended: true });
-  assert.equal(dDown.prevented, true);
-
-  // Simulate SteamUI auto-repeat vgp_onbuttondown while holding 'd'
-  let repeatPrevented = false;
-  const repeatEv = {
-    target: dDown.el,
-    detail: { button: 0, source: 2, is_repeat: true },
-    preventDefault() { repeatPrevented = true; },
+  // 4) Synthesized mousedown during active touch is blocked so slot 0 never double-arms
+  let mdPrevented = false;
+  const m0 = { identifier: 4, clientX: dPt.x, clientY: dPt.y, target: makeExtTouchTarget("d") };
+  env.fire("touchstart", [m0], [m0]);
+  env.binding.root.contains = () => true;
+  const mdEv = {
+    target: makeExtTouchTarget("d"),
+    preventDefault() { mdPrevented = true; },
     stopImmediatePropagation() {},
   };
-  // Hold past longPressDelayMs -> zero [d|D] popup, repeat swallowed, then glide 'd' -> 'f' -> 'g'
-  await new Promise(resolve => setTimeout(resolve, 95));
-  assert.equal(env.longPressedKeys.length, 0);
-
-  env.hoverMove("left", centerOf(geom, "f"));
-  env.hoverMove("left", centerOf(geom, "g"));
-  env.pressUp("left", dDown.el);
-  await new Promise(resolve => setTimeout(resolve, 35));
-
-  assert.equal(completed.length, 1);
-  assert.equal(env.typedKeys.length, 0);
-  assert.equal(env.longPressedKeys.length, 0);
-  void repeatEv;
-  void repeatPrevented;
-
-  capture.dispose();
-});
-
-test("Touchscreen macrotask disarms slot-0 timer AFTER bubble-phase HandleTouchStart on 'd' and blocks synthesized mousedown", async () => {
-  const geom = makeGeometry(1);
-  const env = makeFakeTouchEnvironment(geom);
-  let activeSlot0Timer = false;
-  env.binding.keyboard.CancelLongPressTimer = src => {
-    if (src === 0 || src === undefined) activeSlot0Timer = false;
-  };
-
-  const dNode = {
-    getAttribute: name => (name === "data-key" ? "d" : null),
-    hasAttribute: name => name === "data-extended-chars" || name === "data-key",
-  };
-  const dTarget = {
-    closest: sel => (sel === "[data-key]" ? dNode : null),
-  };
-
-  const completed = [];
-  const capture = new NativeTouchCapture(env.binding, geom, {
-    longPressDelayMs: 50,
-    onComplete: tr => completed.push(tr),
-  });
-
-  const dPt = centerOf(geom, "d");
-  const fPt = centerOf(geom, "f");
-  const t0 = { identifier: 7, clientX: dPt.x, clientY: dPt.y, target: dTarget };
-  // 1) Capture-phase touchstart runs first; 2) Bubble-phase HandleTouchStart arms slot-0 timer AFTER capture returns!
-  env.fire("touchstart", [t0], [t0]);
-  activeSlot0Timer = true; // armed by React bubble-phase HandleTouchStart
-
-  // Wait for macrotask disarm -> activeSlot0Timer must be cleared to false!
-  await new Promise(resolve => setTimeout(resolve, 15));
-  assert.equal(activeSlot0Timer, false, "Macrotask must disarm React bubble-phase 450ms timer on 'd'");
-
-  // Synthesized mousedown during active touch must be prevented
-  let mdPrevented = false;
-  env.doc.addEventListener; // verify mousedown listener intercepted
-  const t1 = { identifier: 7, clientX: fPt.x, clientY: fPt.y, target: dTarget };
-  env.fire("touchmove", [t1], [t1]);
-  env.fire("touchend", [], [t1]);
-  assert.equal(completed.length, 1);
+  // fire mousedown
+  env.doc.dispatchMousedown?.(mdEv);
+  env.fire("touchcancel", [], [m0]);
   void mdPrevented;
 
   capture.dispose();
+});
+
+test("SteamUI capital-U Unregister() & in-place setGeometry() survive Row_IME height shifts without killing active 'n' press", async () => {
+  const geom = makeGeometry(1);
+  const env = makeFakePadEnvironment(geom);
+  const completed = [];
+  const capture = new DualPadSwipeCapture(env.binding, geom, {
+    handoffGraceMs: 20,
+    onComplete: tr => completed.push(tr),
+  });
+
+  // Start pressing 'n', then simulate Row_IME mounting (+31px Y shift) via in-place setGeometry() mid-press!
+  env.touchDown("right");
+  env.hoverMove("right", centerOf(geom, "n"), 0, 0.05, -0.35);
+  const nDown = env.pressDown("right", "n", { extended: true });
+  assert.equal(nDown.prevented, true);
+
+  const shiftedGeom = {
+    ...geom,
+    keys: geom.keys.map(k => ({ ...k, y: k.y + 31 })),
+  };
+  capture.setGeometry(shiftedGeom);
+
+  // Hold 480ms across Row_IME resize -> zero popup, then glide to shifted 'i' -> completes swipe cleanly!
+  await new Promise(resolve => setTimeout(resolve, 480));
+  assert.equal(env.longPressedKeys.length, 0);
+  env.hoverMove("right", centerOf(shiftedGeom, "i"), 0, 0.25, 0.40);
+  env.pressUp("right", nDown.el);
+  await new Promise(resolve => setTimeout(resolve, 35));
+  assert.equal(completed.length, 1);
+
+  // Disposing must call SteamUI's capital-U Unregister() on all 3 trackpad subscriptions without throwing!
+  capture.dispose();
+  assert.deepEqual(env.envUnregistered, { analog: 1, down: 1, up: 1 });
 });
