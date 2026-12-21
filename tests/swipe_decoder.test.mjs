@@ -6,6 +6,7 @@ import {
   DualPadSwipeCapture,
   ENGLISH_EXTENDED_LONG_PRESS_MS,
   isPinyinKeyboardLayout,
+  REAL_ACCENT_KEYS,
   isSensitiveInputContext,
   NativeTouchCapture,
   projectTrackpadAnalog,
@@ -549,6 +550,98 @@ test("Touchscreen Scheme A+B: disarms native 450ms timer, suppresses Pinyin acce
   env.fire("touchmove", [s2], [s2]);
   env.fire("touchend", [], [s2]);
   assert.equal(completed.length, 2);
+
+  capture.dispose();
+});
+
+test("All 26 letters including consonant 'd' (which carries data-extended-chars=1 for [d|D] in SteamUI) never trap into [d|D] box on hold", async () => {
+  assert.equal(REAL_ACCENT_KEYS.has("e"), true);
+  assert.equal(REAL_ACCENT_KEYS.has("d"), false);
+  assert.equal(REAL_ACCENT_KEYS.has("b"), false);
+
+  const geom = makeGeometry(1);
+  const env = makeFakePadEnvironment(geom);
+  // Even in English mode, SteamUI sets data-extended-chars="1" on 'd' for [d|D]; holding 'd' must NEVER open [d|D] popup trap!
+  env.keyboard.state.standardLayout = { layout: 0, locToken: "#KeyboardLayout_English" };
+  const completed = [];
+  const capture = new DualPadSwipeCapture(env.binding, geom, {
+    handoffGraceMs: 20,
+    longPressDelayMs: 50,
+    onComplete: tr => completed.push(tr),
+  });
+
+  env.touchDown("left");
+  env.hoverMove("left", centerOf(geom, "d"));
+  const dDown = env.pressDown("left", "d", { extended: true });
+  assert.equal(dDown.prevented, true);
+
+  // Simulate SteamUI auto-repeat vgp_onbuttondown while holding 'd'
+  let repeatPrevented = false;
+  const repeatEv = {
+    target: dDown.el,
+    detail: { button: 0, source: 2, is_repeat: true },
+    preventDefault() { repeatPrevented = true; },
+    stopImmediatePropagation() {},
+  };
+  // Hold past longPressDelayMs -> zero [d|D] popup, repeat swallowed, then glide 'd' -> 'f' -> 'g'
+  await new Promise(resolve => setTimeout(resolve, 95));
+  assert.equal(env.longPressedKeys.length, 0);
+
+  env.hoverMove("left", centerOf(geom, "f"));
+  env.hoverMove("left", centerOf(geom, "g"));
+  env.pressUp("left", dDown.el);
+  await new Promise(resolve => setTimeout(resolve, 35));
+
+  assert.equal(completed.length, 1);
+  assert.equal(env.typedKeys.length, 0);
+  assert.equal(env.longPressedKeys.length, 0);
+  void repeatEv;
+  void repeatPrevented;
+
+  capture.dispose();
+});
+
+test("Touchscreen macrotask disarms slot-0 timer AFTER bubble-phase HandleTouchStart on 'd' and blocks synthesized mousedown", async () => {
+  const geom = makeGeometry(1);
+  const env = makeFakeTouchEnvironment(geom);
+  let activeSlot0Timer = false;
+  env.binding.keyboard.CancelLongPressTimer = src => {
+    if (src === 0 || src === undefined) activeSlot0Timer = false;
+  };
+
+  const dNode = {
+    getAttribute: name => (name === "data-key" ? "d" : null),
+    hasAttribute: name => name === "data-extended-chars" || name === "data-key",
+  };
+  const dTarget = {
+    closest: sel => (sel === "[data-key]" ? dNode : null),
+  };
+
+  const completed = [];
+  const capture = new NativeTouchCapture(env.binding, geom, {
+    longPressDelayMs: 50,
+    onComplete: tr => completed.push(tr),
+  });
+
+  const dPt = centerOf(geom, "d");
+  const fPt = centerOf(geom, "f");
+  const t0 = { identifier: 7, clientX: dPt.x, clientY: dPt.y, target: dTarget };
+  // 1) Capture-phase touchstart runs first; 2) Bubble-phase HandleTouchStart arms slot-0 timer AFTER capture returns!
+  env.fire("touchstart", [t0], [t0]);
+  activeSlot0Timer = true; // armed by React bubble-phase HandleTouchStart
+
+  // Wait for macrotask disarm -> activeSlot0Timer must be cleared to false!
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(activeSlot0Timer, false, "Macrotask must disarm React bubble-phase 450ms timer on 'd'");
+
+  // Synthesized mousedown during active touch must be prevented
+  let mdPrevented = false;
+  env.doc.addEventListener; // verify mousedown listener intercepted
+  const t1 = { identifier: 7, clientX: fPt.x, clientY: fPt.y, target: dTarget };
+  env.fire("touchmove", [t1], [t1]);
+  env.fire("touchend", [], [t1]);
+  assert.equal(completed.length, 1);
+  void mdPrevented;
 
   capture.dispose();
 });

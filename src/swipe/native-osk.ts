@@ -122,6 +122,7 @@ const VZ_RPAD = 6;
 
 const TRACKPAD_HALF_SPAN_RATIO = 0.55;
 export const ENGLISH_EXTENDED_LONG_PRESS_MS = 850;
+export const REAL_ACCENT_KEYS = new Set(["a", "c", "e", "i", "l", "n", "o", "s", "u", "y", "z"]);
 const BIMANUAL_HANDOFF_MS = 210;
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -350,7 +351,7 @@ export function watchKeyboards(
   detached: (binding: KeyboardBinding) => void,
   invalidated: (binding: KeyboardBinding, reason: "target" | "geometry") => void,
 ): NativeWatcher {
-  const bindings = new Map<HTMLElement, { binding: KeyboardBinding; cleanup: () => void }>();
+  const bindings = new Map<HTMLElement, { binding: KeyboardBinding; cleanup: () => void; checkGeometry: () => void }>();
   const observedDocs = new Map<Document, MutationObserver>();
   let nextId = 1;
   let stopped = false;
@@ -398,7 +399,10 @@ export function watchKeyboards(
 
     for (const root of roots) {
       const old = bindings.get(root);
-      if (old && old.binding.keyboard.m_keyboardDiv.isConnected) continue;
+      if (old && old.binding.keyboard.m_keyboardDiv.isConnected) {
+        old.checkGeometry();
+        continue;
+      }
       if (old) {
         old.cleanup();
         bindings.delete(root);
@@ -408,7 +412,9 @@ export function watchKeyboards(
       const manager = keyboard?.props?.VirtualKeyboardManager;
       if (!keyboard || !manager) continue;
 
+      const hasAlphaKeysNow = () => Boolean(root.querySelector?.('[data-key="a"]') && root.querySelector?.('[data-key="d"]'));
       let rect = root.getBoundingClientRect();
+      let hasAlpha = rect.width > 0 && rect.height > 0 && hasAlphaKeysNow();
       const binding: KeyboardBinding = {
         id: nextId++,
         root,
@@ -418,19 +424,30 @@ export function watchKeyboards(
       };
       const geometryChanged = () => {
         const next = root.getBoundingClientRect();
-        if (next.x === rect.x && next.y === rect.y && next.width === rect.width && next.height === rect.height) return;
+        const nextAlpha = next.width > 0 && next.height > 0 && hasAlphaKeysNow();
+        if (
+          next.x === rect.x &&
+          next.y === rect.y &&
+          next.width === rect.width &&
+          next.height === rect.height &&
+          nextAlpha === hasAlpha
+        ) {
+          return;
+        }
         rect = next;
+        hasAlpha = nextAlpha;
         invalidated(binding, "geometry");
       };
       const view = root.ownerDocument.defaultView;
       const resize = view && typeof view.ResizeObserver === "function" ? new view.ResizeObserver(geometryChanged) : undefined;
       resize?.observe(root);
+      if (keyboard.m_keyboardDiv && keyboard.m_keyboardDiv !== root) resize?.observe(keyboard.m_keyboardDiv);
       view?.addEventListener("resize", geometryChanged);
       const cleanup = () => {
         resize?.disconnect();
         view?.removeEventListener("resize", geometryChanged);
       };
-      bindings.set(root, { binding, cleanup });
+      bindings.set(root, { binding, cleanup, checkGeometry: geometryChanged });
       attached(binding);
     }
 
@@ -609,6 +626,7 @@ export class NativeTouchCapture {
     doc.addEventListener("touchmove", this.onTouchMove, { capture: true, passive: false });
     doc.addEventListener("touchend", this.onTouchEnd, { capture: true, passive: false });
     doc.addEventListener("touchcancel", this.onTouchCancel, { capture: true, passive: false });
+    doc.addEventListener("mousedown", this.onMouseDownGuard, { capture: true, passive: false });
   }
 
   private mapTouch(touch: Touch, now = performance.now()): TracePoint {
@@ -709,15 +727,18 @@ export class NativeTouchCapture {
     };
     this.sequence = seq;
 
-    // Disarm Valve's hardcoded 450ms StartLongPressTimer after HandleTouchStart bubbles (keeping m_mapTouched intact for native taps!)
-    queueMicrotask(() => {
+    // Disarm Valve's hardcoded 450ms StartLongPressTimer strictly AFTER React bubble-phase HandleTouchStart runs!
+    // (Using setTimeout 0 macrotask because capture-phase microtasks drain BEFORE bubble-phase listeners!)
+    setTimeout(() => {
       if (!this.disposed && this.sequence === seq && !seq.claimed && !seq.extendedMenuOpened) {
         cancelNativeSlotTimerOnly(this.binding, VZ_TOUCH);
       }
-    });
+    }, 0);
 
-    // Scheme B: Pinyin mode disables [a-z] accented popups completely; English mode delays to 850ms
-    const hasExtended = Boolean(keyEl && typeof keyEl.hasAttribute === "function" && keyEl.hasAttribute("data-extended-chars"));
+    // Scheme B: Pinyin mode & non-accented consonants (b,d,f,g...) never open [d|D] selection boxes; English real accent keys delay to 850ms
+    const hasExtended =
+      REAL_ACCENT_KEYS.has(startKey.key) &&
+      Boolean(keyEl && typeof keyEl.hasAttribute === "function" && keyEl.hasAttribute("data-extended-chars"));
     if (hasExtended && keyEl && !this.isPinyinActive()) {
       const delay = this.options.longPressDelayMs ?? ENGLISH_EXTENDED_LONG_PRESS_MS;
       seq.holdTimer = setTimeout(() => {
@@ -779,11 +800,11 @@ export class NativeTouchCapture {
         return;
       }
       if (!seq.extendedMenuOpened) {
-        queueMicrotask(() => {
+        setTimeout(() => {
           if (!this.disposed && this.sequence === seq && !seq.claimed && !seq.extendedMenuOpened) {
             cancelNativeSlotTimerOnly(this.binding, VZ_TOUCH);
           }
-        });
+        }, 0);
       }
     }
 
@@ -795,6 +816,26 @@ export class NativeTouchCapture {
       } catch {
         /* visual cleanup */
       }
+    }
+  };
+
+  private onMouseDownGuard = (event: MouseEvent): void => {
+    if (this.disposed) return;
+    const target = event.target as HTMLElement | null;
+    if (!target || !this.binding.root.contains(target) || findExtendedPopupElement(target)) return;
+    const keyEl = typeof target.closest === "function" ? target.closest<HTMLElement>("[data-key]") : null;
+    const k = keyEl?.getAttribute("data-key")?.toLowerCase() || "";
+    if (!/^[a-z]$/.test(k)) return;
+    if (this.sequence) {
+      // Block synthesized touch->mouse mousedown from arming Valve's OnMouseDown -> StartLongPressTimer
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (this.isPinyinActive() || !REAL_ACCENT_KEYS.has(k)) {
+      setTimeout(() => {
+        if (!this.disposed) cancelNativeSlotTimerOnly(this.binding, VZ_TOUCH);
+      }, 0);
     }
   };
 
@@ -834,6 +875,7 @@ export class NativeTouchCapture {
     doc.removeEventListener("touchmove", this.onTouchMove, true);
     doc.removeEventListener("touchend", this.onTouchEnd, true);
     doc.removeEventListener("touchcancel", this.onTouchCancel, true);
+    doc.removeEventListener("mousedown", this.onMouseDownGuard, true);
   }
 }
 
@@ -1054,8 +1096,10 @@ export class DualPadSwipeCapture {
       return;
     }
 
-    // Scheme B: Pinyin mode disables [a-z] accented popups completely; English mode delays to 850ms
-    const hasExtended = Boolean(keyEl && typeof keyEl.hasAttribute === "function" && keyEl.hasAttribute("data-extended-chars"));
+    // Scheme B: Pinyin mode & non-accented consonants (b,d,f,g...) never open [d|D] selection traps; English real accent keys delay to 850ms
+    const hasExtended =
+      REAL_ACCENT_KEYS.has(keyGeom.key) &&
+      Boolean(keyEl && typeof keyEl.hasAttribute === "function" && keyEl.hasAttribute("data-extended-chars"));
     if (hasExtended && keyEl && !this.isPinyinActive()) {
       const delay = this.options.longPressDelayMs ?? ENGLISH_EXTENDED_LONG_PRESS_MS;
       press.holdTimer = setTimeout(() => {
@@ -1134,10 +1178,21 @@ export class DualPadSwipeCapture {
     if (this.disposed) return;
     const detail = asRecord((event as CustomEvent).detail);
     const source = detail?.source;
+    const rawTarget = event.target as HTMLElement | null;
+    if (
+      (this.handPressed.left || this.handPressed.right) &&
+      detail?.is_repeat &&
+      rawTarget &&
+      typeof rawTarget.closest === "function" &&
+      /^[a-z]$/i.test(rawTarget.closest("[data-key]")?.getAttribute("data-key") || "")
+    ) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
     const hand = source === VZ_LPAD ? "left" : source === VZ_RPAD ? "right" : undefined;
     if (!hand) return;
 
-    const rawTarget = event.target as HTMLElement | null;
     if (findExtendedPopupElement(rawTarget)) {
       return;
     }
@@ -1265,16 +1320,32 @@ export class DualPadSwipeCapture {
     const press = this.handPressed[hand];
     if (!press || !this.trace) return;
 
-    // When English >=850ms accented popup is open, hovering onto a [parent-row] child selects that accent;
-    // dragging across alphabet keys [a-z] outside [parent-row] triggers Scheme A reversal (dismisses popup & claims swipe!)
+    // When English >=850ms accented popup is open, Valve mounts RenderExtendedRowTouchpad which clamps m_leftTrackpad/m_rightTrackpad
+    // inside [parent-row]. Use raw analog projection to detect large vertical/diagonal glide-out onto other rows for Scheme A reversal!
     if (!this.swipeClaimed && press.extendedMenuOpened) {
-      const scale = this.geometry.rectToViewportScale || 1;
-      const popupEl = resolvePopupElementAt(this.binding, coords.x * scale, coords.y * scale, hand);
-      if (popupEl) {
-        press.hoveredExtendedEl = popupEl;
-        return;
+      const kbRect =
+        typeof this.binding.root.getBoundingClientRect === "function"
+          ? this.binding.root.getBoundingClientRect()
+          : undefined;
+      const unclamped =
+        kbRect && (rawX !== 0 || rawY !== 0)
+          ? projectTrackpadAnalog(hand, rawX, rawY, kbRect, this.inputScale)
+          : undefined;
+      const brokeOutVertically =
+        unclamped !== undefined && Math.abs(unclamped.y - press.startPt.y) >= press.keyGeom.height * 1.05;
+      if (!brokeOutVertically) {
+        const scale = this.geometry.rectToViewportScale || 1;
+        const popupEl = resolvePopupElementAt(this.binding, coords.x * scale, coords.y * scale, hand);
+        if (popupEl) {
+          press.hoveredExtendedEl = popupEl;
+          return;
+        }
       }
       press.hoveredExtendedEl = undefined;
+      if (brokeOutVertically && unclamped) {
+        coords.x = unclamped.x;
+        coords.y = unclamped.y;
+      }
     }
 
     const seg = Math.max(0, this.segIds[hand]);

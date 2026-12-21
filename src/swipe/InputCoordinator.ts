@@ -40,6 +40,7 @@ export function notifySwipeStateChanged(state?: PluginState): void {
 export class InputCoordinator {
   private state?: PluginState;
   private watcher?: NativeWatcher;
+  private knownBindings = new Map<number, KeyboardBinding>();
   private bindings = new Map<number, BindingEntry>();
   private generation = 0;
   private disposed = false;
@@ -59,11 +60,12 @@ export class InputCoordinator {
     this.watcher = watchKeyboards(
       binding => this.attach(binding),
       binding => this.detach(binding.id),
-      binding => this.invalidate(binding.id),
+      binding => this.invalidate(binding),
     );
   }
 
   private attach(binding: KeyboardBinding): void {
+    this.knownBindings.set(binding.id, binding);
     const extracted = extractSwipeGeometry(binding.root);
     if (!extracted) return;
     const entry: BindingEntry = {
@@ -79,18 +81,26 @@ export class InputCoordinator {
   }
 
   private detach(id: number): void {
+    this.knownBindings.delete(id);
     const entry = this.bindings.get(id);
     if (!entry) return;
     this.disposeEntry(entry);
     this.bindings.delete(id);
   }
 
-  private invalidate(id: number): void {
-    const old = this.bindings.get(id);
-    if (!old) return;
-    const extracted = extractSwipeGeometry(old.binding.root);
+  private invalidate(binding: KeyboardBinding): void {
+    this.knownBindings.set(binding.id, binding);
+    const old = this.bindings.get(binding.id);
+    if (!old) {
+      // Keyboard was hidden (0x0) when first discovered and just became visible: attach now!
+      this.attach(binding);
+      return;
+    }
+    const extracted = extractSwipeGeometry(binding.root);
     if (!extracted) {
-      this.detach(id);
+      // Keyboard temporarily collapsed to 0x0 (hidden): dispose active listeners but keep in knownBindings!
+      this.disposeEntry(old);
+      this.bindings.delete(binding.id);
       return;
     }
     this.disposeEntry(old);
@@ -111,6 +121,22 @@ export class InputCoordinator {
   }
 
   private reconcileCaptures(): void {
+    for (const binding of this.knownBindings.values()) {
+      if (!this.bindings.has(binding.id)) {
+        const extracted = extractSwipeGeometry(binding.root);
+        if (extracted) {
+          const entry: BindingEntry = {
+            binding,
+            geometry: extracted.geometry,
+            feedbackKeys: extracted.feedbackKeys,
+          };
+          this.bindings.set(binding.id, entry);
+          void this.detectLanguage(binding).then(lang => {
+            if (lang && this.bindings.get(binding.id) === entry) entry.cachedLanguage = lang;
+          });
+        }
+      }
+    }
     for (const entry of this.bindings.values()) this.reconcileEntry(entry);
   }
 
@@ -156,6 +182,7 @@ export class InputCoordinator {
     this.watcher = undefined;
     for (const entry of this.bindings.values()) this.disposeEntry(entry);
     this.bindings.clear();
+    this.knownBindings.clear();
   }
 
   private async detectLanguage(binding: KeyboardBinding): Promise<"en" | "pinyin" | undefined> {
