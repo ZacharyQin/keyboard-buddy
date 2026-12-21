@@ -5,6 +5,7 @@ import { KeyboardFeedback, type FeedbackKey } from "./feedback.ts";
 import {
   DualPadSwipeCapture,
   extractSwipeGeometry,
+  isPinyinKeyboardLayout,
   isSensitiveInputContext,
   NativeTouchCapture,
   watchKeyboards,
@@ -18,6 +19,7 @@ interface BindingEntry {
   binding: KeyboardBinding;
   geometry: SwipeGeometry;
   feedbackKeys: FeedbackKey[];
+  cachedLanguage?: "en" | "pinyin";
   touch?: NativeTouchCapture;
   pads?: DualPadSwipeCapture;
 }
@@ -64,10 +66,14 @@ export class InputCoordinator {
   private attach(binding: KeyboardBinding): void {
     const extracted = extractSwipeGeometry(binding.root);
     if (!extracted) return;
-    this.bindings.set(binding.id, {
+    const entry: BindingEntry = {
       binding,
       geometry: extracted.geometry,
       feedbackKeys: extracted.feedbackKeys,
+    };
+    this.bindings.set(binding.id, entry);
+    void this.detectLanguage(binding).then(lang => {
+      if (lang && this.bindings.get(binding.id) === entry) entry.cachedLanguage = lang;
     });
     this.reconcileCaptures();
   }
@@ -114,9 +120,11 @@ export class InputCoordinator {
       this.disposeEntry(entry);
       return;
     }
+    const isPinyinMode = () => isPinyinKeyboardLayout(entry.binding, entry.cachedLanguage);
     if (swipe.touchEnabled && !entry.touch) {
       entry.touch = new NativeTouchCapture(entry.binding, entry.geometry, {
         feedback: this.feedbackFactory(entry),
+        isPinyinMode,
         onComplete: trace => void this.complete(entry, trace),
       });
     } else if (!swipe.touchEnabled && entry.touch) {
@@ -126,6 +134,7 @@ export class InputCoordinator {
     if (swipe.padsEnabled && !entry.pads) {
       entry.pads = new DualPadSwipeCapture(entry.binding, entry.geometry, {
         feedback: this.feedbackFactory(entry),
+        isPinyinMode,
         onComplete: trace => void this.complete(entry, trace),
       });
     } else if (!swipe.padsEnabled && entry.pads) {
@@ -170,6 +179,7 @@ export class InputCoordinator {
     try {
       const language = await this.detectLanguage(entry.binding);
       if (generation !== this.generation || !language) return;
+      entry.cachedLanguage = language;
       if (language === "pinyin" && !state.enabled) return;
       if (language === "en" && (!state.swipe.enLexiconInstalled || !state.swipe.enLexiconEnabled)) return;
 

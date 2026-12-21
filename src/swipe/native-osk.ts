@@ -55,8 +55,15 @@ export interface TrackpadInput {
 export interface NativeKeyboard {
   m_keyboardDiv: HTMLElement;
   m_trackpadInput?: TrackpadInput;
-  m_leftTrackpad?: { x: number; y: number; active: boolean };
-  m_rightTrackpad?: { x: number; y: number; active: boolean };
+  m_leftTrackpad?: { x: number; y: number; active: boolean; lastElement?: HTMLElement };
+  m_rightTrackpad?: { x: number; y: number; active: boolean; lastElement?: HTMLElement };
+  m_rgLongPress?: Array<{
+    holdTarget?: HTMLElement | null;
+    longPressRow?: number | null;
+    longPressCol?: number | null;
+    bSentKey?: boolean;
+    nTimer?: unknown;
+  }>;
   m_mapTouched?: { clear?(): void; delete?(item: unknown): void };
   context?: InputContext | null;
   props?: { VirtualKeyboardManager?: KeyboardManager };
@@ -67,12 +74,19 @@ export interface NativeKeyboard {
     layoutState?: number;
     longPressRow?: number | null;
     longPressCol?: number | null;
+    rgLongPress?: Array<{
+      holdTarget?: HTMLElement | null;
+      longPressRow?: number | null;
+      longPressCol?: number | null;
+      bSentKey?: boolean;
+    }>;
   };
   TypeKey?: (element: HTMLElement) => void;
   StartLongPressTimer?: (element: HTMLElement, source: number) => void;
-  CancelLongPressTimer?: () => void;
-  DismissLongPress?: () => void;
-  ClearHoldTarget?: () => void;
+  LongPressTimerExpired?: (source: number) => void;
+  CancelLongPressTimer?: (source?: number) => void;
+  DismissLongPress?: (source?: number) => void;
+  ClearHoldTarget?: (source?: number) => void;
   UpdateTouchState?: (doc: Document, touches: ArrayLike<unknown>) => void;
   OnLeftTrackpadAnalog?: unknown;
   OnRightTrackpadAnalog?: unknown;
@@ -101,12 +115,13 @@ const BUTTON_LPAD_CLICK = 20;
 const DEFAULT_RPAD_TOUCH = 21;
 const BUTTON_RPAD_CLICK = 22;
 
-// SteamUI v.Vz navigation source enum: LPAD=5, RPAD=6
+// SteamUI v.Vz navigation source enum: TOUCH/GAMEPAD/MOUSE -> slot 0, LPAD=5 -> slot 1, RPAD=6 -> slot 2
+const VZ_TOUCH = 0;
 const VZ_LPAD = 5;
 const VZ_RPAD = 6;
 
 const TRACKPAD_HALF_SPAN_RATIO = 0.55;
-const LONG_PRESS_LOCK_MS = 430;
+export const ENGLISH_EXTENDED_LONG_PRESS_MS = 850;
 const BIMANUAL_HANDOFF_MS = 210;
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -448,12 +463,98 @@ export function watchKeyboards(
   };
 }
 
-export function purgeNativeTouchState(binding: KeyboardBinding): void {
+export function isPinyinKeyboardLayout(
+  binding: KeyboardBinding,
+  fallbackLanguage?: "en" | "pinyin",
+): boolean {
+  const std = asRecord(binding.keyboard.state?.standardLayout);
+  if (std) {
+    const layoutId = std.layout;
+    // SteamUI LY map: layout 2 = Simplified Chinese Pinyin, layout 3 = Traditional Chinese Pinyin
+    if (layoutId === 2 || layoutId === 3) return true;
+    const token = String(std.locToken ?? std.name ?? "");
+    if (/pinyin|chinese_simplified|chinese_traditional/i.test(token)) return true;
+    if (typeof layoutId === "number" && layoutId !== 2 && layoutId !== 3) return false;
+  }
+  return fallbackLanguage === "pinyin";
+}
+
+function findExtendedPopupElement(target: unknown): HTMLElement | undefined {
+  const rec = asRecord(target);
+  if (!rec) return undefined;
+  if (typeof rec.hasAttribute === "function" && rec.hasAttribute("parent-row")) {
+    return target as HTMLElement;
+  }
+  if (typeof rec.closest === "function") {
+    const hit = rec.closest("[parent-row]");
+    if (hit) return hit as HTMLElement;
+  }
+  return undefined;
+}
+
+function resolvePopupElementAt(
+  binding: KeyboardBinding,
+  clientX: number,
+  clientY: number,
+  hand?: "left" | "right",
+): HTMLElement | undefined {
+  if (hand) {
+    const padState = hand === "left" ? binding.keyboard.m_leftTrackpad : binding.keyboard.m_rightTrackpad;
+    const lastEl = findExtendedPopupElement(padState?.lastElement);
+    if (lastEl) return lastEl;
+  }
+  const doc = binding.root?.ownerDocument;
+  if (doc && typeof doc.elementFromPoint === "function") {
+    try {
+      return findExtendedPopupElement(doc.elementFromPoint(clientX, clientY));
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+export function purgeLongPressSlots(
+  binding: KeyboardBinding,
+  sources: readonly number[] = [VZ_TOUCH, VZ_LPAD, VZ_RPAD],
+): void {
+  const kb = binding.keyboard;
+  for (const src of sources) {
+    try {
+      kb.CancelLongPressTimer?.(src);
+      kb.DismissLongPress?.(src);
+      kb.ClearHoldTarget?.(src);
+    } catch {
+      /* resilient across SteamUI builds */
+    }
+  }
+}
+
+function cancelNativeSlotTimerOnly(binding: KeyboardBinding, source: number): void {
+  try {
+    binding.keyboard.CancelLongPressTimer?.(source);
+  } catch {
+    /* resilient across SteamUI builds */
+  }
+}
+
+function openNativeExtendedMenuNow(binding: KeyboardBinding, keyEl: HTMLElement, source: number): void {
   const kb = binding.keyboard;
   try {
-    kb.CancelLongPressTimer?.();
-    kb.DismissLongPress?.();
-    kb.ClearHoldTarget?.();
+    kb.StartLongPressTimer?.(keyEl, source);
+    if (typeof kb.LongPressTimerExpired === "function") {
+      kb.CancelLongPressTimer?.(source);
+      kb.LongPressTimerExpired(source);
+    }
+  } catch {
+    /* resilient across SteamUI builds */
+  }
+}
+
+export function purgeNativeTouchState(binding: KeyboardBinding): void {
+  const kb = binding.keyboard;
+  purgeLongPressSlots(binding, [VZ_TOUCH, VZ_LPAD, VZ_RPAD]);
+  try {
     kb.m_mapTouched?.clear?.();
     if (binding.root.ownerDocument) kb.UpdateTouchState?.(binding.root.ownerDocument, []);
   } catch {
@@ -474,6 +575,8 @@ function outsideRectWithMargin(rect: KeyGeometry, x: number, y: number, margin: 
 
 export interface TouchCaptureOptions {
   feedback?: CaptureFeedback | (() => CaptureFeedback | undefined);
+  longPressDelayMs?: number;
+  isPinyinMode?: () => boolean;
   onComplete(trace: InputTrace): void;
 }
 
@@ -482,8 +585,12 @@ export class NativeTouchCapture {
   private sequence?: {
     id: number;
     startKey: KeyGeometry;
+    startKeyEl?: HTMLElement;
     startedAt: number;
     claimed: boolean;
+    extendedMenuOpened: boolean;
+    selectingExtendedPopup: boolean;
+    holdTimer?: ReturnType<typeof setTimeout>;
     visitedKeys: Set<string>;
     pathLength: number;
     trace: InputTrace;
@@ -521,9 +628,22 @@ export class NativeTouchCapture {
     return typeof f === "function" ? f() : f;
   }
 
+  private clearSeqTimer(seq = this.sequence): void {
+    if (seq?.holdTimer !== undefined) {
+      clearTimeout(seq.holdTimer);
+      seq.holdTimer = undefined;
+    }
+  }
+
+  private isPinyinActive(): boolean {
+    if (typeof this.options.isPinyinMode === "function") return this.options.isPinyinMode();
+    return isPinyinKeyboardLayout(this.binding);
+  }
+
   private finish(status: "completed" | "canceled", reason?: string): void {
     const seq = this.sequence;
     if (!seq) return;
+    this.clearSeqTimer(seq);
     this.sequence = undefined;
     seq.trace.status = status;
     seq.trace.reason = reason;
@@ -546,31 +666,37 @@ export class NativeTouchCapture {
     if (this.disposed) return;
     if (this.sequence) {
       if (!this.sequence.claimed && event.touches.length > 1) {
+        this.clearSeqTimer();
         this.sequence = undefined;
       }
       return;
     }
     if (event.touches.length !== 1 || event.changedTouches.length !== 1) return;
-    if (this.binding.keyboard.state?.longPressRow != null) return;
 
     const touch = event.changedTouches[0];
+    const target = touch.target as HTMLElement | null;
+    if (findExtendedPopupElement(target)) return;
+
     const now = performance.now();
     const pt = this.mapTouch(touch, now);
-    const target = touch.target as HTMLElement | null;
-    const domKey =
+    const keyEl =
       target && typeof target.closest === "function" && this.binding.root.contains(target)
-        ? target.closest<HTMLElement>("[data-key]")?.getAttribute("data-key")?.toLowerCase() || ""
-        : "";
+        ? target.closest<HTMLElement>("[data-key]") ?? undefined
+        : undefined;
+    const domKey = keyEl?.getAttribute("data-key")?.toLowerCase() || "";
     const startKey =
       (/^[a-z]$/.test(domKey) ? this.geometry.keys.find(item => item.key === domKey) : undefined) ||
       hitKeyAt(this.geometry, pt.x, pt.y);
     if (!startKey) return;
 
-    this.sequence = {
+    const seq: NonNullable<NativeTouchCapture["sequence"]> = {
       id: touch.identifier,
       startKey,
+      startKeyEl: keyEl,
       startedAt: now,
       claimed: false,
+      extendedMenuOpened: false,
+      selectingExtendedPopup: false,
       visitedKeys: new Set([startKey.key]),
       pathLength: 0,
       trace: {
@@ -581,24 +707,48 @@ export class NativeTouchCapture {
         points: { touch: [pt], left: [], right: [] },
       },
     };
+    this.sequence = seq;
+
+    // Disarm Valve's hardcoded 450ms StartLongPressTimer after HandleTouchStart bubbles (keeping m_mapTouched intact for native taps!)
+    queueMicrotask(() => {
+      if (!this.disposed && this.sequence === seq && !seq.claimed && !seq.extendedMenuOpened) {
+        cancelNativeSlotTimerOnly(this.binding, VZ_TOUCH);
+      }
+    });
+
+    // Scheme B: Pinyin mode disables [a-z] accented popups completely; English mode delays to 850ms
+    const hasExtended = Boolean(keyEl && typeof keyEl.hasAttribute === "function" && keyEl.hasAttribute("data-extended-chars"));
+    if (hasExtended && keyEl && !this.isPinyinActive()) {
+      const delay = this.options.longPressDelayMs ?? ENGLISH_EXTENDED_LONG_PRESS_MS;
+      seq.holdTimer = setTimeout(() => {
+        seq.holdTimer = undefined;
+        if (this.disposed || this.sequence !== seq || seq.claimed) return;
+        seq.extendedMenuOpened = true;
+        openNativeExtendedMenuNow(this.binding, keyEl, VZ_TOUCH);
+      }, delay);
+    }
   };
 
   private onTouchMove = (event: TouchEvent): void => {
     const seq = this.sequence;
     if (!seq) return;
-    if (!seq.claimed) {
-      const now = performance.now();
-      if (
-        event.touches.length > 1 ||
-        now - seq.startedAt >= LONG_PRESS_LOCK_MS ||
-        this.binding.keyboard.state?.longPressRow != null
-      ) {
-        this.sequence = undefined;
-        return;
-      }
+    if (!seq.claimed && event.touches.length > 1) {
+      this.clearSeqTimer(seq);
+      this.sequence = undefined;
+      return;
     }
     const touch = Array.from(event.changedTouches).find(item => item.identifier === seq.id);
     if (!touch) return;
+
+    // If English 850ms accented bar opened and finger moved onto a [parent-row] accented child key, let Valve select the accent natively
+    if (!seq.claimed && seq.extendedMenuOpened) {
+      const popupEl = resolvePopupElementAt(this.binding, touch.clientX, touch.clientY);
+      if (popupEl) {
+        seq.selectingExtendedPopup = true;
+        return;
+      }
+    }
+
     const pt = this.mapTouch(touch);
     const pts = seq.trace.points.touch;
     const prev = pts[pts.length - 1];
@@ -612,7 +762,10 @@ export class NativeTouchCapture {
       const exitedStart =
         (hit !== undefined && hit.key !== seq.startKey.key) ||
         outsideRectWithMargin(seq.startKey, pt.x, pt.y, seq.startKey.width * 0.1);
-      if (exitedStart && disp >= seq.startKey.width * 0.52) {
+      if (exitedStart && disp >= seq.startKey.width * 0.52 && !seq.selectingExtendedPopup) {
+        // Scheme A Reversal: even if >=850ms accented menu already opened, gliding across alphabet keys dismisses it & claims swipe!
+        this.clearSeqTimer(seq);
+        seq.extendedMenuOpened = false;
         seq.claimed = true;
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -624,6 +777,13 @@ export class NativeTouchCapture {
           /* visual cleanup */
         }
         return;
+      }
+      if (!seq.extendedMenuOpened) {
+        queueMicrotask(() => {
+          if (!this.disposed && this.sequence === seq && !seq.claimed && !seq.extendedMenuOpened) {
+            cancelNativeSlotTimerOnly(this.binding, VZ_TOUCH);
+          }
+        });
       }
     }
 
@@ -651,6 +811,7 @@ export class NativeTouchCapture {
     if (!seq) return;
     const touch = Array.from(event.changedTouches).find(item => item.identifier === seq.id);
     if (!touch) return;
+    this.clearSeqTimer(seq);
     if (seq.claimed) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -679,6 +840,8 @@ export class NativeTouchCapture {
 export interface PadCaptureOptions {
   feedback?: CaptureFeedback | (() => CaptureFeedback | undefined);
   handoffGraceMs?: number;
+  longPressDelayMs?: number;
+  isPinyinMode?: () => boolean;
   onComplete(trace: InputTrace): void;
 }
 
@@ -689,7 +852,8 @@ interface ActiveHandPress {
   startedAt: number;
   startPt: { x: number; y: number };
   dragged: boolean;
-  longPressFired: boolean;
+  extendedMenuOpened: boolean;
+  hoveredExtendedEl?: HTMLElement;
   holdTimer?: ReturnType<typeof setTimeout>;
 }
 
@@ -798,18 +962,25 @@ export class DualPadSwipeCapture {
     this.trailStarted = false;
   }
 
+  private isPinyinActive(): boolean {
+    if (typeof this.options.isPinyinMode === "function") return this.options.isPinyinMode();
+    return isPinyinKeyboardLayout(this.binding);
+  }
+
   private claimSwipe(): void {
     if (!this.swipeClaimed) {
       this.swipeClaimed = true;
       this.clearHoldTimer("left");
       this.clearHoldTimer("right");
-      try {
-        this.binding.keyboard.CancelLongPressTimer?.();
-        this.binding.keyboard.DismissLongPress?.();
-        this.binding.keyboard.ClearHoldTarget?.();
-      } catch {
-        /* resilient across SteamUI builds */
+      if (this.handPressed.left) {
+        this.handPressed.left.extendedMenuOpened = false;
+        this.handPressed.left.hoveredExtendedEl = undefined;
       }
+      if (this.handPressed.right) {
+        this.handPressed.right.extendedMenuOpened = false;
+        this.handPressed.right.hoveredExtendedEl = undefined;
+      }
+      purgeLongPressSlots(this.binding, [VZ_TOUCH, VZ_LPAD, VZ_RPAD]);
     }
     if (!this.trailStarted && this.trace) {
       this.trailStarted = true;
@@ -840,6 +1011,7 @@ export class DualPadSwipeCapture {
     if (this.handPressed[hand]) return;
     this.clearHandoffTimer();
     this.ensureSession();
+    purgeLongPressSlots(this.binding, [source]);
 
     const now = performance.now();
     const hover = this.currentHoverCoords(hand) || {
@@ -857,7 +1029,7 @@ export class DualPadSwipeCapture {
       startedAt: now,
       startPt: hover,
       dragged: false,
-      longPressFired: false,
+      extendedMenuOpened: false,
     };
     this.handPressed[hand] = press;
 
@@ -882,30 +1054,32 @@ export class DualPadSwipeCapture {
       return;
     }
 
-    if (keyEl && typeof keyEl.hasAttribute === "function" && keyEl.hasAttribute("data-extended-chars")) {
+    // Scheme B: Pinyin mode disables [a-z] accented popups completely; English mode delays to 850ms
+    const hasExtended = Boolean(keyEl && typeof keyEl.hasAttribute === "function" && keyEl.hasAttribute("data-extended-chars"));
+    if (hasExtended && keyEl && !this.isPinyinActive()) {
+      const delay = this.options.longPressDelayMs ?? ENGLISH_EXTENDED_LONG_PRESS_MS;
       press.holdTimer = setTimeout(() => {
+        press.holdTimer = undefined;
         if (this.disposed || this.handPressed[hand] !== press || this.swipeClaimed || press.dragged) return;
-        press.longPressFired = true;
-        this.finish("canceled", "trackpad extended long-press");
-        try {
-          this.binding.keyboard.StartLongPressTimer?.(keyEl, source);
-        } catch {
-          /* resilient across SteamUI builds */
-        }
-      }, LONG_PRESS_LOCK_MS);
+        // Keep press alive so dragging across alphabet keys later can still trigger Scheme A reversal into swipe!
+        press.extendedMenuOpened = true;
+        openNativeExtendedMenuNow(this.binding, keyEl, source);
+      }, delay);
     }
   }
 
-  private emitSingleKeyTap(press: ActiveHandPress): void {
+  private emitSingleKeyTap(press: ActiveHandPress, targetEl?: HTMLElement): void {
+    const el = targetEl ?? press.keyEl;
     try {
-      if (press.keyEl && typeof this.binding.keyboard.TypeKey === "function") {
-        this.binding.keyboard.TypeKey(press.keyEl);
+      if (el && typeof this.binding.keyboard.TypeKey === "function") {
+        this.binding.keyboard.TypeKey(el);
         return;
       }
     } catch {
       /* fallback to manager virtual key */
     }
-    this.binding.manager.HandleVirtualKeyDown(press.keyGeom.key, false);
+    const rawKey = el?.getAttribute?.("data-key") || press.keyGeom.key;
+    this.binding.manager.HandleVirtualKeyDown(rawKey, false);
   }
 
   private releaseHandPress(hand: "left" | "right"): void {
@@ -920,22 +1094,25 @@ export class DualPadSwipeCapture {
       /* visual cleanup */
     }
 
-    if (press.longPressFired) {
-      return;
-    }
-
     if (!this.swipeClaimed) {
-      this.finish("canceled", "single-key press tap");
-      this.emitSingleKeyTap(press);
+      let chosenExtended: HTMLElement | undefined = press.hoveredExtendedEl;
+      if (press.extendedMenuOpened && !chosenExtended) {
+        const hover = this.currentHoverCoords(hand);
+        const scale = this.geometry.rectToViewportScale || 1;
+        if (hover) {
+          chosenExtended = resolvePopupElementAt(this.binding, hover.x * scale, hover.y * scale, hand);
+        }
+      }
+      const wasExtended = press.extendedMenuOpened;
+      this.finish("canceled", wasExtended ? "trackpad extended long-press" : "single-key press tap");
+      this.emitSingleKeyTap(press, chosenExtended);
+      if (wasExtended) {
+        purgeLongPressSlots(this.binding, [VZ_TOUCH, press.source]);
+      }
       return;
     }
 
-    try {
-      this.binding.keyboard.CancelLongPressTimer?.();
-      this.binding.keyboard.ClearHoldTarget?.();
-    } catch {
-      /* safety cleanup */
-    }
+    purgeLongPressSlots(this.binding, [VZ_TOUCH, press.source]);
 
     if (!this.handPressed.left && !this.handPressed.right && this.trace) {
       const grace = this.options.handoffGraceMs ?? BIMANUAL_HANDOFF_MS;
@@ -961,10 +1138,7 @@ export class DualPadSwipeCapture {
     if (!hand) return;
 
     const rawTarget = event.target as HTMLElement | null;
-    if (
-      this.binding.keyboard.state?.longPressRow != null ||
-      (rawTarget && typeof rawTarget.hasAttribute === "function" && rawTarget.hasAttribute("parent-row"))
-    ) {
+    if (findExtendedPopupElement(rawTarget)) {
       return;
     }
 
@@ -1003,7 +1177,7 @@ export class DualPadSwipeCapture {
     if (!hand) return;
 
     const press = this.handPressed[hand];
-    if (!press || press.longPressFired) return;
+    if (!press) return;
 
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -1089,7 +1263,19 @@ export class DualPadSwipeCapture {
 
     // Scheme B invariant: pure hover without press is pre-aiming only (never records swipe points)
     const press = this.handPressed[hand];
-    if (!press || press.longPressFired || !this.trace) return;
+    if (!press || !this.trace) return;
+
+    // When English >=850ms accented popup is open, hovering onto a [parent-row] child selects that accent;
+    // dragging across alphabet keys [a-z] outside [parent-row] triggers Scheme A reversal (dismisses popup & claims swipe!)
+    if (!this.swipeClaimed && press.extendedMenuOpened) {
+      const scale = this.geometry.rectToViewportScale || 1;
+      const popupEl = resolvePopupElementAt(this.binding, coords.x * scale, coords.y * scale, hand);
+      if (popupEl) {
+        press.hoveredExtendedEl = popupEl;
+        return;
+      }
+      press.hoveredExtendedEl = undefined;
+    }
 
     const seg = Math.max(0, this.segIds[hand]);
     const point: TracePoint = {
