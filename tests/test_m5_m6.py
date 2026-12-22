@@ -662,14 +662,17 @@ class TestM5M6(unittest.TestCase):
                 "---\nname: 8105\nversion: '1'\n...\n"
                 "弹\tdan\t800\n丸\twan\t600\n论\tlun\t900\n破\tpo\t950\n"
                 "猎\tlie\t700\n天\ttian\t2000\n使\tshi\t1500\n魔\tmo\t900\n女\tnv\t1800\n"
-                "黑\thei\t1600\n手\tshou\t2200\n党\tdang\t1100\n",
+                "黑\thei\t1600\n手\tshou\t2200\n党\tdang\t1100\n"
+                "再\tzai\t3000\n见\tjian\t2800\n了\tle\t4000\n"
+                "人\tren\t5000\n工\tgong\t3200\n智\tzhi\t2100\n能\tneng\t3500\n",
                 encoding="utf-8",
             )
             (cn_dir / "base.dict.yaml").write_text(
                 "---\nname: base\nversion: '1'\n...\n"
                 "弹丸\tdan wan\t1200\n论破\tlun po\t400\n"
                 "天使\ttian shi\t9500\n魔女\tmo nv\t4800\n"
-                "黑手\thei shou\t2400\n黑手党\thei shou dang\t5200\n",
+                "黑手\thei shou\t2400\n黑手党\thei shou dang\t5200\n"
+                "再见了\tzai jian le\t8200\n人工智能\tren gong zhi neng\t6400\n",
                 encoding="utf-8",
             )
             (cn_dir / "tencent.dict.yaml").write_text(
@@ -731,13 +734,19 @@ class TestM5M6(unittest.TestCase):
                 # Strict u != v rule: elastic arcs must NEVER conflate mo'nu into mo'nv
                 self.assertNotIn("mo'nv", [x.text for x in c_monu[:3]])
 
-                # Direction 2A: P-Trie-constrained medial-glide elision (e.g. 'xan' -> 'xian' inside xian'zai / zai'jian)
+                # Direction 2A: 3+-syllable P-Trie-constrained medial-glide elision (virtual 'jan'->'jian' & 'tan'->'tian')
                 c_elided = c_dec.decode_pinyin(
-                    {"mode": "touch", "points": {"touch": _interp_stroke(centers, "zaijan")}},
+                    {"mode": "touch", "points": {"touch": _interp_stroke(centers, "zaijanle")}},
                     keys,
                     top_k=5,
                 )
-                self.assertIn("zai'jian", [x.text for x in c_elided])
+                self.assertIn("zai'jian'le", [x.text for x in c_elided])
+                c_elided_game = c_dec.decode_pinyin(
+                    {"mode": "touch", "points": {"touch": _interp_stroke(centers, "lietanshimonv")}},
+                    keys,
+                    top_k=5,
+                )
+                self.assertEqual(c_elided_game[0].text, "lie'tian'shi'mo'nv")
 
                 # Direction 2B: Dual-pass SHARK2 radial elastic expansion recovers 0.66x shrunk wide-screen phrase
                 raw_rgzn = _interp_stroke(centers, "rengongzhineng")
