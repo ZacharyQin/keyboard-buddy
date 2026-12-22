@@ -26,7 +26,7 @@ Builds the opt-in Scheme D zero-dependency Linux `x86_64` shared library
     `kb_swipe_ctc_decode_ptrie`), indexing 100% of 2..6-syllable entries across
     active Rime dictionaries (`base`, `ext`, `others`, `tencent`,
     `custom_phrase.txt`) in CSR memory with binary disk caching (`KBPT`),
-    dense 413x413 syllable bigrams, `nu <-> nv` / `lu <-> lv` fuzzy Pinyin, and
+    dense 413x413 syllable bigrams and
     P-Trie-constrained collinear/nasal-coda tolerance.
 - Distributed only as an opt-in downloadable/importable bundle; never included
   in the zero-binary Decky plugin runtime ZIP.

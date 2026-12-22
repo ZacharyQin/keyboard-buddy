@@ -2,8 +2,8 @@
  * Keyboard Buddy — Syllable-Factorized Full-Dictionary Mandarin Phrase Trie & CTC Beam Decoder
  *
  * Indexes 100% of 2..6-syllable phrases across active Rime dictionaries (base, ext, others,
- * tencent, custom_phrase) in ~45 MiB CSR memory with binary disk caching, nu/nv & lu/lv fuzzy
- * Pinyin, and P-Trie-constrained nasal-coda tolerance.
+ * tencent, custom_phrase) in ~45 MiB CSR memory with binary disk caching and
+ * P-Trie-constrained collinear/nasal-coda tolerance.
  *
  * Target ABI: Linux x86_64, pure C11, GLIBC_2.14-max (zero libm / libstdc++ / pthread deps).
  */
@@ -140,7 +140,6 @@ typedef struct {
     uint8_t syl_len[PT_MAX_SYLS];
     uint8_t syl_last_ch[PT_MAX_SYLS];
     float syl_prior[PT_MAX_SYLS];
-    int16_t fuzzy_uv[PT_MAX_SYLS];
     int16_t fuzzy_nasal[PT_MAX_SYLS];
     int16_t fuzzy_retro[PT_MAX_SYLS];
 
@@ -185,7 +184,6 @@ static void init_syllable_ltrie(KbSylPhraseTrie* tr) {
         memcpy(tr->syl_str[i], s, (size_t)sl + 1u);
         tr->syl_len[i] = (uint8_t)sl;
         tr->syl_last_ch[i] = (uint8_t)(s[sl - 1] - 'a');
-        tr->fuzzy_uv[i] = -1;
         tr->fuzzy_nasal[i] = -1;
         tr->fuzzy_retro[i] = -1;
 
@@ -212,16 +210,7 @@ static void init_syllable_ltrie(KbSylPhraseTrie* tr) {
         tr->l_syl_id[u] = (int16_t)i;
     }
 
-    /* Populate nu->nv, lu->lv, nue->nve, lue->lve & nasal coda twins (*an<->*ang, *en<->*eng, *in<->*ing) */
-    const char* uv_pairs[][2] = {
-        {"nu", "nv"}, {"lu", "lv"}, {"nue", "nve"}, {"lue", "lve"},
-        {"nv", "nu"}, {"lv", "lu"}, {"nve", "nue"}, {"lve", "lue"}
-    };
-    for (int p = 0; p < 8; ++p) {
-        int a = find_syl_id(tr, uv_pairs[p][0], (int)strlen(uv_pairs[p][0]));
-        int b = find_syl_id(tr, uv_pairs[p][1], (int)strlen(uv_pairs[p][1]));
-        if (a >= 0 && b >= 0) tr->fuzzy_uv[a] = (int16_t)b;
-    }
+    /* Populate P-Trie-constrained nasal coda twins (*an<->*ang, *en<->*eng, *in<->*ing) */
 
     for (int i = 0; i < tr->n_syls; ++i) {
         const char* s = tr->syl_str[i];
@@ -1103,11 +1092,11 @@ int kb_swipe_ctc_decode_ptrie(
 
                 int16_t exact_sid = tr->l_syl_id[lv];
                 if (exact_sid >= 0 && (int)s->n_syls < max_syllables) {
-                    int16_t cands[4] = { exact_sid, tr->fuzzy_uv[exact_sid], tr->fuzzy_retro[exact_sid], tr->fuzzy_nasal[exact_sid] };
-                    float fpens[4] = { 0.0f, 0.10f, 0.34f, 0.74f };
-                    int allow_root[4] = { 1, 1, 0, 0 };
+                    int16_t cands[3] = { exact_sid, tr->fuzzy_retro[exact_sid], tr->fuzzy_nasal[exact_sid] };
+                    float fpens[3] = { 0.0f, 0.34f, 0.74f };
+                    int allow_root[3] = { 1, 0, 0 };
 
-                    for (int fk = 0; fk < 4; ++fk) {
+                    for (int fk = 0; fk < 3; ++fk) {
                         int16_t csid = cands[fk];
                         if (csid < 0) continue;
                         if (!allow_root[fk] && s->p_node == 0) continue;
@@ -1126,8 +1115,7 @@ int kb_swipe_ctc_decode_ptrie(
                         nsyl_arr[s->n_syls] = (uint16_t)csid;
                         uint8_t next_ns = (uint8_t)(s->n_syls + 1u);
 
-                        /* Note: keep acoustic last_char == c (the actual letter swiped, e.g. 'u' for fuzzy nu->nv!)
-                           so trailing frames lingering on that key collapse via CTC repeat! */
+                        /* Keep acoustic last_char == c so trailing frames on that key collapse via CTC repeat */
 
                         /* Branch A: Continue inside multi-syllable dictionary P-Trie */
                         if (tr->pnodes[pv].edge_count > 0 || tr->pnodes[pv].prior_q12 != PT_NO_PRIOR) {
@@ -1169,9 +1157,15 @@ int kb_swipe_ctc_decode_ptrie(
         for (int i = 0; i < n_cand && cur_n < main_quota; ++i) {
             PtBeamState* st = &nxt.slots[nxt.active_idx[i]];
             int dup = 0;
+            uint16_t st_last = st->n_syls > 0 ? st->syls[st->n_syls - 1] : 0xFFFFu;
             for (int j = 0; j < cur_n; ++j) {
                 if (cur[j].p_node == st->p_node && cur[j].l_node == st->l_node) {
-                    if (++dup >= 2) break;
+                    if (st->p_node > 0) {
+                        if (++dup >= 2) break;
+                    } else {
+                        uint16_t cj_last = cur[j].n_syls > 0 ? cur[j].syls[cur[j].n_syls - 1] : 0xFFFFu;
+                        if (cj_last == st_last && ++dup >= 2) break;
+                    }
                 }
             }
             if (dup >= 2) continue;

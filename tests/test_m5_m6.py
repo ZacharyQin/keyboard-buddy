@@ -692,18 +692,18 @@ class TestM5M6(unittest.TestCase):
             self.assertNotIn("heng'pie", phrase_keys)
             self.assertIn("nv", dict(bigrams.get("mo", [])))
 
-            # Pure-Python nu -> nv swipe alias check
+            # Strict nu vs nv separation (swiping monv hits mo'nv; swiping monu stays distinct)
             py_dec = SwipeDecoder()
             py_dec.set_mandarin_lexicon(ver, phrases, bigrams)
             keys, centers = _qwerty_fixture()
-            py_monu = py_dec.decode_pinyin(
-                {"mode": "touch", "points": {"touch": _interp_stroke(centers, "monu")}},
+            py_monv = py_dec.decode_pinyin(
+                {"mode": "touch", "points": {"touch": _interp_stroke(centers, "monv")}},
                 keys,
                 top_k=5,
             )
-            self.assertIn("mo'nv", [c.text for c in py_monu])
+            self.assertEqual(py_monv[0].text, "mo'nv")
 
-            # Native C11 full-dictionary P-Trie + KBPT cache + nu->nv + known_phrase check
+            # Native C11 full-dictionary P-Trie + KBPT cache + strict nv + known_phrase check
             real_so = REPO_ROOT / "dist-runtime" / "swipe-ctc-encoder" / "libkb_swipe_ctc.so"
             if real_so.is_file():
                 bdir = paths.bundles_dir / "swipe-ctc-encoder"
@@ -716,12 +716,18 @@ class TestM5M6(unittest.TestCase):
                 self.assertTrue(c_dec.is_known_phrase("lie'tian'shi'mo'nv"))
                 self.assertTrue(c_dec.is_known_phrase("hei'shou'dang"))
                 self.assertFalse(c_dec.is_known_phrase("shou'wang'xia'neng"))
+                c_monv = c_dec.decode_pinyin(
+                    {"mode": "touch", "points": {"touch": _interp_stroke(centers, "monv")}},
+                    keys,
+                    top_k=5,
+                )
+                self.assertEqual(c_monv[0].text, "mo'nv")
                 c_monu = c_dec.decode_pinyin(
                     {"mode": "touch", "points": {"touch": _interp_stroke(centers, "monu")}},
                     keys,
                     top_k=5,
                 )
-                self.assertEqual(c_monu[0].text, "mo'nv")
+                self.assertEqual(c_monu[0].text, "mo'nu")
 
             # Verify rerank_pinyin_paths_with_rime uses known_phrase_fn instead of penalizing prefix-sharing words
             class _PrefixWordRime:

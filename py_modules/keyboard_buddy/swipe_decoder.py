@@ -1326,31 +1326,19 @@ def build_mandarin_syllable_trie(
     trie = _PrefixTrie(version=version)
 
     # 1. Insert all 411 closed Mandarin syllables (all eligible for open-sentence looping)
-    _umlaut_aliases = {"nv": "nu", "lv": "lu", "nve": "nue", "lve": "lue"}
     for syl, prior_cost in MANDARIN_SYLLABLE_PRIORS.items():
-        comp = _TrieCompletion(
-            text=syl,
-            prior_cost=prior_cost,
-            first_syl=syl,
-            last_syl=syl,
-            n_syl=1,
-            can_loop=True,
+        trie.insert(
+            syl,
+            _TrieCompletion(
+                text=syl,
+                prior_cost=prior_cost,
+                first_syl=syl,
+                last_syl=syl,
+                n_syl=1,
+                can_loop=True,
+            ),
+            max_per_node=3,
         )
-        trie.insert(syl, comp, max_per_node=3)
-        alias_raw = _umlaut_aliases.get(syl)
-        if alias_raw:
-            trie.insert(
-                alias_raw,
-                _TrieCompletion(
-                    text=syl,
-                    prior_cost=prior_cost + 0.10,
-                    first_syl=syl,
-                    last_syl=syl,
-                    n_syl=1,
-                    can_loop=True,
-                ),
-                max_per_node=3,
-            )
 
     # 2. Insert real Rime multi-syllable phrase skeletons
     source_phrases: Sequence[Sequence[Any]] = (
@@ -1400,30 +1388,18 @@ def build_mandarin_syllable_trie(
                 two_syl_rank += 1
             prior_cost = 1.45 * (1.0 - (lf / m_log))
             can_loop = (n_syl == 2)
-        p_comp = _TrieCompletion(
-            text=skeleton,
-            prior_cost=prior_cost,
-            first_syl=syls[0],
-            last_syl=syls[-1],
-            n_syl=n_syl,
-            can_loop=can_loop,
+        trie.insert(
+            raw_letters,
+            _TrieCompletion(
+                text=skeleton,
+                prior_cost=prior_cost,
+                first_syl=syls[0],
+                last_syl=syls[-1],
+                n_syl=n_syl,
+                can_loop=can_loop,
+            ),
+            max_per_node=3,
         )
-        trie.insert(raw_letters, p_comp, max_per_node=3)
-        if any(s in _umlaut_aliases for s in syls):
-            alias_letters = "".join(_umlaut_aliases.get(s, s) for s in syls)
-            if alias_letters != raw_letters:
-                trie.insert(
-                    alias_letters,
-                    _TrieCompletion(
-                        text=skeleton,
-                        prior_cost=prior_cost + 0.10,
-                        first_syl=syls[0],
-                        last_syl=syls[-1],
-                        n_syl=n_syl,
-                        can_loop=can_loop,
-                    ),
-                    max_per_node=3,
-                )
 
     # 3. Populate syllable Bigram transition cost table
     bg_costs: dict[str, dict[str, float]] = {}

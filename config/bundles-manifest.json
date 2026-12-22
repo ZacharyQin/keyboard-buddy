@@ -24,8 +24,8 @@
       "source": "https://huggingface.co/datasets/futo-org/swipe.futo.org",
       "version": "tcn-ctc-d-v2",
       "filename": "swipe-ctc-encoder-linux-x86_64-v1.tar.gz",
-      "sha256": "9639e89c1577f39f045f5aad09682de42b612f03beccb02053417d3773e4c066",
-      "size": 1736803,
+      "sha256": "6a7b6b6ec9f7fae23c168e4798eed044ae0709d1b8c540ba8e0510d887617b31",
+      "size": 1735679,
       "wordCount": 0
     }
   }
