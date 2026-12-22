@@ -27,6 +27,6 @@ Builds the opt-in Scheme D zero-dependency Linux `x86_64` shared library
     active Rime dictionaries (`base`, `ext`, `others`, `tencent`,
     `custom_phrase.txt`) in CSR memory with binary disk caching (`KBPT`),
     dense 413x413 syllable bigrams and
-    P-Trie-constrained collinear/nasal-coda tolerance.
+    P-Trie-constrained collinear/nasal-coda, medial-glide elision, top-row U-I-O metathesis, and 1-key QWERTY neighbor elastic edit arcs, paired with wide-screen handheld multi-key undershoot/shrinkage training and dual-pass radial centroid expansion.
 - Distributed only as an opt-in downloadable/importable bundle; never included
   in the zero-binary Decky plugin runtime ZIP.

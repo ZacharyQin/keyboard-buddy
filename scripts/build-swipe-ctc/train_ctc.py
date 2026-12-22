@@ -3,8 +3,11 @@ import json
 import math
 import os
 import random
+import re
 import struct
+import subprocess
 import time
+import urllib.request
 from pathlib import Path
 import numpy as np
 import torch
@@ -15,6 +18,12 @@ from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 DATA_DIR = Path(os.environ.get("KB_SWIPE_DATA_DIR", "./data"))
 OUT_DIR = Path(os.environ.get("KB_SWIPE_OUT_DIR", "./checkpoints"))
 OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+HF_BASE = "https://huggingface.co/datasets/futo-org/swipe.futo.org/resolve/main"
+LATIN_LAYOUT_NAMES = (
+    "azerty", "clearflow", "dvorak", "german", "kasroz",
+    "lithuanian_qwerty", "qwerty", "qwertz", "spanish",
+)
 
 FEAT_DIM = 70
 CONV_DIM = 192
@@ -80,6 +89,155 @@ for _s in dict.fromkeys(_ALL_MANDARIN_SYLLABLES):
     else:
         MANDARIN_SYLLABLE_PRIORS[_s] = 0.42
 MANDARIN_SYLLABLE_LIST = sorted(MANDARIN_SYLLABLE_PRIORS.keys())
+_PURE_ASCII_WORD_RE = re.compile(r"^[a-z]{2,22}$")
+
+
+def min_ctc_frames_for_word(word: str) -> int:
+    repeats = sum(1 for a, b in zip(word, word[1:]) if a == b)
+    return len(word) + repeats + 1
+
+
+def _download_file(url: str, dst: Path, byte_range: str | None = None):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_file() and dst.stat().st_size > 0:
+        return
+    tmp = dst.with_suffix(dst.suffix + ".part")
+    curl_bin = "curl.exe" if os.name == "nt" else "curl"
+    cmd = [curl_bin, "-fSL", "--retry", "3", "-o", str(tmp)]
+    if byte_range:
+        cmd.extend(["-r", byte_range])
+    cmd.append(url)
+    print(f"[Download] {url} (range={byte_range or 'full'}) -> {dst}", flush=True)
+    res = subprocess.run(cmd, check=False)
+    if res.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        if byte_range:
+            req.add_header("Range", f"bytes={byte_range}")
+        with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as wf:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                wf.write(chunk)
+    tmp.replace(dst)
+
+
+def ensure_layouts_and_caches():
+    layouts_dir = DATA_DIR / "layouts"
+    layouts_dir.mkdir(parents=True, exist_ok=True)
+    for ln in LATIN_LAYOUT_NAMES:
+        p = layouts_dir / f"{ln}.json"
+        if not p.is_file():
+            _download_file(f"{HF_BASE}/swipe-5/layouts/{ln}.json", p)
+
+    layouts = load_layouts()
+    layout_names = sorted(layouts.keys())
+    lay_to_id = {ln: idx for idx, ln in enumerate(layout_names)}
+
+    tr_npz = DATA_DIR / "cache_train_v1.npz"
+    dv_npz = DATA_DIR / "cache_dev_v1.npz"
+    if tr_npz.is_file() and dv_npz.is_file():
+        return layouts
+
+    train_bytes = int(os.environ.get("KB_SWIPE_TRAIN_SLICE_MB", "950")) * 1024 * 1024
+    dev_bytes = int(os.environ.get("KB_SWIPE_DEV_SLICE_MB", "75")) * 1024 * 1024
+
+    swipe5_path = DATA_DIR / "raw_swipe5.jsonl"
+    train_slice_path = DATA_DIR / "raw_train_slice.jsonl"
+    dev_slice_path = DATA_DIR / "raw_dev_slice.jsonl"
+
+    _download_file(f"{HF_BASE}/swipe-5/swipe5.jsonl", swipe5_path)
+    _download_file(f"{HF_BASE}/train.jsonl", train_slice_path, byte_range=f"0-{train_bytes}")
+    _download_file(f"{HF_BASE}/dev.jsonl", dev_slice_path, byte_range=f"0-{dev_bytes}")
+
+    def parse_jsonl_into_arrays(paths_and_partial: list[tuple[Path, bool]], max_rows: int = 0):
+        frames_chunks = []
+        offsets = [0]
+        lay_ids = []
+        words = []
+        n_ok = 0
+        for p, drop_last_line in paths_and_partial:
+            t_start = time.time()
+            raw_bytes = p.read_bytes()
+            if drop_last_line:
+                nl = raw_bytes.rfind(b"\n")
+                if nl > 0:
+                    raw_bytes = raw_bytes[:nl]
+            lines = raw_bytes.decode("utf-8", errors="ignore").splitlines()
+            del raw_bytes
+            for line in lines:
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if obj.get("dual_finger", 0):
+                    continue
+                data = obj.get("data")
+                if not isinstance(data, list) or len(data) < 4:
+                    continue
+                w = str(obj.get("word") or "").strip().lower()
+                if not _PURE_ASCII_WORD_RE.match(w):
+                    continue
+                ln = str(obj.get("layout") or "qwerty").strip().lower()
+                if ln not in lay_to_id:
+                    continue
+                dist = obj.get("distance")
+                cw = float(obj.get("canvas_width") or 360.0)
+                if dist is not None and float(dist) > max(650.0, 2.2 * cw):
+                    continue
+                t0 = float(data[0].get("t", 0.0))
+                pts = np.empty((len(data), 4), dtype=np.float32)
+                valid_pts = True
+                for i, pt in enumerate(data):
+                    px = float(pt.get("x", 0.0))
+                    py = float(pt.get("y", 0.0))
+                    ptm = float(pt.get("t", t0)) - t0
+                    if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(ptm)):
+                        valid_pts = False
+                        break
+                    pts[i, 0] = px
+                    pts[i, 1] = py
+                    pts[i, 2] = ptm
+                    pts[i, 3] = 0.0
+                if not valid_pts:
+                    continue
+                cell_pts, _, _, _ = normalize_to_cell(pts, layouts[ln])
+                fr = resample_cell_points(cell_pts)
+                if len(fr) < max(4, min_ctc_frames_for_word(w)):
+                    continue
+                frames_chunks.append(fr)
+                offsets.append(offsets[-1] + len(fr))
+                lay_ids.append(lay_to_id[ln])
+                words.append(w)
+                n_ok += 1
+                if max_rows > 0 and n_ok >= max_rows:
+                    break
+            print(f"[Cache] Parsed {p.name}: total_valid={n_ok} ({time.time() - t_start:.1f}s)", flush=True)
+            if max_rows > 0 and n_ok >= max_rows:
+                break
+
+        all_frames = np.concatenate(frames_chunks, axis=0).astype(np.float32)
+        return (
+            all_frames,
+            np.array(offsets, dtype=np.int64),
+            np.array(lay_ids, dtype=np.int32),
+            np.array(words, dtype="<U24"),
+        )
+
+    print("[Cache] Building cache_train_v1.npz ...", flush=True)
+    tr_frames, tr_off, tr_lay, tr_words = parse_jsonl_into_arrays(
+        [(swipe5_path, False), (train_slice_path, True)], max_rows=260000
+    )
+    np.savez(tr_npz, frames=tr_frames, offsets=tr_off, lay_ids=tr_lay, words=tr_words)
+
+    print("[Cache] Building cache_dev_v1.npz ...", flush=True)
+    dv_frames, dv_off, dv_lay, dv_words = parse_jsonl_into_arrays(
+        [(dev_slice_path, True)], max_rows=12000
+    )
+    np.savez(dv_npz, frames=dv_frames, offsets=dv_off, lay_ids=dv_lay, words=dv_words)
+    return layouts
 
 
 def load_layouts():
@@ -282,7 +440,6 @@ def extract_features_from_cell(frames: np.ndarray, kx: np.ndarray, ky: np.ndarra
     feats[:, 0:26] = np.exp(-1.60 * d2)
     feats[:, 26:52] = 1.0 / (1.0 + 0.50 * d2)
 
-    # Translation-invariant nearest-key d2 and second-nearest disambiguation margin (replaces raw X, Y!)
     part_d2 = np.partition(d2, 1, axis=1)
     min_d2 = np.clip(part_d2[:, 0], 0.0, 4.0)
     margin_d2 = np.clip(part_d2[:, 1] - part_d2[:, 0], 0.0, 4.0)
@@ -394,14 +551,147 @@ def apply_row_stagger_shear(frames: np.ndarray, kx: np.ndarray, ky: np.ndarray, 
     return f_new, kx_new, ky
 
 
-def simulate_fluid_motor_stroke(word: str, kx: np.ndarray, ky: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+def apply_widescreen_handheld_degradation(
+    frames: np.ndarray,
+    word: str,
+    rng: np.random.Generator,
+    force_severe: bool = False,
+) -> np.ndarray:
+    """
+    Direction 1 (Apple QuickPath ICASSP 2020 + SHARK2 Wide-Screen Handheld Degradation):
+      1. Span shrinkage (0.58x..0.90x) around stroke centroid/anchor + global translation shift (±0.35 keys).
+      2. Deep mid-path corner undershoot / chord shortcutting (0.9..2.25 key-widths inward at turning peaks).
+      3. Correlated Ornstein-Uhlenbeck low-frequency thumb drift (sigma 0.15..0.34 keys).
+      4. Re-run spatial resampling (ds=0.30) when resulting frame count preserves CTC target feasibility.
+    """
+    T = len(frames)
+    if T < 6:
+        return frames
+    fr = frames.copy()
+    X = fr[:, 0].copy()
+    Y = fr[:, 1].copy()
+
+    # 1. Wide-screen reach shrinkage around weighted centroid + global hand-offset
+    if force_severe or rng.random() < 0.72:
+        sx = float(rng.uniform(0.62, 0.84) if force_severe else rng.uniform(0.58, 0.92))
+        sy = float(rng.uniform(0.66, 0.88) if force_severe else rng.uniform(0.62, 0.94))
+        anchor_w = float(rng.uniform(0.0, 0.35))
+        cx = anchor_w * float(X[0]) + (1.0 - anchor_w) * float(np.mean(X))
+        cy = anchor_w * float(Y[0]) + (1.0 - anchor_w) * float(np.mean(Y))
+        ox = float(rng.normal(0.0, 0.26 if force_severe else 0.24))
+        oy = float(rng.normal(0.0, 0.24 if force_severe else 0.22))
+        X = cx + sx * (X - cx) + ox
+        Y = cy + sy * (Y - cy) + oy
+
+    # 2. Mid-path turning-point deep corner undershoot / excursion (Apple QuickPath 5:1 mid-path modeling)
+    if T >= 10 and (force_severe or rng.random() < 0.75):
+        w = max(2, min(7, T // 5))
+        idx_arr = np.arange(T, dtype=np.float32)
+        # Chord midpoint displacement vector at interior frames
+        chord_dx = 0.5 * (X[:-2 * w] + X[2 * w:]) - X[w:-w]
+        chord_dy = 0.5 * (Y[:-2 * w] + Y[2 * w:]) - Y[w:-w]
+        chord_mag = np.hypot(chord_dx, chord_dy)
+        n_exc = int(rng.choice([1, 2, 3])) if T >= 18 else 1
+        used_centers = []
+        order = np.argsort(-chord_mag)
+        for cand_rel in order:
+            tc = int(cand_rel) + w
+            # Protect extreme start/end frames slightly more than mid-path
+            if tc < max(2, int(0.08 * T)) or tc > min(T - 3, int(0.92 * T)):
+                continue
+            if any(abs(tc - prev_tc) < max(4, w + 1) for prev_tc in used_centers):
+                continue
+            mag = float(chord_mag[cand_rel])
+            if mag < 0.22 and not force_severe:
+                break
+            used_centers.append(tc)
+            sigma_t = float(rng.uniform(2.2, 5.4))
+            bell = np.exp(-0.5 * ((idx_arr - float(tc)) / sigma_t) ** 2).astype(np.float32)
+            if mag >= 0.22:
+                # Pull inward along chord shortcut up to 0.85..2.20 key-widths + slight transverse error
+                target_pull = float(rng.uniform(1.05, 2.15) if force_severe else rng.uniform(0.75, 2.20))
+                pull = min(target_pull, mag * float(rng.uniform(0.55, 0.92)))
+                ux_dir = float(chord_dx[cand_rel]) / max(1e-4, mag)
+                uy_dir = float(chord_dy[cand_rel]) / max(1e-4, mag)
+                perp_jit = float(rng.normal(0.0, 0.22))
+                X = X + bell * (pull * ux_dir - perp_jit * uy_dir)
+                Y = Y + bell * (pull * uy_dir + perp_jit * ux_dir)
+            else:
+                # Smooth mid-path excursion bump even on straighter transits
+                ang = float(rng.uniform(0.0, 2.0 * math.pi))
+                amp = float(rng.uniform(0.65, 1.45))
+                X = X + bell * (amp * math.cos(ang))
+                Y = Y + bell * (amp * math.sin(ang))
+            if len(used_centers) >= n_exc:
+                break
+
+    # 3. Correlated Ornstein-Uhlenbeck hand-posture drift across stroke duration
+    if force_severe or rng.random() < 0.65:
+        rho = float(rng.uniform(0.88, 0.96))
+        step_scale = math.sqrt(max(1e-4, 1.0 - rho * rho))
+        sigma_ou = float(rng.uniform(0.18, 0.30) if force_severe else rng.uniform(0.12, 0.32))
+        eps_x = rng.normal(0.0, 1.0, size=T).astype(np.float32)
+        eps_y = rng.normal(0.0, 1.0, size=T).astype(np.float32)
+        ou_x = np.empty(T, dtype=np.float32)
+        ou_y = np.empty(T, dtype=np.float32)
+        ou_x[0] = sigma_ou * eps_x[0] * 0.5
+        ou_y[0] = sigma_ou * eps_y[0] * 0.5
+        for t_i in range(1, T):
+            ou_x[t_i] = rho * ou_x[t_i - 1] + step_scale * sigma_ou * eps_x[t_i]
+            ou_y[t_i] = rho * ou_y[t_i - 1] + step_scale * sigma_ou * eps_y[t_i]
+        X = X + ou_x
+        Y = Y + ou_y
+
+    fr[:, 0] = X
+    fr[:, 1] = Y
+
+    # 4. Re-resample at ds=0.30 so shrunk/shortcut stroke frame density matches live C11 inference
+    if force_severe or rng.random() < 0.80:
+        min_req = min_ctc_frames_for_word(word)
+        fr_res = resample_cell_points(fr)
+        if len(fr_res) >= max(4, min_req):
+            return fr_res
+    return fr
+
+
+def apply_sharp_proximity_dropout(feats: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """
+    Attenuate or mask sharp Gaussian proximity channels feats[:, 0:26] during training so TCN learns
+    strong weights on heavy-tailed Cauchy proximity feats[:, 26:52] + turn/velocity kinematics feats[:, 54:70].
+    """
+    T = len(feats)
+    if T == 0:
+        return feats
+    r = rng.random()
+    if r < 0.24:
+        # Global sharp-channel attenuation (simulates entire stroke lying >1.4 keys off centers)
+        scale = float(rng.uniform(0.0, 0.22))
+        feats[:, 0:26] *= scale
+    elif r < 0.44 and T >= 8:
+        # Contiguous mid-path sharp-channel blackout span
+        span = int(rng.integers(4, max(5, min(28, T // 2 + 2))))
+        s0 = int(rng.integers(0, max(1, T - span)))
+        feats[s0 : s0 + span, 0:26] *= float(rng.uniform(0.0, 0.10))
+    return feats
+
+
+def simulate_fluid_motor_stroke(
+    word: str,
+    kx: np.ndarray,
+    ky: np.ndarray,
+    rng: np.random.Generator,
+    widescreen_sloppy: bool = False,
+) -> np.ndarray:
     """Flash-Hogan minimum-jerk + corner-rounding fluid human motor trajectory for phonotactic regularization."""
-    # Deduplicate consecutive identical letters with optional dwell
     anchors_x, anchors_y, dwells = [], [], []
-    for ch in word:
+    prev_ch = ""
+    jit_sd = float(rng.uniform(0.22, 0.38)) if widescreen_sloppy else 0.16
+    for idx_ch, ch in enumerate(word):
         c = ord(ch) - 97
-        jx = float(rng.normal(0.0, 0.16))
-        jy = float(rng.normal(0.0, 0.15))
+        # Slightly tighter start/end than middle anchors on wide-screen gestures
+        edge_scale = 0.72 if (widescreen_sloppy and (idx_ch == 0 or idx_ch == len(word) - 1)) else 1.0
+        jx = float(rng.normal(0.0, jit_sd * edge_scale))
+        jy = float(rng.normal(0.0, jit_sd * 0.94 * edge_scale))
         tx = float(kx[c]) + jx
         ty = float(ky[c]) + jy
         if anchors_x and ch == prev_ch:
@@ -419,16 +709,32 @@ def simulate_fluid_motor_stroke(word: str, kx: np.ndarray, ky: np.ndarray, rng: 
     ax = np.array(anchors_x, dtype=np.float32)
     ay = np.array(anchors_y, dtype=np.float32)
 
-    # Human corner undershoot / smoothing on interior anchors (collinear keys stay on line; sharp turns undershoot 12~32%)
-    round_alpha = float(rng.uniform(0.10, 0.28))
+    # Human corner undershoot: normal 10~28%; wide-screen sloppy 28~54% (1.2~2.3 key corner shortcut!)
+    round_alpha = float(rng.uniform(0.28, 0.54)) if widescreen_sloppy else float(rng.uniform(0.10, 0.28))
     if m >= 3:
         sx = ax.copy()
         sy = ay.copy()
         sx[1:-1] = (1.0 - round_alpha) * ax[1:-1] + 0.5 * round_alpha * (ax[:-2] + ax[2:])
         sy[1:-1] = (1.0 - round_alpha) * ay[1:-1] + 0.5 * round_alpha * (ay[:-2] + ay[2:])
         ax, ay = sx, sy
+        if widescreen_sloppy and m >= 5 and rng.random() < 0.55:
+            # Second smoothing pass on interior syllables for multi-key lazy thumb sweep
+            sx2 = ax.copy()
+            sy2 = ay.copy()
+            a2 = float(rng.uniform(0.15, 0.30))
+            sx2[1:-1] = (1.0 - a2) * ax[1:-1] + 0.5 * a2 * (ax[:-2] + ax[2:])
+            sy2[1:-1] = (1.0 - a2) * ay[1:-1] + 0.5 * a2 * (ay[:-2] + ay[2:])
+            ax, ay = sx2, sy2
 
-    base_spd = float(rng.uniform(0.008, 0.024))  # key-cells / ms (8..24 kw/s)
+    if widescreen_sloppy:
+        cx_m = float(np.mean(ax))
+        cy_m = float(np.mean(ay))
+        sh_x = float(rng.uniform(0.64, 0.88))
+        sh_y = float(rng.uniform(0.68, 0.90))
+        ax = cx_m + sh_x * (ax - cx_m) + float(rng.normal(0.0, 0.22))
+        ay = cy_m + sh_y * (ay - cy_m) + float(rng.normal(0.0, 0.20))
+
+    base_spd = float(rng.uniform(0.008, 0.025))
     raw_pts = [(float(ax[0]), float(ay[0]), 0.0, 0.0)]
     cur_t = 0.0
 
@@ -437,7 +743,6 @@ def simulate_fluid_motor_stroke(word: str, kx: np.ndarray, ky: np.ndarray, rng: 
         p1x, p1y = float(ax[i + 1]), float(ay[i + 1])
         dx, dy = p1x - p0x, p1y - p0y
         dist = math.hypot(dx, dy)
-        # Collinear transit vs sharp turn modulation: humans slow less at collinear pass-throughs!
         collinear_factor = 1.0
         if i + 2 < m:
             d2x, d2y = float(ax[i + 2]) - p1x, float(ay[i + 2]) - p1y
@@ -445,15 +750,15 @@ def simulate_fluid_motor_stroke(word: str, kx: np.ndarray, ky: np.ndarray, rng: 
             if dist > 0.2 and l2 > 0.2:
                 cos_a = (dx * d2x + dy * d2y) / (dist * l2)
                 if cos_a > 0.75:
-                    collinear_factor = float(rng.uniform(0.68, 0.92))  # faster fluid pass-through!
+                    collinear_factor = float(rng.uniform(0.68, 0.92))
 
-        seg_dt = max(45.0, (dist / base_spd + float(rng.uniform(25.0, 75.0))) * collinear_factor)
+        seg_dt = max(42.0, (dist / base_spd + float(rng.uniform(22.0, 72.0))) * collinear_factor)
         n_steps = max(4, int(round(seg_dt / 14.0)))
-        arc = float(rng.normal(0.0, 0.09)) * min(2.0, dist * 0.22)
+        arc_sd = 0.14 if widescreen_sloppy else 0.09
+        arc = float(rng.normal(0.0, arc_sd)) * min(2.2, dist * 0.24)
         nx = -dy / max(1e-4, dist)
         ny = dx / max(1e-4, dist)
 
-        # Blend minimum-jerk (stopped at corners) with constant-velocity cruise (fluid at collinear keys)
         cruise_blend = 0.65 if collinear_factor < 0.95 else float(rng.uniform(0.15, 0.45))
         for s in range(1, n_steps + 1):
             u = s / float(n_steps)
@@ -470,16 +775,29 @@ def simulate_fluid_motor_stroke(word: str, kx: np.ndarray, ky: np.ndarray, rng: 
             raw_pts.append((p1x, p1y, cur_t, 0.0))
 
     arr = np.array(raw_pts, dtype=np.float32)
-    return resample_cell_points(arr)
+    res = resample_cell_points(arr)
+    if len(res) < min_ctc_frames_for_word(word) and widescreen_sloppy:
+        # Fallback without shrinkage if ultra-short collapsed below CTC bound
+        return simulate_fluid_motor_stroke(word, kx, ky, rng, widescreen_sloppy=False)
+    return res
 
 
 class SwipeCtcDataset(Dataset):
-    def __init__(self, data_tuple, kx_table, ky_table, qwerty_id: int, training: bool = True):
+    def __init__(
+        self,
+        data_tuple,
+        kx_table,
+        ky_table,
+        qwerty_id: int,
+        training: bool = True,
+        eval_widescreen_degraded: bool = False,
+    ):
         self.frames, self.offsets, self.lay_ids, self.words = data_tuple
         self.kx_table = kx_table
         self.ky_table = ky_table
         self.qwerty_id = qwerty_id
         self.training = training
+        self.eval_widescreen_degraded = eval_widescreen_degraded
         self.qwerty_indices = np.where(self.lay_ids == qwerty_id)[0]
 
     def __len__(self):
@@ -508,28 +826,43 @@ class SwipeCtcDataset(Dataset):
         return sample_w
 
     def __getitem__(self, idx: int):
-        rng = np.random.default_rng() if self.training else None
+        if not self.training:
+            fr, lid, word = self._get_single(idx)
+            kx = self.kx_table[lid]
+            ky = self.ky_table[lid]
+            if self.eval_widescreen_degraded:
+                det_rng = np.random.default_rng(100003 + idx * 7919)
+                fr = apply_widescreen_handheld_degradation(fr, word, det_rng, force_severe=True)
+            feats = extract_features_from_cell(fr, kx, ky)
+            targets = np.array([ord(c) - 97 for c in word], dtype=np.int32)
+            return feats, targets
 
-        # 18% Phonotactic-deconfounding fluid motor trajectories (uniform random 411 Pinyin syllables + uniform 26-char chains)
-        if self.training and rng.random() < 0.18:
+        rng = np.random.default_rng()
+
+        # 22% Phonotactic-deconfounding fluid motor trajectories (411 Mandarin Pinyin syllables + 55% wide-screen sloppy!)
+        if rng.random() < 0.22:
             kx = self.kx_table[self.qwerty_id].copy()
             ky = self.ky_table[self.qwerty_id].copy()
-            if rng.random() < 0.75:
-                n_syl = int(rng.choice([1, 2, 2, 3, 3, 4, 4, 5]))
+            if rng.random() < 0.80:
+                n_syl = int(rng.choice([1, 2, 2, 3, 3, 4, 4, 4, 5]))
                 chosen = [MANDARIN_SYLLABLE_LIST[int(rng.integers(0, len(MANDARIN_SYLLABLE_LIST)))] for _ in range(n_syl)]
                 word = "".join(chosen)[:22]
             else:
-                L = int(rng.integers(3, 15))
+                L = int(rng.integers(3, 16))
                 word = "".join(chr(97 + int(rng.integers(0, 26))) for _ in range(L))
-            # Apply random row stagger directly to key centers BEFORE simulating motor stroke!
             s1 = float(rng.uniform(-0.30, 0.18))
             s2 = float(rng.uniform(-0.72, 0.22))
             kx = (kx + np.interp(ky, np.array([-1.0, 0.0, 1.0]), np.array([0.0, s1, s2]))).astype(np.float32)
-            fr = simulate_fluid_motor_stroke(word, kx, ky, rng)
-            if rng.random() < 0.45:
+            is_sloppy = (rng.random() < 0.58)
+            fr = simulate_fluid_motor_stroke(word, kx, ky, rng, widescreen_sloppy=is_sloppy)
+            if is_sloppy and rng.random() < 0.50:
+                fr = apply_widescreen_handheld_degradation(fr, word, rng, force_severe=False)
+            elif rng.random() < 0.45:
                 fr[:, 0] += rng.normal(0.0, 0.03, size=len(fr)).astype(np.float32)
                 fr[:, 1] += rng.normal(0.0, 0.03, size=len(fr)).astype(np.float32)
             feats = extract_features_from_cell(fr, kx, ky)
+            if is_sloppy:
+                feats = apply_sharp_proximity_dropout(feats, rng)
             targets = np.array([ord(c) - 97 for c in word], dtype=np.int32)
             return feats, targets
 
@@ -537,11 +870,10 @@ class SwipeCtcDataset(Dataset):
         kx = self.kx_table[lid].copy()
         ky = self.ky_table[lid].copy()
 
-        # 30% Fluid Multi-word real-human trajectory splicing (trimming internal stop tails so internal transitions flow!)
-        if self.training and lid == self.qwerty_id and len(word) <= 8 and rng.random() < 0.30:
+        # 32% Fluid Multi-word real-human trajectory splicing (long phrase swipes like 3-5 char Chinese words!)
+        if lid == self.qwerty_id and len(word) <= 8 and rng.random() < 0.32:
             n_parts = int(rng.choice([2, 2, 3, 4]))
-            continuous_bridge = (rng.random() < 0.75)
-            # Trim final 1-2 stationary dwell frames on internal prefix
+            continuous_bridge = (rng.random() < 0.78)
             fr_first = fr[:-1] if (continuous_bridge and len(fr) > 10) else fr
             parts_fr = [fr_first]
             parts_w = [word]
@@ -574,7 +906,6 @@ class SwipeCtcDataset(Dataset):
                         b_rows = []
                         for bi in range(1, n_bridge + 1):
                             u = bi / (n_bridge + 1.0)
-                            # Fluid linear + slight ease bridge (no full stop!)
                             s_u = 0.35 * (u * u * (3.0 - 2.0 * u)) + 0.65 * u
                             bell = 4.0 * u * (1.0 - u)
                             b_rows.append((
@@ -600,32 +931,71 @@ class SwipeCtcDataset(Dataset):
                 parts_w.append(w2)
                 tot_chars += len(w2)
 
-            fr = np.concatenate(parts_fr, axis=0)
-            word = "".join(parts_w)
-            if len(fr) > 216:
-                idx_sub = np.linspace(0, len(fr) - 1, 216).round().astype(np.int32)
-                fr = fr[idx_sub]
+            fr_cat = np.concatenate(parts_fr, axis=0)
+            w_cat = "".join(parts_w)
+            if len(fr_cat) > 216:
+                idx_sub = np.linspace(0, len(fr_cat) - 1, 216).round().astype(np.int32)
+                fr_cat = fr_cat[idx_sub]
+            if len(fr_cat) >= min_ctc_frames_for_word(w_cat):
+                fr = fr_cat
+                word = w_cat
 
-        if self.training:
-            if lid == self.qwerty_id and rng.random() < 0.72:
-                fr, kx, ky = apply_row_stagger_shear(fr, kx, ky, rng)
-            if rng.random() < 0.70:
-                t_scale = float(math.exp(rng.uniform(-0.75, 0.95)))
-                fr[:, 2] = fr[0, 2] + (fr[:, 2] - fr[0, 2]) * t_scale
-            if rng.random() < 0.58:
-                sx = float(rng.uniform(0.91, 1.07))
-                sy = float(rng.uniform(0.88, 1.10))
-                ox = float(rng.normal(0.0, 0.16))
-                oy = float(rng.normal(0.0, 0.15))
-                fr[:, 0] = fr[:, 0] * sx + ox
-                fr[:, 1] = fr[:, 1] * sy + oy
-            if rng.random() < 0.40:
-                fr[:, 0] += rng.normal(0.0, 0.032, size=len(fr)).astype(np.float32)
-                fr[:, 1] += rng.normal(0.0, 0.032, size=len(fr)).astype(np.float32)
+        if lid == self.qwerty_id and rng.random() < 0.72:
+            fr, kx, ky = apply_row_stagger_shear(fr, kx, ky, rng)
+        if rng.random() < 0.70:
+            t_scale = float(math.exp(rng.uniform(-0.75, 0.95)))
+            fr[:, 2] = fr[0, 2] + (fr[:, 2] - fr[0, 2]) * t_scale
+
+        # 52% Wide-screen handheld degradation (shrinkage + 1..2.2-key mid-path shortcut + OU drift) vs 48% clean/mild
+        wide_applied = False
+        if rng.random() < 0.52:
+            fr = apply_widescreen_handheld_degradation(fr, word, rng, force_severe=False)
+            wide_applied = True
+        elif rng.random() < 0.55:
+            sx = float(rng.uniform(0.90, 1.07))
+            sy = float(rng.uniform(0.88, 1.10))
+            ox = float(rng.normal(0.0, 0.16))
+            oy = float(rng.normal(0.0, 0.15))
+            fr[:, 0] = fr[:, 0] * sx + ox
+            fr[:, 1] = fr[:, 1] * sy + oy
+
+        if rng.random() < 0.38:
+            fr[:, 0] += rng.normal(0.0, 0.032, size=len(fr)).astype(np.float32)
+            fr[:, 1] += rng.normal(0.0, 0.032, size=len(fr)).astype(np.float32)
 
         feats = extract_features_from_cell(fr, kx, ky)
+        if wide_applied or rng.random() < 0.20:
+            feats = apply_sharp_proximity_dropout(feats, rng)
         targets = np.array([ord(c) - 97 for c in word], dtype=np.int32)
         return feats, targets
+
+
+class MandarinWidescreenEvalDataset(Dataset):
+    """Deterministic 600-phrase 3~5-syllable Mandarin Pinyin wide-screen multi-key error validation benchmark."""
+    def __init__(self, kx_qwerty: np.ndarray, ky_qwerty: np.ndarray, n_samples: int = 600):
+        self.samples = []
+        rng = np.random.default_rng(20261222)
+        # Steam Deck QWERTY row stagger (-0.18 home row, -0.52 bottom row)
+        kx_sd = (kx_qwerty + np.interp(ky_qwerty, np.array([-1.0, 0.0, 1.0]), np.array([0.0, -0.18, -0.52]))).astype(np.float32)
+        high_pool = sorted(_HIGH_FREQ_SYLLABLES)
+        for i in range(n_samples):
+            n_syl = 3 if (i % 3 == 0) else (4 if (i % 3 == 1) else 5)
+            syls = []
+            for _ in range(n_syl):
+                pool = high_pool if rng.random() < 0.70 else MANDARIN_SYLLABLE_LIST
+                syls.append(pool[int(rng.integers(0, len(pool)))])
+            word = "".join(syls)[:22]
+            fr = simulate_fluid_motor_stroke(word, kx_sd, ky_qwerty, rng, widescreen_sloppy=True)
+            fr = apply_widescreen_handheld_degradation(fr, word, rng, force_severe=True)
+            feats = extract_features_from_cell(fr, kx_sd, ky_qwerty)
+            targets = np.array([ord(c) - 97 for c in word], dtype=np.int32)
+            self.samples.append((feats, targets))
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx: int):
+        return self.samples[idx]
 
 
 def collate_ctc(batch):
@@ -685,6 +1055,60 @@ class SwipeCtcTcnNet(nn.Module):
         return F.log_softmax(logits, dim=-1)
 
 
+def _ordered_weight_keys() -> list[str]:
+    keys = [
+        "in_linear.weight", "in_linear.bias",
+        "in_norm.weight", "in_norm.bias",
+    ]
+    for b in range(NUM_BLOCKS):
+        keys.extend([
+            f"blocks.{b}.norm.weight", f"blocks.{b}.norm.bias",
+            f"blocks.{b}.conv.weight", f"blocks.{b}.conv.bias",
+            f"blocks.{b}.pw.weight", f"blocks.{b}.pw.bias",
+        ])
+    keys.extend([
+        "head_norm.weight", "head_norm.bias",
+        "head.weight", "head.bias",
+    ])
+    return keys
+
+
+def load_c_weights(model: SwipeCtcTcnNet, in_bin: Path):
+    """Load FP16 'KBTN' v1 binary weights into SwipeCtcTcnNet for warm-start & baseline evaluation."""
+    raw = in_bin.read_bytes()
+    magic, ver, fd, cd, nb, nc, n_tensors = struct.unpack_from("<4sIIIIII", raw, 0)
+    if magic != b"KBTN" or ver != 1 or fd != FEAT_DIM or cd != CONV_DIM or nb != NUM_BLOCKS or nc != NUM_CLASSES:
+        raise ValueError(f"Incompatible KBTN header: {(magic, ver, fd, cd, nb, nc, n_tensors)}")
+    ordered_keys = _ordered_weight_keys()
+    if n_tensors != len(ordered_keys):
+        raise ValueError(f"Tensor count mismatch: {n_tensors} != {len(ordered_keys)}")
+    sd = model.state_dict()
+    off = 28
+    for k in ordered_keys:
+        (cnt,) = struct.unpack_from("<I", raw, off)
+        off += 4
+        arr = np.frombuffer(raw, dtype=np.float16, count=cnt, offset=off).astype(np.float32)
+        off += cnt * 2
+        sd[k] = torch.from_numpy(arr.reshape(sd[k].shape))
+    model.load_state_dict(sd)
+    print(f"[WarmStart] Loaded v1 KBTN weights from {in_bin}", flush=True)
+
+
+def export_c_weights(model: SwipeCtcTcnNet, out_bin: Path):
+    """Export deterministic FP16 TCN weight blob with header magic 'KBTN' v1 for C99 loader."""
+    sd = model.state_dict()
+    ordered_keys = _ordered_weight_keys()
+    with out_bin.open("wb") as f:
+        f.write(struct.pack("<4sIIIIII", b"KBTN", 1, FEAT_DIM, CONV_DIM, NUM_BLOCKS, NUM_CLASSES, len(ordered_keys)))
+        tot_params = 0
+        for k in ordered_keys:
+            arr = sd[k].detach().cpu().numpy().astype(np.float16).ravel()
+            tot_params += arr.size
+            f.write(struct.pack("<I", arr.size))
+            f.write(arr.tobytes())
+    print(f"[Export] Wrote {tot_params} FP16 params ({out_bin.stat().st_size / 1024:.1f} KiB) -> {out_bin}", flush=True)
+
+
 def greedy_decode_batch(log_probs: np.ndarray, lengths: np.ndarray) -> list[str]:
     preds = np.argmax(log_probs, axis=-1)
     res = []
@@ -700,241 +1124,49 @@ def greedy_decode_batch(log_probs: np.ndarray, lengths: np.ndarray) -> list[str]
     return res
 
 
-def logaddexp(a: float, b: float) -> float:
-    if a <= -1e15:
-        return b
-    if b <= -1e15:
-        return a
-    return (a + math.log1p(math.exp(b - a))) if a > b else (b + math.log1p(math.exp(a - b)))
+def _edit_distance(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    dp = list(range(lb + 1))
+    for i in range(1, la + 1):
+        prev = dp[0]
+        dp[0] = i
+        ca = a[i - 1]
+        for j in range(1, lb + 1):
+            tmp = dp[j]
+            dp[j] = prev if ca == b[j - 1] else 1 + min(prev, dp[j], dp[j - 1])
+            prev = tmp
+    return dp[lb]
 
 
-def build_eval_zh_trie(zh_json_path: Path, remove_phrases: set[str] | None = None):
-    raw = json.loads(zh_json_path.read_text(encoding="utf-8-sig"))
-    phrases = raw["phrases"]
-    bigrams = raw["bigrams"]
-
-    children = [{}]
-    completions = [[]]
-    node_char = [-1]
-
-    def insert(letters: str, text: str, prior: float, fs: str, ls: str, ns: int, can_loop: bool):
-        u = 0
-        for ch in letters:
-            c = ord(ch) - 97
-            nxt = children[u].get(c)
-            if nxt is None:
-                nxt = len(children)
-                children[u][c] = nxt
-                children.append({})
-                completions.append([])
-                node_char.append(c)
-            u = nxt
-        for idx, ex in enumerate(completions[u]):
-            if ex[0] == text:
-                completions[u][idx] = (text, min(ex[1], prior), fs, ls, ns, ex[5] or can_loop)
-                completions[u].sort(key=lambda x: x[1])
-                completions[u] = completions[u][:3]
-                return
-        completions[u].append((text, prior, fs, ls, ns, can_loop))
-        completions[u].sort(key=lambda x: x[1])
-        completions[u] = completions[u][:3]
-
-    for s, p in MANDARIN_SYLLABLE_PRIORS.items():
-        insert(s, s, p, s, s, 1, True)
-
-    max_log = {1: 1.0, 2: 1.0, 3: 1.0, 4: 1.0}
-    parsed = []
-    for sk, wt in phrases:
-        sk = str(sk).strip().lower().strip("'")
-        if remove_phrases and sk in remove_phrases:
-            continue
-        syls = [x for x in sk.split("'") if x]
-        if not (1 <= len(syls) <= 8) or not all(s in MANDARIN_SYLLABLE_PRIORS for s in syls):
-            continue
-        lf = math.log1p(max(1.0, float(wt)))
-        bl = min(4, len(syls))
-        if lf > max_log[bl]:
-            max_log[bl] = lf
-        parsed.append(("".join(syls), "'".join(syls), syls, lf))
-
-    for letters, sk, syls, lf in parsed:
-        ns = len(syls)
-        ml = max_log[min(4, ns)]
-        if ns == 1:
-            prior = min(MANDARIN_SYLLABLE_PRIORS.get(sk, 0.42), 1.50 * (1.0 - lf / ml))
-        else:
-            prior = 1.45 * (1.0 - lf / ml)
-        insert(letters, sk, prior, syls[0], syls[-1], ns, ns <= 2)
-
-    bg_costs = {}
-    for ps, pairs in bigrams.items():
-        if not pairs:
-            continue
-        mbl = max(1.0, max(math.log1p(max(1.0, float(p[1]))) for p in pairs))
-        bg_costs[ps] = {str(p[0]): 0.08 + 0.52 * (1.0 - math.log1p(max(1.0, float(p[1]))) / mbl) for p in pairs}
-
-    min_sub = [0.0] * len(children)
-    for u in range(len(children) - 1, -1, -1):
-        best = min((c[1] for c in completions[u]), default=99.0)
-        for ch_u in children[u].values():
-            if min_sub[ch_u] < best:
-                best = min_sub[ch_u]
-        min_sub[u] = 0.0 if best > 50.0 else best
-
-    return children, completions, node_char, bg_costs, min_sub
-
-
-def ctc_decode_zh_trie(log_probs: np.ndarray, trie_pack, beam_width: int = 96, acoustic_scale: float = 0.65, prior_scale: float = 0.85):
-    children, completions, _node_char, bg_costs, min_sub = trie_pack
-    T = len(log_probs)
-
-    def trans_cost(prev_s: str, next_s: str, ns: int) -> float:
-        if not prev_s:
-            return 0.0
-        base = 0.48 if ns >= 2 else 1.12
-        row = bg_costs.get(prev_s)
-        if row is not None and next_s in row:
-            return base + row[next_s]
-        return base + (0.85 if ns >= 2 else 1.25)
-
-    NEG_INF = -1e18
-    beam = {(0, ""): [0.0, NEG_INF, 0.0, -1, "", 0]}
-
-    for t in range(T):
-        lp = log_probs[t]
-        lp_blank = float(lp[BLANK_IDX])
-        nxt_beam = {}
-
-        def acc_state(key, add_pb, add_pnb, pc, lch, psyl, nsyl):
-            cur = nxt_beam.get(key)
-            if cur is None:
-                nxt_beam[key] = [add_pb, add_pnb, pc, lch, psyl, nsyl]
-            else:
-                cur[0] = logaddexp(cur[0], add_pb)
-                cur[1] = logaddexp(cur[1], add_pnb)
-                if pc < cur[2]:
-                    cur[2] = pc
-                    cur[4] = psyl
-                    cur[5] = nsyl
-
-        for (u, pref), (pb, pnb, pc, lch, psyl, nsyl) in beam.items():
-            ptot = logaddexp(pb, pnb)
-            acc_state((u, pref), ptot + lp_blank, NEG_INF, pc, lch, psyl, nsyl)
-            if lch >= 0 and pnb > -1e15:
-                acc_state((u, pref), NEG_INF, pnb + float(lp[lch]), pc, lch, psyl, nsyl)
-            for c, v in children[u].items():
-                src = pb if (c == lch) else ptot
-                if src <= -1e15:
-                    continue
-                ext_pnb = src + float(lp[c])
-                acc_state((v, pref), NEG_INF, ext_pnb, pc, c, psyl, nsyl)
-                for txt, c_prior, fs, ls, c_ns, can_loop in completions[v]:
-                    if can_loop and (nsyl + c_ns) <= 8:
-                        npc = pc + c_prior + trans_cost(psyl, fs, c_ns)
-                        jpref = f"{pref}'{txt}" if pref else txt
-                        acc_state((0, jpref), NEG_INF, ext_pnb, npc, c, ls, nsyl + c_ns)
-
-        if len(nxt_beam) > beam_width:
-            scored = []
-            for k, v in nxt_beam.items():
-                u = k[0]
-                ac_nll = -logaddexp(v[0], v[1])
-                est_pc = v[2] + (min_sub[u] if u > 0 else 0.0)
-                scored.append((acoustic_scale * ac_nll + prior_scale * est_pc, k, v))
-            scored.sort(key=lambda x: x[0])
-            beam = {k: v for _, k, v in scored[:beam_width]}
-        else:
-            beam = nxt_beam
-
-    results = {}
-    for (u, pref), (pb, pnb, pc, _lch, psyl, nsyl) in beam.items():
-        sp = acoustic_scale * (-logaddexp(pb, pnb))
-        if u == 0 and pref:
-            pr = prior_scale * pc
-            tot = sp + pr
-            if pref not in results or tot < results[pref][0]:
-                results[pref] = (tot, sp, pr)
-        for txt, c_prior, fs, _ls, c_ns, _can_loop in completions[u]:
-            if (nsyl + c_ns) > 8:
-                continue
-            pr = prior_scale * (pc + c_prior + trans_cost(psyl, fs, c_ns))
-            out_txt = f"{pref}'{txt}" if pref else txt
-            tot = sp + pr
-            if out_txt not in results or tot < results[out_txt][0]:
-                results[out_txt] = (tot, sp, pr)
-
-    ranked = sorted(results.items(), key=lambda kv: kv[1][0])[:6]
-    return [(k, round(v[0], 3), round(v[1], 3), round(v[2], 3)) for k, v in ranked]
-
-
-def eval_sd_traces(model: nn.Module, device: torch.device, trie_full, trie_ablated):
-    trace_file = Path(os.environ.get("KB_SWIPE_EVAL_TRACES", "./sd_eval_traces.jsonl"))
-    if not trace_file.is_file():
-        return
-    rows = [json.loads(line) for line in trace_file.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
-    targets = [
-        (0, "ni'hao (Trace#0 +200px fix)", +200.0 / 60.5729),
-        (1, "ni'hao (Trace#1)", 0.0),
-        (3, "ni'hao (Trace#3)", 0.0),
-        (4, "shou'wang'xian'feng (Trace#4)", 0.0),
-        (5, "guai'wu'lie'ren (Trace#5)", 0.0),
-    ]
+def evaluate_loader(model: nn.Module, loader: DataLoader, ctc_loss: nn.CTCLoss, device: torch.device):
     model.eval()
-    print("  --- Zero-Shot Steam Deck Real User Traces ---", flush=True)
+    exact, tot, loss_acc, n_b = 0, 0, 0.0, 0
+    ed_sum, ch_sum = 0, 0
     with torch.no_grad():
-        for idx, label, dy_fix in targets:
-            r = rows[idx]
-            keys = np.array(r["key_cxcyrxry"], dtype=np.float32)
-            pts = np.array(
-                [(float(p["x"]), float(p["y"]) + dy_fix, float(p["t"]), float(p.get("seg", 0))) for p in r["points"]],
-                dtype=np.float32,
-            )
-            cell_pts, kx, ky, _ = normalize_to_cell(pts, keys)
-            fr = resample_cell_points(cell_pts)
-            feats = extract_features_from_cell(fr, kx, ky)
-            xt = torch.from_numpy(feats[None, :, :]).to(device)
-            lt = torch.tensor([len(feats)], dtype=torch.int32, device=device)
-            lp = model(xt, lt)[0].cpu().numpy()
-            greedy = greedy_decode_batch(lp[None, :, :], np.array([len(feats)]))[0]
-            top_full = ctc_decode_zh_trie(lp, trie_full, beam_width=96)
-            if idx in (4, 5):
-                top_no4 = ctc_decode_zh_trie(lp, trie_ablated, beam_width=96)
-                print(
-                    f"  [{label}] T={len(feats)} greedy='{greedy}'\n"
-                    f"     full_trie : {[x[0] for x in top_full[:4]]} (cost={top_full[0][1] if top_full else None})\n"
-                    f"     NO-4CHAR  : {[x[0] for x in top_no4[:4]]} (cost={top_no4[0][1] if top_no4 else None})",
-                    flush=True,
-                )
-            else:
-                print(f"  [{label}] T={len(feats)} greedy='{greedy}' -> {[x[0] for x in top_full[:4]]}", flush=True)
-
-
-def export_c_weights(model: SwipeCtcTcnNet, out_bin: Path):
-    """Export deterministic FP16 TCN weight blob with header magic 'KBTN' v1 for C99 loader."""
-    sd = model.state_dict()
-    ordered_keys = [
-        "in_linear.weight", "in_linear.bias",
-        "in_norm.weight", "in_norm.bias",
-    ]
-    for b in range(NUM_BLOCKS):
-        ordered_keys.extend([
-            f"blocks.{b}.norm.weight", f"blocks.{b}.norm.bias",
-            f"blocks.{b}.conv.weight", f"blocks.{b}.conv.bias",
-            f"blocks.{b}.pw.weight", f"blocks.{b}.pw.bias",
-        ])
-    ordered_keys.extend([
-        "head_norm.weight", "head_norm.bias",
-        "head.weight", "head.bias",
-    ])
-    with out_bin.open("wb") as f:
-        f.write(struct.pack("<4sIIIIII", b"KBTN", 1, FEAT_DIM, CONV_DIM, NUM_BLOCKS, NUM_CLASSES, len(ordered_keys)))
-        tot_params = 0
-        for k in ordered_keys:
-            arr = sd[k].detach().cpu().numpy().astype(np.float16).ravel()
-            tot_params += arr.size
-            f.write(struct.pack("<I", arr.size))
-            f.write(arr.tobytes())
-    print(f"[Export] Wrote {tot_params} FP16 params ({out_bin.stat().st_size / 1024:.1f} KiB) -> {out_bin}", flush=True)
+        for feats, tgts, in_lens, tgt_lens in loader:
+            feats_d = feats.to(device, non_blocking=True)
+            log_p = model(feats_d, in_lens.to(device, non_blocking=True))
+            vl = ctc_loss(log_p.transpose(0, 1).float(), tgts.to(device), in_lens, tgt_lens)
+            if math.isfinite(float(vl.item())):
+                loss_acc += float(vl.item())
+                n_b += 1
+            preds = greedy_decode_batch(log_p.cpu().numpy(), in_lens.numpy())
+            pos = 0
+            t_np = tgts.numpy()
+            for i, tl in enumerate(tgt_lens.numpy()):
+                gt = "".join(chr(97 + int(c)) for c in t_np[pos : pos + tl])
+                pos += tl
+                if preds[i] == gt:
+                    exact += 1
+                ed_sum += _edit_distance(preds[i], gt)
+                ch_sum += max(1, len(gt))
+                tot += 1
+    mean_loss = loss_acc / max(1, n_b)
+    exact_pct = 100.0 * exact / max(1, tot)
+    char_acc_pct = max(0.0, 100.0 * (1.0 - ed_sum / max(1, ch_sum)))
+    return mean_loss, exact_pct, char_acc_pct
 
 
 def main():
@@ -944,36 +1176,63 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[Init] Device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'cpu'})", flush=True)
 
-    layouts = load_layouts()
+    layouts = ensure_layouts_and_caches()
     tr_data, dv_data, kx_table, ky_table, layout_names = load_cached_splits(layouts)
     qwerty_id = layout_names.index("qwerty")
-
-    zh_json = Path(os.environ.get("KB_SWIPE_ZH_LEXICON", "./zh_lexicon.json"))
-    trie_full = build_eval_zh_trie(zh_json)
-    trie_ablated = build_eval_zh_trie(zh_json, remove_phrases={"shou'wang'xian'feng", "guai'wu'lie'ren"})
+    print(f"[Data] train_swipes={len(tr_data[3]):,} dev_swipes={len(dv_data[3]):,} layouts={layout_names}", flush=True)
 
     train_ds = SwipeCtcDataset(tr_data, kx_table, ky_table, qwerty_id=qwerty_id, training=True)
     sample_weights = train_ds.build_char_balanced_weights()
-    sampler = WeightedRandomSampler(torch.from_numpy(sample_weights), num_samples=len(train_ds), replacement=True)
+    steps_samples = min(len(train_ds), int(os.environ.get("KB_SWIPE_EPOCH_SAMPLES", "220000")))
+    sampler = WeightedRandomSampler(torch.from_numpy(sample_weights), num_samples=steps_samples, replacement=True)
 
-    dv_sub = (dv_data[0], dv_data[1][:8001], dv_data[2][:8000], dv_data[3][:8000])
-    dev_ds = SwipeCtcDataset(dv_sub, kx_table, ky_table, qwerty_id=qwerty_id, training=False)
+    n_dev = min(8000, len(dv_data[3]))
+    dv_sub = (dv_data[0], dv_data[1][: n_dev + 1], dv_data[2][:n_dev], dv_data[3][:n_dev])
+    dev_clean_ds = SwipeCtcDataset(dv_sub, kx_table, ky_table, qwerty_id=qwerty_id, training=False, eval_widescreen_degraded=False)
+    dev_wide_ds = SwipeCtcDataset(dv_sub, kx_table, ky_table, qwerty_id=qwerty_id, training=False, eval_widescreen_degraded=True)
+    zh_wide_ds = MandarinWidescreenEvalDataset(kx_table[qwerty_id], ky_table[qwerty_id], n_samples=600)
 
-    train_loader = DataLoader(train_ds, batch_size=384, sampler=sampler, num_workers=6, pin_memory=True, collate_fn=collate_ctc, persistent_workers=True)
-    dev_loader = DataLoader(dev_ds, batch_size=384, shuffle=False, num_workers=2, pin_memory=True, collate_fn=collate_ctc)
+    n_workers = int(os.environ.get("KB_SWIPE_WORKERS", "0" if os.name == "nt" else "6"))
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=384,
+        sampler=sampler,
+        num_workers=n_workers,
+        pin_memory=(device.type == "cuda"),
+        collate_fn=collate_ctc,
+        persistent_workers=(n_workers > 0),
+    )
+    dev_clean_loader = DataLoader(dev_clean_ds, batch_size=384, shuffle=False, num_workers=0, pin_memory=(device.type == "cuda"), collate_fn=collate_ctc)
+    dev_wide_loader = DataLoader(dev_wide_ds, batch_size=384, shuffle=False, num_workers=0, pin_memory=(device.type == "cuda"), collate_fn=collate_ctc)
+    zh_wide_loader = DataLoader(zh_wide_ds, batch_size=200, shuffle=False, num_workers=0, pin_memory=(device.type == "cuda"), collate_fn=collate_ctc)
 
     model = SwipeCtcTcnNet().to(device)
     print(f"[Model] SwipeCtcTcnNet parameters: {sum(p.numel() for p in model.parameters()):,}", flush=True)
 
-    epochs = 8
-    optimizer = torch.optim.AdamW(model.parameters(), lr=2.8e-3, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer, max_lr=2.8e-3, epochs=epochs, steps_per_epoch=len(train_loader), pct_start=0.12
-    )
     ctc_loss = nn.CTCLoss(blank=BLANK_IDX, zero_infinity=True)
+    warm_bin = os.environ.get("KB_SWIPE_INIT_WEIGHTS", "").strip()
+    if warm_bin and Path(warm_bin).is_file():
+        load_c_weights(model, Path(warm_bin))
+        c_loss0, c_ex0, c_ca0 = evaluate_loader(model, dev_clean_loader, ctc_loss, device)
+        w_loss0, w_ex0, w_ca0 = evaluate_loader(model, dev_wide_loader, ctc_loss, device)
+        z_loss0, z_ex0, z_ca0 = evaluate_loader(model, zh_wide_loader, ctc_loss, device)
+        print(
+            f"[Epoch 00 (v1 Baseline)] "
+            f"clean_loss={c_loss0:.4f} clean_exact={c_ex0:.2f}% (char={c_ca0:.2f}%) | "
+            f"wide_loss={w_loss0:.4f} wide_exact={w_ex0:.2f}% (char={w_ca0:.2f}%) | "
+            f"zh_wide_loss={z_loss0:.4f} zh_wide_char_acc={z_ca0:.2f}%",
+            flush=True,
+        )
+
+    epochs = int(os.environ.get("KB_SWIPE_EPOCHS", "8"))
+    max_lr = float(os.environ.get("KB_SWIPE_MAX_LR", "1.2e-3" if (warm_bin and Path(warm_bin).is_file()) else "2.8e-3"))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=max_lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer, max_lr=max_lr, epochs=epochs, steps_per_epoch=len(train_loader), pct_start=0.15
+    )
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
 
-    best_val_loss = 1e9
+    best_composite = 1e9
     for ep in range(1, epochs + 1):
         t0 = time.time()
         model.train()
@@ -985,6 +1244,8 @@ def main():
             with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
                 log_p = model(feats, in_lens.to(device, non_blocking=True))
                 loss = ctc_loss(log_p.transpose(0, 1).float(), tgts, in_lens, tgt_lens)
+            if not math.isfinite(float(loss.item())):
+                continue
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -996,42 +1257,22 @@ def main():
             loss_sum += float(loss.item())
             n_batches += 1
 
-        model.eval()
-        exact, tot, val_loss, vb = 0, 0, 0.0, 0
-        with torch.no_grad():
-            for feats, tgts, in_lens, tgt_lens in dev_loader:
-                feats_d = feats.to(device, non_blocking=True)
-                log_p = model(feats_d, in_lens.to(device, non_blocking=True))
-                vl = ctc_loss(log_p.transpose(0, 1).float(), tgts.to(device), in_lens, tgt_lens)
-                val_loss += float(vl.item())
-                vb += 1
-                preds = greedy_decode_batch(log_p.cpu().numpy(), in_lens.numpy())
-                pos = 0
-                t_np = tgts.numpy()
-                for i, tl in enumerate(tgt_lens.numpy()):
-                    gt = "".join(chr(97 + int(c)) for c in t_np[pos : pos + tl])
-                    pos += tl
-                    if preds[i] == gt:
-                        exact += 1
-                    tot += 1
-
-        v_loss = val_loss / max(1, vb)
-        greedy_acc = 100.0 * exact / max(1, tot)
+        c_loss, c_ex, c_ca = evaluate_loader(model, dev_clean_loader, ctc_loss, device)
+        w_loss, w_ex, w_ca = evaluate_loader(model, dev_wide_loader, ctc_loss, device)
+        z_loss, z_ex, z_ca = evaluate_loader(model, zh_wide_loader, ctc_loss, device)
+        composite = 0.42 * c_loss + 0.35 * w_loss + 0.23 * z_loss
         dt = time.time() - t0
         print(
-            f"[Epoch {ep:02d}/{epochs}] train_loss={loss_sum/max(1,n_batches):.4f} "
-            f"val_loss={v_loss:.4f} en_dev_greedy_exact={greedy_acc:.2f}% ({dt:.1f}s)",
+            f"[Epoch {ep:02d}/{epochs}] train={loss_sum/max(1,n_batches):.4f} | "
+            f"clean={c_loss:.4f} (ex={c_ex:.2f}%, ch={c_ca:.2f}%) | "
+            f"wide={w_loss:.4f} (ex={w_ex:.2f}%, ch={w_ca:.2f}%) | "
+            f"zh_wide={z_loss:.4f} (ch={z_ca:.2f}%) | comp={composite:.4f} ({dt:.1f}s)",
             flush=True,
         )
-        if v_loss < best_val_loss:
-            best_val_loss = v_loss
+        if composite < best_composite:
+            best_composite = composite
             torch.save(model.state_dict(), OUT_DIR / "best_swipe_tcn.pt")
             export_c_weights(model, OUT_DIR / "kb_swipe_ctc_weights_fp16.bin")
-
-        try:
-            eval_sd_traces(model, device, trie_full, trie_ablated)
-        except Exception as exc:
-            print(f"  [Warn] eval_sd_traces error: {exc}", flush=True)
 
 
 if __name__ == "__main__":

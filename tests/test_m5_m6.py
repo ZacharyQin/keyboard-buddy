@@ -728,6 +728,31 @@ class TestM5M6(unittest.TestCase):
                     top_k=5,
                 )
                 self.assertEqual(c_monu[0].text, "mo'nu")
+                # Strict u != v rule: elastic arcs must NEVER conflate mo'nu into mo'nv
+                self.assertNotIn("mo'nv", [x.text for x in c_monu[:3]])
+
+                # Direction 2A: P-Trie-constrained medial-glide elision (e.g. 'xan' -> 'xian' inside xian'zai / zai'jian)
+                c_elided = c_dec.decode_pinyin(
+                    {"mode": "touch", "points": {"touch": _interp_stroke(centers, "zaijan")}},
+                    keys,
+                    top_k=5,
+                )
+                self.assertIn("zai'jian", [x.text for x in c_elided])
+
+                # Direction 2B: Dual-pass SHARK2 radial elastic expansion recovers 0.66x shrunk wide-screen phrase
+                raw_rgzn = _interp_stroke(centers, "rengongzhineng")
+                mx = sum(p["x"] for p in raw_rgzn) / len(raw_rgzn)
+                my = sum(p["y"] for p in raw_rgzn) / len(raw_rgzn)
+                shrunk_rgzn = [
+                    {"x": mx + 0.66 * (p["x"] - mx), "y": my + 0.68 * (p["y"] - my), "t": p["t"]}
+                    for p in raw_rgzn
+                ]
+                c_shrunk = c_dec.decode_pinyin(
+                    {"mode": "touch", "points": {"touch": shrunk_rgzn}},
+                    keys,
+                    top_k=6,
+                )
+                self.assertIn("ren'gong'zhi'neng", [x.text for x in c_shrunk])
 
             # Verify rerank_pinyin_paths_with_rime uses known_phrase_fn instead of penalizing prefix-sharing words
             class _PrefixWordRime:

@@ -766,7 +766,7 @@ class OptionalNativeSoCtcEncoder:
         self,
         raw_points: Sequence[dict[str, Any]],
         layout: KeyLayout,
-        beam_width: int = 96,
+        beam_width: int = 144,
         top_k: int = 6,
         max_syllables: int = 10,
     ) -> list[DecodedCandidate] | None:
@@ -800,56 +800,133 @@ class OptionalNativeSoCtcEncoder:
         if t_frames <= 0 or is_tap.value != 0:
             return []
 
-        lp_buf = (ctypes.c_float * (27 * t_frames))()
-        try:
-            rc = int(self._score_fn(frames_buf, t_frames, keys_buf, 26, lp_buf))
-        except Exception:
-            return None
-        if rc != 0:
-            return None
-
         k_cap = max(1, int(top_k))
-        out_txt = ctypes.create_string_buffer(k_cap * 128)
-        out_costs = (ctypes.c_float * (k_cap * 3))()
-        try:
-            n_out = int(
-                self._decode_ptrie_fn(
-                    ctypes.c_void_p(self._ptrie_handle),
-                    lp_buf,
-                    t_frames,
-                    max(16, int(beam_width)),
-                    max(1, int(max_syllables)),
-                    0.55,
-                    0.75,
-                    k_cap,
-                    out_txt,
-                    out_costs,
+
+        def _score_and_decode(
+            f_buf: ctypes.Array[ctypes.c_float],
+            n_f: int,
+            bw: int,
+            deform_penalty: float = 0.0,
+        ) -> list[DecodedCandidate] | None:
+            lp_local = (ctypes.c_float * (27 * n_f))()
+            try:
+                rc_local = int(self._score_fn(f_buf, n_f, keys_buf, 26, lp_local))
+            except Exception:
+                return None
+            if rc_local != 0:
+                return None
+            out_txt_local = ctypes.create_string_buffer(k_cap * 128)
+            out_costs_local = (ctypes.c_float * (k_cap * 3))()
+            try:
+                n_local = int(
+                    self._decode_ptrie_fn(
+                        ctypes.c_void_p(self._ptrie_handle),
+                        lp_local,
+                        n_f,
+                        max(16, int(bw)),
+                        max(1, int(max_syllables)),
+                        0.55,
+                        0.75,
+                        k_cap,
+                        out_txt_local,
+                        out_costs_local,
+                    )
                 )
-            )
-        except Exception:
-            return None
-        if n_out < 0:
+            except Exception:
+                return None
+            if n_local < 0:
+                return None
+            cands_local: list[DecodedCandidate] = []
+            raw_b = out_txt_local.raw
+            for idx in range(n_local):
+                txt_b = raw_b[idx * 128 : (idx + 1) * 128].split(b"\x00", 1)[0]
+                text = txt_b.decode("utf-8", errors="replace")
+                if not text:
+                    continue
+                tot = float(out_costs_local[3 * idx]) + deform_penalty
+                sp = float(out_costs_local[3 * idx + 1]) + deform_penalty
+                pr = float(out_costs_local[3 * idx + 2])
+                cands_local.append(
+                    DecodedCandidate(
+                        text=text,
+                        cost=round(tot, 4),
+                        spatial_cost=round(sp, 4),
+                        prior_cost=round(pr, 4),
+                    )
+                )
+            return cands_local
+
+        pass0 = _score_and_decode(frames_buf, t_frames, beam_width, deform_penalty=0.0)
+        if pass0 is None:
             return None
 
-        out: list[DecodedCandidate] = []
-        raw_bytes = out_txt.raw
-        for idx in range(n_out):
-            txt_b = raw_bytes[idx * 128 : (idx + 1) * 128].split(b"\x00", 1)[0]
-            text = txt_b.decode("utf-8", errors="replace")
-            if not text:
-                continue
-            tot = float(out_costs[3 * idx])
-            sp = float(out_costs[3 * idx + 1])
-            pr = float(out_costs[3 * idx + 2])
-            out.append(
-                DecodedCandidate(
-                    text=text,
-                    cost=round(tot, 4),
-                    spatial_cost=round(sp, 4),
-                    prior_cost=round(pr, 4),
-                )
-            )
-        return out
+        best_by_text: dict[str, DecodedCandidate] = {c.text: c for c in pass0}
+
+        # Direction 2B: SHARK2-inspired dual-pass elastic radial expansion around trajectory centroid
+        # Triggered ONLY on genuinely horizontally compressed multi-syllable gestures (never on y_span alone,
+        # so 2-row words like di'lou stay untouched), and re-resampled via _resample_fn at exact ds=0.30!
+        if t_frames >= 20:
+            xs = [float(frames_buf[4 * i]) for i in range(t_frames)]
+            ys = [float(frames_buf[4 * i + 1]) for i in range(t_frames)]
+            kx_vals = [float(layout.centers[k][0]) for k in range(26)]
+            ky_vals = [float(layout.centers[k][1]) for k in range(26)]
+            kx_min, kx_max = min(kx_vals), max(kx_vals)
+            ky_min, ky_max = min(ky_vals), max(ky_vals)
+            kb_w = max(1.0, kx_max - kx_min)
+            kb_h = max(0.5, ky_max - ky_min)
+            x_span = max(xs) - min(xs)
+            y_span = max(ys) - min(ys)
+            plen = float(path_len.value)
+
+            if x_span < 0.70 * kb_w and plen >= 1.85 * max(1.2, x_span):
+                mx_r = sum(float(raw_arr[4 * i]) for i in range(n_raw)) / float(n_raw)
+                my_r = sum(float(raw_arr[4 * i + 1]) for i in range(n_raw)) / float(n_raw)
+                sx = min(1.38, max(1.18, (0.86 * kb_w) / max(2.0, x_span)))
+                sy = min(1.32, 1.0 + 0.72 * (sx - 1.0)) if y_span < 0.72 * kb_h else 1.04
+                exp_raw_arr = array.array("f", raw_arr)
+                x_lo, x_hi = kx_min - 0.30, kx_max + 0.30
+                y_lo, y_hi = ky_min - 0.30, ky_max + 0.30
+                for i in range(n_raw):
+                    base = 4 * i
+                    ex = mx_r + (float(raw_arr[base]) - mx_r) * sx
+                    ey = my_r + (float(raw_arr[base + 1]) - my_r) * sy
+                    exp_raw_arr[base] = x_lo if ex < x_lo else (x_hi if ex > x_hi else ex)
+                    exp_raw_arr[base + 1] = y_lo if ey < y_lo else (y_hi if ey > y_hi else ey)
+                exp_raw_buf = (ctypes.c_float * len(exp_raw_arr)).from_buffer(exp_raw_arr)
+                exp_frames_buf = (ctypes.c_float * (4 * 224))()
+                exp_tap = ctypes.c_int(0)
+                exp_plen = ctypes.c_float(0.0)
+                try:
+                    t_exp = int(
+                        self._resample_fn(
+                            exp_raw_buf,
+                            n_raw,
+                            keys_buf,
+                            26,
+                            exp_frames_buf,
+                            224,
+                            ctypes.byref(exp_tap),
+                            ctypes.byref(exp_plen),
+                        )
+                    )
+                except Exception:
+                    t_exp = 0
+                if t_exp > 0 and exp_tap.value == 0:
+                    deform_pen = 1.12 + 1.25 * (max(0.0, sx - 1.0) + 0.4 * max(0.0, sy - 1.0))
+                    pass1 = _score_and_decode(
+                        exp_frames_buf,
+                        t_exp,
+                        max(32, int(beam_width * 0.80)),
+                        deform_penalty=deform_pen,
+                    )
+                    if pass1:
+                        for cand in pass1:
+                            prev_c = best_by_text.get(cand.text)
+                            if prev_c is None or cand.cost < prev_c.cost:
+                                best_by_text[cand.text] = cand
+
+        merged = sorted(best_by_text.values(), key=lambda c: (c.cost, c.text))
+        return merged[:k_cap]
 
     @staticmethod
     def _make_keys_buf(layout: KeyLayout) -> ctypes.Array[ctypes.c_float]:
