@@ -768,7 +768,7 @@ class OptionalNativeSoCtcEncoder:
         layout: KeyLayout,
         beam_width: int = 96,
         top_k: int = 6,
-        max_syllables: int = 8,
+        max_syllables: int = 10,
     ) -> list[DecodedCandidate] | None:
         if not self.has_native_ptrie:
             return None
@@ -1014,7 +1014,7 @@ class OptionalNativeSoCtcEncoder:
         loop_syllables: bool,
         beam_width: int,
         top_k: int,
-        max_syllables: int = 8,
+        max_syllables: int = 10,
     ) -> list[DecodedCandidate] | None:
         if not self.has_native_trie_decoder:
             return None
@@ -1609,7 +1609,7 @@ def _decode_single_stream_trie(
     beam_width: int,
     top_k: int,
     max_depth: int,
-    max_syllables: int = 8,
+    max_syllables: int = 10,
 ) -> list[DecodedCandidate]:
     """1-Cursor beam search over English Prefix-Trie or Mandarin Phrase-Skeleton + Bigram Trie."""
     m = table.m
@@ -1758,7 +1758,7 @@ def _decode_dual_stream_trie(
     beam_width: int,
     top_k: int,
     max_depth: int,
-    max_syllables: int = 8,
+    max_syllables: int = 10,
 ) -> list[DecodedCandidate]:
     """2-Cursor `(idx_L, idx_R)` shared-Trie beam search synthesizing ONE word/phrase."""
     m_l = left_table.m
@@ -2165,7 +2165,7 @@ class SwipeDecoder:
                         layout,
                         beam_width=96,
                         top_k=top_k,
-                        max_syllables=8,
+                        max_syllables=10,
                     )
                     if ptrie_res is not None:
                         return ptrie_res
@@ -2177,7 +2177,7 @@ class SwipeDecoder:
                         loop_syllables=True,
                         beam_width=96,
                         top_k=top_k,
-                        max_syllables=8,
+                        max_syllables=10,
                     )
                     if native_res is not None:
                         return native_res
@@ -2195,7 +2195,7 @@ class SwipeDecoder:
                 beam_width=88 if long_phrase else 64,
                 top_k=top_k,
                 max_depth=32 if long_phrase else 26,
-                max_syllables=8,
+                max_syllables=10,
             )
         return _decode_dual_stream_trie(
             _StreamCostTable(streams[0], layout),
@@ -2205,7 +2205,7 @@ class SwipeDecoder:
             beam_width=80 if long_phrase else 60,
             top_k=top_k,
             max_depth=32 if long_phrase else 26,
-            max_syllables=8,
+            max_syllables=10,
         )
 
 

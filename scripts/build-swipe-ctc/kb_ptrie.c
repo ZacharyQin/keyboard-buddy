@@ -17,7 +17,7 @@
 #define PT_MAX_SYLS 432
 #define PT_MAX_LNODES 600
 #define PT_MAX_PHRASE_LEN 6
-#define PT_MAX_DECODE_SYLS 8
+#define PT_MAX_DECODE_SYLS 10
 #define PT_BLANK_IDX 26
 #define PT_NUM_CLASSES 27
 #define PT_NEG_INF (-1.0e18f)
@@ -1124,7 +1124,7 @@ int kb_swipe_ctc_decode_ptrie(
                         }
 
                         /* Branch B: Word-boundary loop back to root p_node=0 for multi-word / OOV sequences */
-                        if (allow_root[fk] && tr->pnodes[pv].prior_q12 != PT_NO_PRIOR && tr->pnodes[pv].depth <= 3u) {
+                        if (allow_root[fk] && tr->pnodes[pv].prior_q12 != PT_NO_PRIOR && tr->pnodes[pv].depth <= 5u) {
                             float word_pr = q12_to_prior(tr->pnodes[pv].prior_q12);
                             float loop_pen = (tr->pnodes[pv].depth == 1u) ? 0.94f : 0.40f;
                             pt_table_upsert(&nxt, 0, 0, next_ns, nsyl_arr, 1,
