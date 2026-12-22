@@ -37,16 +37,16 @@ python3 scripts/bench-swipe/build_benchmark.py
 python3 scripts/bench-swipe/run_benchmark.py --compare-kinematic
 ```
 
-## 4. Baseline Leaderboard (`tcn-ctc-d-v3` vs `kinematic`)
+## 4. Baseline Leaderboard (`tcn-ctc-d-v4` vs `tcn-ctc-d-v3` vs `kinematic`)
 
-| Track & Regime | `ctc_v3` Top-1 / Slot-1 | `ctc_v3` Page-0 (Top-5) | `ctc_v3` Avg Latency | `kinematic` Top-1 / Slot-1 | `kinematic` Page-0 (Top-5) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Track 1: EN How-We-Swipe 500 (`clean_tps`)** | **90.2%** | **97.8%** | `3.9 ms` | 79.2% | 84.4% |
-| **Track 1: EN How-We-Swipe 500 (`deck_natural`)** | **88.0%** | **97.0%** | `3.3 ms` | 71.6% | 81.0% |
-| **Track 1: EN How-We-Swipe 500 (`deck_extreme`)** | **78.2%** | **92.8%** | `2.8 ms` | 32.8% | 45.4% |
-| **Track 2: EN FUTO Held-out 300 (`clean_tps`)** | **96.3%** | **99.7%** | `2.8 ms` | 87.7% | 93.0% |
-| **Track 2: EN FUTO Held-out 300 (`deck_natural`)** | **94.3%** | **98.7%** | `2.4 ms` | 74.3% | 83.7% |
-| **Track 3: ZH Human-Spliced 200 (`clean_tps`)** | **50.0%** | **55.5%** | `18.2 ms` | 19.5% | 22.5% |
-| **Track 3: ZH Human-Spliced 200 (`deck_natural`)** | **47.0%** | **51.0%** | `21.2 ms` | 9.5% | 11.0% |
-| **Track 3: ZH Human-Spliced 200 (`deck_extreme`)** | **32.0%** | **36.0%** | `27.9 ms` | 1.0% | 1.0% |
-| **Track 4: ZH SD Hardware Golden 24 (`real_device`)** | **83.3%** | **100.0%** | `13.9 ms` | 33.3% | 50.0% |
+| Track & Regime | `ctc_v4` Top-1 / Slot-1 | `ctc_v4` Page-0 (Top-5) | `ctc_v3` Page-0 (Top-5) | `kinematic` Page-0 (Top-5) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Track 1: EN How-We-Swipe 500 (`clean_tps`)** | **94.4%** | **99.4%** | 99.2% | 84.4% |
+| **Track 1: EN How-We-Swipe 500 (`deck_natural`)** | **90.0%** | **98.6%** | 98.6% | 81.0% |
+| **Track 1: EN How-We-Swipe 500 (`deck_extreme`)** | **80.6%** | **94.4%** | 94.6% | 45.4% |
+| **Track 2: EN FUTO Held-out 300 (`clean_tps`)** | **96.0%** | **99.7%** | 99.7% | 93.0% |
+| **Track 2: EN FUTO Held-out 300 (`deck_natural`)** | **94.0%** | **99.0%** | 99.0% | 83.7% |
+| **Track 3: ZH Human-Spliced 200 (`clean_tps`)** | **68.0%** | **76.5%** | 73.0% | 22.5% |
+| **Track 3: ZH Human-Spliced 200 (`deck_natural`)** | **68.5%** | **74.0%** | 63.5% | 11.0% |
+| **Track 3: ZH Human-Spliced 200 (`deck_extreme`)** | **52.0%** | **57.0%** | 53.5% | 1.0% |
+| **Track 4: ZH SD Hardware Golden 24 (`real_device`)** | **79.2%** | **95.8%** (`clean` **100.0%**) | 100.0% | 50.0% |

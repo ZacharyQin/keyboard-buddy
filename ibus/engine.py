@@ -143,12 +143,12 @@ def rerank_pinyin_paths_with_rime(
     evaluated.sort(key=lambda item: (item[0], item[1].cost))
     best_fused, best_cand, best_words = evaluated[0]
 
-    # Interleave up to 2 high-confidence distinct Top-1 phrases from close runner-up paths
+    # Interleave up to 3 high-confidence distinct Top-1 phrases from acoustically close runner-up paths
     override: list[str] = [best_words[0]]
     seen: set[str] = {best_words[0]}
     alt_added = 0
     for fused, _cand, words in evaluated[1:]:
-        if alt_added >= 2 or (fused - best_fused) > 1.35:
+        if alt_added >= 3 or (fused - best_fused) > 1.85:
             continue
         alt_top = words[0]
         if alt_top not in seen and alt_top not in best_words[:2]:

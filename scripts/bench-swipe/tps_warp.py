@@ -373,48 +373,88 @@ def align_stroke_to_letters(
     dedup_letters: str,
     sd_centers: dict[str, tuple[float, float]],
     max_miss_px: float,
+    sd_unit: float = STEAM_DECK_KEY_UNIT,
 ) -> list[int] | None:
     """
-    Monotone dynamic-programming alignment finding frame indices 0 == idx[0] < idx[1] < ... < idx[M-1] == N-1
-    closest to target Steam Deck key centers, returning None if any anchor misses by > max_miss_px.
+    Monotone dynamic-programming alignment finding frame indices idx[0] < idx[1] < ... < idx[M-1]
+    closest to target Steam Deck key centers, enforcing per-transition physical arc-length and
+    duration bounds so repeated-letter words never capture intermediate detour loops.
     """
     m = len(dedup_letters)
     n = len(pts)
     if m < 2 or n < m + 2:
         return None
 
-    # Force first letter at frame 0 (or within first 2 frames) and last letter at frame n-1
+    cum_len = [0.0] * n
+    for k in range(1, n):
+        cum_len[k] = cum_len[k - 1] + math.hypot(
+            float(pts[k]["x"]) - float(pts[k - 1]["x"]),
+            float(pts[k]["y"]) - float(pts[k - 1]["y"]),
+        )
+
     inf = 1e18
     dp = [[inf] * n for _ in range(m)]
     back = [[-1] * n for _ in range(m)]
+    miss_sq = max_miss_px * max_miss_px
 
     c0x, c0y = sd_centers[dedup_letters[0]]
-    d0_sq = (pts[0]["x"] - c0x) ** 2 + (pts[0]["y"] - c0y) ** 2
-    if d0_sq > max_miss_px * max_miss_px:
+    has_start = False
+    for t0 in range(min(3, n - m + 1)):
+        d0_sq = (float(pts[t0]["x"]) - c0x) ** 2 + (float(pts[t0]["y"]) - c0y) ** 2
+        if d0_sq <= miss_sq and cum_len[t0] <= 0.65 * sd_unit:
+            dp[0][t0] = d0_sq
+            has_start = True
+    if not has_start:
         return None
-    dp[0][0] = d0_sq
 
     for j in range(1, m):
+        px_c, py_c = sd_centers[dedup_letters[j - 1]]
         cx, cy = sd_centers[dedup_letters[j]]
-        best_prev_val = inf
-        best_prev_idx = -1
+        chord_px = math.hypot(cx - px_c, cy - py_c)
+        max_arc_px = 1.42 * chord_px + 0.72 * sd_unit
+        max_dt_ms = 420.0 + 62.0 * (chord_px / max(1.0, sd_unit))
+
         t_min = j
         t_max = n - (m - j)
-        for t in range(t_min, t_max + 1):
-            if dp[j - 1][t - 1] < best_prev_val:
-                best_prev_val = dp[j - 1][t - 1]
-                best_prev_idx = t - 1
-            if best_prev_idx < 0:
-                continue
-            d2 = (pts[t]["x"] - cx) ** 2 + (pts[t]["y"] - cy) ** 2
-            if d2 <= max_miss_px * max_miss_px:
-                dp[j][t] = best_prev_val + d2
-                back[j][t] = best_prev_idx
+        valid_prev = [u for u in range(j - 1, t_max) if dp[j - 1][u] < inf * 0.5]
+        if not valid_prev:
+            return None
 
-    # Pick best ending frame in final 3 frames
-    end_t = min(range(max(m - 1, n - 3), n), key=lambda t: dp[m - 1][t])
-    if dp[m - 1][end_t] >= inf * 0.5:
+        for t in range(t_min, t_max + 1):
+            d2 = (float(pts[t]["x"]) - cx) ** 2 + (float(pts[t]["y"]) - cy) ** 2
+            if d2 > miss_sq:
+                continue
+            cur_arc = cum_len[t]
+            cur_tm = float(pts[t]["t"])
+            best_val = inf
+            best_u = -1
+            for u in valid_prev:
+                if u >= t:
+                    break
+                arc_seg = cur_arc - cum_len[u]
+                if arc_seg > max_arc_px:
+                    continue
+                dt_seg = cur_tm - float(pts[u]["t"])
+                if dt_seg > max_dt_ms:
+                    continue
+                # Penalize excess detour gently while favoring crisp key-center hits
+                detour_pen = 0.25 * max(0.0, arc_seg - chord_px) ** 2
+                cand = dp[j - 1][u] + d2 + detour_pen
+                if cand < best_val:
+                    best_val = cand
+                    best_u = u
+            if best_u >= 0:
+                dp[j][t] = best_val
+                back[j][t] = best_u
+
+    total_len = cum_len[-1]
+    end_candidates = [
+        t for t in range(max(m - 1, n - 4), n)
+        if dp[m - 1][t] < inf * 0.5 and (total_len - cum_len[t]) <= 0.65 * sd_unit
+    ]
+    if not end_candidates:
         return None
+    end_t = min(end_candidates, key=lambda t: dp[m - 1][t])
 
     idxs = [0] * m
     cur = end_t
@@ -446,7 +486,7 @@ class RealHumanSubstrokePool:
         pts: Sequence[dict[str, float]],
         word: str,
         max_per_ngram: int = 28,
-        max_miss_keys: float = 0.95,
+        max_miss_keys: float = 0.68,
     ) -> int:
         dedup = dedup_word_letters(word)
         idxs = align_stroke_to_letters(pts, dedup, self.sd_centers, max_miss_keys * self.sd_unit)

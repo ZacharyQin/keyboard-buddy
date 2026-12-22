@@ -18,7 +18,7 @@
 #define PT_MAX_LNODES 640
 #define PT_MAX_ELASTIC_PEERS 16
 #define PT_MAX_PHRASE_LEN 6
-#define PT_MAX_DECODE_SYLS 10
+#define PT_MAX_DECODE_SYLS 14
 #define PT_BLANK_IDX 26
 #define PT_NUM_CLASSES 27
 #define PT_NEG_INF (-1.0e18f)
@@ -1252,7 +1252,7 @@ int kb_swipe_ctc_decode_ptrie(
             /* 3. Advance inside L-Trie (syllable letter trie) */
             const int16_t* lrow = tr->l_children[s->l_node];
             for (int c = 0; c < 26; ++c) {
-                if (lp[c] < -8.5f && t > 0) continue;
+                if (lp[c] < -11.5f && t > 0) continue;
                 int16_t lv = lrow[c];
                 if (lv < 0) continue;
                 if (s->p_node == 0 && !tr->l_has_canon[lv]) continue;
@@ -1284,7 +1284,7 @@ int kb_swipe_ctc_decode_ptrie(
                                 pt_table_upsert(&nxt, 0, pv, next_ns, nsyl_arr, 0, s->n_edits,
                                                 PT_NEG_INF, ext_pnb, step_pc, (int8_t)c);
                             }
-                            if (tr->pnodes[pv].prior_q12 != PT_NO_PRIOR && tr->pnodes[pv].depth <= 5u) {
+                            if (tr->pnodes[pv].prior_q12 != PT_NO_PRIOR && tr->pnodes[pv].depth <= 6u) {
                                 float word_pr = q12_to_prior(tr->pnodes[pv].prior_q12);
                                 float loop_pen = (tr->pnodes[pv].depth == 1u) ? 0.94f : 0.40f;
                                 pt_table_upsert(&nxt, 0, 0, next_ns, nsyl_arr, 1, s->n_edits,
@@ -1448,18 +1448,25 @@ int kb_swipe_ctc_decode_ptrie(
     PtHarvest* harv = (PtHarvest*)malloc(sizeof(PtHarvest) * (size_t)max_harv);
     int n_harv = 0;
 
+    for (int allow_tail = 0; allow_tail <= 1 && n_harv == 0; ++allow_tail) {
     for (int bi = 0; bi < cur_n; ++bi) {
         const PtBeamState* s = &cur[bi];
-        if (s->l_node != 0 || s->n_syls == 0) continue;
+        if (s->n_syls == 0) continue;
+        if (!allow_tail) {
+            if (s->l_node != 0) continue;
+        } else {
+            if (s->n_syls < 2u) continue;
+        }
         if (s->n_edits > 0 && s->n_syls < 2u) continue;
 
+        float tail_pen = (allow_tail && s->l_node != 0) ? 1.65f : 0.0f;
         float final_pc = -1.0f;
         if (s->p_node == 0 && s->after_loop) {
             /* Undo the trailing loop_pen since stroke ended cleanly right after this word */
-            final_pc = s->pc - 0.40f;
+            final_pc = s->pc - 0.40f + tail_pen;
             if (final_pc < 0.0f) final_pc = 0.0f;
         } else if (s->p_node > 0 && tr->pnodes[s->p_node].prior_q12 != PT_NO_PRIOR) {
-            final_pc = s->pc + q12_to_prior(tr->pnodes[s->p_node].prior_q12);
+            final_pc = s->pc + q12_to_prior(tr->pnodes[s->p_node].prior_q12) + tail_pen;
         }
         if (final_pc < 0.0f) continue;
 
@@ -1493,6 +1500,7 @@ int kb_swipe_ctc_decode_ptrie(
             harv[n_harv].total = tot; harv[n_harv].spatial = sp; harv[n_harv].prior = pr;
             n_harv++;
         }
+    }
     }
 
     for (int i = 1; i < n_harv; ++i) {

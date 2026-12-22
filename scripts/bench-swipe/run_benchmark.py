@@ -227,7 +227,7 @@ def main() -> None:
     zh_spliced = _load_jsonl(bench_dir / "zh_hws_spliced_200.jsonl")
     zh_hw = _load_jsonl(bench_dir / "zh_sd_hardware_golden_24.jsonl")
 
-    modes = ["ctc_v3"] + (["kinematic"] if args.compare_kinematic else [])
+    modes = ["ctc_v4"] + (["kinematic"] if args.compare_kinematic else [])
     report: dict[str, Any] = {
         "benchmarkVersion": manifest["benchmarkVersion"],
         "zhSubstrokeProvenance": manifest["zhSubstrokeProvenance"],

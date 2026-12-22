@@ -2240,9 +2240,9 @@ class SwipeDecoder:
                     ptrie_res = self.encoder.decode_mandarin_ptrie(
                         single_raw,
                         layout,
-                        beam_width=96,
+                        beam_width=128,
                         top_k=top_k,
-                        max_syllables=10,
+                        max_syllables=12,
                     )
                     if ptrie_res is not None:
                         return ptrie_res
