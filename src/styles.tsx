@@ -1193,6 +1193,265 @@ export const kbStyles = `
   outline: none;
 }
 
+
+/* Interactive Simulated Virtual Keyboard Preview Stage in Appearance Studio */
+.kb-fullpage .kb-sim-stage {
+  position: relative;
+  width: 100%;
+  height: 274px;
+  border-radius: 12px;
+  background:
+    radial-gradient(280px 140px at 18% 22%, rgba(98, 217, 245, 0.16), transparent 72%),
+    radial-gradient(260px 150px at 82% 30%, rgba(194, 165, 255, 0.14), transparent 72%),
+    linear-gradient(180deg, #0f1826 0%, #090e17 100%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 10px 26px rgba(0, 0, 0, 0.38);
+  overflow: hidden;
+  user-select: none;
+}
+.kb-fullpage .kb-sim-hud {
+  position: relative;
+  z-index: 2;
+  height: 26px;
+  padding: 0 10px;
+  background: rgba(6, 10, 16, 0.68);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.075);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.kb-fullpage .kb-sim-hud-badge {
+  font-family: var(--kb-mono);
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--kb-mint);
+  white-space: nowrap;
+}
+.kb-fullpage .kb-sim-hud-output {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 58%;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+.kb-fullpage .kb-sim-hud-typed {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #eef5fc;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kb-fullpage .kb-sim-hud-clear {
+  font-size: 11px;
+  line-height: 1;
+  color: var(--kb-muted);
+  cursor: pointer;
+  padding: 0 2px;
+}
+.kb-fullpage .kb-sim-hud-clear:hover {
+  color: var(--kb-coral);
+}
+.kb-fullpage .kb-sim-backdrop {
+  position: absolute;
+  inset: 34px 16px 12px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  pointer-events: none;
+  z-index: 1;
+}
+.kb-fullpage .kb-sim-workshop-card {
+  border-radius: 9px;
+  padding: 7px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.kb-fullpage .kb-sim-workshop-card .kb-sim-art {
+  flex: 1;
+  min-height: 68px;
+  border-radius: 6px;
+}
+.kb-fullpage .kb-sim-workshop-card.c1 .kb-sim-art {
+  background: linear-gradient(135deg, rgba(52, 168, 216, 0.52), rgba(28, 76, 132, 0.42), rgba(123, 220, 197, 0.36));
+}
+.kb-fullpage .kb-sim-workshop-card.c2 .kb-sim-art {
+  background: linear-gradient(135deg, rgba(242, 145, 95, 0.5), rgba(168, 62, 88, 0.42), rgba(242, 196, 121, 0.35));
+}
+.kb-fullpage .kb-sim-workshop-card.c3 .kb-sim-art {
+  background: linear-gradient(135deg, rgba(154, 118, 245, 0.5), rgba(64, 88, 182, 0.44), rgba(98, 217, 245, 0.34));
+}
+.kb-fullpage .kb-sim-workshop-card > span {
+  display: block;
+  height: 5px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.16);
+}
+.kb-fullpage .kb-sim-osk {
+  position: absolute;
+  z-index: 5;
+  box-sizing: border-box;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  touch-action: none;
+  cursor: crosshair;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+.kb-fullpage .kb-sim-underlay {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+}
+.kb-fullpage .kb-sim-wallpaper {
+  position: absolute;
+  inset: 0;
+  background-repeat: no-repeat;
+  transform-origin: center;
+}
+.kb-fullpage .kb-sim-scrim {
+  position: absolute;
+  inset: 0;
+}
+.kb-fullpage .kb-sim-dragbar {
+  position: absolute;
+  top: -13px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 84px;
+  height: 12px;
+  border-radius: 999px;
+  background: rgba(15, 20, 29, 0.04);
+  border: 1px solid transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  touch-action: none;
+  z-index: 10;
+  transition: all 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.kb-fullpage .kb-sim-dragbar::after {
+  content: "";
+  width: 28px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: rgba(235, 243, 252, 0.25);
+  transition: all 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.kb-fullpage .kb-sim-dragbar:hover:not(.is-dragging) {
+  background: rgba(15, 20, 29, 0.38);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+.kb-fullpage .kb-sim-dragbar:hover:not(.is-dragging)::after {
+  width: 34px;
+  background: rgba(235, 243, 252, 0.6);
+}
+.kb-fullpage .kb-sim-dragbar.is-dragging {
+  cursor: grabbing;
+  background: rgba(14, 19, 28, 0.94);
+  border-color: rgba(255, 255, 255, 0.25);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.52);
+  transform: translateX(-50%) scale(1.05);
+}
+.kb-fullpage .kb-sim-dragbar.is-dragging::after {
+  width: 38px;
+  height: 3.5px;
+  background: var(--sim-accent, #62d9f5);
+  box-shadow: 0 0 8px var(--sim-accent, #62d9f5);
+}
+.kb-fullpage .kb-sim-ime-row {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  box-sizing: border-box;
+}
+.kb-fullpage .kb-sim-ime-preedit {
+  flex: 0 1 auto;
+  max-width: 22%;
+  min-width: 28px;
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  font-weight: 700;
+}
+.kb-fullpage .kb-sim-ime-preedit > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 2px;
+}
+.kb-fullpage .kb-sim-ime-cell {
+  flex: 1 1 auto;
+  min-width: 24px;
+  box-sizing: border-box;
+  cursor: pointer;
+}
+.kb-fullpage .kb-sim-ime-pill {
+  width: 100%;
+  height: 100%;
+  padding: 0 4px;
+  box-sizing: border-box;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 650;
+}
+.kb-fullpage .kb-sim-ime-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kb-fullpage .kb-sim-row {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  box-sizing: border-box;
+}
+.kb-fullpage .kb-sim-key-wrap {
+  box-sizing: border-box;
+  min-width: 0;
+}
+.kb-fullpage .kb-sim-keycap {
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 650;
+  line-height: 1;
+  transition: border-color 70ms ease, box-shadow 70ms ease;
+}
+.kb-fullpage .kb-sim-keycap > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.kb-fullpage .kb-sim-trail-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 8;
+}
+
 @container kb-page (min-width: 1120px) {
   .kb-fullpage .kb-page-nav {
     width: clamp(172px, 14cqi, 214px);

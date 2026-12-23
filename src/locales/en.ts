@@ -260,6 +260,10 @@ export const en = {
   phrasePresetLow: "Low",
   repoWorkspaceTile: "Rime Workspace Compiler",
   repoWorkspaceDesc: "Recompile active schema, extensions, and custom phrases into build/",
+  simStageBadge: "{width}% · ~{mm}mm · H {height}px · Gap {gap}px",
+  simPreviewLabel: "Live Tryout:",
+  simPreviewPlaceholder: "Swipe across keys or drag top handle...",
+  simHintInteractive: "Glide across keys to test swipe trail & candidates · drag top bar to position · tap 6 corner dots to snap",
 } as const;
 
 export type MessageKey = keyof typeof en;

@@ -530,7 +530,7 @@ export class OskAppearanceController {
   pointer-events: auto !important;
   -valve-app-region: no-drag !important;
   border-radius: 16px !important;
-  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.12) !important;
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.14) !important;
   transform: none !important;
   overflow: visible !important;
 }
@@ -543,12 +543,106 @@ export class OskAppearanceController {
 [id="virtual keyboard"][data-kb-no-focus="1"] [role="button"][data-key] > div img {
   filter: none !important;
 }
-/* Fluid Key Height Control (crisp native text, zero transform squash) */
-[id="virtual keyboard"][data-kb-floating="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key],
-[id="virtual keyboard"][data-kb-floating="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div {
-  min-height: var(--kb-key-height, 42px) !important;
-  max-height: var(--kb-key-height, 42px) !important;
+
+/* Fluid Row & Symmetric Horizontal/Vertical Key Spacing (inner > div respects top/bottom padding!) */
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"] {
+  background: transparent !important;
+  background-color: transparent !important;
+  margin: 0 !important;
 }
+[id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key] {
+  padding: var(--kb-key-pad, 2px) !important;
+  margin: 0 !important;
+  box-sizing: border-box !important;
+}
+[id="virtual keyboard"][data-kb-floating="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] {
+  height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
+  min-height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
+  max-height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key] > div {
+  width: 100% !important;
+  height: 100% !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  margin: 0 !important;
+  box-sizing: border-box !important;
+  border-radius: var(--kb-key-radius, 9px) !important;
+  border: 1px solid var(--kb-key-border, rgba(255, 255, 255, 0.14)) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 3px rgba(0, 0, 0, 0.34) !important;
+  transition: border-radius 120ms ease, background-color 90ms ease, border-color 90ms ease;
+}
+
+/* Row_IME Translucent Candidate Pills & Adaptive Compact Typography */
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME {
+  min-height: calc(var(--kb-ime-row-height, 30px) + var(--kb-key-gap, 4px)) !important;
+  padding: 0 0 1px !important;
+  align-items: stretch !important;
+  background: transparent !important;
+  background-color: transparent !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div {
+  background: transparent !important;
+  background-color: transparent !important;
+  padding: var(--kb-key-pad, 2px) !important;
+  margin: 0 !important;
+  box-sizing: border-box !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div:first-child:not([class*="Col_"]) {
+  flex: 0 1 auto !important;
+  width: auto !important;
+  max-width: 21% !important;
+  min-width: 34px !important;
+  display: flex !important;
+  align-items: center !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div:first-child:not([class*="Col_"]) span {
+  font-size: var(--kb-ime-preedit-size, 10.5px) !important;
+  line-height: 1.15 !important;
+  font-weight: 700 !important;
+  color: var(--kb-accent-color, #62d9f5) !important;
+  margin: 0 !important;
+  padding: 0 3px !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div[class*="Col_"] {
+  flex: 1 1 auto !important;
+  width: auto !important;
+  min-width: 32px !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div > div {
+  width: 100% !important;
+  height: 100% !important;
+  min-height: var(--kb-ime-row-height, 28px) !important;
+  margin: 0 !important;
+  padding: 0 5px !important;
+  box-sizing: border-box !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  background: var(--kb-ime-pill-bg, rgba(20, 27, 38, 0.72)) !important;
+  background-color: var(--kb-ime-pill-bg, rgba(20, 27, 38, 0.72)) !important;
+  border-radius: calc(var(--kb-key-radius, 9px) * 0.82) !important;
+  border: 1px solid var(--kb-key-border, rgba(255, 255, 255, 0.13)) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09) !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div.Col_0 > div {
+  border-color: var(--kb-ime-primary-border, rgba(123, 220, 197, 0.48)) !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div[class*="Col_"] span {
+  font-size: var(--kb-ime-font-size, 12.2px) !important;
+  line-height: 1.2 !important;
+  font-weight: 650 !important;
+  color: var(--kb-key-fg, #f2f6fc) !important;
+  margin: 0 !important;
+  letter-spacing: -0.01em !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+}
+
 /* iPhone Portrait 10-Column Compact Ergonomic Mode */
 [id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] [role="button"][data-key] img {
   display: none !important;
@@ -579,10 +673,10 @@ export class OskAppearanceController {
 [id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_3 [role="button"][data-key="Shift"]:not([data-key-col="0"]) {
   display: none !important;
 }
-[id="virtual keyboard"][data-kb-floating="1"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key][data-key-row="0"],
-[id="virtual keyboard"][data-kb-floating="1"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key][data-key-row="0"] > div {
-  min-height: calc(var(--kb-key-height, 42px) * 0.78) !important;
-  max-height: calc(var(--kb-key-height, 42px) * 0.78) !important;
+[id="virtual keyboard"][data-kb-floating="1"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key][data-key-row="0"] {
+  height: calc(var(--kb-key-height, 42px) * 0.78 + var(--kb-key-gap, 4px)) !important;
+  min-height: calc(var(--kb-key-height, 42px) * 0.78 + var(--kb-key-gap, 4px)) !important;
+  max-height: calc(var(--kb-key-height, 42px) * 0.78 + var(--kb-key-gap, 4px)) !important;
 }
 [id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="Backspace"] {
   flex-grow: 0 !important;
@@ -606,6 +700,8 @@ export class OskAppearanceController {
   font-size: 11px !important;
   letter-spacing: -0.02em !important;
 }
+
+/* Underlay Stack: Wallpaper -> Dimming Scrim -> Reserved Voice Waveform Light-Guide */
 [id="virtual keyboard"][data-kb-styled="1"] .kb-osk-underlay-stack {
   position: absolute;
   inset: 0;
@@ -645,22 +741,13 @@ export class OskAppearanceController {
   background: transparent !important;
   background-color: transparent !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key] {
-  padding: var(--kb-key-pad, 2px) !important;
-  box-sizing: border-box !important;
-}
 [id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key][class*="Touched"],
 [id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key]:active {
   z-index: 999 !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key] > div {
-  border-radius: var(--kb-key-radius, 9px) !important;
-  transition: border-radius 120ms ease, background-color 90ms ease;
-}
 [id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key] > div {
   background-color: var(--kb-key-bg) !important;
   color: var(--kb-key-fg) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 1px 2px rgba(0, 0, 0, 0.28);
 }
 [id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key="Shift"] > div,
 [id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key="Backspace"] > div,
@@ -674,17 +761,19 @@ export class OskAppearanceController {
 [id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="0"] [role="button"][data-key] > div {
   opacity: var(--kb-native-key-opacity, 1);
 }
+
+/* Non-Intrusive Auto-Dimming Top Drag Handle: quiet hairline at rest, solid glowing capsule when triggered */
 [id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar {
   position: absolute;
-  top: -20px;
+  top: -16px;
   left: 50%;
   transform: translateX(-50%);
-  width: 112px;
-  height: 17px;
+  width: 104px;
+  height: 15px;
   border-radius: 999px;
-  background: rgba(15, 20, 29, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.44);
+  background: rgba(15, 20, 29, 0.04);
+  border: 1px solid transparent;
+  box-shadow: none;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -694,17 +783,39 @@ export class OskAppearanceController {
   pointer-events: auto;
   -valve-app-region: no-drag !important;
   z-index: 20;
+  transition: background 170ms ease, border-color 170ms ease, box-shadow 170ms ease, transform 170ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 [id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar::after {
   content: "";
-  width: 40px;
-  height: 4px;
+  width: 34px;
+  height: 3px;
   border-radius: 999px;
-  background: var(--kb-accent-color, #62d9f5);
-  opacity: 0.9;
+  background: rgba(235, 243, 252, 0.24);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  transition: width 170ms cubic-bezier(0.22, 1, 0.36, 1), height 170ms ease, background 170ms ease, box-shadow 170ms ease, opacity 170ms ease;
 }
+[id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar:hover:not(.is-dragging):not(:active) {
+  background: rgba(15, 20, 29, 0.36);
+  border-color: rgba(255, 255, 255, 0.11);
+}
+[id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar:hover:not(.is-dragging):not(:active)::after {
+  width: 40px;
+  background: rgba(235, 243, 252, 0.58);
+}
+[id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar.is-dragging,
 [id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar:active {
   cursor: grabbing;
+  background: rgba(14, 19, 28, 0.94);
+  border-color: rgba(255, 255, 255, 0.24);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.54);
+  transform: translateX(-50%) scale(1.04);
+}
+[id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar.is-dragging::after,
+[id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar:active::after {
+  width: 46px;
+  height: 4px;
+  background: var(--kb-accent-color, #62d9f5);
+  box-shadow: 0 0 10px var(--kb-accent-color, #62d9f5);
 }
 `;
   }
@@ -795,6 +906,7 @@ export class OskAppearanceController {
       ev.stopPropagation();
       const curLeft = parseFloat(panel.style.left || "0") || panel.getBoundingClientRect().left;
       const curTop = parseFloat(panel.style.top || "0") || panel.getBoundingClientRect().top;
+      bar.classList.add("is-dragging");
       dragState = { startClientX: clientX, startClientY: clientY, startLeft: curLeft, startTop: curTop };
     };
 
@@ -826,6 +938,7 @@ export class OskAppearanceController {
     };
 
     const endDrag = () => {
+      bar.classList.remove("is-dragging");
       if (!dragState) return;
       dragState = undefined;
       const saved = this.liveCustomPos;
@@ -984,10 +1097,29 @@ export class OskAppearanceController {
         const scrimAlpha = hasWallpaper ? this.cfg.wallpaperScrim : this.cfg.bgOpacity;
         const scrimRgb: [number, number, number] = hasWallpaper ? [10, 14, 20] : theme.backplateRgb;
 
+        const effWidthPct = floatingHere ? this.cfg.widthPct : 100;
+        const imeFontPx = Number(Math.max(11.4, Math.min(15.2, 8.8 + effWidthPct * 0.064)).toFixed(2));
+        const imePreeditPx = Number(Math.max(9.8, Math.min(12.8, imeFontPx - 1.6)).toFixed(2));
+        const imeRowHeightPx = Math.max(25, Math.min(34, Math.round(this.cfg.keyHeightPx * 0.68)));
+        const imeBaseRgb: [number, number, number] = theme.respectNativeColors ? [22, 29, 39] : theme.keyRgb;
+        const imePillAlpha = Number(
+          Math.max(0.05, Math.min(0.95, this.cfg.keyOpacity * (0.24 + 0.72 * scrimAlpha))).toFixed(3)
+        );
+        const keyBorderAlpha = Number(
+          Math.max(0.11, Math.min(0.32, 0.1 + this.cfg.keyOpacity * 0.14)).toFixed(3)
+        );
+
         kbRoot.style.setProperty("--kb-key-height", `${this.cfg.keyHeightPx}px`);
+        kbRoot.style.setProperty("--kb-key-gap", `${this.cfg.keyGapPx}px`);
         kbRoot.style.setProperty("--kb-backdrop-blur", `${this.cfg.backdropBlurPx}px`);
         kbRoot.style.setProperty("--kb-key-radius", `${this.cfg.keyRadiusPx}px`);
         kbRoot.style.setProperty("--kb-key-pad", `${Number((this.cfg.keyGapPx * 0.5).toFixed(2))}px`);
+        kbRoot.style.setProperty("--kb-key-border", `rgba(255, 255, 255, ${keyBorderAlpha})`);
+        kbRoot.style.setProperty("--kb-ime-font-size", `${imeFontPx}px`);
+        kbRoot.style.setProperty("--kb-ime-preedit-size", `${imePreeditPx}px`);
+        kbRoot.style.setProperty("--kb-ime-row-height", `${imeRowHeightPx}px`);
+        kbRoot.style.setProperty("--kb-ime-pill-bg", rgbaString(imeBaseRgb, imePillAlpha));
+        kbRoot.style.setProperty("--kb-ime-primary-border", rgbaString(theme.accentRgb, Math.max(0.28, imePillAlpha * 0.75)));
         kbRoot.style.setProperty("--kb-wallpaper-url", wpCssUrl);
         kbRoot.style.setProperty("--kb-wallpaper-fit", this.cfg.wallpaperFit);
         kbRoot.style.setProperty("--kb-wallpaper-posy", `${this.cfg.wallpaperPosY}%`);

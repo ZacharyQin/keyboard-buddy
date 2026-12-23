@@ -5,12 +5,10 @@ import {
   removeKeyboardWallpaper,
   setAppearanceConfig,
 } from "../backend";
+import { SimulatedOskPreview } from "../appearance/SimulatedOskPreview";
 import {
   buildLayoutPresetPatch,
-  computeFloatingPlacement,
   DEFAULT_APPEARANCE_CONFIG,
-  resolveOskTheme,
-  rgbaString,
 } from "../appearance/themes";
 import { ActionButton, Card, KbSliderTile, SegmentedSwitch, StatusPill, ToggleRow } from "../components";
 import { t } from "../i18n";
@@ -24,19 +22,6 @@ import type {
 } from "../types";
 
 const FILE_SELECTION_FILE = 0 as FileSelectionType;
-
-const ANCHOR_HOTSPOTS: Array<{
-  id: OskAnchorPreset;
-  labelKey: Parameters<typeof t>[0];
-  style: { left?: string; right?: string; top?: string; bottom?: string; transform?: string };
-}> = [
-  { id: "upper-left", labelKey: "appearanceAnchorUpperLeft", style: { left: "6px", top: "16px" } },
-  { id: "center-top", labelKey: "appearanceAnchorTop", style: { left: "50%", top: "16px", transform: "translateX(-50%)" } },
-  { id: "upper-right", labelKey: "appearanceAnchorUpperRight", style: { right: "6px", top: "16px" } },
-  { id: "lower-left", labelKey: "appearanceAnchorLowerLeft", style: { left: "6px", bottom: "6px" } },
-  { id: "center-bottom", labelKey: "appearanceAnchorBottom", style: { left: "50%", bottom: "6px", transform: "translateX(-50%)" } },
-  { id: "lower-right", labelKey: "appearanceAnchorLowerRight", style: { right: "6px", bottom: "6px" } },
-];
 
 const CURATED_ORIGINAL_TRIADS: Array<{
   id: string;
@@ -61,7 +46,6 @@ export function AppearancePage({
   runAction: (action: () => Promise<PluginState | void>) => Promise<void>;
 }) {
   const cfg = state?.appearance ?? { ...DEFAULT_APPEARANCE_CONFIG, wallpapers: [] };
-  const resolvedTheme = resolveOskTheme(cfg);
 
   const patch = (updates: Partial<AppearanceConfig>) => {
     void runAction(() => setAppearanceConfig(updates));
@@ -86,25 +70,7 @@ export function AppearancePage({
     }
   };
 
-  // Compute live proportional preview inside a virtual 854x534 screen
   const effWidthPct = cfg.floating ? cfg.widthPct : 100;
-  const effPanelH = cfg.floating ? Math.round(cfg.keyHeightPx * (cfg.compactLayout ? 4.9 : 5.2)) : 239;
-  const sim = cfg.floating
-    ? computeFloatingPlacement({
-        viewportWidth: 854,
-        viewportHeight: 534,
-        panelHeight: effPanelH,
-        widthPct: effWidthPct,
-        anchor: cfg.anchor,
-        customX: cfg.customX,
-        customY: cfg.customY,
-      })
-    : { left: 0, top: 295, targetWidth: 854, scaledHeight: 239 };
-
-  const miniLeftPct = ((sim.left / 854) * 100).toFixed(1);
-  const miniTopPct = ((sim.top / 534) * 100).toFixed(1);
-  const miniWidthPct = ((sim.targetWidth / 854) * 100).toFixed(1);
-  const miniHeightPct = ((sim.scaledHeight / 534) * 100).toFixed(1);
   const physicalMm = Math.round(150 * (effWidthPct / 100));
 
   const activePreset: OskLayoutPresetId = !cfg.floating
@@ -188,122 +154,60 @@ export function AppearancePage({
           </div>
         }
       >
-        <div className="kb-studio-hero">
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <div className="kb-screen-stage" aria-label={t("appearancePreviewStage")}>
-              <div className="kb-screen-topbar">
-                <i />
-                <i style={{ width: 32 }} />
-              </div>
-              <div className="kb-screen-mock-lines">
-                <span style={{ width: "62%" }} />
-                <span style={{ width: "84%" }} />
-                <span style={{ width: "48%" }} />
-              </div>
+        <SimulatedOskPreview cfg={cfg} physicalMm={physicalMm} onPatch={patch} />
 
-              {cfg.floating &&
-                ANCHOR_HOTSPOTS.map(spot => (
-                  <Focusable
-                    key={spot.id}
-                    noFocusRing
-                    className={`kb-screen-anchor-dot${cfg.anchor === spot.id ? " active" : ""}`}
-                    style={spot.style}
-                    onActivate={() => patch({ anchor: spot.id })}
-                    onOKButton={() => patch({ anchor: spot.id })}
-                    onOKActionDescription={t(spot.labelKey)}
-                    onClick={() => patch({ anchor: spot.id })}
-                    aria-label={t(spot.labelKey)}
-                  ><span /></Focusable>
-                ))}
-
-              <div
-                className="kb-mini-osk"
-                style={{
-                  left: `${miniLeftPct}%`,
-                  top: `${miniTopPct}%`,
-                  width: `${miniWidthPct}%`,
-                  height: `${miniHeightPct}%`,
-                  borderRadius: cfg.floating ? "6px" : "0px",
-                  background: rgbaString(resolvedTheme.backplateRgb, Math.max(0.35, cfg.bgOpacity)),
-                  borderColor: cfg.floating ? resolvedTheme.accentHex : "rgba(255,255,255,0.16)",
-                  ["--mini-radius" as any]: `${Math.max(1, Math.round(cfg.keyRadiusPx * 0.22))}px`,
-                  ["--mini-gap" as any]: `${Math.max(1, Number((cfg.keyGapPx * 0.35).toFixed(1)))}px`,
-                  ["--mini-key-bg" as any]: rgbaString(resolvedTheme.keyRgb, Math.max(0.4, cfg.keyOpacity)),
-                }}
+        <Focusable className="kb-studio-grid-3" flow-children="row" style={{ marginTop: 10 }}>
+          {presets.map(p => {
+            const isAct = activePreset === p.id;
+            return (
+              <Focusable
+                key={p.id}
+                noFocusRing
+                className={`kb-preset-card${isAct ? " active" : ""}`}
+                onActivate={() => applyPreset(p.id)}
+                onOKButton={() => applyPreset(p.id)}
+                onOKActionDescription={t(p.titleKey)}
+                onClick={() => applyPreset(p.id)}
               >
-                {[0, 1, 2, 3].map(r => (
-                  <div className="kb-mini-osk-row" key={r}>
-                    {Array.from({ length: r === 3 ? 5 : cfg.compactLayout ? 10 : 13 }).map((_, c) => (
-                      <span
-                        className="kb-mini-osk-key"
-                        key={c}
-                        style={r === 3 && c === 2 ? { flex: 3.4, borderBottom: `1px solid ${resolvedTheme.accentHex}` } : undefined}
-                      />
-                    ))}
-                  </div>
-                ))}
-              </div>
-            </div>
-            <div className="kb-muted" style={{ fontSize: "9px", textAlign: "center" }}>
-              {cfg.floating ? t("appearancePreviewHintFloat") : t("appearancePreviewHintDocked")}
-            </div>
-          </div>
+                <div className="kb-preset-head">
+                  <span className="kb-list-title" style={{ fontSize: "11px" }}>{t(p.titleKey)}</span>
+                  <span className="kb-preset-badge">{p.badge}</span>
+                </div>
+                <div className="kb-muted" style={{ fontSize: "9px", lineHeight: 1.35 }}>{t(p.descKey)}</div>
+              </Focusable>
+            );
+          })}
+        </Focusable>
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0 }}>
-            <Focusable className="kb-studio-grid-3" flow-children="row">
-              {presets.map(p => {
-                const isAct = activePreset === p.id;
-                return (
-                  <Focusable
-                    key={p.id}
-                    noFocusRing
-                    className={`kb-preset-card${isAct ? " active" : ""}`}
-                    onActivate={() => applyPreset(p.id)}
-                    onOKButton={() => applyPreset(p.id)}
-                    onOKActionDescription={t(p.titleKey)}
-                    onClick={() => applyPreset(p.id)}
-                  >
-                    <div className="kb-preset-head">
-                      <span className="kb-list-title" style={{ fontSize: "11px" }}>{t(p.titleKey)}</span>
-                      <span className="kb-preset-badge">{p.badge}</span>
-                    </div>
-                    <div className="kb-muted" style={{ fontSize: "9px", lineHeight: 1.35 }}>{t(p.descKey)}</div>
-                  </Focusable>
-                );
-              })}
-            </Focusable>
-
-            <div className="kb-studio-grid-2">
-              <ToggleRow
-                title={t("appearancePassiveFocus")}
-                description={t("appearancePassiveFocusDesc")}
-                checked={Boolean(cfg.passiveTouchFocus)}
-                disabled={!state || !cfg.enabled || !cfg.floating}
-                onChange={next => patch({ passiveTouchFocus: next })}
-              />
-              <ToggleRow
-                title={t("appearanceCompactKeys")}
-                description={t("appearanceCompactKeysDesc")}
-                checked={Boolean(cfg.compactLayout)}
-                disabled={!state || !cfg.enabled || !cfg.floating}
-                onChange={next => patch({ compactLayout: next, layoutPreset: "custom" })}
-              />
-              <ToggleRow
-                title={t("appearanceDragBar")}
-                description={t("appearanceDragBarShort")}
-                checked={Boolean(cfg.dragBarEnabled)}
-                disabled={!state || !cfg.enabled || !cfg.floating}
-                onChange={next => patch({ dragBarEnabled: next })}
-              />
-              <ToggleRow
-                title={t("appearanceEnable")}
-                description={t("appearanceEnableShort")}
-                checked={Boolean(cfg.enabled)}
-                disabled={!state}
-                onChange={next => patch({ enabled: next })}
-              />
-            </div>
-          </div>
+        <div className="kb-studio-grid-2" style={{ marginTop: 8 }}>
+          <ToggleRow
+            title={t("appearancePassiveFocus")}
+            description={t("appearancePassiveFocusDesc")}
+            checked={Boolean(cfg.passiveTouchFocus)}
+            disabled={!state || !cfg.enabled || !cfg.floating}
+            onChange={next => patch({ passiveTouchFocus: next })}
+          />
+          <ToggleRow
+            title={t("appearanceCompactKeys")}
+            description={t("appearanceCompactKeysDesc")}
+            checked={Boolean(cfg.compactLayout)}
+            disabled={!state || !cfg.enabled || !cfg.floating}
+            onChange={next => patch({ compactLayout: next, layoutPreset: "custom" })}
+          />
+          <ToggleRow
+            title={t("appearanceDragBar")}
+            description={t("appearanceDragBarShort")}
+            checked={Boolean(cfg.dragBarEnabled)}
+            disabled={!state || !cfg.enabled || !cfg.floating}
+            onChange={next => patch({ dragBarEnabled: next })}
+          />
+          <ToggleRow
+            title={t("appearanceEnable")}
+            description={t("appearanceEnableShort")}
+            checked={Boolean(cfg.enabled)}
+            disabled={!state}
+            onChange={next => patch({ enabled: next })}
+          />
         </div>
 
         <div className="kb-studio-grid-2" style={{ marginTop: 10 }}>
