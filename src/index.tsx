@@ -6,6 +6,7 @@ import { QuickPanel } from "./qam/QuickPanel";
 import { ManagerPage } from "./pages/ManagerPage";
 import { MANAGER_ROUTE } from "./navigation";
 import { useEffect } from "react";
+import { OskAppearanceController, registerAppearanceController } from "./appearance/OskAppearanceController";
 import { InputCoordinator, registerInputCoordinator } from "./swipe/InputCoordinator";
 
 function FullPageRoute() {
@@ -23,7 +24,14 @@ function FullPageRoute() {
 export default definePlugin(() => {
   const inputCoordinator = new InputCoordinator();
   registerInputCoordinator(inputCoordinator);
-  void getState().then((state) => inputCoordinator.setState(state)).catch(() => undefined);
+  const appearanceController = new OskAppearanceController();
+  registerAppearanceController(appearanceController);
+  void getState()
+    .then((state) => {
+      inputCoordinator.setState(state);
+      appearanceController.setState(state);
+    })
+    .catch(() => undefined);
   routerHook.addRoute(MANAGER_ROUTE, () => <FullPageRoute />);
-  return { name: "Keyboard Buddy", titleView: <div className={staticClasses.Title}>Keyboard Buddy</div>, icon: <FaKeyboard />, content: <QuickPanel />, onDismount() { inputCoordinator.dispose(); routerHook.removeRoute(MANAGER_ROUTE); } };
+  return { name: "Keyboard Buddy", titleView: <div className={staticClasses.Title}>Keyboard Buddy</div>, icon: <FaKeyboard />, content: <QuickPanel />, onDismount() { registerAppearanceController(undefined); appearanceController.dispose(); registerInputCoordinator(undefined); inputCoordinator.dispose(); routerHook.removeRoute(MANAGER_ROUTE); } };
 });

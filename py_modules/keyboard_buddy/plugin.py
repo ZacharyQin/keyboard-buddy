@@ -7,6 +7,13 @@ from pathlib import Path
 import shutil
 from typing import Any
 
+from .appearance import (
+    get_appearance_state,
+    import_wallpaper,
+    read_wallpaper_data,
+    remove_wallpaper,
+    update_appearance_config,
+)
 from .bundles import (
     download_and_install_bundle,
     get_bundle_statuses,
@@ -163,6 +170,7 @@ class Plugin:
             "task": dict(self._task),
             "bundles": bundles,
             "swipe": self._swipe_state(paths, st, bundles),
+            "appearance": get_appearance_state(paths, st),
         }
 
     async def set_cdn_base_url(self, cdn_base_url: str) -> dict[str, Any]:
@@ -718,3 +726,22 @@ class Plugin:
             ],
             "runtimeFiles": runtime_files,
         }
+
+    async def set_appearance_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        paths = self._paths()
+        await asyncio.to_thread(update_appearance_config, paths, patch if isinstance(patch, dict) else {})
+        return await self.get_state()
+
+    async def import_keyboard_wallpaper(self, source_path: str) -> dict[str, Any]:
+        paths = self._paths()
+        await asyncio.to_thread(import_wallpaper, paths, source_path)
+        return await self.get_state()
+
+    async def remove_keyboard_wallpaper(self, wallpaper_id: str) -> dict[str, Any]:
+        paths = self._paths()
+        await asyncio.to_thread(remove_wallpaper, paths, wallpaper_id)
+        return await self.get_state()
+
+    async def get_keyboard_wallpaper_data(self, wallpaper_id: str) -> dict[str, Any]:
+        paths = self._paths()
+        return await asyncio.to_thread(read_wallpaper_data, paths, wallpaper_id)

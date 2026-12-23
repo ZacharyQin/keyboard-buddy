@@ -1,7 +1,7 @@
 import { Focusable } from "@decky/ui";
 import { useState } from "react";
-import { FaBook, FaCommentAlt, FaExpand, FaFileAlt, FaHandPointer, FaMicrochip, FaVial } from "react-icons/fa";
-import { clearSwipeTraces, setEnabled, setSwipeConfig, setSwipeTraceRecording } from "../backend";
+import { FaBook, FaCommentAlt, FaExpand, FaFileAlt, FaHandPointer, FaMicrochip, FaPalette, FaVial } from "react-icons/fa";
+import { clearSwipeTraces, setAppearanceConfig, setEnabled, setSwipeConfig, setSwipeTraceRecording } from "../backend";
 import { ActionButton, Card, confirmDestructive, ErrorBanner, MetricGrid, StatusPill, ToggleRow } from "../components";
 import { t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
@@ -14,6 +14,7 @@ import { QamDetailSheet } from "./QamDetailSheet";
 const tabs: Array<{ id: ManagerPageId; key: Parameters<typeof t>[0]; icon: typeof FaBook; hint: Parameters<typeof t>[0] }> = [
   { id: "repos", key: "navRepos", icon: FaBook, hint: "qamReposHint" },
   { id: "swipe", key: "navSwipe", icon: FaHandPointer, hint: "qamSwipeHint" },
+  { id: "appearance", key: "navAppearance", icon: FaPalette, hint: "qamAppearanceHint" },
   { id: "runtime", key: "navRuntime", icon: FaMicrochip, hint: "qamRuntimeHint" },
   { id: "phrases", key: "navPhrases", icon: FaCommentAlt, hint: "qamPhrasesHint" },
   { id: "preview", key: "navPreview", icon: FaVial, hint: "qamPreviewHint" },
@@ -61,6 +62,13 @@ export function QuickPanel() {
           checked={Boolean(state?.swipe?.enabled)}
           disabled={!state}
           onChange={(next) => void runAction(() => setSwipeConfig(next, state?.swipe?.touchEnabled ?? true, state?.swipe?.padsEnabled ?? false, state?.swipe?.trailEnabled ?? true, state?.swipe?.enLexiconEnabled ?? true))}
+        />
+        <ToggleRow
+          title={t("qamFloatingEnable")}
+          description={t("qamFloatingDesc", { scale: Math.round((state?.appearance?.scale ?? 0.85) * 100) })}
+          checked={Boolean(state?.appearance?.floating)}
+          disabled={!state}
+          onChange={(next) => void runAction(() => setAppearanceConfig({ enabled: true, floating: next }))}
         />
         <ToggleRow
           title={t("swipeTraceEnable")}

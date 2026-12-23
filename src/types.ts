@@ -106,6 +106,64 @@ export interface SwipeDecodeResult {
   error?: string;
 }
 
+
+export type OskAnchorPreset =
+  | "center-bottom"
+  | "center-top"
+  | "lower-left"
+  | "lower-right"
+  | "upper-left"
+  | "upper-right"
+  | "custom";
+
+export type AppearanceThemeId = "native-compat" | "kb-slate-glass" | "custom";
+export type WallpaperFitMode = "cover" | "contain";
+
+export interface WallpaperItem {
+  id: string;
+  name: string;
+  mime: string;
+  sizeBytes: number;
+  addedAt: number;
+}
+
+export interface AppearanceConfig {
+  enabled: boolean;
+  floating: boolean;
+  scale: number;
+  anchor: OskAnchorPreset;
+  customX: number;
+  customY: number;
+  dragBarEnabled: boolean;
+  themeId: AppearanceThemeId;
+  customAccentColor: string;
+  customBackplateColor: string;
+  customKeyColor: string;
+  bgOpacity: number;
+  keyOpacity: number;
+  pointerOpacity: number;
+  backdropBlurPx: number;
+  keyRadiusPx: number;
+  keyGapPx: number;
+  wallpaperId: string;
+  wallpaperScrim: number;
+  wallpaperBlurPx: number;
+  wallpaperFit: WallpaperFitMode;
+  wallpaperPosY: number;
+}
+
+export interface AppearanceState extends AppearanceConfig {
+  wallpapers: WallpaperItem[];
+}
+
+export interface WallpaperDataPayload {
+  ok: boolean;
+  id?: string;
+  mime?: string;
+  base64?: string;
+  error?: string;
+}
+
 export interface PluginState {
   enabled: boolean;
   activeRepoId: string | null;
@@ -120,6 +178,7 @@ export interface PluginState {
   task: TaskStatus;
   bundles?: BundleStatus[];
   swipe?: SwipeSettingsState;
+  appearance?: AppearanceState;
 }
 
 export interface PhraseItem {
@@ -149,4 +208,4 @@ export interface LicenseInfo {
   runtimeFiles: Array<{ name: string; excerpt: string }>;
 }
 
-export type ManagerPageId = "repos" | "swipe" | "runtime" | "phrases" | "preview" | "licenses";
+export type ManagerPageId = "repos" | "swipe" | "appearance" | "runtime" | "phrases" | "preview" | "licenses";

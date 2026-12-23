@@ -11,7 +11,7 @@ import time
 from typing import Any, Sequence
 
 from .paths import KBPaths, ensure_owned_by_target_user, load_state
-from .swipe_decoder import KeyLayout
+from .swipe_decoder import KeyLayout, canonicalize_trace_and_keys
 
 
 SCHEMA_VERSION = 1
@@ -170,13 +170,14 @@ def record_swipe_trace(
     if not bool(st.get("swipeTraceRecordingEnabled", False)):
         return None
 
-    layout = KeyLayout.from_payload(keys)
     bbox = _extract_canvas_bbox(keys)
+    canon_trace, canon_keys, canon_meta = canonicalize_trace_and_keys(trace, keys)
+    layout = KeyLayout.from_payload(canon_keys)
     if layout is None or bbox is None:
         return None
 
-    source = "touch" if str(trace.get("mode") or "").strip().lower() == "touch" else "dual_trackpad"
-    norm_points = _normalize_trace_points(trace, source, layout.key_unit)
+    source = "touch" if str(canon_trace.get("mode") or "").strip().lower() == "touch" else "dual_trackpad"
+    norm_points = _normalize_trace_points(canon_trace, source, layout.key_unit)
     if not norm_points:
         return None
 
@@ -213,6 +214,7 @@ def record_swipe_trace(
             "canvas_width": canvas_width,
             "canvas_height": canvas_height,
             "key_unit": round(layout.key_unit, 4),
+            "live_scale_xy": [round(canon_meta["scaleX"], 4), round(canon_meta["scaleY"], 4)] if canon_meta else [1.0, 1.0],
             "key_cxcyrxry": key_cxcyrxry,
             "points": norm_points,
             "candidates": [str(c) for c in list(candidates)[:15]],

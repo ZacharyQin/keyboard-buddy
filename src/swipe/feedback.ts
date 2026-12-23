@@ -133,12 +133,18 @@ export class KeyboardFeedback implements CaptureFeedback {
     this.svg.setAttribute("aria-hidden", "true");
     this.svg.setAttribute("viewBox", `${rect.x} ${rect.y} ${rect.width} ${rect.height}`);
     this.svg.style.cssText = `position:fixed;left:${rect.x * scale}px;top:${rect.y * scale}px;width:${rect.width * scale}px;height:${rect.height * scale}px;pointer-events:none;overflow:hidden;z-index:2147483646`;
+    const customColors: Record<Hand, string> = {
+      touch: root.style?.getPropertyValue?.("--kb-trail-touch")?.trim() || COLORS.touch,
+      left: root.style?.getPropertyValue?.("--kb-trail-left")?.trim() || COLORS.left,
+      right: root.style?.getPropertyValue?.("--kb-trail-right")?.trim() || COLORS.right,
+    };
     for (const hand of HANDS) {
+      const strokeColor = customColors[hand] || COLORS[hand];
       const paths: SVGPathElement[] = [];
       for (let layer = 0; layer < 3; layer++) {
         const path = document.createElementNS(SVG, "path");
         path.setAttribute("fill", "none");
-        path.setAttribute("stroke", COLORS[hand]);
+        path.setAttribute("stroke", strokeColor);
         path.setAttribute("stroke-width", String(2 + layer * 1.5));
         path.setAttribute("stroke-opacity", String(layer === 0 ? 0.92 : layer === 1 ? 0.45 : 0.2));
         path.setAttribute("stroke-linecap", "round");
@@ -148,7 +154,7 @@ export class KeyboardFeedback implements CaptureFeedback {
       }
       this.paths.set(hand, paths);
       const head = document.createElementNS(SVG, "circle");
-      head.setAttribute("fill", COLORS[hand]);
+      head.setAttribute("fill", strokeColor);
       head.setAttribute("r", "4.5");
       head.setAttribute("opacity", "0");
       this.svg.append(head);

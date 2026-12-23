@@ -15,18 +15,20 @@ export function QamDetailSheet({
 }) {
   if (!page) return null;
   const active = state?.repositories.find((repo) => repo.id === state.activeRepoId);
-  const titleKey =
+  const titleKey: Parameters<typeof t>[0] =
     page === "repos"
       ? "pageReposTitle"
       : page === "swipe"
         ? "pageSwipeTitle"
-      : page === "runtime"
-        ? "pageRuntimeTitle"
-        : page === "phrases"
-          ? "pagePhrasesTitle"
-          : page === "preview"
-            ? "pagePreviewTitle"
-            : "pageLicensesTitle";
+        : page === "appearance"
+          ? "pageAppearanceTitle"
+          : page === "runtime"
+            ? "pageRuntimeTitle"
+            : page === "phrases"
+              ? "pagePhrasesTitle"
+              : page === "preview"
+                ? "pagePreviewTitle"
+                : "pageLicensesTitle";
 
   const metrics =
     page === "repos"
@@ -40,25 +42,38 @@ export function QamDetailSheet({
             { label: t("swipeIpc"), value: state?.swipe?.ipcSocketReady ? t("qamReady") : t("qamNotReady") },
             { label: t("swipeTraceShort"), value: `${state?.swipe?.traceCount ?? 0}/${state?.swipe?.traceMaxCount ?? 5000}` },
           ]
-      : page === "runtime"
-        ? [
-            { label: t("qamRuntime"), value: state?.runtime.librimeVersion || t("runtimeNotInstalled") },
-            { label: t("statusTask"), value: state?.task.status || t("commonUnknown") },
-          ]
-        : page === "phrases"
+        : page === "appearance"
           ? [
-              { label: t("navPhrases"), value: state?.phraseCount || 0 },
-              { label: t("statusIbus"), value: state?.ibus.serviceActive ? t("qamReady") : t("qamNotReady") },
+              {
+                label: t("appearanceFloating"),
+                value: state?.appearance?.floating
+                  ? `${Math.round((state.appearance.scale ?? 0.85) * 100)}%`
+                  : t("appearanceModeDocked"),
+              },
+              {
+                label: t("appearanceWallpaperTitle"),
+                value: state?.appearance?.wallpaperId ? t("commonEnabled") : t("commonNone"),
+              },
             ]
-          : page === "preview"
+          : page === "runtime"
             ? [
-                { label: t("previewInput"), value: t("previewEngine") },
-                { label: t("qamReady"), value: state?.deployed ? t("commonEnabled") : t("qamNotReady") },
+                { label: t("qamRuntime"), value: state?.runtime.librimeVersion || t("runtimeNotInstalled") },
+                { label: t("statusTask"), value: state?.task.status || t("commonUnknown") },
               ]
-            : [
-                { label: t("licensesRepos"), value: state?.repositories.length || 0 },
-                { label: t("licensesRuntime"), value: state?.runtime.installed ? t("qamReady") : t("qamNotReady") },
-              ];
+            : page === "phrases"
+              ? [
+                  { label: t("navPhrases"), value: state?.phraseCount || 0 },
+                  { label: t("statusIbus"), value: state?.ibus.serviceActive ? t("qamReady") : t("qamNotReady") },
+                ]
+              : page === "preview"
+                ? [
+                    { label: t("previewInput"), value: t("previewEngine") },
+                    { label: t("qamReady"), value: state?.deployed ? t("commonEnabled") : t("qamNotReady") },
+                  ]
+                : [
+                    { label: t("licensesRepos"), value: state?.repositories.length || 0 },
+                    { label: t("licensesRuntime"), value: state?.runtime.installed ? t("qamReady") : t("qamNotReady") },
+                  ];
 
   return (
     <Focusable

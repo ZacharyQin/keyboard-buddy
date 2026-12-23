@@ -420,6 +420,18 @@ export function projectTrackpadAnalog(
   };
 }
 
+const activeWatcherScans = new Set<() => void>();
+
+export function triggerKeyboardGeometryScan(): void {
+  for (const fn of activeWatcherScans) {
+    try {
+      fn();
+    } catch {
+      /* isolate watcher scan */
+    }
+  }
+}
+
 export interface NativeWatcher {
   stop(): void;
   scan(): void;
@@ -492,7 +504,13 @@ export function watchKeyboards(
       if (!keyboard || !manager) continue;
 
       const hasAlphaKeysNow = () => Boolean(root.querySelector?.('[data-key="a"]') && root.querySelector?.('[data-key="d"]'));
-      let rect = root.getBoundingClientRect();
+      const measureEffectiveRect = () => {
+        const panelEl = keyboard.m_keyboardDiv && keyboard.m_keyboardDiv !== root ? keyboard.m_keyboardDiv : root;
+        return typeof panelEl.getBoundingClientRect === "function"
+          ? panelEl.getBoundingClientRect()
+          : root.getBoundingClientRect();
+      };
+      let rect = measureEffectiveRect();
       let hasAlpha = rect.width > 0 && rect.height > 0 && hasAlphaKeysNow();
       const binding: KeyboardBinding = {
         id: nextId++,
@@ -502,13 +520,13 @@ export function watchKeyboards(
         padButtons: findPadButtons(root, keyboard),
       };
       const geometryChanged = () => {
-        const next = root.getBoundingClientRect();
+        const next = measureEffectiveRect();
         const nextAlpha = next.width > 0 && next.height > 0 && hasAlphaKeysNow();
         if (
-          next.x === rect.x &&
-          next.y === rect.y &&
-          next.width === rect.width &&
-          next.height === rect.height &&
+          Math.abs(next.x - rect.x) < 0.25 &&
+          Math.abs(next.y - rect.y) < 0.25 &&
+          Math.abs(next.width - rect.width) < 0.25 &&
+          Math.abs(next.height - rect.height) < 0.25 &&
           nextAlpha === hasAlpha
         ) {
           return;
@@ -543,6 +561,7 @@ export function watchKeyboards(
     }
   };
 
+  activeWatcherScans.add(scan);
   scan();
   if (typeof window !== "undefined") timer = window.setInterval(scan, 1500);
 
@@ -551,6 +570,7 @@ export function watchKeyboards(
     stop() {
       if (stopped) return;
       stopped = true;
+      activeWatcherScans.delete(scan);
       if (timer !== undefined) clearInterval(timer);
       for (const observer of observedDocs.values()) observer.disconnect();
       observedDocs.clear();
@@ -946,7 +966,8 @@ export class NativeTouchCapture {
     const pts = seq.trace.points.touch;
     const prev = pts[pts.length - 1];
     const stepDist = Math.hypot(pt.x - prev.x, pt.y - prev.y);
-    if (stepDist < 0.75 && pt.time - prev.time < 12) {
+    const minStep = Math.min(0.75, Math.max(0.28, (this.geometry.medianWidth || 60) * 0.012));
+    if (stepDist < minStep && pt.time - prev.time < 12) {
       if (seq.claimed) {
         event.preventDefault();
         event.stopImmediatePropagation();

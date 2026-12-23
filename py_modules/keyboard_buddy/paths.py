@@ -85,6 +85,14 @@ class KBPaths:
         return self.data_dir / "traces"
 
     @property
+    def wallpapers_dir(self) -> Path:
+        return self.data_dir / "wallpapers"
+
+    @property
+    def wallpapers_index_file(self) -> Path:
+        return self.wallpapers_dir / "wallpapers.json"
+
+    @property
     def swipe_traces_file(self) -> Path:
         return self.traces_dir / "swipe-traces-v1.jsonl"
 

@@ -6,7 +6,9 @@ import type {
   PreviewResult,
   SwipeDecodeResult,
   SwipeInjectResult,
+  AppearanceConfig,
   SwipeLexiconPayload,
+  WallpaperDataPayload,
 } from "./types";
 
 export const getState = callable<[], PluginState>("get_state");
@@ -52,3 +54,8 @@ export const swipeDecodeTrace = callable<
 export const swipeInjectPinyin = callable<[pinyin: string], SwipeInjectResult>("swipe_inject_pinyin");
 export const ibusCommitText = callable<[text: string], { ok: boolean; error?: string }>("ibus_commit_text");
 export const ibusClearComposition = callable<[], { ok: boolean; error?: string }>("ibus_clear_composition");
+
+export const setAppearanceConfig = callable<[patch: Partial<AppearanceConfig>], PluginState>("set_appearance_config");
+export const importKeyboardWallpaper = callable<[source_path: string], PluginState>("import_keyboard_wallpaper");
+export const removeKeyboardWallpaper = callable<[wallpaper_id: string], PluginState>("remove_keyboard_wallpaper");
+export const getKeyboardWallpaperData = callable<[wallpaper_id: string], WallpaperDataPayload>("get_keyboard_wallpaper_data");

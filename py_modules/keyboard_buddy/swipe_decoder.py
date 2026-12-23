@@ -99,6 +99,144 @@ MANDARIN_SYLLABLES: tuple[str, ...] = tuple(sorted(MANDARIN_SYLLABLE_PRIORS))
 _MANDARIN_SYLLABLE_SET = set(MANDARIN_SYLLABLES)
 
 
+
+_CANONICAL_SD_REF_UNIT = 60.5729
+_CANONICAL_SD_MEAN_ADJ_RATIO = (9.0 + (9.865 - 1.884) + (8.534 - 2.531)) / 23.0
+_CANONICAL_SD_ROW_ASPECT = 0.7755
+_CANONICAL_SD_KEY_HEIGHT_RATIO = 0.7760
+_CANONICAL_SD_CENTROID_X = 5.8390
+_CANONICAL_SD_CENTROID_Y = 6.7700
+
+_QWERTY_ADJ_PAIRS: tuple[tuple[int, int], ...] = tuple(
+    (ord(row[i]) - 97, ord(row[i + 1]) - 97)
+    for row in ("qwertyuiop", "asdfghjkl", "zxcvbnm")
+    for i in range(len(row) - 1)
+)
+
+
+def canonicalize_trace_and_keys(
+    trace: dict[str, Any],
+    keys: Sequence[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, float] | None]:
+    """Project live (floating, scaled, stretched, or re-gapped) OSK trace & keys into canonical Steam Deck frame.
+
+    Derives true horizontal column pitch `pitch_x` and vertical row pitch `pitch_y` from the 26 live
+    key centers rather than CSS keycap box widths, making both neural TCN-CTC (`libkb_swipe_ctc.so`)
+    and kinematic decoding 100% invariant to floating translation, uniform/anisotropic scaling, and key gaps.
+    """
+    if not isinstance(trace, dict) or not isinstance(keys, Sequence):
+        return trace, list(keys) if isinstance(keys, Sequence) else [], None
+
+    by_char: dict[int, tuple[float, float, float, float]] = {}
+    for item in keys:
+        if not isinstance(item, dict):
+            continue
+        raw_k = str(item.get("key") or "").strip().lower()
+        if len(raw_k) != 1 or not ("a" <= raw_k <= "z"):
+            continue
+        try:
+            x = float(item["x"])
+            y = float(item["y"])
+            w = float(item["width"])
+            h = float(item["height"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(x) and math.isfinite(y) and w > 0 and h > 0):
+            continue
+        by_char[ord(raw_k) - 97] = (x, y, w, h)
+
+    if len(by_char) != 26:
+        return trace, list(keys), None
+
+    cx = [by_char[idx][0] + 0.5 * by_char[idx][2] for idx in range(26)]
+    cy = [by_char[idx][1] + 0.5 * by_char[idx][3] for idx in range(26)]
+
+    span_x = max(1e-3, (max(cx) - min(cx)) / 9.0)
+    adj_steps = [
+        cx[v] - cx[u]
+        for u, v in _QWERTY_ADJ_PAIRS
+        if 0.25 * span_x <= (cx[v] - cx[u]) <= 2.5 * span_x
+    ]
+    if len(adj_steps) >= 8:
+        adj_steps.sort()
+        q1 = len(adj_steps) // 4
+        q3 = max(q1 + 1, len(adj_steps) - q1)
+        core = adj_steps[q1:q3] if len(adj_steps) < 23 else adj_steps
+        pitch_x = max(1e-3, sum(core) / float(len(core)))
+    else:
+        pitch_x = span_x
+
+    cy_sorted = sorted(cy)
+    y_top = sum(cy_sorted[:10]) / 10.0
+    y_bot = sum(cy_sorted[19:]) / 7.0
+    raw_pitch_y = (y_bot - y_top) / 2.0
+    pitch_y = raw_pitch_y if raw_pitch_y > 0.15 * pitch_x else (_CANONICAL_SD_ROW_ASPECT * pitch_x)
+
+    mx = sum(cx) / 26.0
+    my = sum(cy) / 26.0
+
+    ref_u = _CANONICAL_SD_REF_UNIT
+    ref_pitch_x = _CANONICAL_SD_MEAN_ADJ_RATIO * ref_u
+    ref_pitch_y = _CANONICAL_SD_ROW_ASPECT * ref_u
+    ref_cx0 = _CANONICAL_SD_CENTROID_X * ref_u
+    ref_cy0 = _CANONICAL_SD_CENTROID_Y * ref_u
+    inv_sx = ref_pitch_x / pitch_x
+    inv_sy = ref_pitch_y / pitch_y
+    ref_w = ref_u
+    ref_h = _CANONICAL_SD_KEY_HEIGHT_RATIO * ref_u
+
+    canon_keys: list[dict[str, Any]] = []
+    for idx in range(26):
+        ncx = ref_cx0 + (cx[idx] - mx) * inv_sx
+        ncy = ref_cy0 + (cy[idx] - my) * inv_sy
+        canon_keys.append(
+            {
+                "key": chr(97 + idx),
+                "x": round(ncx - 0.5 * ref_w, 4),
+                "y": round(ncy - 0.5 * ref_h, 4),
+                "width": round(ref_w, 4),
+                "height": round(ref_h, 4),
+            }
+        )
+
+    points_obj = trace.get("points")
+    if isinstance(points_obj, dict):
+        new_points: dict[str, Any] = {}
+        for hand, pts in points_obj.items():
+            if not isinstance(pts, list):
+                new_points[hand] = pts
+                continue
+            mapped_list: list[dict[str, Any]] = []
+            for pt in pts:
+                if not isinstance(pt, dict):
+                    continue
+                try:
+                    px = float(pt["x"])
+                    py = float(pt["y"])
+                except (KeyError, TypeError, ValueError):
+                    mapped_list.append(pt)
+                    continue
+                if not (math.isfinite(px) and math.isfinite(py)):
+                    mapped_list.append(pt)
+                    continue
+                item_copy = dict(pt)
+                item_copy["x"] = round(ref_cx0 + (px - mx) * inv_sx, 4)
+                item_copy["y"] = round(ref_cy0 + (py - my) * inv_sy, 4)
+                mapped_list.append(item_copy)
+            new_points[hand] = mapped_list
+        canon_trace = {**trace, "points": new_points}
+    else:
+        canon_trace = trace
+
+    meta = {
+        "pitchX": pitch_x,
+        "pitchY": pitch_y,
+        "scaleX": pitch_x / ref_pitch_x,
+        "scaleY": pitch_y / ref_pitch_y,
+    }
+    return canon_trace, canon_keys, meta
+
+
 @dataclass(frozen=True)
 class KeyLayout:
     """Normalized 26-key QWERTY layout in key-width units."""
@@ -2181,6 +2319,7 @@ class SwipeDecoder:
     ) -> list[DecodedCandidate]:
         if self._en_trie is None:
             return []
+        trace, keys, _ = canonicalize_trace_and_keys(trace, keys)
         layout = KeyLayout.from_payload(keys)
         if layout is None:
             return []
@@ -2228,6 +2367,7 @@ class SwipeDecoder:
         keys: Sequence[dict[str, Any]],
         top_k: int = 6,
     ) -> list[DecodedCandidate]:
+        trace, keys, _ = canonicalize_trace_and_keys(trace, keys)
         layout = KeyLayout.from_payload(keys)
         if layout is None:
             return []
@@ -2298,4 +2438,5 @@ __all__ = [
     "Waypoint",
     "build_english_trie",
     "build_mandarin_syllable_trie",
+    "canonicalize_trace_and_keys",
 ]
