@@ -1,6 +1,7 @@
+import { Focusable } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { getCustomPhrases, removeCustomPhrase, saveCustomPhrase } from "../backend";
-import { ActionButton, Card, confirmDestructive, EmptyState, TextInputField } from "../components";
+import { ActionButton, Card, confirmDestructive, EmptyState, SegmentedSwitch, StatusPill, TextInputField } from "../components";
 import { t } from "../i18n";
 import type { PhraseItem } from "../types";
 
@@ -14,7 +15,10 @@ export function PhrasesPage({ runAction }: { runAction: (action: () => Promise<u
     void getCustomPhrases().then(setPhrases).catch(() => undefined);
   }, []);
 
-  const save = () =>
+  const canSave = Boolean(word.trim() && code.trim());
+
+  const save = () => {
+    if (!canSave) return;
     void runAction(async () => {
       const next = await saveCustomPhrase(word.trim(), code.trim(), Number(weight) || 100000);
       setPhrases(next);
@@ -22,6 +26,7 @@ export function PhrasesPage({ runAction }: { runAction: (action: () => Promise<u
       setCode("");
       return next;
     });
+  };
 
   const remove = (item: PhraseItem) =>
     confirmDestructive({
@@ -37,34 +42,84 @@ export function PhrasesPage({ runAction }: { runAction: (action: () => Promise<u
         }),
     });
 
+  const weightTier = weight === "200000" ? "200000" : weight === "10000" ? "10000" : "100000";
+
   return (
     <>
-      <Card title={t("phraseAdd")}>
-        <div className="kb-form-grid">
-          <TextInputField label={t("phraseWord")} value={word} placeholder={t("phraseWordHint")} onChange={setWord} />
-          <TextInputField label={t("phraseCode")} value={code} placeholder={t("phraseCodeHint")} onChange={setCode} />
-        </div>
-        <TextInputField label={t("phraseWeight")} value={weight} mustBeNumeric onChange={setWeight} />
-        <div style={{ marginTop: 10 }}>
-          <ActionButton disabled={!word.trim() || !code.trim()} onClick={save}>
-            {t("phraseSave")}
-          </ActionButton>
+      <Card
+        title={t("phraseAdd")}
+        right={
+          <Focusable style={{ display: "flex", gap: 7, alignItems: "center", flexWrap: "wrap" }} flow-children="row">
+            <SegmentedSwitch
+              value={weightTier}
+              options={[
+                { id: "200000", label: t("phrasePresetTop") },
+                { id: "100000", label: t("phrasePresetNormal") },
+                { id: "10000", label: t("phrasePresetLow") },
+              ]}
+              onChange={(val) => setWeight(val)}
+            />
+            <ActionButton variant="primary" disabled={!canSave} onClick={save}>
+              {t("phraseSave")}
+            </ActionButton>
+          </Focusable>
+        }
+      >
+        <div className="kb-phrase-form-grid">
+          <TextInputField
+            label={t("phraseWord")}
+            value={word}
+            placeholder={t("phraseWordHint")}
+            onChange={setWord}
+            onEnter={save}
+          />
+          <TextInputField
+            label={t("phraseCode")}
+            prefix="PY"
+            mono
+            value={code}
+            placeholder={t("phraseCodeHint")}
+            onChange={setCode}
+            onEnter={save}
+          />
+          <TextInputField
+            label={t("phraseWeight")}
+            prefix="#"
+            mono
+            clearable={false}
+            value={weight}
+            mustBeNumeric
+            onChange={setWeight}
+            onEnter={save}
+          />
         </div>
       </Card>
 
-      <Card title={t("phraseSaved", { count: phrases.length })}>
+      <Card
+        title={t("phraseSaved", { count: phrases.length })}
+        right={<StatusPill ok={phrases.length > 0}>{phrases.length}</StatusPill>}
+      >
         {phrases.length ? (
-          phrases.map((item) => (
-            <div className="kb-row" key={`${item.code}:${item.word}`}>
-              <div>
-                <div className="kb-list-title">{item.word}</div>
-                <div className="kb-list-desc">
-                  {item.code} · {item.weight}
+          <div className="kb-studio-grid-2">
+            {phrases.map((item) => (
+              <div
+                className="kb-bento-tile"
+                key={`${item.code}:${item.word}`}
+                style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div className="kb-list-title">{item.word}</div>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 4, flexWrap: "wrap" }}>
+                    <span className="kb-mono-tag">{item.code}</span>
+                    <span className="kb-muted">#{item.weight}</span>
+                  </div>
                 </div>
+                <ActionButton variant="danger" onClick={() => remove(item)}>
+                  {t("commonDelete")}
+                </ActionButton>
               </div>
-              <ActionButton onClick={() => remove(item)}>{t("commonDelete")}</ActionButton>
-            </div>
-          ))
+            ))}
+          </div>
         ) : (
           <EmptyState>{t("phraseEmpty")}</EmptyState>
         )}

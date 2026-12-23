@@ -12,7 +12,7 @@ import {
   resolveOskTheme,
   rgbaString,
 } from "../appearance/themes";
-import { ActionButton, Card, KbSliderTile, StatusPill, ToggleRow } from "../components";
+import { ActionButton, Card, KbSliderTile, SegmentedSwitch, StatusPill, ToggleRow } from "../components";
 import { t } from "../i18n";
 import { formatBytes } from "../oskState";
 import type {
@@ -179,6 +179,7 @@ export function AppearancePage({
               {cfg.floating ? `${effWidthPct}% · ≈${physicalMm}mm` : t("appearanceModeDocked")}
             </StatusPill>
             <ActionButton
+              variant="primary"
               disabled={!state}
               onClick={() => patch(buildLayoutPresetPatch("phone-compact"))}
             >
@@ -475,13 +476,15 @@ export function AppearancePage({
         right={
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
             <StatusPill ok={Boolean(activeWp)}>{activeWp ? activeWp.name : t("commonNone")}</StatusPill>
-            <ActionButton
-              className={cfg.wallpaperFit === "cover" ? "kb-rail-current" : ""}
+            <SegmentedSwitch
+              value={cfg.wallpaperFit === "contain" ? "contain" : "cover"}
               disabled={!state || !cfg.enabled || !cfg.wallpaperId}
-              onClick={() => patch({ wallpaperFit: cfg.wallpaperFit === "cover" ? "contain" : "cover" })}
-            >
-              {cfg.wallpaperFit === "cover" ? t("appearanceFitCover") : t("appearanceFitContain")}
-            </ActionButton>
+              options={[
+                { id: "cover", label: "Cover" },
+                { id: "contain", label: "Contain" },
+              ]}
+              onChange={(fit) => patch({ wallpaperFit: fit })}
+            />
           </div>
         }
       >
@@ -531,12 +534,12 @@ export function AppearancePage({
                       </div>
                       <Focusable style={{ display: "flex", gap: 5 }} flow-children="row">
                         <ActionButton
-                          className={isCurrent ? "kb-rail-current" : ""}
+                          variant={isCurrent ? "active" : "primary"}
                           onClick={() => patch({ wallpaperId: isCurrent ? "" : wp.id })}
                         >
                           {isCurrent ? t("repoActive") : t("appearanceUseWallpaper")}
                         </ActionButton>
-                        <ActionButton onClick={() => void runAction(() => removeKeyboardWallpaper(wp.id))}>
+                        <ActionButton variant="danger" onClick={() => void runAction(() => removeKeyboardWallpaper(wp.id))}>
                           {t("commonDelete")}
                         </ActionButton>
                       </Focusable>

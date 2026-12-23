@@ -1,77 +1,264 @@
+import { openFilePicker, type FileSelectionType } from "@decky/api";
 import { Focusable } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { clearSwipeTraces, importLocalBundle, installBundle, removeBundle, setSwipeConfig, setSwipeTraceRecording } from "../backend";
 import { ActionButton, Card, confirmDestructive, StatusPill, TextInputField, ToggleRow } from "../components";
 import { t } from "../i18n";
-import type { PluginState } from "../types";
 import { isValidSha256 } from "../oskState";
+import type { PluginState } from "../types";
 
 const BUNDLE_ID = "swipe-en-lexicon";
+const FILE_SELECTION_FILE = 0 as FileSelectionType;
 
-export function SwipePage({ state, runAction }: { state: PluginState | null; runAction: (action: () => Promise<PluginState | void>) => Promise<void> }) {
+export function SwipePage({
+  state,
+  runAction,
+}: {
+  state: PluginState | null;
+  runAction: (action: () => Promise<PluginState | void>) => Promise<void>;
+}) {
   const swipe = state?.swipe;
-  const bundle = state?.bundles?.find(item => item.id === BUNDLE_ID);
+  const bundle = state?.bundles?.find((item) => item.id === BUNDLE_ID);
   const [direct, setDirect] = useState("");
   const [sha, setSha] = useState("");
   const [local, setLocal] = useState("/home/deck/Downloads/swipe-en-lexicon-v1.tar.gz");
-  useEffect(() => { setDirect(""); setSha(""); }, [bundle?.installedSha256]);
-  const update = (enabled: boolean, touch = swipe?.touchEnabled ?? true, pads = swipe?.padsEnabled ?? false, trail = swipe?.trailEnabled ?? true, en = swipe?.enLexiconEnabled ?? true) =>
-    void runAction(() => setSwipeConfig(enabled, touch, pads, trail, en));
+
+  useEffect(() => {
+    setDirect("");
+    setSha("");
+  }, [bundle?.installedSha256]);
+
+  const update = (
+    enabled: boolean,
+    touch = swipe?.touchEnabled ?? true,
+    pads = swipe?.padsEnabled ?? false,
+    trail = swipe?.trailEnabled ?? true,
+    en = swipe?.enLexiconEnabled ?? true,
+  ) => void runAction(() => setSwipeConfig(enabled, touch, pads, trail, en));
+
   const shaOkay = !sha.trim() || isValidSha256(sha);
-  const remove = () => confirmDestructive({ title: t("swipeRemoveTitle"), description: t("swipeRemoveDesc"), okText: t("swipeRemove"), cancelText: t("commonCancel"), onConfirm: () => void runAction(() => removeBundle(BUNDLE_ID)) });
-  const clearTraces = () => confirmDestructive({ title: t("swipeTraceClearTitle"), description: t("swipeTraceClearDesc"), okText: t("swipeTraceClear"), cancelText: t("commonCancel"), onConfirm: () => void runAction(() => clearSwipeTraces()) });
+
+  const pickArchive = async () => {
+    const res = await openFilePicker(
+      FILE_SELECTION_FILE,
+      "/home/deck/Downloads",
+      true,
+      true,
+      undefined,
+      ["gz", "tgz", "tar", "xz", "zip"],
+    );
+    const chosen = res?.realpath || res?.path;
+    if (chosen) setLocal(chosen);
+  };
+
+  const remove = () =>
+    confirmDestructive({
+      title: t("swipeRemoveTitle"),
+      description: t("swipeRemoveDesc"),
+      okText: t("swipeRemove"),
+      cancelText: t("commonCancel"),
+      onConfirm: () => void runAction(() => removeBundle(BUNDLE_ID)),
+    });
+
+  const clearTraces = () =>
+    confirmDestructive({
+      title: t("swipeTraceClearTitle"),
+      description: t("swipeTraceClearDesc"),
+      okText: t("swipeTraceClear"),
+      cancelText: t("commonCancel"),
+      onConfirm: () => void runAction(() => clearSwipeTraces()),
+    });
+
+  const traceCount = swipe?.traceCount ?? 0;
+  const traceMax = swipe?.traceMaxCount ?? 5000;
+  const tracePct = Math.max(0, Math.min(100, (traceCount / Math.max(1, traceMax)) * 100));
+
   return (
     <>
-      <Card title={t("swipeMaster")}>
-        <ToggleRow title={t("swipeMaster")} description={t("swipeMasterDesc")} checked={Boolean(swipe?.enabled)} disabled={!state} onChange={next => update(next)} />
-        <ToggleRow title={t("swipeTouch")} description={t("swipeTouchDesc")} checked={Boolean(swipe?.touchEnabled)} disabled={!state || !swipe?.enabled} onChange={next => update(Boolean(swipe?.enabled), next)} />
-        <ToggleRow title={t("swipePads")} description={t("swipePadsDesc")} checked={Boolean(swipe?.padsEnabled)} disabled={!state || !swipe?.enabled} onChange={next => update(Boolean(swipe?.enabled), undefined, next)} />
-        <ToggleRow title={t("swipeTrail")} description={t("swipeTrailDesc")} checked={Boolean(swipe?.trailEnabled)} disabled={!state || !swipe?.enabled} onChange={next => update(Boolean(swipe?.enabled), undefined, undefined, next)} />
-        <Focusable style={{ display: "flex", gap: 7, flexWrap: "wrap", marginTop: 10 }} flow-children="row">
-          <StatusPill ok={Boolean(swipe?.pinyinLexiconReady)}>{t("swipePinyinIndex")} · {swipe?.pinyinSpellingsCount || 0}</StatusPill>
-          <StatusPill ok={Boolean(swipe?.ipcSocketReady)}>{t("swipeIpc")} · {swipe?.ipcSocketReady ? t("qamReady") : t("qamNotReady")}</StatusPill>
-        </Focusable>
-      </Card>
-
-      <Card title={t("swipeTraceTitle")}>
-        <ToggleRow
-          title={t("swipeTraceEnable")}
-          description={t("swipeTraceDesc")}
-          checked={Boolean(swipe?.traceRecordingEnabled)}
-          disabled={!state}
-          onChange={next => void runAction(() => setSwipeTraceRecording(next))}
-        />
-        <Focusable style={{ display: "flex", gap: 7, flexWrap: "wrap", marginTop: 10, alignItems: "center" }} flow-children="row">
-          <StatusPill ok={!swipe?.traceCapReached}>{t("swipeTraceCount", { count: swipe?.traceCount ?? 0, max: swipe?.traceMaxCount ?? 5000 })}</StatusPill>
-          <ActionButton disabled={!swipe?.traceCount} onClick={clearTraces}>{t("swipeTraceClear")}</ActionButton>
-        </Focusable>
-        {swipe?.traceCapReached && <div className="kb-list-desc" style={{ marginTop: 6, color: "var(--kb-coral)" }}>{t("swipeTraceCapHint")}</div>}
-        {swipe?.traceFilePath && <div className="kb-list-desc" style={{ marginTop: 6, wordBreak: "break-all" }}>{t("swipeTracePath", { path: swipe.traceFilePath })}</div>}
-      </Card>
-
-      <Card title={t("swipeEnglishTitle")}>
-        <div className="kb-list-desc">{t("swipeEnglishDesc")}</div>
-        <div className="kb-row" style={{ marginTop: 8 }}>
-          <div className="kb-list-title">{bundle?.name || BUNDLE_ID}</div>
-          <StatusPill ok={Boolean(bundle?.installed)}>{bundle?.installed ? t("swipeBundleInstalled") : t("swipeBundleMissing")}</StatusPill>
+      <Card
+        title={t("swipeMaster")}
+        right={
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <StatusPill ok={Boolean(swipe?.pinyinLexiconReady)}>
+              {t("swipePinyinIndex")} · {swipe?.pinyinSpellingsCount || 0}
+            </StatusPill>
+            <StatusPill ok={Boolean(swipe?.ipcSocketReady)}>
+              {t("swipeIpc")} · {swipe?.ipcSocketReady ? t("qamReady") : t("qamNotReady")}
+            </StatusPill>
+          </div>
+        }
+      >
+        <div className="kb-studio-grid-2">
+          <ToggleRow
+            title={t("swipeMaster")}
+            description={t("swipeMasterDesc")}
+            checked={Boolean(swipe?.enabled)}
+            disabled={!state}
+            onChange={(next) => update(next)}
+          />
+          <ToggleRow
+            title={t("swipeTouch")}
+            description={t("swipeTouchDesc")}
+            checked={Boolean(swipe?.touchEnabled)}
+            disabled={!state || !swipe?.enabled}
+            onChange={(next) => update(Boolean(swipe?.enabled), next)}
+          />
+          <ToggleRow
+            title={t("swipePads")}
+            description={t("swipePadsDesc")}
+            checked={Boolean(swipe?.padsEnabled)}
+            disabled={!state || !swipe?.enabled}
+            onChange={(next) => update(Boolean(swipe?.enabled), undefined, next)}
+          />
+          <ToggleRow
+            title={t("swipeTrail")}
+            description={t("swipeTrailDesc")}
+            checked={Boolean(swipe?.trailEnabled)}
+            disabled={!state || !swipe?.enabled}
+            onChange={(next) => update(Boolean(swipe?.enabled), undefined, undefined, next)}
+          />
         </div>
-        <ToggleRow title={t("swipeEnglishEnabled")} description={bundle?.installed ? t("swipeEnglishDesc") : t("swipeEnglishDisabled")} checked={Boolean(swipe?.enLexiconEnabled)} disabled={!bundle?.installed || !swipe?.enabled} onChange={next => update(Boolean(swipe?.enabled), undefined, undefined, undefined, next)} />
-        <Focusable style={{ display: "flex", gap: 7, flexWrap: "wrap", marginTop: 10 }} flow-children="row">
-          <ActionButton disabled={!state?.cdnBaseUrl?.trim()} onClick={() => void runAction(() => installBundle(BUNDLE_ID))}>{t("swipeDownload")}</ActionButton>
-        </Focusable>
-        {!state?.cdnBaseUrl?.trim() && <div className="kb-list-desc" style={{ marginTop: 5 }}>{t("swipeCdnUnavailable")}</div>}
-        <TextInputField label={t("swipeDirect")} value={direct} onChange={setDirect} />
-        <TextInputField label={t("swipeSha")} value={sha} onChange={setSha} />
-        {!shaOkay && <div className="kb-list-desc" style={{ color: "var(--kb-coral)" }}>{t("runtimeShaInvalid")}</div>}
-        <div style={{ marginTop: 10 }}><ActionButton disabled={!direct.trim() || !shaOkay} onClick={() => void runAction(() => installBundle(BUNDLE_ID, direct.trim(), sha.trim()))}>{t("swipeDirectInstall")}</ActionButton></div>
       </Card>
 
-      <Card title={t("swipeOffline")}>
-        <TextInputField label={t("swipePath")} value={local} onChange={setLocal} />
-        <Focusable style={{ display: "flex", gap: 7, flexWrap: "wrap", marginTop: 10 }} flow-children="row">
-          <ActionButton disabled={!local.trim()} onClick={() => void runAction(() => importLocalBundle(BUNDLE_ID, local.trim()))}>{t("swipeImport")}</ActionButton>
-          {bundle?.installed && <ActionButton onClick={remove}>{t("swipeRemove")}</ActionButton>}
-        </Focusable>
+      <Card
+        title={t("swipeTraceTitle")}
+        right={
+          <StatusPill ok={!swipe?.traceCapReached}>
+            {t("swipeTraceCount", { count: traceCount, max: traceMax })}
+          </StatusPill>
+        }
+      >
+        <div className="kb-studio-grid-2" style={{ alignItems: "stretch" }}>
+          <ToggleRow
+            title={t("swipeTraceEnable")}
+            description={t("swipeTraceDesc")}
+            checked={Boolean(swipe?.traceRecordingEnabled)}
+            disabled={!state}
+            onChange={(next) => void runAction(() => setSwipeTraceRecording(next))}
+          />
+
+          <div className="kb-bento-tile">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <span className="kb-field-label">{t("swipeTraceShort")}</span>
+              <ActionButton variant="danger" disabled={!traceCount} onClick={clearTraces}>
+                {t("swipeTraceClear")}
+              </ActionButton>
+            </div>
+            <div className="kb-progress" style={{ marginTop: 2 }}>
+              <span style={{ width: `${tracePct}%` }} />
+            </div>
+            {swipe?.traceCapReached && (
+              <div className="kb-list-desc" style={{ color: "var(--kb-coral)" }}>
+                {t("swipeTraceCapHint")}
+              </div>
+            )}
+            {swipe?.traceFilePath && (
+              <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px" }}>
+                {swipe.traceFilePath}
+              </div>
+            )}
+          </div>
+        </div>
+      </Card>
+
+      <Card
+        title={t("swipeEnglishTitle")}
+        right={
+          <Focusable style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }} flow-children="row">
+            <StatusPill ok={Boolean(bundle?.installed)}>
+              {bundle?.installed ? t("swipeBundleInstalled") : t("swipeBundleMissing")}
+            </StatusPill>
+            <ActionButton
+              variant="primary"
+              disabled={!state?.cdnBaseUrl?.trim()}
+              onClick={() => void runAction(() => installBundle(BUNDLE_ID))}
+            >
+              {t("swipeDownload")}
+            </ActionButton>
+          </Focusable>
+        }
+      >
+        <div className="kb-studio-grid-2" style={{ alignItems: "stretch" }}>
+          <ToggleRow
+            title={t("swipeEnglishEnabled")}
+            description={bundle?.installed ? t("swipeEnglishDesc") : t("swipeEnglishDisabled")}
+            checked={Boolean(swipe?.enLexiconEnabled)}
+            disabled={!bundle?.installed || !swipe?.enabled}
+            onChange={(next) => update(Boolean(swipe?.enabled), undefined, undefined, undefined, next)}
+          />
+
+          <div className="kb-bento-tile">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <span className="kb-list-title">{bundle?.name || BUNDLE_ID}</span>
+              <span className="kb-mono-tag">CC-BY-SA-4.0</span>
+            </div>
+            <div className="kb-muted">
+              {!state?.cdnBaseUrl?.trim() ? t("swipeCdnUnavailable") : t("swipeEnglishDesc")}
+            </div>
+          </div>
+        </div>
+
+        <div className="kb-studio-grid-2" style={{ marginTop: 8, alignItems: "start" }}>
+          <div className="kb-bento-tile">
+            <TextInputField
+              label={t("swipeDirect")}
+              prefix="URL"
+              mono
+              value={direct}
+              placeholder="https://.../swipe-en-lexicon-v1.tar.gz"
+              onChange={setDirect}
+            />
+            <TextInputField
+              label={t("swipeSha")}
+              prefix="SHA"
+              mono
+              invalid={!shaOkay}
+              hint={!shaOkay ? t("runtimeShaInvalid") : undefined}
+              value={sha}
+              placeholder="64-hex SHA-256"
+              onChange={setSha}
+            />
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <ActionButton
+                variant="primary"
+                disabled={!direct.trim() || !shaOkay}
+                onClick={() => void runAction(() => installBundle(BUNDLE_ID, direct.trim(), sha.trim()))}
+              >
+                {t("swipeDirectInstall")}
+              </ActionButton>
+            </div>
+          </div>
+
+          <div className="kb-bento-tile">
+            <TextInputField
+              label={t("swipeOffline")}
+              prefix="TAR"
+              mono
+              value={local}
+              placeholder={t("swipePath")}
+              onChange={setLocal}
+              trailing={
+                <ActionButton variant="ghost" onClick={() => void pickArchive()}>
+                  {t("commonBrowse")}
+                </ActionButton>
+              }
+            />
+            <Focusable style={{ display: "flex", gap: 7, flexWrap: "wrap", justifyContent: "flex-end", marginTop: 4 }} flow-children="row">
+              {bundle?.installed && (
+                <ActionButton variant="danger" onClick={remove}>
+                  {t("swipeRemove")}
+                </ActionButton>
+              )}
+              <ActionButton
+                variant="primary"
+                disabled={!local.trim()}
+                onClick={() => void runAction(() => importLocalBundle(BUNDLE_ID, local.trim()))}
+              >
+                {t("swipeImport")}
+              </ActionButton>
+            </Focusable>
+          </div>
+        </div>
       </Card>
     </>
   );

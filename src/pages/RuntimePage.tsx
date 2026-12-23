@@ -1,10 +1,13 @@
+import { openFilePicker, type FileSelectionType } from "@decky/api";
 import { Focusable } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { importLocalRuntime, installRuntime, removeRuntimeBundle, setCdnBaseUrl } from "../backend";
-import { ActionButton, Card, confirmDestructive, StatusPill, TextInputField } from "../components";
+import { ActionButton, Card, confirmDestructive, MetricGrid, StatusPill, TextInputField } from "../components";
 import { t } from "../i18n";
 import { formatBytes, isValidSha256, runtimeNeedsUpdate } from "../oskState";
 import type { PluginState } from "../types";
+
+const FILE_SELECTION_FILE = 0 as FileSelectionType;
 
 export function RuntimePage({
   state,
@@ -23,6 +26,19 @@ export function RuntimePage({
     if (state?.cdnBaseUrl !== undefined) setCdn(state.cdnBaseUrl);
   }, [state?.cdnBaseUrl]);
 
+  const pickRuntimeArchive = async () => {
+    const res = await openFilePicker(
+      FILE_SELECTION_FILE,
+      "/home/deck/Downloads",
+      true,
+      true,
+      undefined,
+      ["gz", "tgz", "tar", "xz"],
+    );
+    const chosen = res?.realpath || res?.path;
+    if (chosen) setLocal(chosen);
+  };
+
   const remove = () =>
     confirmDestructive({
       title: t("runtimeRemoveTitle"),
@@ -33,69 +49,132 @@ export function RuntimePage({
     });
 
   const shaOkay = !sha.trim() || isValidSha256(sha);
+  const ready = Boolean(runtime && !runtimeNeedsUpdate(runtime));
 
   return (
     <>
-      <Card title={t("runtimeHealth")}>
-        <div className="kb-row">
-          <div>
-            <div className="kb-list-title">{runtime?.installed ? t("runtimeInstalled") : t("runtimeNotInstalled")}</div>
-            <div className="kb-list-desc">
-              {runtime ? t("runtimeLibrime", { version: runtime.librimeVersion || runtime.version || t("commonUnknown") }) : t("runtimeNotInstalled")}
-            </div>
-          </div>
-          <StatusPill ok={Boolean(runtime && !runtimeNeedsUpdate(runtime))}>
-            {runtime && !runtimeNeedsUpdate(runtime) ? t("qamReady") : t("qamNotReady")}
-          </StatusPill>
-        </div>
-        <div className="kb-list-desc" style={{ marginTop: 8 }}>
-          {runtime?.mergedPlugins?.length
-            ? t("runtimePlugins", { plugins: runtime.mergedPlugins.join(", ") })
-            : t("runtimePlugins", { plugins: t("runtimeCore") })}
-        </div>
-        <div className="kb-list-desc" style={{ marginTop: 4 }}>
-          {t("runtimeArtifact")} · {runtime?.filename || t("commonUnknown")} · {formatBytes(runtime?.expectedSize || 0)}
-        </div>
+      <Card
+        title={t("runtimeHealth")}
+        right={
+          <Focusable style={{ display: "flex", gap: 6, alignItems: "center" }} flow-children="row">
+            <StatusPill ok={ready}>{ready ? t("qamReady") : t("qamNotReady")}</StatusPill>
+            {runtime?.installed && (
+              <ActionButton variant="danger" onClick={remove}>
+                {t("runtimeRemove")}
+              </ActionButton>
+            )}
+          </Focusable>
+        }
+      >
+        <MetricGrid
+          columns={3}
+          items={[
+            {
+              label: runtime?.installed ? t("runtimeInstalled") : t("runtimeNotInstalled"),
+              value: runtime
+                ? t("runtimeLibrime", { version: runtime.librimeVersion || runtime.version || t("commonUnknown") })
+                : t("runtimeNotInstalled"),
+            },
+            {
+              label: t("qamRuntime"),
+              value: runtime?.mergedPlugins?.length ? runtime.mergedPlugins.join(", ") : t("runtimeCore"),
+            },
+            {
+              label: t("runtimeArtifact"),
+              value: `${runtime?.filename || t("commonUnknown")} · ${formatBytes(runtime?.expectedSize || 0)}`,
+            },
+          ]}
+        />
       </Card>
 
       <Card title={t("runtimeCdn")}>
-        <TextInputField label={t("runtimeCdnLabel")} value={cdn} placeholder={t("runtimeCdnHint")} onChange={setCdn} />
-        <Focusable style={{ display: "flex", gap: 7, flexWrap: "wrap", marginTop: 10 }} flow-children="row">
-          <ActionButton disabled={!cdn.trim()} onClick={() => void runAction(() => setCdnBaseUrl(cdn.trim()))}>
-            {t("runtimeSaveCdn")}
-          </ActionButton>
-          <ActionButton
-            disabled={!cdn.trim()}
-            onClick={() =>
-              void runAction(async () => {
-                const next = await setCdnBaseUrl(cdn.trim());
-                await installRuntime("", sha.trim() || undefined);
-                return next;
-              })
-            }
-          >
-            {runtime?.installed ? t("runtimeRedownload") : t("runtimeDownload")}
-          </ActionButton>
-        </Focusable>
+        <div className="kb-studio-grid-2" style={{ alignItems: "start" }}>
+          <div className="kb-bento-tile">
+            <TextInputField
+              label={t("runtimeCdnLabel")}
+              prefix="CDN"
+              mono
+              value={cdn}
+              placeholder={t("runtimeCdnHint")}
+              onChange={setCdn}
+            />
+            <Focusable style={{ display: "flex", gap: 7, flexWrap: "wrap", justifyContent: "flex-end" }} flow-children="row">
+              <ActionButton disabled={!cdn.trim()} onClick={() => void runAction(() => setCdnBaseUrl(cdn.trim()))}>
+                {t("runtimeSaveCdn")}
+              </ActionButton>
+              <ActionButton
+                variant="primary"
+                disabled={!cdn.trim()}
+                onClick={() =>
+                  void runAction(async () => {
+                    const next = await setCdnBaseUrl(cdn.trim());
+                    await installRuntime("", sha.trim() || undefined);
+                    return next;
+                  })
+                }
+              >
+                {runtime?.installed ? t("runtimeRedownload") : t("runtimeDownload")}
+              </ActionButton>
+            </Focusable>
+          </div>
 
-        <TextInputField label={t("runtimeDirect")} value={direct} onChange={setDirect} />
-        <TextInputField label={t("runtimeSha")} value={sha} onChange={setSha} />
-        {!shaOkay && <div className="kb-list-desc" style={{ color: "var(--kb-coral)", marginTop: 4 }}>{t("runtimeShaInvalid")}</div>}
-        <div style={{ marginTop: 10 }}>
-          <ActionButton disabled={!direct.trim() || !shaOkay} onClick={() => void runAction(() => installRuntime(direct.trim(), sha.trim() || undefined))}>
-            {t("runtimeDirectInstall")}
-          </ActionButton>
+          <div className="kb-bento-tile">
+            <TextInputField
+              label={t("runtimeOffline")}
+              prefix="TAR"
+              mono
+              value={local}
+              placeholder={t("runtimePath")}
+              onChange={setLocal}
+              trailing={
+                <ActionButton variant="ghost" onClick={() => void pickRuntimeArchive()}>
+                  {t("commonBrowse")}
+                </ActionButton>
+              }
+            />
+            <Focusable style={{ display: "flex", gap: 7, flexWrap: "wrap", justifyContent: "flex-end" }} flow-children="row">
+              <ActionButton
+                variant="primary"
+                disabled={!local.trim()}
+                onClick={() => void runAction(() => importLocalRuntime(local.trim()))}
+              >
+                {t("runtimeImport")}
+              </ActionButton>
+            </Focusable>
+          </div>
         </div>
-      </Card>
 
-      <Card title={t("runtimeOffline")}>
-        <TextInputField label={t("runtimePath")} value={local} onChange={setLocal} />
-        <Focusable style={{ display: "flex", gap: 7, flexWrap: "wrap", marginTop: 10 }} flow-children="row">
-          <ActionButton disabled={!local.trim()} onClick={() => void runAction(() => importLocalRuntime(local.trim()))}>
-            {t("runtimeImport")}
-          </ActionButton>
-          {runtime?.installed && <ActionButton onClick={remove}>{t("runtimeRemove")}</ActionButton>}
-        </Focusable>
+        <div className="kb-bento-tile" style={{ marginTop: 8 }}>
+          <div className="kb-studio-grid-2">
+            <TextInputField
+              label={t("runtimeDirect")}
+              prefix="URL"
+              mono
+              value={direct}
+              placeholder="https://.../librime-runtime-linux-x86_64.tar.gz"
+              onChange={setDirect}
+            />
+            <TextInputField
+              label={t("runtimeSha")}
+              prefix="SHA"
+              mono
+              invalid={!shaOkay}
+              hint={!shaOkay ? t("runtimeShaInvalid") : undefined}
+              value={sha}
+              placeholder="64-hex SHA-256"
+              onChange={setSha}
+            />
+          </div>
+          <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            <ActionButton
+              variant="primary"
+              disabled={!direct.trim() || !shaOkay}
+              onClick={() => void runAction(() => installRuntime(direct.trim(), sha.trim() || undefined))}
+            >
+              {t("runtimeDirectInstall")}
+            </ActionButton>
+          </div>
+        </div>
       </Card>
     </>
   );

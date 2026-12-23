@@ -91,7 +91,7 @@ export function QamDetailSheet({
       >
         <MetricGrid items={metrics} />
         <Focusable style={{ display: "flex", gap: 7, marginTop: 10 }} flow-children="row">
-          <ActionButton onClick={() => openManager(page, true)}>{t("qamOpenTab", { name: t(titleKey) })}</ActionButton>
+          <ActionButton variant="primary" onClick={() => openManager(page, true)}>{t("qamOpenTab", { name: t(titleKey) })}</ActionButton>
           <ActionButton onClick={onClose}>{t("commonBack")}</ActionButton>
         </Focusable>
       </Card>

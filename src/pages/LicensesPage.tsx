@@ -16,11 +16,13 @@ export function LicensesPage() {
     return (
       <Card
         title={selected.name}
-        right={<ActionButton onClick={() => setSelected(null)}>{t("licensesBackList")}</ActionButton>}
+        right={
+          <ActionButton variant="primary" onClick={() => setSelected(null)}>
+            {t("licensesBackList")}
+          </ActionButton>
+        }
       >
-        <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.5, fontSize: 10, color: "var(--kb-text-2)" }}>
-          {selected.text || t("licensesNoDetails")}
-        </div>
+        <div className="kb-code-reader">{selected.text || t("licensesNoDetails")}</div>
       </Card>
     );
   }
@@ -29,24 +31,29 @@ export function LicensesPage() {
     <>
       <Card title={t("licensesPlugin")}>
         {info?.pluginNotices?.length ? (
-          info.pluginNotices.map((item) => (
-            <div className="kb-row" key={item.id}>
-              <div style={{ minWidth: 0, flex: "1 1 0" }}>
-                <div className="kb-list-title">
-                  {item.name}
-                  {item.version ? ` ${item.version}` : ""}
+          <div className="kb-studio-grid-2">
+            {info.pluginNotices.map((item) => (
+              <div className="kb-bento-tile" key={item.id}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                  <span className="kb-list-title">
+                    {item.name}
+                    {item.version ? ` ${item.version}` : ""}
+                  </span>
+                  <span className="kb-mono-tag">{item.license}</span>
                 </div>
-                <div className="kb-list-desc">
-                  {item.license} · {item.source}
+                <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px" }}>
+                  {item.source}
                 </div>
+                {item.text && (
+                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                    <ActionButton onClick={() => setSelected({ name: `${item.name} (${item.license})`, text: item.text })}>
+                      {t("licensesRead")}
+                    </ActionButton>
+                  </div>
+                )}
               </div>
-              {item.text && (
-                <ActionButton onClick={() => setSelected({ name: `${item.name} (${item.license})`, text: item.text })}>
-                  {t("licensesRead")}
-                </ActionButton>
-              )}
-            </div>
-          ))
+            ))}
+          </div>
         ) : (
           <EmptyState>{t("commonNone")}</EmptyState>
         )}
@@ -54,16 +61,19 @@ export function LicensesPage() {
 
       <Card title={t("licensesRepos")}>
         {info?.repositories.length ? (
-          info.repositories.map((item) => (
-            <div className="kb-row" key={item.id}>
-              <div style={{ minWidth: 0 }}>
-                <div className="kb-list-title">{item.name}</div>
-                <div className="kb-list-desc">
-                  {item.license} · {item.url}
+          <div className="kb-studio-grid-2">
+            {info.repositories.map((item) => (
+              <div className="kb-bento-tile" key={item.id}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                  <span className="kb-list-title">{item.name}</span>
+                  <span className="kb-mono-tag">{item.license}</span>
+                </div>
+                <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px" }}>
+                  {item.url}
                 </div>
               </div>
-            </div>
-          ))
+            ))}
+          </div>
         ) : (
           <EmptyState>{t("commonNone")}</EmptyState>
         )}
@@ -71,17 +81,19 @@ export function LicensesPage() {
 
       <Card title={t("licensesRuntime")}>
         {info?.runtimeFiles.length ? (
-          info.runtimeFiles.map((item) => (
-            <div className="kb-row" key={item.name}>
-              <div style={{ minWidth: 0, flex: "1 1 0" }}>
+          <div className="kb-studio-grid-2">
+            {info.runtimeFiles.map((item) => (
+              <div className="kb-bento-tile" key={item.name}>
                 <div className="kb-list-title">{item.name}</div>
-                <div className="kb-list-desc">{item.excerpt.slice(0, 180)}</div>
+                <div className="kb-list-desc">{item.excerpt.slice(0, 140)}</div>
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <ActionButton onClick={() => setSelected({ name: item.name, text: item.excerpt })}>
+                    {t("licensesRead")}
+                  </ActionButton>
+                </div>
               </div>
-              <ActionButton onClick={() => setSelected({ name: item.name, text: item.excerpt })}>
-                {t("licensesRead")}
-              </ActionButton>
-            </div>
-          ))
+            ))}
+          </div>
         ) : (
           <EmptyState>{t("licensesNotInstalled")}</EmptyState>
         )}

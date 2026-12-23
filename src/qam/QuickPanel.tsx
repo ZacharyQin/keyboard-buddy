@@ -89,6 +89,7 @@ export function QuickPanel() {
         {(state?.swipe?.traceCount ?? 0) > 0 && (
           <div style={{ marginTop: 8 }}>
             <ActionButton
+              variant="danger"
               onClick={() =>
                 confirmDestructive({
                   title: t("swipeTraceClearTitle"),

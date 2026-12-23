@@ -1,6 +1,7 @@
-import { ConfirmModal, DialogButtonSecondary, Focusable, TextField, showModal } from "@decky/ui";
+import { Focusable, ModalRoot, TextField, showModal } from "@decky/ui";
 import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
 import { t } from "./i18n";
+import { KeyboardBuddyStyles } from "./styles";
 
 export function Card({ title, right, children, className = "" }: { title?: ReactNode; right?: ReactNode; children: ReactNode; className?: string }) {
   return (
@@ -20,9 +21,17 @@ export function StatusPill({ ok, children }: { ok: boolean; children: ReactNode 
   return <span className={`kb-status-pill ${ok ? "ok" : "warn"}`}>{children}</span>;
 }
 
-export function MetricGrid({ items }: { items: Array<{ label: string; value: ReactNode }> }) {
+export function MetricGrid({
+  items,
+  columns = 2,
+}: {
+  items: Array<{ label: string; value: ReactNode }>;
+  columns?: 2 | 3;
+}) {
   return (
-    <div className="kb-kpi-grid">
+    <div
+      className={columns === 3 ? "kb-studio-grid-3" : "kb-kpi-grid"}
+    >
       {items.map((item) => (
         <div className="kb-kpi" key={item.label}>
           <div className="kb-kpi-label">{item.label}</div>
@@ -34,7 +43,7 @@ export function MetricGrid({ items }: { items: Array<{ label: string; value: Rea
 }
 
 export function EmptyState({ children }: { children?: ReactNode }) {
-  return <div className="kb-muted" style={{ padding: "12px 0" }}>{children || t("commonNone")}</div>;
+  return <div className="kb-muted" style={{ padding: "10px 2px" }}>{children || t("commonNone")}</div>;
 }
 
 export function ErrorBanner({ error }: { error?: string }) {
@@ -45,12 +54,15 @@ export function ErrorBanner({ error }: { error?: string }) {
   ) : null;
 }
 
+export type ButtonVariant = "default" | "primary" | "danger" | "active" | "ghost";
+
 export function ActionButton({
   children,
   onClick,
   disabled = false,
   ariaLabel,
   description,
+  variant = "default",
   className = "",
 }: {
   children: ReactNode;
@@ -58,23 +70,65 @@ export function ActionButton({
   disabled?: boolean;
   ariaLabel?: string;
   description?: string;
+  variant?: ButtonVariant;
   className?: string;
 }) {
+  const fire = () => {
+    if (!disabled) onClick?.();
+  };
   return (
-    <Focusable onOKActionDescription={description || ariaLabel}>
-      <DialogButtonSecondary
-        className={`kb-compact-button ${className}`.trim()}
-        disabled={disabled}
-        aria-label={ariaLabel}
-        onGamepadFocus={(event) => {
-          (event.currentTarget as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
-        }}
-        onClick={() => {
-          if (!disabled) onClick?.();
-        }}
-      >
-        {children}
-      </DialogButtonSecondary>
+    <Focusable
+      noFocusRing
+      className={`kb-compact-button kb-btn-${variant}${disabled ? " disabled" : ""} ${className}`.trim()}
+      onActivate={disabled ? undefined : fire}
+      onOKButton={disabled ? undefined : fire}
+      onOKActionDescription={disabled ? undefined : description || ariaLabel}
+      onGamepadFocus={(event) => {
+        (event.currentTarget as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
+      }}
+      onClick={disabled ? undefined : fire}
+      aria-label={ariaLabel}
+      aria-disabled={disabled}
+      role="button"
+    >
+      {children}
+    </Focusable>
+  );
+}
+
+export function SegmentedSwitch<T extends string>({
+  value,
+  options,
+  disabled = false,
+  onChange,
+}: {
+  value: T;
+  options: Array<{ id: T; label: ReactNode }>;
+  disabled?: boolean;
+  onChange: (next: T) => void;
+}) {
+  return (
+    <Focusable className="kb-seg-switch" flow-children="row" style={disabled ? { opacity: 0.45, pointerEvents: "none" } : undefined}>
+      {options.map((opt) => {
+        const active = opt.id === value;
+        const choose = () => {
+          if (!disabled && opt.id !== value) onChange(opt.id);
+        };
+        return (
+          <Focusable
+            key={opt.id}
+            noFocusRing
+            className={`kb-seg-pill${active ? " active" : ""}`}
+            onActivate={disabled ? undefined : choose}
+            onOKButton={disabled ? undefined : choose}
+            onClick={disabled ? undefined : choose}
+            aria-pressed={active}
+            role="button"
+          >
+            {opt.label}
+          </Focusable>
+        );
+      })}
     </Focusable>
   );
 }
@@ -99,13 +153,13 @@ export function ToggleRow({
     <Focusable
       noFocusRing
       className={`kb-toggle-row${disabled ? " disabled" : ""}`}
-      onActivate={toggle}
-      onOKButton={toggle}
-      onOKActionDescription={title}
+      onActivate={disabled ? undefined : toggle}
+      onOKButton={disabled ? undefined : toggle}
+      onOKActionDescription={disabled ? undefined : title}
       onGamepadFocus={(event) => {
         (event.currentTarget as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
       }}
-      onClick={toggle}
+      onClick={disabled ? undefined : toggle}
       aria-label={title}
     >
       <div style={{ minWidth: 0 }}>
@@ -123,33 +177,115 @@ export function TextInputField({
   label,
   value,
   placeholder,
+  hint,
+  prefix,
+  trailing,
+  mono = false,
+  invalid = false,
+  clearable = true,
   disabled = false,
   mustBeNumeric = false,
   onChange,
   onEnter,
 }: {
-  label: string;
+  label?: string;
   value: string;
   placeholder?: string;
+  hint?: ReactNode;
+  prefix?: ReactNode;
+  trailing?: ReactNode;
+  mono?: boolean;
+  invalid?: boolean;
+  clearable?: boolean;
   disabled?: boolean;
   mustBeNumeric?: boolean;
   onChange: (next: string) => void;
   onEnter?: () => void;
 }) {
   return (
-    <div className="kb-field-wrap">
-      <TextField
-        label={label}
-        value={value}
-        disabled={disabled}
-        mustBeNumeric={mustBeNumeric}
-        description={placeholder}
-        onChange={(event: ChangeEvent<HTMLInputElement>) => onChange(event.target.value)}
-        onKeyDown={(event: KeyboardEvent<HTMLInputElement>) => {
-          if (event.key === "Enter") onEnter?.();
-        }}
-      />
+    <div className={`kb-field-tile${invalid ? " invalid" : ""}${disabled ? " disabled" : ""}`}>
+      {(label || hint) && (
+        <div className="kb-field-top">
+          {label && <span className="kb-field-label">{label}</span>}
+          {hint && <span className="kb-field-hint">{hint}</span>}
+        </div>
+      )}
+      <Focusable className="kb-field-row" flow-children="row">
+        <div className="kb-field-box">
+          {prefix && <span className="kb-field-prefix">{prefix}</span>}
+          <div className={`kb-field-core${mono ? " mono" : ""}`}>
+            <TextField
+              value={value}
+              disabled={disabled}
+              mustBeNumeric={mustBeNumeric}
+              {...(placeholder ? ({ placeholder } as Record<string, unknown>) : {})}
+              onChange={(event: ChangeEvent<HTMLInputElement>) => onChange(event.target.value)}
+              onKeyDown={(event: KeyboardEvent<HTMLInputElement>) => {
+                if (event.key === "Enter") onEnter?.();
+              }}
+            />
+          </div>
+          {clearable && Boolean(value) && !disabled && (
+            <Focusable
+              noFocusRing
+              className="kb-field-clear"
+              onActivate={() => onChange("")}
+              onOKButton={() => onChange("")}
+              onOKActionDescription={t("commonClear")}
+              onClick={(e) => {
+                e.stopPropagation();
+                onChange("");
+              }}
+              aria-label={t("commonClear")}
+              role="button"
+            >
+              ×
+            </Focusable>
+          )}
+        </div>
+        {trailing}
+      </Focusable>
     </div>
+  );
+}
+
+function KbConfirmDialog({
+  title,
+  description,
+  okText,
+  cancelText,
+  onConfirm,
+  closeModal,
+}: {
+  title: string;
+  description: string;
+  okText: string;
+  cancelText: string;
+  onConfirm: () => void;
+  closeModal?: () => void;
+}) {
+  const dismiss = () => closeModal?.();
+  const accept = () => {
+    onConfirm();
+    closeModal?.();
+  };
+  return (
+    <ModalRoot onCancel={dismiss} closeModal={dismiss} bHideCloseIcon className="kb-modal-shell">
+      <KeyboardBuddyStyles />
+      <div className="kb-modal-card" role="alertdialog" aria-label={title}>
+        <span className="kb-modal-badge">{t("appName")}</span>
+        <div className="kb-modal-title">{title}</div>
+        <div className="kb-modal-desc">{description}</div>
+        <Focusable className="kb-modal-actions" flow-children="row">
+          <ActionButton onClick={dismiss} ariaLabel={cancelText}>
+            {cancelText}
+          </ActionButton>
+          <ActionButton variant="danger" onClick={accept} ariaLabel={okText}>
+            {okText}
+          </ActionButton>
+        </Focusable>
+      </div>
+    </ModalRoot>
   );
 }
 
@@ -167,13 +303,12 @@ export function confirmDestructive({
   onConfirm: () => void;
 }) {
   showModal(
-    <ConfirmModal
-      bDestructiveWarning
-      strTitle={title}
-      strDescription={description}
-      strOKButtonText={okText}
-      strCancelButtonText={cancelText}
-      onOK={onConfirm}
+    <KbConfirmDialog
+      title={title}
+      description={description}
+      okText={okText}
+      cancelText={cancelText}
+      onConfirm={onConfirm}
     />
   );
 }
@@ -245,7 +380,6 @@ export function KbSliderTile({
       onGamepadDirection={(evt: CustomEvent) => {
         if (disabled) return false;
         const dir = (evt as any)?.detail?.button;
-        // SteamUI DIR_LEFT=11, DIR_RIGHT=12
         if (dir === 11) {
           commit(draft - step);
           return true;

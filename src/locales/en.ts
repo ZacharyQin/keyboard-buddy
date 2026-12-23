@@ -249,6 +249,17 @@ export const en = {
   appearancePaletteViolet: "Nebula Violet",
   appearancePaletteCoral: "Coral Ember",
   appearancePaletteOled: "Pitch OLED",
+  commonBrowse: "Browse...",
+  commonClear: "Clear",
+  previewInputPlaceholder: "Type Pinyin or abbreviation, e.g. rgzn / guojihua",
+  previewSimplifiedShort: "Simplified",
+  previewTraditionalShort: "Traditional",
+  previewCandidateCount: "{count} candidates",
+  phrasePresetTop: "Pin Top",
+  phrasePresetNormal: "Standard",
+  phrasePresetLow: "Low",
+  repoWorkspaceTile: "Rime Workspace Compiler",
+  repoWorkspaceDesc: "Recompile active schema, extensions, and custom phrases into build/",
 } as const;
 
 export type MessageKey = keyof typeof en;

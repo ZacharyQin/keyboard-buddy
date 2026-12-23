@@ -1,12 +1,12 @@
 import { Focusable } from "@decky/ui";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { previewCandidates } from "../backend";
-import { ActionButton, Card, EmptyState, TextInputField, ToggleRow } from "../components";
+import { ActionButton, Card, EmptyState, SegmentedSwitch, StatusPill, TextInputField } from "../components";
 import { t } from "../i18n";
 import { computeCandidateWindow } from "../oskState";
 import type { PluginState, PreviewResult } from "../types";
 
-const samples = ["rgzn", "hshwk", "womenzaiwanshenmeyouxi", "guojihua"];
+const SAMPLES = ["rgzn", "hshwk", "womenzaiwanshenmeyouxi", "guojihua"];
 
 export function PreviewPage({ state }: { state: PluginState | null }) {
   const [input, setInput] = useState("rgzn");
@@ -15,6 +15,7 @@ export function PreviewPage({ state }: { state: PluginState | null }) {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const inFlight = useRef(false);
+  const autoRan = useRef(false);
 
   const run = async (value = input, trad = traditional) => {
     if (inFlight.current || !value.trim()) return;
@@ -31,58 +32,148 @@ export function PreviewPage({ state }: { state: PluginState | null }) {
     }
   };
 
-  const first = result ? computeCandidateWindow(result.candidates.slice(0, 5), 0, result.candidates.length <= 5, 0, 5).entries.filter(Boolean) : [];
-  const second = result ? computeCandidateWindow(result.candidates.slice(5, 10), 1, result.candidates.length <= 10, 0, 5).entries.filter(Boolean) : [];
+  useEffect(() => {
+    if (state?.deployed && !autoRan.current && !result) {
+      autoRan.current = true;
+      void run(input, traditional);
+    }
+  }, [state?.deployed]);
+
+  const firstSlots = result
+    ? computeCandidateWindow(result.candidates.slice(0, 5), 0, result.candidates.length <= 5, 0, 5).entries
+    : [];
+  const secondSlots = result
+    ? computeCandidateWindow(result.candidates.slice(5, 10), 1, result.candidates.length <= 10, 0, 5).entries
+    : [];
 
   return (
-    <Card title={t("previewTitle")}>
-      <TextInputField label={t("previewInput")} value={input} onChange={setInput} onEnter={() => void run()} />
-      <div style={{ marginTop: 8 }}>
-        <ToggleRow
-          title={t("previewTraditional")}
-          checked={traditional}
-          onChange={(next) => {
-            setTraditional(next);
-            void run(input, next);
-          }}
-        />
-      </div>
-      <Focusable style={{ display: "flex", gap: 7, flexWrap: "wrap", alignItems: "center", marginTop: 10 }} flow-children="row">
-        <ActionButton disabled={loading || !state?.deployed} onClick={() => void run()}>
-          {loading ? t("previewRunning") : t("previewRun")}
-        </ActionButton>
-        <span className="kb-muted">{t("previewSamples")}</span>
-        {samples.map((sample) => (
-          <ActionButton
-            key={sample}
-            disabled={loading || !state?.deployed}
-            onClick={() => {
-              setInput(sample);
-              void run(sample);
+    <Card
+      title={t("previewTitle")}
+      right={
+        <div style={{ display: "flex", gap: 7, alignItems: "center", flexWrap: "wrap" }}>
+          <StatusPill ok={Boolean(state?.deployed)}>
+            {t("previewEngine")} · {state?.deployed ? t("qamReady") : t("qamNotReady")}
+          </StatusPill>
+          <SegmentedSwitch
+            value={traditional ? "trad" : "simp"}
+            options={[
+              { id: "simp", label: t("previewSimplifiedShort") },
+              { id: "trad", label: t("previewTraditionalShort") },
+            ]}
+            onChange={(mode) => {
+              const nextTrad = mode === "trad";
+              setTraditional(nextTrad);
+              if (state?.deployed && input.trim()) void run(input, nextTrad);
             }}
-          >
-            {sample}
-          </ActionButton>
-        ))}
-      </Focusable>
-      {error && <div className="kb-list-desc" style={{ color: "var(--kb-coral)", marginTop: 9 }}>{error}</div>}
+          />
+        </div>
+      }
+    >
+      <div className="kb-studio-grid-2" style={{ alignItems: "stretch" }}>
+        <TextInputField
+          label={t("previewInput")}
+          prefix="PY"
+          mono
+          value={input}
+          placeholder={t("previewInputPlaceholder")}
+          onChange={setInput}
+          onEnter={() => void run()}
+          trailing={
+            <ActionButton
+              variant="primary"
+              disabled={loading || !state?.deployed || !input.trim()}
+              onClick={() => void run()}
+            >
+              {loading ? t("previewRunning") : t("previewRun")}
+            </ActionButton>
+          }
+        />
+
+        <div className="kb-bento-tile">
+          <div className="kb-field-top">
+            <span className="kb-field-label">{t("previewSamples")}</span>
+            {result && (
+              <span className="kb-field-hint">
+                {t("previewCandidateCount", { count: result.candidates.length })}
+              </span>
+            )}
+          </div>
+          <Focusable style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }} flow-children="row">
+            {SAMPLES.map((sample) => {
+              const isCurrent = input.trim() === sample;
+              return (
+                <ActionButton
+                  key={sample}
+                  variant={isCurrent ? "active" : "ghost"}
+                  disabled={loading || !state?.deployed}
+                  onClick={() => {
+                    setInput(sample);
+                    void run(sample);
+                  }}
+                >
+                  <span style={{ fontFamily: "var(--kb-mono)", fontSize: "10.5px" }}>{sample}</span>
+                </ActionButton>
+              );
+            })}
+          </Focusable>
+        </div>
+      </div>
+
+      {error && (
+        <div className="kb-list-desc" style={{ color: "var(--kb-coral)", marginTop: 8 }}>
+          {error}
+        </div>
+      )}
+
       {result ? (
-        <>
-          <div className="kb-card" style={{ margin: "12px 0 0" }}>
-            <div className="kb-kpi-label">{t("previewAuxiliary")}</div>
-            <div className="kb-kpi-value">{result.preedit || t("commonNone")}</div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
+          <div className="kb-bento-tile highlight" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+            <div className="kb-kpi-label" style={{ margin: 0 }}>{t("previewAuxiliary")}</div>
+            <span className="kb-mono-tag" style={{ fontSize: "11px", padding: "2px 9px" }}>
+              {result.preedit || input || t("commonNone")}
+            </span>
           </div>
-          <div className="kb-card" style={{ margin: "8px 0 0" }}>
-            <div className="kb-kpi-label">{t("previewFirst")}</div>
-            <div className="kb-kpi-value">{first.length ? first.map((item, index) => `${index + 1}. ${item}`).join("  ") : t("previewNoCandidates")}</div>
-            <div className="kb-kpi-label" style={{ marginTop: 9 }}>
-              {t("previewSecond")}
+
+          <div className="kb-bento-tile">
+            <div className="kb-kpi-label" style={{ marginBottom: 2 }}>{t("previewFirst")}</div>
+            <div className="kb-cand-strip">
+              {Array.from({ length: 5 }, (_, idx) => {
+                const word = firstSlots[idx] || "";
+                return (
+                  <div
+                    key={idx}
+                    className={`kb-cand-key${idx === 0 && word ? " primary" : ""}${!word ? " empty" : ""}`}
+                  >
+                    <span className="kb-cand-idx">{idx + 1}</span>
+                    <span className="kb-cand-word">{word || "·"}</span>
+                  </div>
+                );
+              })}
             </div>
-            <div className="kb-kpi-value">{second.length ? second.map((item, index) => `${index + 6}. ${item}`).join("  ") : t("previewNoCandidates")}</div>
           </div>
-        </>
+
+          <div className="kb-bento-tile">
+            <div className="kb-kpi-label" style={{ marginBottom: 2 }}>{t("previewSecond")}</div>
+            <div className="kb-cand-strip">
+              {Array.from({ length: 5 }, (_, idx) => {
+                const word = secondSlots[idx] || "";
+                return (
+                  <div
+                    key={idx}
+                    className={`kb-cand-key${!word ? " empty" : ""}`}
+                  >
+                    <span className="kb-cand-idx">{idx + 6}</span>
+                    <span className="kb-cand-word">{word || "·"}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
       ) : (
-        <EmptyState>{t("previewNoCandidates")}</EmptyState>
+        <div style={{ marginTop: 8 }}>
+          <EmptyState>{t("previewNoCandidates")}</EmptyState>
+        </div>
       )}
     </Card>
   );
