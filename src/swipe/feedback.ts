@@ -41,13 +41,20 @@ interface Stroke {
 
 const HANDS: readonly Hand[] = ["touch", "left", "right"];
 const COLORS: Record<Hand, string> = { touch: "#62d9f5", left: "#7bdcc5", right: "#c2a5ff" };
-const TAIL_MS = 320;
-const KEY_MS = 100;
+export const TAIL_MS = 320;
+export const KEY_MS = 100;
 const MAX_POINTS = 128;
 const SVG = "http://www.w3.org/2000/svg";
 
 const finite = (point: Point) => Number.isFinite(point.x) && Number.isFinite(point.y);
 const coordinate = (value: number) => Number(value.toFixed(2));
+
+function parseHexRgb(hex: string): [number, number, number] {
+  const m = /^#?([0-9a-f]{6})$/i.exec((hex || "").trim());
+  if (!m) return [98, 217, 245];
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
 
 function smoothContiguousRun(points: readonly Point[]): string {
   if (!points.length) return "";
@@ -117,27 +124,53 @@ export class KeyboardFeedback implements CaptureFeedback {
   private readonly keys: readonly FeedbackKey[];
   private readonly valid: () => boolean;
 
-  constructor(root: HTMLElement, keys: readonly FeedbackKey[], valid: () => boolean, rectToViewportScale = 1) {
+  constructor(
+    root: HTMLElement,
+    keys: readonly FeedbackKey[],
+    valid: () => boolean,
+    rectToViewportScale = 1,
+    strokeScale = 1,
+  ) {
     this.root = root;
     this.keys = keys;
     this.valid = valid;
     const document = root.ownerDocument;
     if (!document.defaultView) throw new Error("native keyboard document unavailable");
     this.view = document.defaultView;
-    const rect = root.getBoundingClientRect();
+    const targetPanel = (typeof root.querySelector === "function" ? root.querySelector<HTMLElement>('[data-kb-osk-panel="1"]') : null) || root;
+    const rect = targetPanel.getBoundingClientRect();
     const scale = Number.isFinite(rectToViewportScale) && rectToViewportScale > 0 ? rectToViewportScale : 1;
-    this.style = document.createElement("style");
-    this.style.textContent = `[data-kb-swipe-key="${this.id}"]{background-color:rgba(98,217,245,.72)!important;box-shadow:inset 0 0 0 2px rgba(194,236,255,.9),inset 0 -3px 0 rgba(0,0,0,.24)!important;filter:brightness(1.2)!important;transform:translateY(2px) scale(.96)!important;transform-origin:center!important}`;
-    this.svg = document.createElementNS(SVG, "svg");
-    this.svg.setAttribute("data-kb-swipe-trail", this.id);
-    this.svg.setAttribute("aria-hidden", "true");
-    this.svg.setAttribute("viewBox", `${rect.x} ${rect.y} ${rect.width} ${rect.height}`);
-    this.svg.style.cssText = `position:fixed;left:${rect.x * scale}px;top:${rect.y * scale}px;width:${rect.width * scale}px;height:${rect.height * scale}px;pointer-events:none;overflow:hidden;z-index:2147483646`;
+    const sScale = Number.isFinite(strokeScale) && strokeScale > 0 ? strokeScale : 1;
+
     const customColors: Record<Hand, string> = {
       touch: root.style?.getPropertyValue?.("--kb-trail-touch")?.trim() || COLORS.touch,
       left: root.style?.getPropertyValue?.("--kb-trail-left")?.trim() || COLORS.left,
       right: root.style?.getPropertyValue?.("--kb-trail-right")?.trim() || COLORS.right,
     };
+    const [tr, tg, tb] = parseHexRgb(customColors.touch || COLORS.touch);
+
+    this.style = document.createElement("style");
+    this.style.textContent =
+      `[data-kb-swipe-key="${this.id}"] > div,[data-kb-swipe-key="${this.id}"]:not(:has(> div)){` +
+      `background-color:rgba(${tr},${tg},${tb},.72)!important;` +
+      `box-shadow:inset 0 0 0 2px rgba(255,255,255,.78),inset 0 -3px 0 rgba(0,0,0,.24)!important;` +
+      `filter:brightness(1.18)!important;` +
+      `transform:translateY(2px) scale(.96)!important;` +
+      `transform-origin:center!important}`;
+
+    this.svg = document.createElementNS(SVG, "svg");
+    this.svg.setAttribute("data-kb-swipe-trail", this.id);
+    this.svg.setAttribute("aria-hidden", "true");
+    this.svg.setAttribute("viewBox", `${rect.x} ${rect.y} ${rect.width} ${rect.height}`);
+    let radiusCss = "";
+    try {
+      const br = this.view.getComputedStyle(targetPanel)?.borderRadius;
+      if (br && br !== "0px") radiusCss = `border-radius:${br};`;
+    } catch {
+      /* ignore */
+    }
+    this.svg.style.cssText = `position:fixed;left:${rect.x * scale}px;top:${rect.y * scale}px;width:${rect.width * scale}px;height:${rect.height * scale}px;${radiusCss}pointer-events:none;overflow:hidden;z-index:2147483646`;
+
     for (const hand of HANDS) {
       const strokeColor = customColors[hand] || COLORS[hand];
       const paths: SVGPathElement[] = [];
@@ -145,7 +178,7 @@ export class KeyboardFeedback implements CaptureFeedback {
         const path = document.createElementNS(SVG, "path");
         path.setAttribute("fill", "none");
         path.setAttribute("stroke", strokeColor);
-        path.setAttribute("stroke-width", String(2 + layer * 1.5));
+        path.setAttribute("stroke-width", String(Number(((2 + layer * 1.5) * sScale).toFixed(2))));
         path.setAttribute("stroke-opacity", String(layer === 0 ? 0.92 : layer === 1 ? 0.45 : 0.2));
         path.setAttribute("stroke-linecap", "round");
         path.setAttribute("stroke-linejoin", "round");
@@ -155,7 +188,7 @@ export class KeyboardFeedback implements CaptureFeedback {
       this.paths.set(hand, paths);
       const head = document.createElementNS(SVG, "circle");
       head.setAttribute("fill", strokeColor);
-      head.setAttribute("r", "4.5");
+      head.setAttribute("r", String(Number((4.5 * sScale).toFixed(2))));
       head.setAttribute("opacity", "0");
       this.svg.append(head);
       this.heads.set(hand, head);

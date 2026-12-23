@@ -221,7 +221,7 @@ export function AppearancePage({
   return (
     <div className="kb-wysiwyg-studio">
       {/* Upper Pinned Live Simulator Stage — ALWAYS stays in view while adjusting any slider below */}
-      <SimulatedOskPreview cfg={draftCfg} physicalMm={physicalMm} onLivePatch={patchLive} />
+      <SimulatedOskPreview cfg={draftCfg} trailEnabled={state?.swipe?.trailEnabled ?? true} onLivePatch={patchLive} />
 
       {/* Middle Iconic Studio Dock Switcher + Quick Toggle Chips */}
       <div className="kb-studio-dockbar">

@@ -852,6 +852,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   -valve-app-region: pass-through !important;
 }
 [id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] {
+  position: relative;
   isolation: isolate;
   background: transparent !important;
   background-color: transparent !important;
@@ -945,8 +946,22 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   font-size: var(--kb-key-num-font-size, 13.4px) !important;
   transform: translateY(2px) !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key]:not([data-key="VKClose"]) > div > .GNi-OsGvbYw-,
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key]:not([data-key="VKClose"]) > div > span:first-of-type:not(:last-of-type) {
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="ArrowLeft"] > div > span,
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="ArrowRight"] > div > span {
+  position: static !important;
+  margin: 0 !important;
+  transform: none !important;
+  opacity: 1 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="ArrowLeft"] > div > span:empty,
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="ArrowRight"] > div > span:empty {
+  display: none !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key]:not([data-key="VKClose"]):not([data-key="ArrowLeft"]):not([data-key="ArrowRight"]) > div > .GNi-OsGvbYw-,
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key]:not([data-key="VKClose"]):not([data-key="ArrowLeft"]):not([data-key="ArrowRight"]) > div > span:first-of-type:not(:last-of-type) {
   position: absolute !important;
   top: 2px !important;
   right: 3px !important;
@@ -1147,17 +1162,19 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
 [id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key]:active {
   z-index: 999 !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div {
+[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div {
   background-color: var(--kb-key-bg) !important;
   color: var(--kb-key-fg) !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key="Shift"] > div,
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key="Backspace"] > div,
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key="Enter"] > div,
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key="Tab"] > div,
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key="CapsLock"] > div,
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key^="VK"] > div,
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key^="SwitchKeys"] > div {
+[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key="Shift"] > div,
+[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key="Backspace"] > div,
+[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key="Enter"] > div,
+[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key="Tab"] > div,
+[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key="CapsLock"] > div,
+[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key="ArrowLeft"] > div,
+[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key="ArrowRight"] > div,
+[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key^="VK"] > div,
+[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key^="SwitchKeys"] > div {
   background-color: var(--kb-meta-key-bg) !important;
 }
 [id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="0"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div {
