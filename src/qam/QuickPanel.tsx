@@ -1,6 +1,7 @@
 import { Focusable } from "@decky/ui";
 import { useState } from "react";
 import { FaBook, FaCommentAlt, FaExpand, FaFileAlt, FaHandPointer, FaMicrochip, FaPalette, FaVial } from "react-icons/fa";
+import { buildLayoutPresetPatch } from "../appearance/themes";
 import { clearSwipeTraces, setAppearanceConfig, setEnabled, setSwipeConfig, setSwipeTraceRecording } from "../backend";
 import { ActionButton, Card, confirmDestructive, ErrorBanner, MetricGrid, StatusPill, ToggleRow } from "../components";
 import { t, useLocale } from "../i18n";
@@ -65,10 +66,18 @@ export function QuickPanel() {
         />
         <ToggleRow
           title={t("qamFloatingEnable")}
-          description={t("qamFloatingDesc", { scale: Math.round((state?.appearance?.scale ?? 0.85) * 100) })}
+          description={t("qamFloatingDesc", { scale: state?.appearance?.widthPct ?? 54 })}
           checked={Boolean(state?.appearance?.floating)}
           disabled={!state}
-          onChange={(next) => void runAction(() => setAppearanceConfig({ enabled: true, floating: next }))}
+          onChange={(next) =>
+            void runAction(() =>
+              setAppearanceConfig(
+                next && (!state?.appearance?.layoutPreset || state.appearance.layoutPreset === "native-docked")
+                  ? buildLayoutPresetPatch("phone-compact")
+                  : { enabled: true, floating: next, passiveTouchFocus: true },
+              ),
+            )
+          }
         />
         <ToggleRow
           title={t("swipeTraceEnable")}

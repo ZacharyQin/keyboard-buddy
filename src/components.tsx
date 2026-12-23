@@ -1,5 +1,5 @@
 import { ConfirmModal, DialogButtonSecondary, Focusable, TextField, showModal } from "@decky/ui";
-import type { ChangeEvent, KeyboardEvent, ReactNode } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
 import { t } from "./i18n";
 
 export function Card({ title, right, children, className = "" }: { title?: ReactNode; right?: ReactNode; children: ReactNode; className?: string }) {
@@ -175,5 +175,157 @@ export function confirmDestructive({
       strCancelButtonText={cancelText}
       onOK={onConfirm}
     />
+  );
+}
+
+export function KbSliderTile({
+  label,
+  hint,
+  value,
+  min,
+  max,
+  step = 1,
+  unit = "",
+  defaultValue,
+  disabled = false,
+  onChange,
+}: {
+  label: string;
+  hint?: string;
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  unit?: string;
+  defaultValue?: number;
+  disabled?: boolean;
+  onChange: (next: number) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  const dragging = useRef(false);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!dragging.current) setDraft(value);
+  }, [value]);
+
+  const snap = (raw: number) => {
+    const clamped = Math.max(min, Math.min(max, raw));
+    const stepped = Math.round((clamped - min) / step) * step + min;
+    return Number(Math.max(min, Math.min(max, stepped)).toFixed(2));
+  };
+
+  const commit = (nextRaw: number) => {
+    const next = snap(nextRaw);
+    setDraft(next);
+    if (next !== value) onChange(next);
+  };
+
+  const pct = Math.max(0, Math.min(100, ((draft - min) / Math.max(1e-6, max - min)) * 100));
+
+  const updateFromClientX = (clientX: number, shouldCommit: boolean) => {
+    const el = trackRef.current;
+    if (!el || disabled) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const next = snap(min + ratio * (max - min));
+    setDraft(next);
+    if (shouldCommit) onChange(next);
+  };
+
+  return (
+    <Focusable
+      noFocusRing
+      className={`kb-slider-tile${disabled ? " disabled" : ""}`}
+      onOKActionDescription={defaultValue !== undefined ? `${label} (Reset)` : label}
+      onOKButton={() => {
+        if (!disabled && defaultValue !== undefined) commit(defaultValue);
+      }}
+      onGamepadDirection={(evt: CustomEvent) => {
+        if (disabled) return false;
+        const dir = (evt as any)?.detail?.button;
+        // SteamUI DIR_LEFT=11, DIR_RIGHT=12
+        if (dir === 11) {
+          commit(draft - step);
+          return true;
+        }
+        if (dir === 12) {
+          commit(draft + step);
+          return true;
+        }
+        return false;
+      }}
+      onGamepadFocus={(event) => {
+        (event.currentTarget as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
+      }}
+    >
+      <div className="kb-slider-top">
+        <div className="kb-list-title" style={{ fontSize: "10.5px" }}>{label}</div>
+        <span
+          className="kb-slider-val"
+          onClick={() => {
+            if (!disabled && defaultValue !== undefined) commit(defaultValue);
+          }}
+        >
+          {draft}{unit}
+        </span>
+      </div>
+      <div className="kb-slider-ctrl">
+        <span
+          className="kb-step-btn"
+          role="button"
+          aria-label={`${label} -`}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!disabled) commit(draft - step);
+          }}
+        >
+          −
+        </span>
+        <div
+          ref={trackRef}
+          className="kb-slider-track-wrap"
+          onPointerDown={(e) => {
+            if (disabled) return;
+            e.stopPropagation();
+            dragging.current = true;
+            (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+            updateFromClientX(e.clientX, false);
+          }}
+          onPointerMove={(e) => {
+            if (!dragging.current || disabled) return;
+            updateFromClientX(e.clientX, false);
+          }}
+          onPointerUp={(e) => {
+            if (!dragging.current) return;
+            dragging.current = false;
+            updateFromClientX(e.clientX, true);
+          }}
+          onPointerCancel={() => {
+            if (!dragging.current) return;
+            dragging.current = false;
+            onChange(draft);
+          }}
+        >
+          <div className="kb-slider-track">
+            <div className="kb-slider-fill" style={{ width: `${pct}%` }} />
+            <div className="kb-slider-thumb" style={{ left: `${pct}%` }} />
+          </div>
+        </div>
+        <span
+          className="kb-step-btn"
+          role="button"
+          aria-label={`${label} +`}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!disabled) commit(draft + step);
+          }}
+        >
+          +
+        </span>
+      </div>
+      {hint && <div className="kb-muted" style={{ fontSize: "9px", lineHeight: 1.35 }}>{hint}</div>}
+    </Focusable>
   );
 }

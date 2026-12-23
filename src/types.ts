@@ -116,6 +116,7 @@ export type OskAnchorPreset =
   | "upper-right"
   | "custom";
 
+export type OskLayoutPresetId = "native-docked" | "phone-compact" | "balanced-float" | "custom";
 export type AppearanceThemeId = "native-compat" | "kb-slate-glass" | "custom";
 export type WallpaperFitMode = "cover" | "contain";
 
@@ -130,6 +131,11 @@ export interface WallpaperItem {
 export interface AppearanceConfig {
   enabled: boolean;
   floating: boolean;
+  layoutPreset: OskLayoutPresetId;
+  compactLayout: boolean;
+  passiveTouchFocus: boolean;
+  widthPct: number;
+  keyHeightPx: number;
   scale: number;
   anchor: OskAnchorPreset;
   customX: number;

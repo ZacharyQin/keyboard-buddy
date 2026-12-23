@@ -1,4 +1,4 @@
-"""Keyboard appearance, floating layout, original theme schema, and custom wallpaper store."""
+"""Keyboard appearance, floating layout, iPhone-compact mode, original theme schema, and wallpaper store."""
 from __future__ import annotations
 
 import base64
@@ -24,6 +24,13 @@ VALID_ANCHORS: tuple[str, ...] = (
     "custom",
 )
 
+VALID_LAYOUT_PRESETS: tuple[str, ...] = (
+    "native-docked",
+    "phone-compact",
+    "balanced-float",
+    "custom",
+)
+
 VALID_THEMES: tuple[str, ...] = (
     "native-compat",
     "kb-slate-glass",
@@ -40,6 +47,11 @@ _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 DEFAULT_APPEARANCE: dict[str, Any] = {
     "enabled": True,
     "floating": False,
+    "layoutPreset": "native-docked",
+    "compactLayout": False,
+    "passiveTouchFocus": True,
+    "widthPct": 54,
+    "keyHeightPx": 42,
     "scale": 0.85,
     "anchor": "center-bottom",
     "customX": 0.50,
@@ -53,8 +65,8 @@ DEFAULT_APPEARANCE: dict[str, Any] = {
     "keyOpacity": 0.94,
     "pointerOpacity": 0.90,
     "backdropBlurPx": 12,
-    "keyRadiusPx": 8,
-    "keyGapPx": 3,
+    "keyRadiusPx": 9,
+    "keyGapPx": 4,
     "wallpaperId": "",
     "wallpaperScrim": 0.45,
     "wallpaperBlurPx": 2,
@@ -184,6 +196,10 @@ def normalize_appearance_config(
     anchor = str(src.get("anchor") or DEFAULT_APPEARANCE["anchor"]).strip()
     if anchor not in VALID_ANCHORS:
         anchor = DEFAULT_APPEARANCE["anchor"]
+    preset = str(src.get("layoutPreset") or "").strip()
+    floating = bool(src.get("floating", DEFAULT_APPEARANCE["floating"]))
+    if preset not in VALID_LAYOUT_PRESETS:
+        preset = "phone-compact" if (floating and src.get("compactLayout")) else ("balanced-float" if floating else "native-docked")
     theme_id = str(src.get("themeId") or DEFAULT_APPEARANCE["themeId"]).strip()
     if theme_id not in VALID_THEMES:
         theme_id = DEFAULT_APPEARANCE["themeId"]
@@ -196,9 +212,19 @@ def normalize_appearance_config(
     if wp_id and valid_wallpaper_ids is not None and wp_id not in valid_wallpaper_ids:
         wp_id = ""
 
+    # Legacy compatibility: if only `scale` was patched without `widthPct`, map scale -> widthPct
+    raw_width_pct = src.get("widthPct")
+    if raw_width_pct is None and "scale" in src:
+        raw_width_pct = round(float(src.get("scale") or 0.85) * 100)
+
     return {
         "enabled": bool(src.get("enabled", DEFAULT_APPEARANCE["enabled"])),
-        "floating": bool(src.get("floating", DEFAULT_APPEARANCE["floating"])),
+        "floating": floating,
+        "layoutPreset": preset,
+        "compactLayout": bool(src.get("compactLayout", DEFAULT_APPEARANCE["compactLayout"])),
+        "passiveTouchFocus": bool(src.get("passiveTouchFocus", DEFAULT_APPEARANCE["passiveTouchFocus"])),
+        "widthPct": _clamp_int(raw_width_pct, 44, 100, DEFAULT_APPEARANCE["widthPct"]),
+        "keyHeightPx": _clamp_int(src.get("keyHeightPx"), 30, 54, DEFAULT_APPEARANCE["keyHeightPx"]),
         "scale": _clamp_float(src.get("scale"), 0.55, 1.15, DEFAULT_APPEARANCE["scale"], 2),
         "anchor": anchor,
         "customX": _clamp_float(src.get("customX"), 0.0, 1.0, DEFAULT_APPEARANCE["customX"], 4),

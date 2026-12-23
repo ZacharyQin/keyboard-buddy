@@ -24,6 +24,11 @@ interface PatchedVkmRecord {
   unsubShowing?: () => void;
 }
 
+interface PatchedNavTreeRecord {
+  origActivate?: (...args: any[]) => any;
+  origTakeFocus?: (...args: any[]) => any;
+}
+
 interface WindowWallpaperSlot {
   wallpaperId: string;
   objectUrl: string;
@@ -53,23 +58,16 @@ export function notifyAppearanceStateChanged(state?: PluginState): void {
   activeAppearanceController?.setState(state);
 }
 
-/**
- * Native JS + CSS Hybrid OSK Appearance & Floating Controller:
- * 1. Switches Steam's `VirtualKeyboardManager` into native `bIsModal` mode when floating is enabled,
- *    eliminating the 239px docked flex container and `<O2 darkblur>` wall while unlocking all 6 anchors.
- * 2. Enforces Underlay stacking (`SetWindowStackingOrder(2)`) on Steam Store & Workshop (`m_StoreBrowser`)
- *    with `app-region: pass-through` and `z-index: 7500` so C++ BrowserViews never occlude the floating OSK.
- * 3. Mounts a zero-invasion `isolation: isolate` + `z-index: -1` 4-layer underlay stack (Wallpaper -> Scrim ->
- *    Reserved Voice Dictation Inter-Key Waveform Canvas -> Keycaps) plus an optional touch/mouse drag handle.
- */
 export class OskAppearanceController {
   private cfg: AppearanceConfig = { ...DEFAULT_APPEARANCE_CONFIG };
   private disposed = false;
   private scanTimer: ReturnType<typeof setInterval> | undefined;
   private patchedVkms = new WeakMap<object, PatchedVkmRecord>();
+  private patchedNavTrees = new WeakMap<object, PatchedNavTreeRecord>();
   private observedDocs = new Map<Document, MutationObserver>();
   private panelResizers = new Map<HTMLElement, ResizeObserver>();
   private dragCleanups = new Map<HTMLElement, () => void>();
+  private focusGuardCleanups = new Map<HTMLElement, () => void>();
   private wallpaperBytesCache = new Map<string, { mime: string; bytes: Uint8Array }>();
   private wallpaperInflight = new Map<string, Promise<void>>();
   private windowObjectUrls = new Map<Document, WindowWallpaperSlot>();
@@ -107,6 +105,11 @@ export class OskAppearanceController {
     this.cfg = {
       enabled: next.enabled,
       floating: next.floating,
+      layoutPreset: next.layoutPreset ?? (next.floating ? "phone-compact" : "native-docked"),
+      compactLayout: next.compactLayout ?? false,
+      passiveTouchFocus: next.passiveTouchFocus ?? true,
+      widthPct: next.widthPct ?? Math.round((next.scale ?? 0.85) * 100),
+      keyHeightPx: next.keyHeightPx ?? 42,
       scale: next.scale,
       anchor: next.anchor,
       customX: this.liveCustomPos ? this.liveCustomPos.x : next.customX,
@@ -146,7 +149,6 @@ export class OskAppearanceController {
           mime: res.mime,
           bytes: base64ToBytes(res.base64),
         });
-        // Cap in-memory raw byte cache to 3 entries
         while (this.wallpaperBytesCache.size > 3) {
           const oldest = this.wallpaperBytesCache.keys().next().value;
           if (!oldest || oldest === this.cfg.wallpaperId) break;
@@ -260,11 +262,138 @@ export class OskAppearanceController {
       if (!isShowing) return;
       const storeBrowser = inst.m_StoreBrowser?.GetBrowser?.();
       if (storeBrowser && typeof storeBrowser.SetWindowStackingOrder === "function") {
-        // 2 = Gamescope Underlay below SP window so floating keyboard at z-index 7500 stays 100% visible
         storeBrowser.SetWindowStackingOrder(2);
       }
     } catch {
       /* resilient across SteamUI builds */
+    }
+  }
+
+  /**
+   * Locate the live VirtualKeyboard class instance & its NavTree via React Fiber.
+   * Used to prevent the floating touch keyboard from hijacking NavTree focus or locking Store/Workshop scrolling.
+   */
+  private findKeyboardStateNode(kbRoot: HTMLElement): Record<string, any> | undefined {
+    const fName = Object.getOwnPropertyNames(kbRoot).find(k => k.startsWith("__reactFiber$"));
+    if (!fName) return undefined;
+    const rootFiber = asRec((kbRoot as any)[fName]);
+    if (!rootFiber) return undefined;
+    const stack = [rootFiber];
+    const seen = new Set<object>();
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      if (seen.has(node)) continue;
+      seen.add(node);
+      const sn = asRec(node.stateNode);
+      if (sn && sn.m_keyboardDiv && sn.m_keyboardDiv.nodeType === 1) {
+        return sn;
+      }
+      if (node.child) stack.push(node.child);
+      if (node.sibling) stack.push(node.sibling);
+    }
+    return undefined;
+  }
+
+  private reconcilePassiveTouchFocus(
+    inst: Record<string, any> | undefined,
+    doc: Document,
+    kbRoot: HTMLElement,
+    panel: HTMLElement,
+    passiveActive: boolean,
+  ): void {
+    const kbNode = this.findKeyboardStateNode(kbRoot);
+    const navTree = asRec(kbNode?.m_keyboardNavRef?.current?.NavTree?.());
+
+    if (!passiveActive) {
+      kbRoot.removeAttribute("data-kb-no-focus");
+      this.focusGuardCleanups.get(panel)?.();
+      this.focusGuardCleanups.delete(panel);
+      if (navTree) {
+        const rec = this.patchedNavTrees.get(navTree);
+        if (rec) {
+          if (rec.origActivate) navTree.Activate = rec.origActivate;
+          if (rec.origTakeFocus) navTree.TakeFocus = rec.origTakeFocus;
+          this.patchedNavTrees.delete(navTree);
+        }
+        try {
+          navTree.SetIsEnabled?.(true);
+        } catch {
+          /* ignore */
+        }
+      }
+      return;
+    }
+
+    kbRoot.setAttribute("data-kb-no-focus", "1");
+
+    // 1. Stop 1000ms KeyboardActionset watchdog so controller sticks/D-pad keep scrolling the page
+    try {
+      kbNode?.ClearControllerInputWatchdogTimer?.();
+      const win = doc.defaultView as any;
+      win?.SteamClient?.Input?.SetKeyboardActionset?.(false, false);
+    } catch {
+      /* ignore */
+    }
+
+    // 2. Relinquish "virtual keyboard" NavTree focus back to GamepadUI_Full_Root & StoreBrowser
+    if (navTree) {
+      if (!this.patchedNavTrees.has(navTree)) {
+        const origActivate = typeof navTree.Activate === "function" ? navTree.Activate : undefined;
+        const origTakeFocus = typeof navTree.TakeFocus === "function" ? navTree.TakeFocus : undefined;
+        navTree.Activate = (...args: any[]) => {
+          if (!this.disposed && this.cfg.enabled && this.cfg.floating && this.cfg.passiveTouchFocus) {
+            return;
+          }
+          return origActivate?.apply(navTree, args);
+        };
+        navTree.TakeFocus = (...args: any[]) => {
+          if (!this.disposed && this.cfg.enabled && this.cfg.floating && this.cfg.passiveTouchFocus) {
+            return false;
+          }
+          return origTakeFocus?.apply(navTree, args);
+        };
+        this.patchedNavTrees.set(navTree, { origActivate, origTakeFocus });
+      }
+      try {
+        const wasActive = Boolean(navTree.BIsActive?.() || navTree.BIsEnabled?.());
+        navTree.SetIsEnabled?.(false);
+        navTree.Deactivate?.();
+        if (wasActive) {
+          const ctx = asRec(navTree.m_context);
+          const trees: any[] = Array.isArray(ctx?.m_rgGamepadNavigationTrees) ? ctx.m_rgGamepadNavigationTrees : [];
+          const qamActive = trees.some(t => String(t?.m_ID || "").startsWith("QuickAccess") && t?.m_bIsEnabled && t === ctx?.m_LastActiveNavTree);
+          if (!qamActive) {
+            const mainRoot = trees.find(t => t?.m_ID === "GamepadUI_Full_Root" && t?.m_bIsEnabled);
+            mainRoot?.Activate?.();
+            if (String(inst?.LocationPathName || "") === "/steamweb") {
+              inst?.m_StoreBrowser?.TakeFocus?.();
+            }
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+
+    // 3. Clear any leftover `.gpfocus` / focused key class & prevent DOM mousedown focus transfer
+    for (const el of Array.from(panel.querySelectorAll<HTMLElement>(".gpfocus, .gpfocuswithin"))) {
+      el.classList.remove("gpfocus", "gpfocuswithin");
+    }
+    for (const btn of Array.from(panel.querySelectorAll<HTMLElement>('[role="button"][data-key]'))) {
+      if (btn.getAttribute("tabindex") !== "-1") btn.setAttribute("tabindex", "-1");
+    }
+
+    if (!this.focusGuardCleanups.has(panel)) {
+      const onMouseDownPreventFocus = (ev: MouseEvent) => {
+        const target = ev.target as HTMLElement | null;
+        if (target?.closest?.(".kb-osk-dragbar")) return;
+        // Prevent browser DOM focus transfer to keycap button while keeping click/touch typing intact
+        ev.preventDefault();
+      };
+      panel.addEventListener("mousedown", onMouseDownPreventFocus, true);
+      this.focusGuardCleanups.set(panel, () => {
+        panel.removeEventListener("mousedown", onMouseDownPreventFocus, true);
+      });
     }
   }
 
@@ -373,6 +502,7 @@ export class OskAppearanceController {
 
   private buildStyleSheetText(): string {
     return `
+/* Crucial: -valve-app-region: pass-through lets touch-drag & scroll pass straight through SP into Store/Workshop BrowserView */
 [id="virtual keyboard"][data-kb-floating="1"] {
   position: fixed !important;
   inset: 0 !important;
@@ -381,8 +511,7 @@ export class OskAppearanceController {
   z-index: 7500 !important;
   pointer-events: none !important;
   background: transparent !important;
-  app-region: pass-through;
-  -webkit-app-region: no-drag;
+  -valve-app-region: pass-through !important;
 }
 [id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] {
   isolation: isolate;
@@ -396,12 +525,86 @@ export class OskAppearanceController {
   right: auto !important;
   bottom: auto !important;
   margin: 0 !important;
+  padding: 5px 5px 6px !important;
+  box-sizing: border-box !important;
   pointer-events: auto !important;
-  app-region: none;
+  -valve-app-region: no-drag !important;
   border-radius: 16px !important;
-  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.10) !important;
-  transform-origin: 0 0 !important;
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.12) !important;
+  transform: none !important;
   overflow: visible !important;
+}
+/* Suppress white key focus ring in Passive Touch-First mode */
+[id="virtual keyboard"][data-kb-no-focus="1"] [data-kb-osk-panel="1"] {
+  --key-focused-background-color: var(--key-background-color) !important;
+  --key-focused-color: var(--key-color) !important;
+  --key-focused-shift-label-color: var(--key-shift-label-color) !important;
+}
+[id="virtual keyboard"][data-kb-no-focus="1"] [role="button"][data-key] > div img {
+  filter: none !important;
+}
+/* Fluid Key Height Control (crisp native text, zero transform squash) */
+[id="virtual keyboard"][data-kb-floating="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key],
+[id="virtual keyboard"][data-kb-floating="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div {
+  min-height: var(--kb-key-height, 42px) !important;
+  max-height: var(--kb-key-height, 42px) !important;
+}
+/* iPhone Portrait 10-Column Compact Ergonomic Mode */
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] [role="button"][data-key] img {
+  display: none !important;
+}
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] [role="button"][data-key] > div {
+  align-items: center !important;
+  justify-content: center !important;
+}
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] [role="button"][data-key] > div span {
+  margin: 0 !important;
+  text-align: center !important;
+}
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="·"],
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="\`"],
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="-"],
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="="],
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_1 [role="button"][data-key="Tab"],
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_1 [role="button"][data-key="["],
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_1 [role="button"][data-key="]"],
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_1 [role="button"][data-key="\\\\"],
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_2 [role="button"][data-key="CapsLock"],
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_2 [role="button"][data-key=";"],
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_2 [role="button"][data-key="'"],
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_3 [role="button"][data-key="/"],
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_4 [role="button"][data-key="VKPaste"] {
+  display: none !important;
+}
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_3 [role="button"][data-key="Shift"]:not([data-key-col="0"]) {
+  display: none !important;
+}
+[id="virtual keyboard"][data-kb-floating="1"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key][data-key-row="0"],
+[id="virtual keyboard"][data-kb-floating="1"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key][data-key-row="0"] > div {
+  min-height: calc(var(--kb-key-height, 42px) * 0.78) !important;
+  max-height: calc(var(--kb-key-height, 42px) * 0.78) !important;
+}
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="Backspace"] {
+  flex-grow: 0 !important;
+  width: 13.5% !important;
+}
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_2 {
+  padding-left: 2.6% !important;
+  box-sizing: border-box !important;
+}
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_2 [role="button"][data-key="Enter"] {
+  flex-grow: 0 !important;
+  width: 11.4% !important;
+}
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_3 [role="button"][data-key="Shift"][data-key-col="0"] {
+  flex-grow: 0 !important;
+  width: 12.2% !important;
+}
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="Backspace"] > div span,
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_2 [role="button"][data-key="Enter"] > div span,
+[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_3 [role="button"][data-key="Shift"] > div span {
+  font-size: 11px !important;
+  letter-spacing: -0.02em !important;
 }
 [id="virtual keyboard"][data-kb-styled="1"] .kb-osk-underlay-stack {
   position: absolute;
@@ -443,7 +646,7 @@ export class OskAppearanceController {
   background-color: transparent !important;
 }
 [id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key] {
-  padding: var(--kb-key-pad, 1.5px) !important;
+  padding: var(--kb-key-pad, 2px) !important;
   box-sizing: border-box !important;
 }
 [id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key][class*="Touched"],
@@ -451,13 +654,13 @@ export class OskAppearanceController {
   z-index: 999 !important;
 }
 [id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key] > div {
-  border-radius: var(--kb-key-radius, 8px) !important;
+  border-radius: var(--kb-key-radius, 9px) !important;
   transition: border-radius 120ms ease, background-color 90ms ease;
 }
 [id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key] > div {
   background-color: var(--kb-key-bg) !important;
   color: var(--kb-key-fg) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.26);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 1px 2px rgba(0, 0, 0, 0.28);
 }
 [id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key="Shift"] > div,
 [id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key="Backspace"] > div,
@@ -473,15 +676,15 @@ export class OskAppearanceController {
 }
 [id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar {
   position: absolute;
-  top: -18px;
+  top: -20px;
   left: 50%;
   transform: translateX(-50%);
-  width: 108px;
-  height: 16px;
+  width: 112px;
+  height: 17px;
   border-radius: 999px;
-  background: rgba(20, 25, 34, 0.86);
+  background: rgba(15, 20, 29, 0.88);
   border: 1px solid rgba(255, 255, 255, 0.18);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.44);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -489,15 +692,16 @@ export class OskAppearanceController {
   touch-action: none;
   user-select: none;
   pointer-events: auto;
+  -valve-app-region: no-drag !important;
   z-index: 20;
 }
 [id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar::after {
   content: "";
-  width: 38px;
+  width: 40px;
   height: 4px;
   border-radius: 999px;
   background: var(--kb-accent-color, #62d9f5);
-  opacity: 0.85;
+  opacity: 0.9;
 }
 [id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar:active {
   cursor: grabbing;
@@ -511,10 +715,14 @@ export class OskAppearanceController {
       existing?.remove();
       return;
     }
-    if (existing) return;
+    const css = this.buildStyleSheetText();
+    if (existing) {
+      if (existing.textContent !== css) existing.textContent = css;
+      return;
+    }
     const style = doc.createElement("style");
     style.setAttribute("data-kb-osk-appearance", "1");
-    style.textContent = this.buildStyleSheetText();
+    style.textContent = css;
     (doc.head || doc.documentElement)?.appendChild(style);
   }
 
@@ -544,7 +752,6 @@ export class OskAppearanceController {
       const scrimLayer = doc.createElement("div");
       scrimLayer.className = "kb-osk-layer-scrim";
 
-      // Layer 3: Pre-reserved zero-reflow Inter-Key Gap Waveform Canvas slot for Voice Dictation Mode
       const voiceCanvas = doc.createElement("canvas");
       voiceCanvas.className = "kb-osk-layer-voice";
       voiceCanvas.setAttribute("data-kb-voice-slot", "1");
@@ -597,11 +804,8 @@ export class OskAppearanceController {
       ev.stopPropagation();
       const vw = win.innerWidth || 854;
       const vh = win.innerHeight || 534;
-      const pw = panel.offsetWidth || 854;
-      const ph = panel.offsetHeight || 239;
-      const s = this.cfg.scale || 0.85;
-      const sw = pw * s;
-      const sh = ph * s;
+      const sw = panel.getBoundingClientRect().width || panel.offsetWidth || 460;
+      const sh = panel.getBoundingClientRect().height || panel.offsetHeight || 214;
       const minX = Math.min(8, Math.max(0, (vw - sw) * 0.5));
       const maxX = Math.max(minX, vw - sw - 8);
       const minY = Math.min(8, Math.max(0, (vh - sh) * 0.5));
@@ -679,18 +883,32 @@ export class OskAppearanceController {
 
   private applyPanelFloatingGeometry(win: Window, panel: HTMLElement, floatingActive: boolean): void {
     if (!floatingActive) {
+      panel.style.removeProperty("width");
       panel.style.removeProperty("left");
       panel.style.removeProperty("top");
       panel.style.removeProperty("transform");
       return;
     }
-    const pw = panel.offsetWidth || 854;
-    const ph = panel.offsetHeight || 239;
+    const vw = win.innerWidth || 854;
+    const vh = win.innerHeight || 534;
+    // Set target fluid width FIRST so offsetHeight reflects true row layout height
+    const prelim = computeFloatingPlacement({
+      viewportWidth: vw,
+      viewportHeight: vh,
+      panelHeight: panel.offsetHeight || 214,
+      widthPct: this.cfg.widthPct,
+      scale: this.cfg.scale,
+      anchor: this.cfg.anchor,
+      customX: this.cfg.customX,
+      customY: this.cfg.customY,
+    });
+    panel.style.setProperty("width", `${prelim.targetWidth}px`, "important");
+    const actualHeight = panel.offsetHeight || 214;
     const placed = computeFloatingPlacement({
-      viewportWidth: win.innerWidth || 854,
-      viewportHeight: win.innerHeight || 534,
-      panelWidth: pw,
-      panelHeight: ph,
+      viewportWidth: vw,
+      viewportHeight: vh,
+      panelHeight: actualHeight,
+      widthPct: this.cfg.widthPct,
       scale: this.cfg.scale,
       anchor: this.cfg.anchor,
       customX: this.cfg.customX,
@@ -698,20 +916,26 @@ export class OskAppearanceController {
     });
     panel.style.setProperty("left", `${placed.left}px`, "important");
     panel.style.setProperty("top", `${placed.top}px`, "important");
-    panel.style.setProperty("transform", `scale(${placed.scale})`, "important");
+    panel.style.removeProperty("transform");
   }
 
-  private cleanupKeyboardDom(kbRoot: HTMLElement): void {
+  private cleanupKeyboardDom(inst: Record<string, any> | undefined, doc: Document, kbRoot: HTMLElement): void {
     kbRoot.removeAttribute("data-kb-styled");
     kbRoot.removeAttribute("data-kb-floating");
+    kbRoot.removeAttribute("data-kb-compact");
+    kbRoot.removeAttribute("data-kb-no-focus");
     kbRoot.removeAttribute("data-kb-custom-colors");
     const panel = kbRoot.querySelector<HTMLElement>('[data-kb-osk-panel="1"]') || this.findPanel(kbRoot);
     if (panel) {
+      this.reconcilePassiveTouchFocus(inst, doc, kbRoot, panel, false);
       this.dragCleanups.get(panel)?.();
       this.dragCleanups.delete(panel);
+      this.focusGuardCleanups.get(panel)?.();
+      this.focusGuardCleanups.delete(panel);
       this.panelResizers.get(panel)?.disconnect();
       this.panelResizers.delete(panel);
       panel.removeAttribute("data-kb-osk-panel");
+      panel.style.removeProperty("width");
       panel.style.removeProperty("left");
       panel.style.removeProperty("top");
       panel.style.removeProperty("transform");
@@ -733,6 +957,8 @@ export class OskAppearanceController {
       const isStandalone = Boolean(instance?.IsStandaloneKeyboardWindow?.());
       const isDesktopOverlay = Boolean(instance?.IsDesktopOverlayWindow?.());
       const floatingHere = Boolean(this.cfg.enabled && this.cfg.floating && !isStandalone && !isDesktopOverlay);
+      const compactHere = Boolean(floatingHere && this.cfg.compactLayout);
+      const passiveFocusHere = Boolean(floatingHere && this.cfg.passiveTouchFocus);
 
       this.ensureDocStyle(doc, this.cfg.enabled);
       const wpCssUrl = this.resolveWindowWallpaperUrl(doc, this.cfg.wallpaperId);
@@ -741,7 +967,7 @@ export class OskAppearanceController {
       const roots = Array.from(doc.querySelectorAll<HTMLElement>('[id="virtual keyboard"]'));
       for (const kbRoot of roots) {
         if (!this.cfg.enabled) {
-          this.cleanupKeyboardDom(kbRoot);
+          this.cleanupKeyboardDom(instance, doc, kbRoot);
           continue;
         }
         const panel = this.findPanel(kbRoot);
@@ -750,15 +976,15 @@ export class OskAppearanceController {
         kbRoot.setAttribute("data-kb-styled", "1");
         if (floatingHere) kbRoot.setAttribute("data-kb-floating", "1");
         else kbRoot.removeAttribute("data-kb-floating");
+        if (compactHere) kbRoot.setAttribute("data-kb-compact", "1");
+        else kbRoot.removeAttribute("data-kb-compact");
         kbRoot.setAttribute("data-kb-custom-colors", theme.respectNativeColors ? "0" : "1");
         panel.setAttribute("data-kb-osk-panel", "1");
 
-        // CSS Custom Properties for 4-Layer Stack, Key Geometry & Swipe Trail Synchronization
-        const scrimAlpha = hasWallpaper
-          ? this.cfg.wallpaperScrim
-          : this.cfg.bgOpacity;
+        const scrimAlpha = hasWallpaper ? this.cfg.wallpaperScrim : this.cfg.bgOpacity;
         const scrimRgb: [number, number, number] = hasWallpaper ? [10, 14, 20] : theme.backplateRgb;
 
+        kbRoot.style.setProperty("--kb-key-height", `${this.cfg.keyHeightPx}px`);
         kbRoot.style.setProperty("--kb-backdrop-blur", `${this.cfg.backdropBlurPx}px`);
         kbRoot.style.setProperty("--kb-key-radius", `${this.cfg.keyRadiusPx}px`);
         kbRoot.style.setProperty("--kb-key-pad", `${Number((this.cfg.keyGapPx * 0.5).toFixed(2))}px`);
@@ -781,6 +1007,7 @@ export class OskAppearanceController {
 
         this.ensureUnderlayStack(doc, panel);
         this.ensureDragBar(doc, panel, floatingHere && this.cfg.dragBarEnabled);
+        this.reconcilePassiveTouchFocus(instance, doc, kbRoot, panel, passiveFocusHere);
 
         const win = doc.defaultView;
         if (win) {
@@ -816,6 +1043,9 @@ export class OskAppearanceController {
     for (const fn of this.dragCleanups.values()) fn();
     this.dragCleanups.clear();
 
+    for (const fn of this.focusGuardCleanups.values()) fn();
+    this.focusGuardCleanups.clear();
+
     for (const slot of this.windowObjectUrls.values()) {
       try {
         slot.win.URL.revokeObjectURL(slot.objectUrl);
@@ -834,7 +1064,7 @@ export class OskAppearanceController {
       }
       this.ensureDocStyle(doc, false);
       for (const kbRoot of Array.from(doc.querySelectorAll<HTMLElement>('[id="virtual keyboard"]'))) {
-        this.cleanupKeyboardDom(kbRoot);
+        this.cleanupKeyboardDom(instance, doc, kbRoot);
       }
     }
   }

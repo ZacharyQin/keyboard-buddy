@@ -47,7 +47,7 @@ export function QamDetailSheet({
               {
                 label: t("appearanceFloating"),
                 value: state?.appearance?.floating
-                  ? `${Math.round((state.appearance.scale ?? 0.85) * 100)}%`
+                  ? `${state.appearance.widthPct ?? 54}%`
                   : t("appearanceModeDocked"),
               },
               {

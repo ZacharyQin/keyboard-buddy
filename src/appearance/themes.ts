@@ -1,4 +1,4 @@
-import type { AppearanceConfig, AppearanceThemeId, OskAnchorPreset } from "../types";
+import type { AppearanceConfig, AppearanceThemeId, OskAnchorPreset, OskLayoutPresetId } from "../types";
 
 export interface ResolvedOskTheme {
   id: AppearanceThemeId;
@@ -18,6 +18,11 @@ export interface ResolvedOskTheme {
 export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
   enabled: true,
   floating: false,
+  layoutPreset: "native-docked",
+  compactLayout: false,
+  passiveTouchFocus: true,
+  widthPct: 54,
+  keyHeightPx: 42,
   scale: 0.85,
   anchor: "center-bottom",
   customX: 0.5,
@@ -31,14 +36,51 @@ export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
   keyOpacity: 0.94,
   pointerOpacity: 0.9,
   backdropBlurPx: 12,
-  keyRadiusPx: 8,
-  keyGapPx: 3,
+  keyRadiusPx: 9,
+  keyGapPx: 4,
   wallpaperId: "",
   wallpaperScrim: 0.45,
   wallpaperBlurPx: 2,
   wallpaperFit: "cover",
   wallpaperPosY: 50,
 };
+
+export function buildLayoutPresetPatch(preset: OskLayoutPresetId): Partial<AppearanceConfig> {
+  if (preset === "phone-compact") {
+    return {
+      enabled: true,
+      floating: true,
+      layoutPreset: "phone-compact",
+      compactLayout: true,
+      passiveTouchFocus: true,
+      widthPct: 54,
+      keyHeightPx: 42,
+      keyRadiusPx: 9,
+      keyGapPx: 4,
+    };
+  }
+  if (preset === "balanced-float") {
+    return {
+      enabled: true,
+      floating: true,
+      layoutPreset: "balanced-float",
+      compactLayout: false,
+      passiveTouchFocus: true,
+      widthPct: 76,
+      keyHeightPx: 40,
+      keyRadiusPx: 8,
+      keyGapPx: 3,
+    };
+  }
+  return {
+    enabled: true,
+    floating: false,
+    layoutPreset: "native-docked",
+    compactLayout: false,
+    widthPct: 100,
+    keyHeightPx: 44,
+  };
+}
 
 export function hexToRgb(hex: string, fallback: [number, number, number] = [24, 29, 38]): [number, number, number] {
   const clean = String(hex || "").trim().replace(/^#/, "");
@@ -63,20 +105,15 @@ function darkenRgb(rgb: readonly [number, number, number], factor: number): [num
   ];
 }
 
-/**
- * First-party declarative theme resolver.
- * Never copies third-party CSS Loader themes; uses Keyboard Buddy's own design tokens
- * or defers to Steam's native colors in `native-compat` mode.
- */
 export function resolveOskTheme(cfg: AppearanceConfig): ResolvedOskTheme {
   if (cfg.themeId === "kb-slate-glass") {
     const accentHex = "#62d9f5";
     return {
       id: "kb-slate-glass",
       respectNativeColors: false,
-      backplateRgb: [20, 25, 34],
-      keyRgb: [33, 41, 54],
-      metaKeyRgb: [24, 31, 42],
+      backplateRgb: [18, 23, 32],
+      keyRgb: [32, 40, 54],
+      metaKeyRgb: [22, 29, 40],
       keyTextHex: "#eef4fc",
       accentHex,
       accentRgb: [98, 217, 245],
@@ -106,7 +143,6 @@ export function resolveOskTheme(cfg: AppearanceConfig): ResolvedOskTheme {
       waveformHex: accentHex,
     };
   }
-  // native-compat: preserve Valve's default RGB (#23262e / #0e141b / #1a9fff) while allowing alpha/blur/wallpaper
   return {
     id: "native-compat",
     respectNativeColors: true,
@@ -126,9 +162,10 @@ export function resolveOskTheme(cfg: AppearanceConfig): ResolvedOskTheme {
 export interface FloatingPlacementInput {
   viewportWidth: number;
   viewportHeight: number;
-  panelWidth: number;
+  panelWidth?: number;
   panelHeight: number;
-  scale: number;
+  widthPct?: number;
+  scale?: number;
   anchor: OskAnchorPreset;
   customX: number;
   customY: number;
@@ -138,6 +175,7 @@ export interface FloatingPlacementInput {
 export interface FloatingPlacementRect {
   left: number;
   top: number;
+  targetWidth: number;
   scaledWidth: number;
   scaledHeight: number;
   scale: number;
@@ -146,40 +184,38 @@ export interface FloatingPlacementRect {
 }
 
 /**
- * Computes clamped viewport coordinates for the floating modal keyboard.
- * Guarantees 0px off-screen clipping across all 6 presets, custom drag positions,
- * scales (0.55..1.15), and dynamic `Row_IME` 5-slot candidate bar expansion.
+ * Computes clamped viewport coordinates using native fluid flexbox `targetWidth` (no CSS scale blur!).
  */
 export function computeFloatingPlacement(input: FloatingPlacementInput): FloatingPlacementRect {
   const vw = Math.max(320, input.viewportWidth || 854);
   const vh = Math.max(240, input.viewportHeight || 534);
-  const pw = Math.max(200, input.panelWidth || 854);
-  const ph = Math.max(120, input.panelHeight || 239);
   const margin = input.edgeMarginPx ?? 8;
 
-  // Auto-cap scale if scaled panel would exceed viewport width/height
-  const maxFitScale = Math.min((vw - margin * 2) / pw, (vh - margin * 2) / ph, 1.15);
-  const rawScale = Math.max(0.55, Math.min(1.15, Number.isFinite(input.scale) ? input.scale : 0.85));
-  const scale = Number(Math.max(0.5, Math.min(rawScale, Math.max(0.55, maxFitScale))).toFixed(3));
+  const pct =
+    typeof input.widthPct === "number" && Number.isFinite(input.widthPct)
+      ? Math.max(44, Math.min(100, input.widthPct))
+      : Math.max(44, Math.min(100, Math.round((input.scale ?? 0.85) * 100)));
 
-  const sw = pw * scale;
-  const sh = ph * scale;
-  const minX = Math.min(margin, Math.max(0, (vw - sw) * 0.5));
-  const maxX = Math.max(minX, vw - sw - margin);
-  const topSafeMargin = Math.max(margin, 42); // Keep clear of 40px Steam Universal Header unless user drags higher
-  const minY = Math.min(margin, Math.max(0, (vh - sh) * 0.5));
-  const maxY = Math.max(minY, vh - sh - margin);
+  const maxAllowedW = Math.max(260, vw - margin * 2);
+  const targetWidth = Math.round(Math.min(maxAllowedW, Math.max(320, (vw * pct) / 100)));
+  const ph = Math.max(120, Math.min(vh - margin * 2, input.panelHeight || 214));
 
-  let targetX = (vw - sw) * 0.5;
+  const minX = Math.min(margin, Math.max(0, (vw - targetWidth) * 0.5));
+  const maxX = Math.max(minX, vw - targetWidth - margin);
+  const topSafeMargin = Math.max(margin, 44);
+  const minY = Math.min(margin, Math.max(0, (vh - ph) * 0.5));
+  const maxY = Math.max(minY, vh - ph - margin);
+
+  let targetX = (vw - targetWidth) * 0.5;
   let targetY = maxY;
 
   switch (input.anchor) {
     case "center-bottom":
-      targetX = (vw - sw) * 0.5;
+      targetX = (vw - targetWidth) * 0.5;
       targetY = maxY;
       break;
     case "center-top":
-      targetX = (vw - sw) * 0.5;
+      targetX = (vw - targetWidth) * 0.5;
       targetY = Math.min(maxY, topSafeMargin);
       break;
     case "lower-left":
@@ -215,9 +251,10 @@ export function computeFloatingPlacement(input: FloatingPlacementInput): Floatin
   return {
     left,
     top,
-    scaledWidth: Math.round(sw),
-    scaledHeight: Math.round(sh),
-    scale,
+    targetWidth,
+    scaledWidth: targetWidth,
+    scaledHeight: Math.round(ph),
+    scale: 1,
     normX: Number(Math.max(0, Math.min(1, (left - minX) / spanX)).toFixed(4)),
     normY: Number(Math.max(0, Math.min(1, (top - minY) / spanY)).toFixed(4)),
   };
