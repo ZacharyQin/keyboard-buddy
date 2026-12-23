@@ -4,6 +4,7 @@ import {
   buildLayoutPresetPatch,
   computeFloatingPlacement,
   DEFAULT_APPEARANCE_CONFIG,
+  isPureNativeStockConfig,
   resolveOskTheme,
 } from "../src/appearance/themes.ts";
 
@@ -66,4 +67,18 @@ test("resolveOskTheme preserves native colors in native-compat and synchronizes 
   assert.equal(custom.respectNativeColors, false);
   assert.equal(custom.trailTouchHex, "#ff8844");
   assert.equal(custom.waveformHex, "#ff8844");
+});
+
+test("native-docked preset and disabled engine align strictly with Stock SteamOS DefaultTheme", () => {
+  const docked = { ...DEFAULT_APPEARANCE_CONFIG, ...buildLayoutPresetPatch("native-docked") };
+  assert.equal(isPureNativeStockConfig(docked), true);
+  assert.equal(docked.keyRadiusPx, 0);
+  assert.equal(docked.backdropBlurPx, 0);
+  assert.deepEqual(resolveOskTheme(docked).backplateRgb, [35, 38, 46]);
+  assert.deepEqual(resolveOskTheme(docked).keyRgb, [14, 20, 27]);
+  assert.deepEqual(resolveOskTheme(docked).metaKeyRgb, [0, 0, 0]);
+
+  const phone = { ...DEFAULT_APPEARANCE_CONFIG, ...buildLayoutPresetPatch("phone-compact") };
+  assert.equal(isPureNativeStockConfig(phone), false);
+  assert.equal(isPureNativeStockConfig({ ...phone, enabled: false }), true);
 });

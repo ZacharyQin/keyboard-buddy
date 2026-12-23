@@ -1,6 +1,7 @@
 import { Focusable } from "@decky/ui";
 import { useState } from "react";
 import { FaBook, FaCommentAlt, FaExpand, FaFileAlt, FaHandPointer, FaMicrochip, FaPalette, FaVial } from "react-icons/fa";
+import { notifyAppearancePatchLive } from "../appearance/OskAppearanceController";
 import { buildLayoutPresetPatch } from "../appearance/themes";
 import { clearSwipeTraces, setAppearanceConfig, setEnabled, setSwipeConfig, setSwipeTraceRecording } from "../backend";
 import { ActionButton, Card, confirmDestructive, ErrorBanner, MetricGrid, StatusPill, ToggleRow } from "../components";
@@ -69,15 +70,16 @@ export function QuickPanel() {
           description={t("qamFloatingDesc", { scale: state?.appearance?.widthPct ?? 54 })}
           checked={Boolean(state?.appearance?.floating)}
           disabled={!state}
-          onChange={(next) =>
-            void runAction(() =>
-              setAppearanceConfig(
-                next && (!state?.appearance?.layoutPreset || state.appearance.layoutPreset === "native-docked")
-                  ? buildLayoutPresetPatch("phone-compact")
-                  : { enabled: true, floating: next, passiveTouchFocus: true },
-              ),
-            )
-          }
+          onChange={(next) => {
+            const patch =
+              next && (!state?.appearance?.layoutPreset || state.appearance.layoutPreset === "native-docked")
+                ? buildLayoutPresetPatch("phone-compact")
+                : next
+                  ? { enabled: true, floating: true, passiveTouchFocus: true }
+                  : buildLayoutPresetPatch("native-docked");
+            notifyAppearancePatchLive(patch);
+            void runAction(() => setAppearanceConfig(patch));
+          }}
         />
         <ToggleRow
           title={t("swipeTraceEnable")}

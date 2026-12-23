@@ -21,9 +21,9 @@ export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
   layoutPreset: "native-docked",
   compactLayout: false,
   passiveTouchFocus: true,
-  widthPct: 54,
-  keyHeightPx: 42,
-  scale: 0.85,
+  widthPct: 100,
+  keyHeightPx: 44,
+  scale: 1,
   anchor: "center-bottom",
   customX: 0.5,
   customY: 0.96,
@@ -32,18 +32,35 @@ export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
   customAccentColor: "#62d9f5",
   customBackplateColor: "#181d26",
   customKeyColor: "#232a36",
-  bgOpacity: 0.92,
-  keyOpacity: 0.94,
+  bgOpacity: 1,
+  keyOpacity: 1,
   pointerOpacity: 0.9,
-  backdropBlurPx: 12,
-  keyRadiusPx: 9,
-  keyGapPx: 4,
+  backdropBlurPx: 0,
+  keyRadiusPx: 0,
+  keyGapPx: 3,
   wallpaperId: "",
   wallpaperScrim: 0.45,
   wallpaperBlurPx: 2,
   wallpaperFit: "cover",
   wallpaperPosY: 50,
 };
+
+/**
+ * True when appearance engine is disabled OR matches unmodified Stock SteamOS docked DefaultTheme.
+ */
+export function isPureNativeStockConfig(cfg: AppearanceConfig): boolean {
+  if (!cfg.enabled) return true;
+  return (
+    !cfg.floating &&
+    cfg.themeId === "native-compat" &&
+    !cfg.wallpaperId &&
+    cfg.keyRadiusPx === 0 &&
+    Math.abs(cfg.keyGapPx - 3) <= 0.5 &&
+    cfg.backdropBlurPx === 0 &&
+    cfg.bgOpacity >= 0.98 &&
+    cfg.keyOpacity >= 0.98
+  );
+}
 
 export function buildLayoutPresetPatch(preset: OskLayoutPresetId): Partial<AppearanceConfig> {
   if (preset === "phone-compact") {
@@ -54,9 +71,13 @@ export function buildLayoutPresetPatch(preset: OskLayoutPresetId): Partial<Appea
       compactLayout: true,
       passiveTouchFocus: true,
       widthPct: 54,
+      scale: 0.54,
       keyHeightPx: 42,
       keyRadiusPx: 9,
       keyGapPx: 4,
+      backdropBlurPx: 12,
+      bgOpacity: 0.92,
+      keyOpacity: 0.94,
     };
   }
   if (preset === "balanced-float") {
@@ -67,9 +88,13 @@ export function buildLayoutPresetPatch(preset: OskLayoutPresetId): Partial<Appea
       compactLayout: false,
       passiveTouchFocus: true,
       widthPct: 76,
+      scale: 0.76,
       keyHeightPx: 40,
       keyRadiusPx: 8,
       keyGapPx: 3,
+      backdropBlurPx: 12,
+      bgOpacity: 0.92,
+      keyOpacity: 0.94,
     };
   }
   return {
@@ -78,7 +103,14 @@ export function buildLayoutPresetPatch(preset: OskLayoutPresetId): Partial<Appea
     layoutPreset: "native-docked",
     compactLayout: false,
     widthPct: 100,
+    scale: 1,
     keyHeightPx: 44,
+    themeId: "native-compat",
+    keyRadiusPx: 0,
+    keyGapPx: 3,
+    backdropBlurPx: 0,
+    bgOpacity: 1,
+    keyOpacity: 1,
   };
 }
 
@@ -143,12 +175,13 @@ export function resolveOskTheme(cfg: AppearanceConfig): ResolvedOskTheme {
       waveformHex: accentHex,
     };
   }
+  // Exact measured Stock SteamOS DefaultTheme colors: #23262e backplate, #0e141b keys, #000000 modifiers
   return {
     id: "native-compat",
     respectNativeColors: true,
     backplateRgb: [35, 38, 46],
     keyRgb: [14, 20, 27],
-    metaKeyRgb: [6, 9, 13],
+    metaKeyRgb: [0, 0, 0],
     keyTextHex: "#ffffff",
     accentHex: "#1a9fff",
     accentRgb: [26, 159, 255],
@@ -183,9 +216,6 @@ export interface FloatingPlacementRect {
   normY: number;
 }
 
-/**
- * Computes clamped viewport coordinates using native fluid flexbox `targetWidth` (no CSS scale blur!).
- */
 export function computeFloatingPlacement(input: FloatingPlacementInput): FloatingPlacementRect {
   const vw = Math.max(320, input.viewportWidth || 854);
   const vh = Math.max(240, input.viewportHeight || 534);

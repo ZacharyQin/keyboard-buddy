@@ -1,6 +1,10 @@
 import { openFilePicker, type FileSelectionType } from "@decky/api";
 import { Focusable } from "@decky/ui";
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  notifyAppearancePatchLive,
+  notifyAppearanceStateChanged,
+} from "../appearance/OskAppearanceController";
 import { SimulatedOskPreview } from "../appearance/SimulatedOskPreview";
 import {
   BlurGlyph,
@@ -100,6 +104,7 @@ export function AppearancePage({
 
   const patchLive = (updates: Partial<AppearanceConfig>, flushImmediate = false) => {
     setDraftCfg((prev) => ({ ...prev, ...updates }));
+    notifyAppearancePatchLive(updates);
     pendingPatchRef.current = { ...pendingPatchRef.current, ...updates };
     if (flushImmediate) {
       flushPending();
@@ -126,6 +131,7 @@ export function AppearancePage({
       await runAction(async () => {
         const next = await importKeyboardWallpaper(chosen);
         if (next.appearance) setDraftCfg(next.appearance);
+        notifyAppearanceStateChanged(next);
         return next;
       });
     }
@@ -502,6 +508,7 @@ export function AppearancePage({
                             void runAction(async () => {
                               const next = await removeKeyboardWallpaper(wp.id);
                               if (next.appearance) setDraftCfg(next.appearance);
+                              notifyAppearanceStateChanged(next);
                               return next;
                             })
                           }

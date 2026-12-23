@@ -1,23 +1,62 @@
 import { Focusable } from "@decky/ui";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { getKeyboardWallpaperData, swipeDecodeTrace } from "../backend";
+import { getKeyboardWallpaperData, previewCandidates, swipeDecodeTrace } from "../backend";
 import { t } from "../i18n";
 import type { AppearanceConfig, OskAnchorPreset } from "../types";
-import { computeFloatingPlacement, resolveOskTheme, rgbaString } from "./themes";
+import {
+  computeFloatingPlacement,
+  isPureNativeStockConfig,
+  resolveOskTheme,
+  rgbaString,
+} from "./themes";
 
 interface SimKeyDef {
   id: string;
   label: string;
+  subLabel?: string;
   meta?: boolean;
+  isCloseIcon?: boolean;
   widthPct?: string;
   grow?: number;
 }
 
+const SHIFT_SYMBOL_MAP: Record<string, string> = {
+  "`": "~",
+  "1": "!",
+  "2": "@",
+  "3": "#",
+  "4": "$",
+  "5": "%",
+  "6": "^",
+  "7": "&",
+  "8": "*",
+  "9": "(",
+  "0": ")",
+  "-": "_",
+  "=": "+",
+  "[": "{",
+  "]": "}",
+  "\\": "|",
+  ";": ":",
+  "'": "\"",
+  ",": "<",
+  ".": ">",
+  "/": "?",
+};
+
 const COMPACT_ROWS: SimKeyDef[][] = [
   [
-    { id: "1", label: "1" }, { id: "2", label: "2" }, { id: "3", label: "3" }, { id: "4", label: "4" }, { id: "5", label: "5" },
-    { id: "6", label: "6" }, { id: "7", label: "7" }, { id: "8", label: "8" }, { id: "9", label: "9" }, { id: "0", label: "0" },
-    { id: "Backspace", label: "⌫", meta: true, widthPct: "13.5%" },
+    { id: "1", label: "1", subLabel: "!" },
+    { id: "2", label: "2", subLabel: "@" },
+    { id: "3", label: "3", subLabel: "#" },
+    { id: "4", label: "4", subLabel: "$" },
+    { id: "5", label: "5", subLabel: "%" },
+    { id: "6", label: "6", subLabel: "^" },
+    { id: "7", label: "7", subLabel: "&" },
+    { id: "8", label: "8", subLabel: "*" },
+    { id: "9", label: "9", subLabel: "(" },
+    { id: "0", label: "0", subLabel: ")" },
+    { id: "Backspace", label: "⌫", meta: true, widthPct: "14.5%" },
   ],
   [
     { id: "q", label: "q" }, { id: "w", label: "w" }, { id: "e", label: "e" }, { id: "r", label: "r" }, { id: "t", label: "t" },
@@ -32,44 +71,58 @@ const COMPACT_ROWS: SimKeyDef[][] = [
     { id: "Shift", label: "⇧", meta: true, widthPct: "12.2%" },
     { id: "z", label: "z" }, { id: "x", label: "x" }, { id: "c", label: "c" }, { id: "v", label: "v" },
     { id: "b", label: "b" }, { id: "n", label: "n" }, { id: "m", label: "m" },
-    { id: ",", label: "," }, { id: ".", label: "." },
+    { id: ",", label: ",", subLabel: "<" }, { id: ".", label: ".", subLabel: ">" },
   ],
   [
     { id: "Sym", label: "#+=", meta: true, grow: 1.1 },
     { id: "Globe", label: "🌐", meta: true, grow: 1.0 },
-    { id: " ", label: "简体中文 · 滑动试写", grow: 5.2 },
+    { id: " ", label: "简体中文", grow: 5.2 },
     { id: "Left", label: "‹", meta: true, grow: 0.9 },
     { id: "Right", label: "›", meta: true, grow: 0.9 },
-    { id: "Close", label: "⌄", meta: true, grow: 1.0 },
+    { id: "Close", label: "", meta: true, isCloseIcon: true, grow: 1.0 },
   ],
 ];
 
 const FULL_ROWS: SimKeyDef[][] = [
   [
-    { id: "`", label: "·" },
-    { id: "1", label: "1" }, { id: "2", label: "2" }, { id: "3", label: "3" }, { id: "4", label: "4" }, { id: "5", label: "5" },
-    { id: "6", label: "6" }, { id: "7", label: "7" }, { id: "8", label: "8" }, { id: "9", label: "9" }, { id: "0", label: "0" },
-    { id: "-", label: "-" }, { id: "=", label: "=" },
+    { id: "`", label: "`", subLabel: "~" },
+    { id: "1", label: "1", subLabel: "!" },
+    { id: "2", label: "2", subLabel: "@" },
+    { id: "3", label: "3", subLabel: "#" },
+    { id: "4", label: "4", subLabel: "$" },
+    { id: "5", label: "5", subLabel: "%" },
+    { id: "6", label: "6", subLabel: "^" },
+    { id: "7", label: "7", subLabel: "&" },
+    { id: "8", label: "8", subLabel: "*" },
+    { id: "9", label: "9", subLabel: "(" },
+    { id: "0", label: "0", subLabel: ")" },
+    { id: "-", label: "-", subLabel: "_" },
+    { id: "=", label: "=", subLabel: "+" },
     { id: "Backspace", label: "⌫", meta: true, grow: 1.45 },
   ],
   [
     { id: "Tab", label: "Tab", meta: true, grow: 1.3 },
     { id: "q", label: "q" }, { id: "w", label: "w" }, { id: "e", label: "e" }, { id: "r", label: "r" }, { id: "t", label: "t" },
     { id: "y", label: "y" }, { id: "u", label: "u" }, { id: "i", label: "i" }, { id: "o", label: "o" }, { id: "p", label: "p" },
-    { id: "[", label: "[" }, { id: "]", label: "]" }, { id: "\\", label: "\\" },
+    { id: "[", label: "[", subLabel: "{" },
+    { id: "]", label: "]", subLabel: "}" },
+    { id: "\\", label: "\\", subLabel: "|" },
   ],
   [
     { id: "Caps", label: "Caps", meta: true, grow: 1.5 },
     { id: "a", label: "a" }, { id: "s", label: "s" }, { id: "d", label: "d" }, { id: "f", label: "f" }, { id: "g", label: "g" },
     { id: "h", label: "h" }, { id: "j", label: "j" }, { id: "k", label: "k" }, { id: "l", label: "l" },
-    { id: ";", label: ";" }, { id: "'", label: "'" },
+    { id: ";", label: ";", subLabel: ":" },
+    { id: "'", label: "'", subLabel: "\"" },
     { id: "Enter", label: "Enter", meta: true, grow: 1.65 },
   ],
   [
     { id: "Shift", label: "Shift", meta: true, grow: 1.85 },
     { id: "z", label: "z" }, { id: "x", label: "x" }, { id: "c", label: "c" }, { id: "v", label: "v" },
     { id: "b", label: "b" }, { id: "n", label: "n" }, { id: "m", label: "m" },
-    { id: ",", label: "," }, { id: ".", label: "." }, { id: "/", label: "/" },
+    { id: ",", label: ",", subLabel: "<" },
+    { id: ".", label: ".", subLabel: ">" },
+    { id: "/", label: "/", subLabel: "?" },
     { id: "ShiftR", label: "Shift", meta: true, grow: 1.85 },
   ],
   [
@@ -79,9 +132,12 @@ const FULL_ROWS: SimKeyDef[][] = [
     { id: "Left", label: "‹", meta: true, grow: 0.9 },
     { id: "Right", label: "›", meta: true, grow: 0.9 },
     { id: "Paste", label: "📋", meta: true, grow: 1.0 },
-    { id: "Close", label: "⌄", meta: true, grow: 1.0 },
+    { id: "Close", label: "", meta: true, isCloseIcon: true, grow: 1.0 },
   ],
 ];
+
+const DEFAULT_ZH_CANDS = ["你好", "游戏", "键盘", "测试", "Steam"];
+const DEFAULT_EN_CANDS = ["steam", "deck", "keyboard", "hello", "game"];
 
 const ANCHOR_HOTSPOTS: Array<{
   id: OskAnchorPreset;
@@ -110,6 +166,20 @@ function buildSmoothSvgPath(pts: Array<{ x: number; y: number }>): string {
   return d;
 }
 
+function DismissKeyboardGlyph({ size }: { size: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true" style={{ pointerEvents: "none" }}>
+      <rect x="2.5" y="3.5" width="15" height="9" rx="1.8" stroke="currentColor" strokeWidth="1.5" opacity="0.88" />
+      <rect x="5" y="5.8" width="1.8" height="1.6" rx="0.4" fill="currentColor" />
+      <rect x="8" y="5.8" width="1.8" height="1.6" rx="0.4" fill="currentColor" />
+      <rect x="11" y="5.8" width="1.8" height="1.6" rx="0.4" fill="currentColor" />
+      <rect x="13.8" y="5.8" width="1.5" height="1.6" rx="0.4" fill="currentColor" />
+      <rect x="6.2" y="8.9" width="7.6" height="1.5" rx="0.5" fill="currentColor" />
+      <path d="M6.8 15L10 17.6L13.2 15" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 export function SimulatedOskPreview({
   cfg,
   physicalMm,
@@ -121,10 +191,9 @@ export function SimulatedOskPreview({
 }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const oskRef = useRef<HTMLDivElement | null>(null);
-  const [stageSize, setStageSize] = useState({ w: 778, h: 232 });
+  const [stageSize, setStageSize] = useState({ w: 780, h: 268 });
   const [wpDataUrl, setWpDataUrl] = useState<string>("");
 
-  // Zero-jitter drag state: draftCfg in parent updates synchronously on every frame!
   const [isDraggingBar, setIsDraggingBar] = useState(false);
   const dragOriginRef = useRef<{
     startX: number;
@@ -137,14 +206,20 @@ export function SimulatedOskPreview({
     maxY: number;
   } | null>(null);
 
-  // Live swipe / tap simulation state
-  const [simPreedit, setSimPreedit] = useState("wo men shi");
-  const [simCands, setSimCands] = useState<string[]>(["我们是", "人工智能", "黑神话悟空", "你好", "键盘"]);
+  // Interactive bilingual tap + swipe input simulation state
+  const [simLang, setSimLang] = useState<"zh" | "en">("zh");
+  const [shifted, setShifted] = useState(false);
+  const [capsLocked, setCapsLocked] = useState(false);
+  const [tapPinyin, setTapPinyin] = useState("");
+  const [simPreedit, setSimPreedit] = useState("pin yin");
+  const [simCands, setSimCands] = useState<string[]>(DEFAULT_ZH_CANDS);
   const [typedText, setTypedText] = useState("");
+  const [lastSwipeLen, setLastSwipeLen] = useState(0);
   const [trailPts, setTrailPts] = useState<Array<{ x: number; y: number }>>([]);
   const [trailFading, setTrailFading] = useState(false);
   const [sweptKeys, setSweptKeys] = useState<string[]>([]);
 
+  const pinyinReqRef = useRef(0);
   const swipeSessionRef = useRef<{
     active: boolean;
     startClientX: number;
@@ -157,23 +232,33 @@ export function SimulatedOskPreview({
   } | null>(null);
   const fadeTimerRef = useRef<number | undefined>(undefined);
 
-  // Measure real stage container size
+  // Measure inner padding-box dimensions (clientWidth/clientHeight) via ownerDocument's ResizeObserver + transition hooks
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
     const measure = () => {
-      const r = el.getBoundingClientRect();
-      if (r.width > 80 && r.height > 80) {
-        setStageSize({ w: Math.round(r.width), h: Math.round(r.height) });
+      const cw = el.clientWidth;
+      const ch = el.clientHeight;
+      if (cw > 80 && ch > 80) {
+        setStageSize((prev) => (prev.w === cw && prev.h === ch ? prev : { w: cw, h: ch }));
       }
     };
     measure();
-    if (typeof ResizeObserver === "function") {
-      const ro = new ResizeObserver(measure);
-      ro.observe(el);
-      return () => ro.disconnect();
+    const win = el.ownerDocument?.defaultView || (typeof window !== "undefined" ? window : undefined);
+    const RO = (win as any)?.ResizeObserver ?? (typeof ResizeObserver === "function" ? ResizeObserver : undefined);
+    let ro: ResizeObserver | undefined;
+    if (typeof RO === "function") {
+      ro = new RO(measure);
+      ro?.observe(el);
     }
-    return undefined;
+    win?.addEventListener("resize", measure);
+    const navEl = el.closest(".kb-page-frame")?.querySelector(".kb-page-nav");
+    navEl?.addEventListener("transitionend", measure);
+    return () => {
+      ro?.disconnect();
+      win?.removeEventListener("resize", measure);
+      navEl?.removeEventListener("transitionend", measure);
+    };
   }, []);
 
   // Load actual selected custom wallpaper for live preview
@@ -197,54 +282,148 @@ export function SimulatedOskPreview({
     };
   }, [cfg.enabled, cfg.wallpaperId]);
 
+  const queryTapPinyin = (nextPy: string) => {
+    setTapPinyin(nextPy);
+    setLastSwipeLen(0);
+    if (!nextPy) {
+      pinyinReqRef.current += 1;
+      setSimPreedit("");
+      setSimCands(DEFAULT_ZH_CANDS);
+      return;
+    }
+    setSimPreedit(nextPy);
+    const reqId = ++pinyinReqRef.current;
+    void previewCandidates(nextPy, false)
+      .then((res) => {
+        if (pinyinReqRef.current !== reqId) return;
+        if (res?.candidates?.length) {
+          setSimPreedit(res.preedit || nextPy);
+          setSimCands(res.candidates.slice(0, 5));
+        } else {
+          setSimCands([nextPy, ...DEFAULT_ZH_CANDS.slice(0, 4)]);
+        }
+      })
+      .catch(() => {
+        if (pinyinReqRef.current === reqId) {
+          setSimCands([nextPy, ...DEFAULT_ZH_CANDS.slice(0, 4)]);
+        }
+      });
+  };
 
+  const toggleLanguage = () => {
+    pinyinReqRef.current += 1;
+    if (simLang === "zh") {
+      if (tapPinyin) {
+        setTypedText((prev) => (prev + tapPinyin).slice(-32));
+        setTapPinyin("");
+      }
+      setSimLang("en");
+      setSimPreedit("en");
+      setSimCands(DEFAULT_EN_CANDS);
+      setLastSwipeLen(0);
+    } else {
+      setSimLang("zh");
+      setShifted(false);
+      setCapsLocked(false);
+      setTapPinyin("");
+      setSimPreedit("pin yin");
+      setSimCands(DEFAULT_ZH_CANDS);
+      setLastSwipeLen(0);
+    }
+  };
 
-  const theme = useMemo(() => resolveOskTheme(cfg), [cfg]);
-  const effFloating = Boolean(cfg.enabled && cfg.floating);
-  const effCompact = Boolean(effFloating && cfg.compactLayout);
-  const effWidthPct = effFloating ? cfg.widthPct : 100;
+  const commitCandidate = (cand: string) => {
+    if (!cand) return;
+    if (simLang === "zh" && tapPinyin) {
+      pinyinReqRef.current += 1;
+      setTypedText((prev) => (prev + cand).slice(-32));
+      setTapPinyin("");
+      setSimPreedit("");
+      setLastSwipeLen(0);
+      return;
+    }
+    if (lastSwipeLen > 0) {
+      setTypedText((prev) => {
+        const chars = Array.from(prev);
+        const kept = chars.slice(0, Math.max(0, chars.length - lastSwipeLen)).join("");
+        return (kept + cand).slice(-32);
+      });
+      setLastSwipeLen(Array.from(cand).length);
+      return;
+    }
+    const needSpace = simLang === "en" && /[a-zA-Z0-9]$/.test(typedText);
+    const piece = needSpace ? ` ${cand}` : cand;
+    setTypedText((prev) => (prev + piece).slice(-32));
+    setLastSwipeLen(0);
+  };
+
+  const pureStock = isPureNativeStockConfig(cfg);
+  const effCfg: AppearanceConfig = cfg.enabled
+    ? cfg
+    : {
+        ...cfg,
+        floating: false,
+        compactLayout: false,
+        widthPct: 100,
+        keyHeightPx: 44,
+        themeId: "native-compat",
+        bgOpacity: 1,
+        keyOpacity: 1,
+        backdropBlurPx: 0,
+        keyRadiusPx: 0,
+        keyGapPx: 3,
+        wallpaperId: "",
+      };
+
+  const theme = useMemo(() => resolveOskTheme(effCfg), [effCfg]);
+  const effFloating = Boolean(cfg.enabled && effCfg.floating);
+  const effCompact = Boolean(effFloating && effCfg.compactLayout);
+  const effWidthPct = effFloating ? effCfg.widthPct : 100;
+  const effKeyHeightPx = effFloating ? effCfg.keyHeightPx : 44;
   const rows = effCompact ? COMPACT_ROWS : FULL_ROWS;
 
   // Proportional scaling factor from real 854px Deck viewport to stageSize.w
   const stageTopHud = 26;
-  const usableH = Math.max(140, stageSize.h - stageTopHud);
+  const usableH = Math.max(160, stageSize.h - stageTopHud);
   const rawHorizScale = stageSize.w / 854;
-  // Estimate native unscaled panel height in 854x534 space
-  const imeRowBaseH = Math.max(25, Math.min(34, Math.round(cfg.keyHeightPx * 0.68)));
-  const row0BaseH = effCompact ? Math.round(cfg.keyHeightPx * 0.78) : cfg.keyHeightPx;
-  const totalBaseH =
-    11 +
-    (imeRowBaseH + cfg.keyGapPx) +
-    (row0BaseH + cfg.keyGapPx) +
-    4 * (cfg.keyHeightPx + cfg.keyGapPx);
-  // Fit comfortably inside stage height so even 54px max keyHeight never overflows the stage
-  const maxVertScale = (usableH * 0.84) / Math.max(160, totalBaseH);
+  const imeRowBaseH = Math.max(25, Math.min(33, Math.round(effKeyHeightPx * 0.66)));
+  const imeBottomGapBase = pureStock ? 0 : effFloating ? 5 : 3;
+  const row0BaseH = effCompact ? Math.round(effKeyHeightPx * 0.96) : effKeyHeightPx;
+  const panelPadBase = pureStock ? 2.5 : 5;
+  const keysBodyBaseH =
+    panelPadBase * 2 +
+    (row0BaseH + effCfg.keyGapPx) +
+    4 * (effKeyHeightPx + effCfg.keyGapPx);
+  const totalBaseH = keysBodyBaseH + (imeRowBaseH + effCfg.keyGapPx + imeBottomGapBase);
+
+  const maxVertScale = (usableH - (effFloating ? 14 : 2)) / Math.max(160, totalBaseH);
   const unitScale = Math.min(rawHorizScale, maxVertScale);
 
   const simPanelW = effFloating ? Math.round(stageSize.w * (effWidthPct / 100)) : stageSize.w;
-  const simKeyH = Math.max(15, Number((cfg.keyHeightPx * unitScale).toFixed(1)));
-  const simRow0H = effCompact ? Math.max(13, Number((simKeyH * 0.78).toFixed(1))) : simKeyH;
+  const simKeyH = Math.max(16, Number((effKeyHeightPx * unitScale).toFixed(1)));
+  const simRow0H = effCompact ? Math.max(15, Number((simKeyH * 0.96).toFixed(1))) : simKeyH;
   const simImeH = Math.max(14, Number((imeRowBaseH * unitScale).toFixed(1)));
-  const simGap = Number((cfg.keyGapPx * unitScale).toFixed(2));
+  const simImeBottomGap = pureStock ? 0 : Math.max(2, Math.round(imeBottomGapBase * unitScale));
+  const simGap = Number((effCfg.keyGapPx * unitScale).toFixed(2));
   const simPad = Number((simGap * 0.5).toFixed(2));
-  const simRadius = Math.max(0, Number((cfg.keyRadiusPx * unitScale).toFixed(1)));
-  const simPanelPad = Math.max(3, Math.round(5 * unitScale));
+  const simRadius = pureStock ? 0 : Math.max(0, Number((effCfg.keyRadiusPx * unitScale).toFixed(1)));
+  const simPanelPad = pureStock ? Math.max(1, Math.round(2 * unitScale)) : Math.max(3, Math.round(5 * unitScale));
 
-  const simPanelH = Math.round(
+  const simImeTotalH = Math.round(simImeH + simGap + simImeBottomGap);
+  const simKeysBodyH = Math.round(
     simPanelPad * 2 +
-      (simImeH + simGap) +
       (simRow0H + simGap) +
       4 * (simKeyH + simGap),
   );
+  const simPanelH = simKeysBodyH + simImeTotalH;
 
-  // Compute placement inside the stage directly from synchronous draftCfg (zero snap-back gap!)
-  const activeAnchor: OskAnchorPreset = cfg.anchor;
-  const activeCustomX = cfg.customX;
-  const activeCustomY = cfg.customY;
+  const activeAnchor: OskAnchorPreset = effCfg.anchor;
+  const activeCustomX = effCfg.customX;
+  const activeCustomY = effCfg.customY;
 
   const minX = effFloating ? 8 : 0;
   const maxX = Math.max(minX, stageSize.w - simPanelW - (effFloating ? 8 : 0));
-  const minY = effFloating ? stageTopHud + (cfg.dragBarEnabled ? 13 : 5) : stageSize.h - simPanelH;
+  const minY = effFloating ? stageTopHud + (effCfg.dragBarEnabled ? 13 : 5) : stageSize.h - simPanelH;
   const maxY = Math.max(minY, stageSize.h - simPanelH - (effFloating ? 6 : 0));
 
   let simLeft = 0;
@@ -253,50 +432,68 @@ export function SimulatedOskPreview({
     const virt = computeFloatingPlacement({
       viewportWidth: 854,
       viewportHeight: 534,
-      panelHeight: totalBaseH,
+      panelHeight: keysBodyBaseH,
       widthPct: effWidthPct,
       anchor: activeAnchor,
       customX: activeCustomX,
       customY: activeCustomY,
     });
     const virtMaxX = Math.max(1, 854 - virt.targetWidth - 16);
-    const virtMaxY = Math.max(1, 534 - totalBaseH - 16);
+    const virtMaxY = Math.max(1, 534 - keysBodyBaseH - 16);
     const nx = activeAnchor === "custom" ? activeCustomX : Math.max(0, Math.min(1, (virt.left - 8) / virtMaxX));
     const ny = activeAnchor === "custom" ? activeCustomY : Math.max(0, Math.min(1, (virt.top - 8) / virtMaxY));
     simLeft = Math.round(minX + nx * (maxX - minX));
     simTop = Math.round(minY + ny * (maxY - minY));
   }
 
-  // Exact visual token formulas matching OskAppearanceController.ts
-  const hasWallpaper = Boolean(cfg.enabled && wpDataUrl);
-  const scrimAlpha = cfg.enabled ? (hasWallpaper ? cfg.wallpaperScrim : cfg.bgOpacity) : 0.94;
+  // Exact visual token formulas matching OskAppearanceController.ts & Stock SteamOS DefaultTheme (#23262e / #0e141b / #000000)
+  const hasWallpaper = Boolean(cfg.enabled && !pureStock && wpDataUrl);
+  const scrimAlpha = pureStock ? 1 : hasWallpaper ? effCfg.wallpaperScrim : effCfg.bgOpacity;
   const scrimRgb: [number, number, number] = hasWallpaper ? [10, 14, 20] : theme.backplateRgb;
-  const keyAlpha = cfg.enabled ? cfg.keyOpacity : 0.95;
-  const baseKeyRgb: [number, number, number] = !cfg.enabled || theme.respectNativeColors ? [35, 42, 52] : theme.keyRgb;
-  const metaKeyRgb: [number, number, number] = !cfg.enabled || theme.respectNativeColors ? [24, 30, 39] : theme.metaKeyRgb;
-  const keyFill = rgbaString(baseKeyRgb, keyAlpha);
-  const metaKeyFill = rgbaString(metaKeyRgb, Math.min(1, keyAlpha + 0.04));
+  const keyAlpha = pureStock ? 1 : effCfg.keyOpacity;
+  const keyFill = rgbaString(theme.keyRgb, keyAlpha);
+  const metaKeyFill = rgbaString(theme.metaKeyRgb, pureStock ? 1 : Math.min(1, keyAlpha + 0.04));
+
+  const flatStockKeys =
+    pureStock ||
+    (theme.respectNativeColors && effCfg.keyRadiusPx === 0 && !hasWallpaper && keyAlpha >= 0.98);
   const keyBorderAlpha = Number(Math.max(0.11, Math.min(0.32, 0.1 + keyAlpha * 0.14)).toFixed(3));
-  const keyBorder = `rgba(255, 255, 255, ${keyBorderAlpha})`;
+  const keyBorder = flatStockKeys ? "transparent" : `rgba(255, 255, 255, ${keyBorderAlpha})`;
+  const keyShadow = flatStockKeys
+    ? "none"
+    : "inset 0 1px 0 rgba(255,255,255,0.14), 0 1px 2px rgba(0,0,0,0.32)";
 
-  const imeBaseRgb: [number, number, number] = !cfg.enabled || theme.respectNativeColors ? [22, 29, 39] : theme.keyRgb;
-  const imePillAlpha = Number(Math.max(0.05, Math.min(0.95, keyAlpha * (0.24 + 0.72 * scrimAlpha))).toFixed(3));
+  const imeBaseRgb: [number, number, number] = theme.keyRgb;
+  const imePillAlpha = pureStock
+    ? 1
+    : Number(Math.max(0.05, Math.min(0.96, keyAlpha * (0.24 + 0.74 * scrimAlpha))).toFixed(3));
   const imePillFill = rgbaString(imeBaseRgb, imePillAlpha);
-  const imePrimaryBorder = rgbaString(theme.accentRgb, Math.max(0.32, imePillAlpha * 0.8));
+  const imePrimaryBorder = flatStockKeys
+    ? "transparent"
+    : rgbaString(theme.accentRgb, Math.max(0.32, imePillAlpha * 0.8));
 
-  const baseImeFont = Math.max(11.4, Math.min(15.2, 8.8 + effWidthPct * 0.064));
-  const simImeFontPx = Math.max(8.2, Number((baseImeFont * Math.max(0.72, unitScale)).toFixed(1)));
-  const simPreeditFontPx = Math.max(7.5, Number((simImeFontPx - 1.1).toFixed(1)));
-  const simKeyFontPx = Math.max(8.5, Number((12.5 * Math.max(0.7, unitScale)).toFixed(1)));
+  // Proportional typography scaling matching OskAppearanceController.ts
+  const baseMainFont = Math.max(11.6, Math.min(16.2, 8.8 + effWidthPct * 0.052 + (effKeyHeightPx - 40) * 0.13));
+  const simKeyFontPx = Math.max(8.2, Number((baseMainFont * unitScale).toFixed(1)));
+  const simNumFontPx = Math.max(7.8, Number(((baseMainFont - 0.8) * unitScale).toFixed(1)));
+  const simSubFontPx = Math.max(6.2, Number((baseMainFont * 0.64 * unitScale).toFixed(1)));
+  const simModFontPx = Math.max(7.4, Number((baseMainFont * 0.82 * unitScale).toFixed(1)));
+  const simIconPx = Math.max(10, Math.round(baseMainFont * 1.12 * unitScale));
 
-  // Zero-jitter dragbar pointer handlers (locks min/max bounds at drag start & updates draftCfg synchronously)
+  const baseImeFont = Math.max(11.2, Math.min(15.0, 8.6 + effWidthPct * 0.062));
+  const simImeFontPx = Math.max(8.0, Number((baseImeFont * unitScale).toFixed(1)));
+  const simPreeditFontPx = Math.max(7.2, Number(((baseImeFont - 1.5) * unitScale).toFixed(1)));
+  const imeRightGuardCss = pureStock ? "0%" : effCompact ? "14.5%" : effFloating ? "8.5%" : "6.5%";
+
+  const isUpper = shifted || capsLocked;
+
   const computeNormFromPointer = (clientX: number, clientY: number) => {
     const orig = dragOriginRef.current;
     if (!orig) return null;
     const nextL = Math.max(orig.minX, Math.min(orig.maxX, orig.startLeft + (clientX - orig.startX)));
     const nextT = Math.max(orig.minY, Math.min(orig.maxY, orig.startTop + (clientY - orig.startY)));
-    const nx = Number((Math.max(0, Math.min(1, (nextL - orig.minX) / Math.max(1, orig.maxX - orig.minX)))).toFixed(4));
-    const ny = Number((Math.max(0, Math.min(1, (nextT - orig.minY) / Math.max(1, orig.maxY - orig.minY)))).toFixed(4));
+    const nx = Number(Math.max(0, Math.min(1, (nextL - orig.minX) / Math.max(1, orig.maxX - orig.minX))).toFixed(4));
+    const ny = Number(Math.max(0, Math.min(1, (nextT - orig.minY) / Math.max(1, orig.maxY - orig.minY))).toFixed(4));
     return { x: nx, y: ny };
   };
 
@@ -338,12 +535,102 @@ export function SimulatedOskPreview({
     setIsDraggingBar(false);
   };
 
-  // Interactive swipe & tap handlers on simulated key grid
   const hitKeyAtPoint = (clientX: number, clientY: number): string => {
     const doc = oskRef.current?.ownerDocument || document;
     const el = doc.elementFromPoint(clientX, clientY) as HTMLElement | null;
     const keyNode = el?.closest?.("[data-sim-key]") as HTMLElement | null;
     return keyNode?.getAttribute("data-sim-key") || "";
+  };
+
+  const handleSingleKeyTap = (k: string) => {
+    if (!k) return;
+    if (k === "Globe") {
+      toggleLanguage();
+      return;
+    }
+    if (k === "Shift" || k === "ShiftR") {
+      setShifted((prev) => !prev);
+      return;
+    }
+    if (k === "Caps") {
+      setCapsLocked((prev) => !prev);
+      setShifted(false);
+      return;
+    }
+    if (k === "Backspace") {
+      if (simLang === "zh" && tapPinyin) {
+        queryTapPinyin(tapPinyin.slice(0, -1));
+      } else {
+        setTypedText((prev) => Array.from(prev).slice(0, -1).join(""));
+        setLastSwipeLen(0);
+      }
+      return;
+    }
+    if (k === " ") {
+      if (simLang === "zh" && tapPinyin) {
+        commitCandidate(simCands[0] || tapPinyin);
+      } else {
+        setTypedText((prev) => `${prev} `.slice(-32));
+        setLastSwipeLen(0);
+      }
+      return;
+    }
+    if (k === "Enter") {
+      if (simLang === "zh" && tapPinyin) {
+        pinyinReqRef.current += 1;
+        setTypedText((prev) => (prev + tapPinyin).slice(-32));
+        setTapPinyin("");
+        setSimPreedit("");
+        setLastSwipeLen(0);
+      }
+      return;
+    }
+    if (k === "Close" || k === "Tab" || k === "Sym" || k === "Left" || k === "Right" || k === "Paste") {
+      return;
+    }
+
+    // Letter key tap
+    if (/^[a-z]$/.test(k)) {
+      if (simLang === "zh" && !isUpper) {
+        queryTapPinyin((tapPinyin + k).slice(0, 24));
+      } else {
+        const ch = isUpper ? k.toUpperCase() : k;
+        setTypedText((prev) => (prev + ch).slice(-32));
+        setLastSwipeLen(0);
+        if (shifted) setShifted(false);
+        if (simLang === "en") {
+          setSimPreedit(ch);
+        }
+      }
+      return;
+    }
+
+    // Number / punctuation key tap
+    if (k.length === 1) {
+      if (simLang === "zh" && tapPinyin && !shifted && /^[1-5]$/.test(k)) {
+        const idx = Number(k) - 1;
+        if (simCands[idx]) {
+          commitCandidate(simCands[idx]);
+          return;
+        }
+      }
+      let outChar = shifted && SHIFT_SYMBOL_MAP[k] ? SHIFT_SYMBOL_MAP[k] : k;
+      if (simLang === "zh" && !shifted) {
+        if (k === ",") outChar = "，";
+        else if (k === ".") outChar = "。";
+      }
+      if (simLang === "zh" && tapPinyin) {
+        const committed = simCands[0] || tapPinyin;
+        pinyinReqRef.current += 1;
+        setTypedText((prev) => (prev + committed + outChar).slice(-32));
+        setTapPinyin("");
+        setSimPreedit("");
+      } else {
+        setTypedText((prev) => (prev + outChar).slice(-32));
+      }
+      setLastSwipeLen(0);
+      if (shifted) setShifted(false);
+    }
   };
 
   const onKeysPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -424,21 +711,10 @@ export function SimulatedOskPreview({
       setTrailFading(false);
     }, 340);
 
-    // Single-key tap simulation
+    // Single-key tap typing (点选打字)
     if (sess.maxDist < 11) {
       setTrailPts([]);
-      const k = sess.startKey;
-      if (!k) return;
-      if (k === "Backspace") {
-        setTypedText((prev) => Array.from(prev).slice(0, -1).join(""));
-      } else if (k === " ") {
-        setTypedText((prev) => (simCands[0] && !prev ? simCands[0] : `${prev} `));
-      } else if (k === "Close" || k === "Enter") {
-        if (simCands[0]) setTypedText((prev) => prev + simCands[0]);
-      } else if (k.length === 1) {
-        setTypedText((prev) => (prev + k).slice(-26));
-        if (/^[a-z]$/.test(k)) setSimPreedit(k);
-      }
+      handleSingleKeyTap(sess.startKey);
       return;
     }
 
@@ -458,8 +734,9 @@ export function SimulatedOskPreview({
         }
       }
       if (keyBoxes.length === 26) {
+        const decodeLang = simLang === "en" ? "en" : "pinyin";
         void swipeDecodeTrace(
-          "pinyin",
+          decodeLang,
           {
             mode: "touch",
             sensitive: true,
@@ -469,9 +746,16 @@ export function SimulatedOskPreview({
         )
           .then((res) => {
             if (res?.ok && res.candidates?.length) {
+              const topWord = res.candidates[0] || res.word || "";
+              setTapPinyin("");
               setSimCands(res.candidates.slice(0, 5));
               setSimPreedit(res.pinyin || res.word || fallbackSeq);
-              setTypedText((prev) => (prev + (res.candidates[0] || res.word || "")).slice(-24));
+              setTypedText((prev) => {
+                const needSpace = decodeLang === "en" && /[a-zA-Z0-9]$/.test(prev);
+                const piece = needSpace ? ` ${topWord}` : topWord;
+                setLastSwipeLen(Array.from(topWord).length);
+                return (prev + piece).slice(-32);
+              });
             } else if (fallbackSeq) {
               setSimCands([fallbackSeq, ...simCands.slice(0, 4)]);
             }
@@ -485,33 +769,67 @@ export function SimulatedOskPreview({
 
   const svgPath = useMemo(() => buildSmoothSvgPath(trailPts), [trailPts]);
 
+  const spaceLabel =
+    simLang === "en"
+      ? effCompact
+        ? "English · Swipe / Tap"
+        : "English (US)"
+      : effCompact
+        ? "简体中文 · 点按/划词"
+        : "简体中文（拼音）";
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       <div ref={stageRef} className="kb-sim-stage" aria-label={t("appearancePreviewStage")}>
-        {/* Simulated SteamOS Top HUD Bar */}
+        {/* Simulated SteamOS Top HUD Bar with Bilingual Switcher */}
         <div className="kb-sim-hud">
-          <span className="kb-sim-hud-badge">
-            {effFloating
-              ? t("simStageBadge", {
-                  width: effWidthPct,
-                  mm: physicalMm,
-                  height: cfg.keyHeightPx,
-                  gap: cfg.keyGapPx,
-                })
-              : t("appearanceModeDocked")}
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+            <span className="kb-sim-hud-badge">
+              {!cfg.enabled
+                ? t("simStageStockOff")
+                : effFloating
+                  ? t("simStageBadge", {
+                      width: effWidthPct,
+                      mm: physicalMm,
+                      height: effKeyHeightPx,
+                      gap: effCfg.keyGapPx,
+                    })
+                  : t("appearanceModeDocked")}
+            </span>
+            <Focusable
+              noFocusRing
+              className="kb-sim-lang-btn"
+              onActivate={toggleLanguage}
+              onOKButton={toggleLanguage}
+              onClick={toggleLanguage}
+              onOKActionDescription={t("simToggleLang")}
+              role="button"
+              aria-label={t("simToggleLang")}
+            >
+              🌐 {simLang === "zh" ? "拼 中" : "EN"}
+            </Focusable>
+          </div>
           <div className="kb-sim-hud-output">
             <span className="kb-muted" style={{ fontSize: "9px", flexShrink: 0 }}>
               {t("simPreviewLabel")}
             </span>
             <span className="kb-sim-hud-typed">
-              {typedText || simCands[0] || t("simPreviewPlaceholder")}
+              {typedText
+                ? `${typedText}${tapPinyin ? ` [${tapPinyin}]` : ""}`
+                : tapPinyin
+                  ? `[${tapPinyin}] → ${simCands[0] || ""}`
+                  : t("simPreviewPlaceholder")}
             </span>
-            {typedText && (
+            {(typedText || tapPinyin) && (
               <span
                 className="kb-sim-hud-clear"
                 role="button"
-                onClick={() => setTypedText("")}
+                onClick={() => {
+                  setTypedText("");
+                  setTapPinyin("");
+                  setLastSwipeLen(0);
+                  setSimPreedit(simLang === "zh" ? "pin yin" : "en");
+                }}
               >
                 ×
               </span>
@@ -519,7 +837,7 @@ export function SimulatedOskPreview({
           </div>
         </div>
 
-        {/* Colorful Mock Steam Workshop Backdrop (reveals translucency, Row_IME transparency & backdrop blur!) */}
+        {/* Colorful Mock Steam Workshop Backdrop */}
         <div className="kb-sim-backdrop" aria-hidden="true">
           <div className="kb-sim-workshop-card c1">
             <div className="kb-sim-art" />
@@ -544,7 +862,7 @@ export function SimulatedOskPreview({
             <Focusable
               key={spot.id}
               noFocusRing
-              className={`kb-screen-anchor-dot${cfg.anchor === spot.id ? " active" : ""}`}
+              className={`kb-screen-anchor-dot${effCfg.anchor === spot.id ? " active" : ""}`}
               style={spot.style}
               onActivate={() => onLivePatch({ anchor: spot.id }, true)}
               onOKButton={() => onLivePatch({ anchor: spot.id }, true)}
@@ -556,19 +874,42 @@ export function SimulatedOskPreview({
             </Focusable>
           ))}
 
-        {/* Live Simulated Keyboard Panel */}
+        {/* Live Simulated Keyboard Panel — 100% edge-to-edge when docked, fluid % when floating */}
         <div
           ref={oskRef}
-          className={`kb-sim-osk${effFloating ? " floating" : ""}`}
+          className={`kb-sim-osk${effFloating ? " floating" : " docked"}`}
           style={{
-            left: `${simLeft}px`,
-            top: `${simTop}px`,
-            width: `${simPanelW}px`,
-            padding: `${simPanelPad}px`,
+            ...(effFloating
+              ? {
+                  left: `${simLeft}px`,
+                  top: `${simTop}px`,
+                  right: "auto",
+                  bottom: "auto",
+                  width: `${effWidthPct}%`,
+                }
+              : {
+                  left: "0px",
+                  right: "0px",
+                  bottom: "0px",
+                  top: "auto",
+                  width: "100%",
+                }),
+            padding: pureStock ? "3px 3px 1px 1px" : `${simPanelPad}px`,
             borderRadius: effFloating ? `${Math.max(8, Math.round(15 * unitScale))}px` : "0px",
-            backdropFilter: cfg.enabled && cfg.backdropBlurPx > 0 ? `blur(${Math.round(cfg.backdropBlurPx * 0.75)}px)` : "none",
-            WebkitBackdropFilter: cfg.enabled && cfg.backdropBlurPx > 0 ? `blur(${Math.round(cfg.backdropBlurPx * 0.75)}px)` : "none",
-            transition: isDraggingBar ? "none" : "left 160ms cubic-bezier(0.22, 1, 0.36, 1), top 160ms cubic-bezier(0.22, 1, 0.36, 1), width 140ms ease",
+            boxShadow: effFloating
+              ? "0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.14)"
+              : "none",
+            backdropFilter:
+              cfg.enabled && !pureStock && effCfg.backdropBlurPx > 0
+                ? `blur(${Math.round(effCfg.backdropBlurPx * 0.75)}px)`
+                : "none",
+            WebkitBackdropFilter:
+              cfg.enabled && !pureStock && effCfg.backdropBlurPx > 0
+                ? `blur(${Math.round(effCfg.backdropBlurPx * 0.75)}px)`
+                : "none",
+            transition: isDraggingBar
+              ? "none"
+              : "left 160ms cubic-bezier(0.22, 1, 0.36, 1), top 160ms cubic-bezier(0.22, 1, 0.36, 1), width 140ms ease",
           }}
           onPointerDown={onKeysPointerDown}
           onPointerMove={onKeysPointerMove}
@@ -582,10 +923,10 @@ export function SimulatedOskPreview({
                 className="kb-sim-wallpaper"
                 style={{
                   backgroundImage: `url("${wpDataUrl}")`,
-                  backgroundSize: cfg.wallpaperFit,
-                  backgroundPosition: `50% ${cfg.wallpaperPosY}%`,
-                  filter: cfg.wallpaperBlurPx > 0 ? `blur(${Math.round(cfg.wallpaperBlurPx * unitScale)}px)` : "none",
-                  transform: cfg.wallpaperBlurPx > 0 ? "scale(1.06)" : "none",
+                  backgroundSize: effCfg.wallpaperFit,
+                  backgroundPosition: `50% ${effCfg.wallpaperPosY}%`,
+                  filter: effCfg.wallpaperBlurPx > 0 ? `blur(${Math.round(effCfg.wallpaperBlurPx * unitScale)}px)` : "none",
+                  transform: effCfg.wallpaperBlurPx > 0 ? "scale(1.06)" : "none",
                 }}
               />
             )}
@@ -596,7 +937,7 @@ export function SimulatedOskPreview({
           </div>
 
           {/* Non-Intrusive Auto-Dimming Top Drag Bar */}
-          {effFloating && cfg.dragBarEnabled && (
+          {effFloating && effCfg.dragBarEnabled && (
             <div
               className={`kb-sim-dragbar${isDraggingBar ? " is-dragging" : ""}`}
               style={{ ["--sim-accent" as any]: theme.accentHex }}
@@ -607,12 +948,13 @@ export function SimulatedOskPreview({
             />
           )}
 
-          {/* Simulated Translucent Row_IME Candidate Bar */}
+          {/* Simulated Row_IME Candidate Bar (with right-guard inset clear of Backspace!) */}
           <div
             className="kb-sim-ime-row"
             style={{
               height: `${simImeH + simGap}px`,
-              paddingBottom: "1px",
+              marginBottom: `${simImeBottomGap}px`,
+              paddingRight: imeRightGuardCss,
             }}
           >
             <div
@@ -620,10 +962,10 @@ export function SimulatedOskPreview({
               style={{
                 padding: `${simPad}px`,
                 fontSize: `${simPreeditFontPx}px`,
-                color: theme.accentHex,
+                color: pureStock ? "#ffffff" : theme.accentHex,
               }}
             >
-              <span>{simPreedit}</span>
+              <span>{simPreedit || (simLang === "zh" ? "拼" : "EN")}</span>
             </div>
             {Array.from({ length: 5 }, (_, idx) => {
               const cand = simCands[idx] || "";
@@ -632,17 +974,21 @@ export function SimulatedOskPreview({
                   key={idx}
                   className="kb-sim-ime-cell"
                   style={{ padding: `${simPad}px` }}
+                  onPointerDown={(ev) => {
+                    ev.stopPropagation();
+                  }}
                   onClick={(ev) => {
                     ev.stopPropagation();
-                    if (cand) setTypedText((prev) => (prev + cand).slice(-24));
+                    commitCandidate(cand);
                   }}
                 >
                   <div
                     className="kb-sim-ime-pill"
                     style={{
                       background: imePillFill,
-                      borderRadius: `${Math.max(2, Number((simRadius * 0.82).toFixed(1)))}px`,
+                      borderRadius: `${pureStock ? 0 : Math.max(2, Number((simRadius * 0.82).toFixed(1)))}px`,
                       borderColor: idx === 0 ? imePrimaryBorder : keyBorder,
+                      boxShadow: flatStockKeys ? "none" : "inset 0 1px 0 rgba(255, 255, 255, 0.09)",
                       fontSize: `${simImeFontPx}px`,
                       color: theme.keyTextHex,
                     }}
@@ -654,7 +1000,7 @@ export function SimulatedOskPreview({
             })}
           </div>
 
-          {/* Simulated Key Rows with Equal Horizontal & Vertical Key Gaps + Tactile Borders */}
+          {/* Simulated Key Rows with Proportional Fonts, Top-Right Secondary Symbols & Stock Fidelity */}
           {rows.map((row, rIdx) => {
             const rowOuterH = (rIdx === 0 ? simRow0H : simKeyH) + simGap;
             const isCompactRow2 = effCompact && rIdx === 2;
@@ -669,13 +1015,29 @@ export function SimulatedOskPreview({
               >
                 {row.map((k) => {
                   const isSwept = sweptKeys.includes(k.id);
+                  const isShiftActive =
+                    (k.id === "Shift" || k.id === "ShiftR") && shifted
+                      ? true
+                      : k.id === "Caps" && capsLocked;
+                  const displayMain =
+                    k.id === " "
+                      ? spaceLabel
+                      : /^[a-z]$/.test(k.id)
+                        ? isUpper
+                          ? k.label.toUpperCase()
+                          : k.label
+                        : shifted && k.subLabel
+                          ? k.subLabel
+                          : k.label;
+                  const displaySub = !shifted && k.subLabel ? k.subLabel : undefined;
+
                   return (
                     <div
                       key={k.id}
                       data-sim-key={k.id}
                       className="kb-sim-key-wrap"
                       style={{
-                        padding: `${simPad}px`,
+                        padding: pureStock ? "1px 1px 1.5px 1.5px" : `${simPad}px`,
                         ...(k.widthPct
                           ? { flex: "0 0 auto", width: k.widthPct }
                           : { flex: `${k.grow ?? 1} 1 0` }),
@@ -684,17 +1046,38 @@ export function SimulatedOskPreview({
                       <div
                         className={`kb-sim-keycap${isSwept ? " swept" : ""}`}
                         style={{
+                          position: "relative",
                           borderRadius: `${simRadius}px`,
-                          background: k.meta ? metaKeyFill : keyFill,
-                          borderColor: isSwept ? theme.accentHex : keyBorder,
+                          background: isShiftActive
+                            ? rgbaString(theme.accentRgb, 0.34)
+                            : k.meta
+                              ? metaKeyFill
+                              : keyFill,
+                          borderColor: isSwept || isShiftActive ? theme.accentHex : keyBorder,
                           color: theme.keyTextHex,
-                          fontSize: `${k.meta || rIdx === 0 ? Math.max(7.5, simKeyFontPx - 1.3) : simKeyFontPx}px`,
+                          fontSize: `${k.meta ? simModFontPx : rIdx === 0 ? simNumFontPx : simKeyFontPx}px`,
                           boxShadow: isSwept
                             ? `0 0 8px ${rgbaString(theme.accentRgb, 0.55)}, inset 0 1px 0 rgba(255,255,255,0.28)`
-                            : "inset 0 1px 0 rgba(255,255,255,0.14), 0 1px 2px rgba(0,0,0,0.32)",
+                            : keyShadow,
                         }}
                       >
-                        <span>{k.label}</span>
+                        {displaySub && (
+                          <span
+                            className="kb-sim-sublabel"
+                            style={{
+                              fontSize: `${simSubFontPx}px`,
+                            }}
+                          >
+                            {displaySub}
+                          </span>
+                        )}
+                        {k.isCloseIcon ? (
+                          <DismissKeyboardGlyph size={simIconPx} />
+                        ) : (
+                          <span style={displaySub ? { transform: "translateY(1px)" } : undefined}>
+                            {displayMain}
+                          </span>
+                        )}
                       </div>
                     </div>
                   );
@@ -735,8 +1118,6 @@ export function SimulatedOskPreview({
           )}
         </div>
       </div>
-
-
     </div>
   );
 }

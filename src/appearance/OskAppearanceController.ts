@@ -4,6 +4,7 @@ import type { AppearanceConfig, OskAnchorPreset, PluginState } from "../types";
 import {
   computeFloatingPlacement,
   DEFAULT_APPEARANCE_CONFIG,
+  isPureNativeStockConfig,
   resolveOskTheme,
   rgbaString,
 } from "./themes";
@@ -16,6 +17,43 @@ const ALL_SIX_LOCATIONS: OskAnchorPreset[] = [
   "upper-right",
   "lower-right",
 ];
+
+const KB_ROOT_VAR_NAMES = [
+  "--kb-key-height",
+  "--kb-key-gap",
+  "--kb-backdrop-blur",
+  "--kb-key-radius",
+  "--kb-key-pad",
+  "--kb-key-border",
+  "--kb-key-shadow",
+  "--kb-key-font-size",
+  "--kb-key-num-font-size",
+  "--kb-key-sub-font-size",
+  "--kb-key-mod-font-size",
+  "--kb-key-icon-size",
+  "--kb-ime-font-size",
+  "--kb-ime-preedit-size",
+  "--kb-ime-row-height",
+  "--kb-ime-bottom-gap",
+  "--kb-ime-right-guard",
+  "--kb-ime-pill-bg",
+  "--kb-ime-primary-border",
+  "--kb-wallpaper-url",
+  "--kb-wallpaper-fit",
+  "--kb-wallpaper-posy",
+  "--kb-wallpaper-blur",
+  "--kb-wallpaper-overscan",
+  "--kb-scrim-fill",
+  "--kb-key-bg",
+  "--kb-meta-key-bg",
+  "--kb-key-fg",
+  "--kb-native-key-opacity",
+  "--kb-accent-color",
+  "--kb-trail-touch",
+  "--kb-trail-left",
+  "--kb-trail-right",
+  "--kb-voice-wave-color",
+] as const;
 
 interface PatchedVkmRecord {
   origShow: (...args: any[]) => any;
@@ -48,6 +86,22 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
+function nowMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
+
+function isEditableDomElement(el: unknown): boolean {
+  const node = asRec(el);
+  if (!node || node.nodeType !== 1) return false;
+  const tag = String(node.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (node.isContentEditable === true) return true;
+  const ce = typeof node.getAttribute === "function" ? String(node.getAttribute("contenteditable") || "") : "";
+  return ce === "true" || ce === "plaintext-only";
+}
+
 let activeAppearanceController: OskAppearanceController | undefined;
 
 export function registerAppearanceController(ctrl: OskAppearanceController | undefined): void {
@@ -58,12 +112,21 @@ export function notifyAppearanceStateChanged(state?: PluginState): void {
   activeAppearanceController?.setState(state);
 }
 
+/**
+ * 0ms synchronous in-memory appearance patch broadcast from AppearancePage / QuickPanel.
+ * Eliminates 2.4s polling delay when toggling Style Engine ON/OFF or scrubbing sliders.
+ */
+export function notifyAppearancePatchLive(patch: Partial<AppearanceConfig>): void {
+  activeAppearanceController?.applyLivePatch(patch);
+}
+
 export class OskAppearanceController {
   private cfg: AppearanceConfig = { ...DEFAULT_APPEARANCE_CONFIG };
   private disposed = false;
   private scanTimer: ReturnType<typeof setInterval> | undefined;
   private patchedVkms = new WeakMap<object, PatchedVkmRecord>();
   private patchedNavTrees = new WeakMap<object, PatchedNavTreeRecord>();
+  private menuStoreCleanups = new Map<object, () => void>();
   private observedDocs = new Map<Document, MutationObserver>();
   private panelResizers = new Map<HTMLElement, ResizeObserver>();
   private dragCleanups = new Map<HTMLElement, () => void>();
@@ -72,6 +135,9 @@ export class OskAppearanceController {
   private wallpaperInflight = new Map<string, Promise<void>>();
   private windowObjectUrls = new Map<Document, WindowWallpaperSlot>();
   private liveCustomPos: { x: number; y: number } | undefined;
+  private livePatchHoldUntil = 0;
+  private qamOpenedAt = 0;
+  private lastVkmShownAt = 0;
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
   private tickCount = 0;
   private syncInFlight = false;
@@ -80,11 +146,20 @@ export class OskAppearanceController {
     if (typeof window !== "undefined") {
       this.scanTimer = window.setInterval(() => {
         this.tickCount++;
-        if (this.tickCount % 2 === 0 && !this.syncInFlight && this.saveTimer === undefined && !this.liveCustomPos) {
+        const holdActive = nowMs() < this.livePatchHoldUntil;
+        if (
+          this.tickCount % 2 === 0 &&
+          !this.syncInFlight &&
+          this.saveTimer === undefined &&
+          !this.liveCustomPos &&
+          !holdActive
+        ) {
           this.syncInFlight = true;
           void getState()
-            .then(st => {
-              if (!this.disposed) this.setState(st);
+            .then((st) => {
+              if (!this.disposed && nowMs() >= this.livePatchHoldUntil) {
+                this.setState(st);
+              }
             })
             .catch(() => undefined)
             .finally(() => {
@@ -95,6 +170,20 @@ export class OskAppearanceController {
         }
       }, 1200);
     }
+  }
+
+  applyLivePatch(patch: Partial<AppearanceConfig>): void {
+    if (this.disposed) return;
+    const prevWp = this.cfg.wallpaperId;
+    this.livePatchHoldUntil = nowMs() + 1800;
+    this.cfg = {
+      ...this.cfg,
+      ...patch,
+    };
+    if (this.cfg.wallpaperId && (this.cfg.wallpaperId !== prevWp || !this.wallpaperBytesCache.has(this.cfg.wallpaperId))) {
+      void this.ensureWallpaperLoaded(this.cfg.wallpaperId);
+    }
+    this.reconcileAll();
   }
 
   setState(state?: PluginState): void {
@@ -108,8 +197,8 @@ export class OskAppearanceController {
       layoutPreset: next.layoutPreset ?? (next.floating ? "phone-compact" : "native-docked"),
       compactLayout: next.compactLayout ?? false,
       passiveTouchFocus: next.passiveTouchFocus ?? true,
-      widthPct: next.widthPct ?? Math.round((next.scale ?? 0.85) * 100),
-      keyHeightPx: next.keyHeightPx ?? 42,
+      widthPct: next.widthPct ?? (next.floating ? Math.round((next.scale ?? 0.85) * 100) : 100),
+      keyHeightPx: next.keyHeightPx ?? (next.floating ? 42 : 44),
       scale: next.scale,
       anchor: next.anchor,
       customX: this.liveCustomPos ? this.liveCustomPos.x : next.customX,
@@ -233,7 +322,7 @@ export class OskAppearanceController {
     const root = doc.body || doc.documentElement;
     if (!root) return;
     let queued = false;
-    const obs = new MutationObserver(mutations => {
+    const obs = new MutationObserver((mutations) => {
       if (queued || this.disposed) return;
       for (const m of mutations) {
         const t = m.target as HTMLElement | null;
@@ -276,7 +365,7 @@ export class OskAppearanceController {
   } {
     const host = doc.querySelector<HTMLElement>(".vAH3wKorak0-") || undefined;
     if (!host) return {};
-    const fk = Object.getOwnPropertyNames(host).find(k => k.startsWith("__reactFiber$"));
+    const fk = Object.getOwnPropertyNames(host).find((k) => k.startsWith("__reactFiber$"));
     let cur = fk ? asRec((host as any)[fk]) : undefined;
     let qamBrowser: Record<string, any> | undefined;
     let qamWin: Window | undefined;
@@ -300,6 +389,94 @@ export class OskAppearanceController {
     return { host, qamBrowser, qamWin };
   }
 
+  private resolveActiveVkmElement(vkm: Record<string, any> | undefined): HTMLElement | undefined {
+    if (!vkm) return undefined;
+    const candidates = [
+      asRec(vkm.m_currentVirtualKeyboardRef)?.m_element,
+      asRec(vkm.m_currentVirtualKeyboardRef)?.current,
+      asRec(vkm.m_ActiveElementProps)?.m_elInput,
+    ];
+    for (const c of candidates) {
+      if (c && asRec(c)?.nodeType === 1) {
+        return c as HTMLElement;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * True ONLY when the active virtual keyboard session belongs to QAM (focused input inside QAM
+   * or chord-invoked after QAM opened) — NEVER when stale focus remained in SP's search bar or StoreBrowser.
+   */
+  private isKeyboardOwnedByQam(
+    vkm: Record<string, any> | undefined,
+    spDoc: Document,
+    qamDoc: Document | undefined,
+    justOpened = false,
+  ): boolean {
+    const activeEl = this.resolveActiveVkmElement(vkm);
+    const elDoc = activeEl?.ownerDocument;
+    if (qamDoc && elDoc === qamDoc) return true;
+    if (elDoc === spDoc) return false;
+    if (qamDoc && isEditableDomElement(qamDoc.activeElement)) return true;
+    if (justOpened) return false;
+    return this.qamOpenedAt > 0 && this.lastVkmShownAt > this.qamOpenedAt + 60;
+  }
+
+  private reconcileMenuStoreHook(inst: Record<string, any> | undefined, doc: Document): void {
+    const menuStore = asRec(inst?.MenuStore);
+    const subObj = asRec(menuStore?.m_eOpenSideMenu);
+    if (!menuStore || !subObj || typeof subObj.Subscribe !== "function") return;
+    if (this.menuStoreCleanups.has(menuStore)) return;
+
+    let prevMenu = Number(menuStore.GetOpenSideMenu?.() ?? subObj.Value ?? 0);
+    if (prevMenu === 2 && this.qamOpenedAt === 0) {
+      this.qamOpenedAt = nowMs();
+    }
+
+    const sub = subObj.Subscribe((sideMenu: number) => {
+      if (this.disposed) return;
+      const wasQam = prevMenu === 2;
+      const isQam = sideMenu === 2;
+      prevMenu = sideMenu;
+
+      if (isQam && !wasQam) {
+        this.qamOpenedAt = nowMs();
+        const vkm = asRec(inst?.VirtualKeyboardManager);
+        const vkmShowing =
+          Boolean(vkm?.m_bIsVirtualKeyboardShowing?.Value) ||
+          Boolean(vkm?.IsShowingVirtualKeyboard?.());
+        const qamDoc = this.resolveQamHostInfo(doc).qamWin?.document;
+        if (vkmShowing && !this.isKeyboardOwnedByQam(vkm, doc, qamDoc, true)) {
+          // Dismiss stale non-QAM keyboard (e.g. SP top search bar / Store search) so QAM opens at 0px lift!
+          try {
+            vkm?.SetVirtualKeyboardDone?.(); vkm?.SetVirtualKeyboardShownInternal?.(false);
+          } catch {
+            /* ignore */
+          }
+        }
+      } else if (!isQam && wasQam) {
+        this.qamOpenedAt = 0;
+        const qamDoc = this.resolveQamHostInfo(doc).qamWin?.document;
+        qamDoc?.documentElement?.style?.setProperty("--kb-qam-lift", "0px");
+        doc.documentElement?.style?.setProperty("--kb-qam-lift", "0px");
+      }
+
+      queueMicrotask(() => {
+        if (!this.disposed) this.reconcileAll();
+      });
+    });
+
+    this.menuStoreCleanups.set(menuStore, () => {
+      try {
+        sub?.Unsubscribe?.();
+        sub?.unsubscribe?.();
+      } catch {
+        /* ignore */
+      }
+    });
+  }
+
   private ensureQamDocLiftStyle(qamDoc: Document, active: boolean): void {
     const existing = qamDoc.querySelector<HTMLStyleElement>('style[data-kb-qam-lift-style="1"]');
     if (!active) {
@@ -310,7 +487,7 @@ export class OskAppearanceController {
     const css = `
 .BasicUI {
   transform: translateY(var(--kb-qam-lift, 0px)) !important;
-  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
   will-change: transform;
 }
 `;
@@ -322,6 +499,19 @@ export class OskAppearanceController {
     style.setAttribute("data-kb-qam-lift-style", "1");
     style.textContent = css;
     (qamDoc.head || qamDoc.documentElement)?.appendChild(style);
+  }
+
+  private isPanelActuallyVisible(doc: Document, panel: HTMLElement | undefined): boolean {
+    if (!panel || !panel.isConnected) return false;
+    const kbRoot = panel.closest<HTMLElement>('[id="virtual keyboard"]');
+    const win = doc.defaultView;
+    if (kbRoot && win && typeof win.getComputedStyle === "function") {
+      const cs = win.getComputedStyle(kbRoot);
+      if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") <= 0.05) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private reconcileAdaptiveQamLift(
@@ -351,12 +541,17 @@ export class OskAppearanceController {
 
       const openSideMenu = inst?.MenuStore?.GetOpenSideMenu?.();
       const qamOpen = openSideMenu === 2;
+      if (qamOpen && this.qamOpenedAt === 0) {
+        this.qamOpenedAt = nowMs();
+      }
       const vkm = asRec(inst?.VirtualKeyboardManager);
       const vkmShowing =
         Boolean(vkm?.m_bIsVirtualKeyboardShowing?.Value) ||
         Boolean(vkm?.IsShowingVirtualKeyboard?.());
-      const kbRect = panel?.isConnected ? panel.getBoundingClientRect() : undefined;
-      const kbVisible = Boolean(vkmShowing && kbRect && kbRect.width > 40 && kbRect.height > 40);
+      const domVisible = vkmShowing && this.isPanelActuallyVisible(doc, panel);
+      const kbRect = domVisible && panel ? panel.getBoundingClientRect() : undefined;
+      const kbVisible = Boolean(kbRect && kbRect.width > 40 && kbRect.height > 40);
+      const kbOwnedByQam = Boolean(qamOpen && kbVisible && this.isKeyboardOwnedByQam(vkm, doc, qamDoc, false));
 
       if (qamBrowser) {
         if (qamOpen && host) {
@@ -366,14 +561,15 @@ export class OskAppearanceController {
           }
         }
         if (typeof qamBrowser.SetWindowStackingOrder === "function") {
-          qamBrowser.SetWindowStackingOrder(qamOpen && kbVisible ? 2 : 1);
+          qamBrowser.SetWindowStackingOrder(kbOwnedByQam ? 2 : 1);
         }
       }
 
       let liftPx = 0;
-      if (qamOpen && kbVisible && kbRect) {
+      if (kbOwnedByQam && kbRect) {
         const hr = host?.getBoundingClientRect();
-        const isExpanded = Boolean(host?.classList?.contains("Zvt57afU2Ro-")) || Boolean(hr && hr.width > 500 && hr.left < 50);
+        const isExpanded =
+          Boolean(host?.classList?.contains("Zvt57afU2Ro-")) || Boolean(hr && hr.width > 500 && hr.left < 50);
         const qamLeft = isExpanded ? 0 : 506;
         const qamRight = hr && hr.right > qamLeft ? hr.right : 854;
         const qamTop = hr && hr.height > 100 ? hr.top : 40;
@@ -396,12 +592,8 @@ export class OskAppearanceController {
     }
   }
 
-  /**
-   * Locate the live VirtualKeyboard class instance & its NavTree via React Fiber.
-   * Used to prevent the floating touch keyboard from hijacking NavTree focus or locking Store/Workshop scrolling.
-   */
   private findKeyboardStateNode(kbRoot: HTMLElement): Record<string, any> | undefined {
-    const fName = Object.getOwnPropertyNames(kbRoot).find(k => k.startsWith("__reactFiber$"));
+    const fName = Object.getOwnPropertyNames(kbRoot).find((k) => k.startsWith("__reactFiber$"));
     if (!fName) return undefined;
     const rootFiber = asRec((kbRoot as any)[fName]);
     if (!rootFiber) return undefined;
@@ -453,7 +645,6 @@ export class OskAppearanceController {
 
     kbRoot.setAttribute("data-kb-no-focus", "1");
 
-    // 1. Stop 1000ms KeyboardActionset watchdog so controller sticks/D-pad keep scrolling the page
     try {
       kbNode?.ClearControllerInputWatchdogTimer?.();
       const win = doc.defaultView as any;
@@ -462,7 +653,6 @@ export class OskAppearanceController {
       /* ignore */
     }
 
-    // 2. Relinquish "virtual keyboard" NavTree focus back to GamepadUI_Full_Root & StoreBrowser
     if (navTree) {
       if (!this.patchedNavTrees.has(navTree)) {
         const origActivate = typeof navTree.Activate === "function" ? navTree.Activate : undefined;
@@ -488,9 +678,11 @@ export class OskAppearanceController {
         if (wasActive) {
           const ctx = asRec(navTree.m_context);
           const trees: any[] = Array.isArray(ctx?.m_rgGamepadNavigationTrees) ? ctx.m_rgGamepadNavigationTrees : [];
-          const qamActive = trees.some(t => String(t?.m_ID || "").startsWith("QuickAccess") && t?.m_bIsEnabled && t === ctx?.m_LastActiveNavTree);
+          const qamActive = trees.some(
+            (t) => String(t?.m_ID || "").startsWith("QuickAccess") && t?.m_bIsEnabled && t === ctx?.m_LastActiveNavTree,
+          );
           if (!qamActive) {
-            const mainRoot = trees.find(t => t?.m_ID === "GamepadUI_Full_Root" && t?.m_bIsEnabled);
+            const mainRoot = trees.find((t) => t?.m_ID === "GamepadUI_Full_Root" && t?.m_bIsEnabled);
             mainRoot?.Activate?.();
             if (String(inst?.LocationPathName || "") === "/steamweb") {
               inst?.m_StoreBrowser?.TakeFocus?.();
@@ -502,7 +694,6 @@ export class OskAppearanceController {
       }
     }
 
-    // 3. Clear any leftover `.gpfocus` / focused key class & prevent DOM mousedown focus transfer
     for (const el of Array.from(panel.querySelectorAll<HTMLElement>(".gpfocus, .gpfocuswithin"))) {
       el.classList.remove("gpfocus", "gpfocuswithin");
     }
@@ -514,7 +705,6 @@ export class OskAppearanceController {
       const onMouseDownPreventFocus = (ev: MouseEvent) => {
         const target = ev.target as HTMLElement | null;
         if (target?.closest?.(".kb-osk-dragbar")) return;
-        // Prevent browser DOM focus transfer to keycap button while keeping click/touch typing intact
         ev.preventDefault();
       };
       panel.addEventListener("mousedown", onMouseDownPreventFocus, true);
@@ -545,6 +735,7 @@ export class OskAppearanceController {
           : ["center-bottom", "center-top"];
 
         vkm.ShowVirtualKeyboard = (ref: unknown, props: unknown, bIsModal?: boolean) => {
+          this.lastVkmShownAt = nowMs();
           const forceModal = Boolean(!this.disposed && this.cfg.enabled && this.cfg.floating) ? true : Boolean(bIsModal);
           const ret = origShow.call(vkm, ref, props, forceModal);
           this.enforceStoreUnderlayIfShowing(inst, forceModal);
@@ -573,11 +764,14 @@ export class OskAppearanceController {
         if (subObj && typeof subObj.Subscribe === "function") {
           const sub = subObj.Subscribe((showing: boolean) => {
             if (this.disposed) return;
-            if (showing && this.cfg.enabled && this.cfg.floating) {
-              if (vkm.m_bIsVirtualKeyboardModal?.Value === false) {
-                vkm.m_bIsVirtualKeyboardModal?.Set?.(true);
+            if (showing) {
+              this.lastVkmShownAt = nowMs();
+              if (this.cfg.enabled && this.cfg.floating) {
+                if (vkm.m_bIsVirtualKeyboardModal?.Value === false) {
+                  vkm.m_bIsVirtualKeyboardModal?.Set?.(true);
+                }
+                this.enforceStoreUnderlayIfShowing(inst, true);
               }
-              this.enforceStoreUnderlayIfShowing(inst, true);
             }
             queueMicrotask(() => {
               if (!this.disposed) this.reconcileAll();
@@ -632,7 +826,7 @@ export class OskAppearanceController {
 
   private buildStyleSheetText(): string {
     return `
-/* Prevent SteamOS from unconditionally chopping QAM BrowserView height by 279-307px when floating OSK opens */
+/* Prevent SteamOS from unconditionally chopping QAM BrowserView height when floating OSK opens */
 body[data-kb-floating-mode="1"] .vAH3wKorak0-.-eJ3d4HHysw- {
   height: auto !important;
 }
@@ -644,7 +838,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78-.nCn4C6x8X-Y-.-eJ3d4HHysw- {
 }
 body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   transform: translateY(var(--kb-qam-lift, 0px));
-  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 /* Crucial: -valve-app-region: pass-through lets touch-drag & scroll pass straight through SP into Store/Workshop BrowserView */
 [id="virtual keyboard"][data-kb-floating="1"] {
@@ -675,9 +869,23 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   -valve-app-region: no-drag !important;
   border-radius: 16px !important;
   box-shadow: 0 16px 42px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.14) !important;
-  transform: none !important;
   overflow: visible !important;
+  contain: layout style;
 }
+[id="virtual keyboard"][data-kb-floating="1"]:not([data-kb-dragging="1"]) [data-kb-osk-panel="1"] {
+  transform: none !important;
+}
+/* 60fps GPU-composited drag mode: zero backdrop-blur framebuffer re-sampling & zero CSS transition lag */
+[id="virtual keyboard"][data-kb-dragging="1"] [data-kb-osk-panel="1"],
+[id="virtual keyboard"][data-kb-dragging="1"] [role="button"][data-key] > div {
+  transition: none !important;
+}
+[id="virtual keyboard"][data-kb-dragging="1"] [data-kb-osk-panel="1"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  will-change: transform !important;
+}
+
 /* Suppress white key focus ring in Passive Touch-First mode */
 [id="virtual keyboard"][data-kb-no-focus="1"] [data-kb-osk-panel="1"] {
   --key-focused-background-color: var(--key-background-color) !important;
@@ -688,14 +896,16 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   filter: none !important;
 }
 
-/* Fluid Row & Symmetric Horizontal/Vertical Key Spacing (inner > div respects top/bottom padding!) */
+/* Fluid Row & Symmetric Horizontal/Vertical Key Spacing */
 [id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"] {
   background: transparent !important;
   background-color: transparent !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) {
   margin: 0 !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key] {
-  padding: var(--kb-key-pad, 2px) !important;
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] {
+  padding: var(--kb-key-pad, 1.5px) !important;
   margin: 0 !important;
   box-sizing: border-box !important;
 }
@@ -704,23 +914,81 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   min-height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
   max-height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key] > div {
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div {
+  position: relative !important;
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: center !important;
   width: 100% !important;
   height: 100% !important;
   min-height: 0 !important;
   max-height: none !important;
   margin: 0 !important;
   box-sizing: border-box !important;
-  border-radius: var(--kb-key-radius, 9px) !important;
-  border: 1px solid var(--kb-key-border, rgba(255, 255, 255, 0.14)) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 3px rgba(0, 0, 0, 0.34) !important;
+  border-radius: var(--kb-key-radius, 0px) !important;
+  border: 1px solid var(--kb-key-border, transparent) !important;
+  box-shadow: var(--kb-key-shadow, none) !important;
   transition: border-radius 120ms ease, background-color 90ms ease, border-color 90ms ease;
 }
 
-/* Row_IME Translucent Candidate Pills & Adaptive Compact Typography */
+/* Proportional Keycap Typography, Top-Right Secondary Symbols & VKClose Cleanup */
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div > span:last-of-type {
+  font-size: var(--kb-key-font-size, 14.5px) !important;
+  line-height: 1.08 !important;
+  margin: 0 !important;
+  transform: none !important;
+  text-align: center !important;
+  pointer-events: none !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key] > div > span:first-of-type:not(:last-of-type) + span {
+  font-size: var(--kb-key-num-font-size, 13.4px) !important;
+  transform: translateY(2px) !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key]:not([data-key="VKClose"]) > div > .GNi-OsGvbYw-,
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key]:not([data-key="VKClose"]) > div > span:first-of-type:not(:last-of-type) {
+  position: absolute !important;
+  top: 2px !important;
+  right: 3px !important;
+  margin: 0 !important;
+  transform: none !important;
+  font-size: var(--kb-key-sub-font-size, 8.2px) !important;
+  line-height: 1 !important;
+  opacity: 0.62 !important;
+  pointer-events: none !important;
+}
+/* Hide redundant modal "移动" label on VKClose so only the dismiss-keyboard SVG icon shows */
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="VKClose"] > div > .GNi-OsGvbYw-,
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="VKClose"] > div > span:first-of-type:not(:last-of-type) {
+  display: none !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div svg {
+  width: var(--kb-key-icon-size, 17px) !important;
+  height: var(--kb-key-icon-size, 17px) !important;
+  margin: auto !important;
+  flex-shrink: 0 !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div img {
+  max-width: var(--kb-key-icon-size, 16px) !important;
+  max-height: var(--kb-key-icon-size, 16px) !important;
+}
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="Backspace"] > div > span:last-of-type,
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="Enter"] > div > span:last-of-type,
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="Shift"] > div > span:last-of-type,
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="Tab"] > div > span:last-of-type,
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="CapsLock"] > div > span:last-of-type,
+[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key^="SwitchKeys"] > div > span:last-of-type {
+  font-size: var(--kb-key-mod-font-size, 11px) !important;
+  letter-spacing: -0.02em !important;
+}
+
+/* Row_IME Translucent Candidate Pills + Right/Bottom Guard Clear of Backspace */
 [id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME {
-  min-height: calc(var(--kb-ime-row-height, 30px) + var(--kb-key-gap, 4px)) !important;
-  padding: 0 0 1px !important;
+  min-height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px)) !important;
+  max-height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px)) !important;
+  margin: 0 0 var(--kb-ime-bottom-gap, 5px) 0 !important;
+  padding: 0 var(--kb-ime-right-guard, 14.5%) 0 0 !important;
+  box-sizing: border-box !important;
   align-items: stretch !important;
   background: transparent !important;
   background-color: transparent !important;
@@ -728,20 +996,23 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
 [id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div {
   background: transparent !important;
   background-color: transparent !important;
-  padding: var(--kb-key-pad, 2px) !important;
+  height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px)) !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  padding: var(--kb-key-pad, 1.5px) !important;
   margin: 0 !important;
   box-sizing: border-box !important;
 }
 [id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div:first-child:not([class*="Col_"]) {
   flex: 0 1 auto !important;
   width: auto !important;
-  max-width: 21% !important;
-  min-width: 34px !important;
+  max-width: 19% !important;
+  min-width: 28px !important;
   display: flex !important;
   align-items: center !important;
 }
 [id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div:first-child:not([class*="Col_"]) span {
-  font-size: var(--kb-ime-preedit-size, 10.5px) !important;
+  font-size: var(--kb-ime-preedit-size, 10px) !important;
   line-height: 1.15 !important;
   font-weight: 700 !important;
   color: var(--kb-accent-color, #62d9f5) !important;
@@ -754,29 +1025,30 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
 [id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div[class*="Col_"] {
   flex: 1 1 auto !important;
   width: auto !important;
-  min-width: 32px !important;
+  min-width: 26px !important;
 }
 [id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div > div {
   width: 100% !important;
   height: 100% !important;
-  min-height: var(--kb-ime-row-height, 28px) !important;
+  min-height: 0 !important;
+  max-height: none !important;
   margin: 0 !important;
-  padding: 0 5px !important;
+  padding: 0 4px !important;
   box-sizing: border-box !important;
   display: flex !important;
   align-items: center !important;
   justify-content: center !important;
   background: var(--kb-ime-pill-bg, rgba(20, 27, 38, 0.72)) !important;
   background-color: var(--kb-ime-pill-bg, rgba(20, 27, 38, 0.72)) !important;
-  border-radius: calc(var(--kb-key-radius, 9px) * 0.82) !important;
+  border-radius: calc(var(--kb-key-radius, 0px) * 0.82) !important;
   border: 1px solid var(--kb-key-border, rgba(255, 255, 255, 0.13)) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09) !important;
+  box-shadow: var(--kb-key-shadow, none) !important;
 }
 [id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div.Col_0 > div {
   border-color: var(--kb-ime-primary-border, rgba(123, 220, 197, 0.48)) !important;
 }
 [id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div[class*="Col_"] span {
-  font-size: var(--kb-ime-font-size, 12.2px) !important;
+  font-size: var(--kb-ime-font-size, 11.8px) !important;
   line-height: 1.2 !important;
   font-weight: 650 !important;
   color: var(--kb-key-fg, #f2f6fc) !important;
@@ -790,14 +1062,6 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
 /* iPhone Portrait 10-Column Compact Ergonomic Mode */
 [id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] [role="button"][data-key] img {
   display: none !important;
-}
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] [role="button"][data-key] > div {
-  align-items: center !important;
-  justify-content: center !important;
-}
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] [role="button"][data-key] > div span {
-  margin: 0 !important;
-  text-align: center !important;
 }
 [id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="·"],
 [id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="\`"],
@@ -818,13 +1082,13 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   display: none !important;
 }
 [id="virtual keyboard"][data-kb-floating="1"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key][data-key-row="0"] {
-  height: calc(var(--kb-key-height, 42px) * 0.78 + var(--kb-key-gap, 4px)) !important;
-  min-height: calc(var(--kb-key-height, 42px) * 0.78 + var(--kb-key-gap, 4px)) !important;
-  max-height: calc(var(--kb-key-height, 42px) * 0.78 + var(--kb-key-gap, 4px)) !important;
+  height: calc(var(--kb-key-height, 42px) * 0.96 + var(--kb-key-gap, 4px)) !important;
+  min-height: calc(var(--kb-key-height, 42px) * 0.96 + var(--kb-key-gap, 4px)) !important;
+  max-height: calc(var(--kb-key-height, 42px) * 0.96 + var(--kb-key-gap, 4px)) !important;
 }
 [id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="Backspace"] {
   flex-grow: 0 !important;
-  width: 13.5% !important;
+  width: 14.5% !important;
 }
 [id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_2 {
   padding-left: 2.6% !important;
@@ -837,12 +1101,6 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
 [id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_3 [role="button"][data-key="Shift"][data-key-col="0"] {
   flex-grow: 0 !important;
   width: 12.2% !important;
-}
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="Backspace"] > div span,
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_2 [role="button"][data-key="Enter"] > div span,
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_3 [role="button"][data-key="Shift"] > div span {
-  font-size: 11px !important;
-  letter-spacing: -0.02em !important;
 }
 
 /* Underlay Stack: Wallpaper -> Dimming Scrim -> Reserved Voice Waveform Light-Guide */
@@ -868,7 +1126,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
 [id="virtual keyboard"][data-kb-styled="1"] .kb-osk-layer-scrim {
   position: absolute;
   inset: 0;
-  background: var(--kb-scrim-fill, rgba(24, 29, 38, 0.92));
+  background: var(--kb-scrim-fill, rgba(35, 38, 46, 1));
 }
 [id="virtual keyboard"][data-kb-styled="1"] .kb-osk-layer-voice {
   position: absolute;
@@ -889,7 +1147,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
 [id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key]:active {
   z-index: 999 !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key] > div {
+[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div {
   background-color: var(--kb-key-bg) !important;
   color: var(--kb-key-fg) !important;
 }
@@ -902,11 +1160,11 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
 [id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [role="button"][data-key^="SwitchKeys"] > div {
   background-color: var(--kb-meta-key-bg) !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="0"] [role="button"][data-key] > div {
+[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="0"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div {
   opacity: var(--kb-native-key-opacity, 1);
 }
 
-/* Non-Intrusive Auto-Dimming Top Drag Handle: quiet hairline at rest, solid glowing capsule when triggered */
+/* Non-Intrusive Auto-Dimming Top Drag Handle */
 [id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar {
   position: absolute;
   top: -16px;
@@ -1016,7 +1274,23 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
     }
   }
 
-  private ensureDragBar(inst: Record<string, any> | undefined, doc: Document, panel: HTMLElement, wantDragBar: boolean): void {
+  private measureImeExtraHeight(panel: HTMLElement): number {
+    const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
+    if (!imeRow) return 0;
+    const h = imeRow.offsetHeight || 0;
+    if (h <= 0) return 0;
+    const win = panel.ownerDocument?.defaultView;
+    const mb = win ? parseFloat(win.getComputedStyle(imeRow).marginBottom || "0") || 0 : 5;
+    return Math.round(h + mb);
+  }
+
+  private ensureDragBar(
+    inst: Record<string, any> | undefined,
+    doc: Document,
+    kbRoot: HTMLElement,
+    panel: HTMLElement,
+    wantDragBar: boolean,
+  ): void {
     const existing = panel.querySelector<HTMLElement>(':scope > .kb-osk-dragbar[data-kb-injected="dragbar"]');
     if (!wantDragBar) {
       this.dragCleanups.get(panel)?.();
@@ -1042,57 +1316,181 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
           startClientY: number;
           startLeft: number;
           startTop: number;
+          latestClientX: number;
+          latestClientY: number;
+          sw: number;
+          sh: number;
+          imeExtraH: number;
+          minX: number;
+          maxX: number;
+          minY: number;
+          maxY: number;
+          bodyMinY: number;
+          bodyMaxY: number;
+          rafId: number;
+          qamActive: boolean;
+          qamLeft: number;
+          qamRight: number;
+          qamTop: number;
+          qamBottom: number;
+          qamHeight: number;
+          qamDoc?: Document;
         }
       | undefined;
+
+    const computeClampedFromPointer = (st: NonNullable<typeof dragState>, cx: number, cy: number) => {
+      const nextLeft = Math.round(Math.max(st.minX, Math.min(st.maxX, st.startLeft + (cx - st.startClientX))));
+      const nextTop = Math.round(Math.max(st.minY, Math.min(st.maxY, st.startTop + (cy - st.startClientY))));
+      const bodyTop = nextTop + st.imeExtraH;
+      const normX = Number(Math.max(0, Math.min(1, (nextLeft - st.minX) / Math.max(1, st.maxX - st.minX))).toFixed(4));
+      const normY = Number(
+        Math.max(0, Math.min(1, (bodyTop - st.bodyMinY) / Math.max(1, st.bodyMaxY - st.bodyMinY))).toFixed(4),
+      );
+      return { nextLeft, nextTop, normX, normY };
+    };
 
     const beginDrag = (clientX: number, clientY: number, ev: Event) => {
       ev.preventDefault();
       ev.stopPropagation();
-      const curLeft = parseFloat(panel.style.left || "0") || panel.getBoundingClientRect().left;
-      const curTop = parseFloat(panel.style.top || "0") || panel.getBoundingClientRect().top;
+      const rect = panel.getBoundingClientRect();
+      const vw = win.innerWidth || 854;
+      const vh = win.innerHeight || 534;
+      const sw = rect.width || panel.offsetWidth || 460;
+      const sh = rect.height || panel.offsetHeight || 214;
+      const imeExtraH = this.measureImeExtraHeight(panel);
+      const keysBodyH = Math.max(120, sh - imeExtraH);
+
+      const minX = Math.min(8, Math.max(0, (vw - sw) * 0.5));
+      const maxX = Math.max(minX, vw - sw - 8);
+      const minY = 4;
+      const maxY = Math.max(minY, vh - sh - 8);
+      const bodyMinY = Math.min(8, Math.max(0, (vh - keysBodyH) * 0.5));
+      const bodyMaxY = Math.max(bodyMinY, vh - keysBodyH - 8);
+
+      const curLeft = Math.round(rect.left);
+      const curTop = Math.round(rect.top);
+      panel.style.setProperty("left", `${curLeft}px`, "important");
+      panel.style.setProperty("top", `${curTop}px`, "important");
+      panel.style.setProperty("transform", "translate3d(0px, 0px, 0px)", "important");
+      kbRoot.setAttribute("data-kb-dragging", "1");
       bar.classList.add("is-dragging");
-      dragState = { startClientX: clientX, startClientY: clientY, startLeft: curLeft, startTop: curTop };
+
+      // Snapshot QAM collision bounds ONCE at drag start so moveDrag runs with 0 DOM reads
+      const openSideMenu = inst?.MenuStore?.GetOpenSideMenu?.();
+      const qamOpen = openSideMenu === 2;
+      const vkm = asRec(inst?.VirtualKeyboardManager);
+      const { host, qamWin } = qamOpen ? this.resolveQamHostInfo(doc) : {};
+      const qamDoc = qamWin?.document;
+      const qamActive = Boolean(qamOpen && this.isKeyboardOwnedByQam(vkm, doc, qamDoc, false));
+      const hr = qamActive ? host?.getBoundingClientRect() : undefined;
+      const isExpanded =
+        Boolean(host?.classList?.contains("Zvt57afU2Ro-")) || Boolean(hr && hr.width > 500 && hr.left < 50);
+      const qamLeft = isExpanded ? 0 : 506;
+      const qamRight = hr && hr.right > qamLeft ? hr.right : 854;
+      const qamTop = hr && hr.height > 100 ? hr.top : 40;
+      const qamBottom = hr && hr.height > 100 ? hr.bottom : 494;
+      const qamHeight = Math.max(200, qamBottom - qamTop);
+
+      dragState = {
+        startClientX: clientX,
+        startClientY: clientY,
+        startLeft: curLeft,
+        startTop: curTop,
+        latestClientX: clientX,
+        latestClientY: clientY,
+        sw,
+        sh,
+        imeExtraH,
+        minX,
+        maxX,
+        minY,
+        maxY,
+        bodyMinY,
+        bodyMaxY,
+        rafId: 0,
+        qamActive,
+        qamLeft,
+        qamRight,
+        qamTop,
+        qamBottom,
+        qamHeight,
+        qamDoc,
+      };
+    };
+
+    const flushDragFrame = () => {
+      if (!dragState) return;
+      dragState.rafId = 0;
+      const { nextLeft, nextTop, normX, normY } = computeClampedFromPointer(
+        dragState,
+        dragState.latestClientX,
+        dragState.latestClientY,
+      );
+      const dx = nextLeft - dragState.startLeft;
+      const dy = nextTop - dragState.startTop;
+      panel.style.setProperty("transform", `translate3d(${dx}px, ${dy}px, 0px)`, "important");
+
+      this.cfg.anchor = "custom";
+      this.cfg.customX = normX;
+      this.cfg.customY = normY;
+      this.liveCustomPos = { x: normX, y: normY };
+
+      if (dragState.qamActive) {
+        const kbRight = nextLeft + dragState.sw;
+        const horizOverlap = kbRight > dragState.qamLeft + 14 && nextLeft < dragState.qamRight - 14;
+        const underLowerQam =
+          nextTop >= dragState.qamTop + dragState.qamHeight * 0.34 && nextTop < dragState.qamBottom - 10;
+        const liftPx =
+          horizOverlap && underLowerQam
+            ? Math.round(Math.min(dragState.qamHeight * 0.56, Math.max(0, dragState.qamBottom - nextTop + 8)))
+            : 0;
+        const liftCss = liftPx > 0 ? `-${liftPx}px` : "0px";
+        dragState.qamDoc?.documentElement?.style?.setProperty("--kb-qam-lift", liftCss);
+        doc.documentElement?.style?.setProperty("--kb-qam-lift", liftCss);
+      }
     };
 
     const moveDrag = (clientX: number, clientY: number, ev: Event) => {
       if (!dragState) return;
       ev.preventDefault();
       ev.stopPropagation();
-      const vw = win.innerWidth || 854;
-      const vh = win.innerHeight || 534;
-      const sw = panel.getBoundingClientRect().width || panel.offsetWidth || 460;
-      const sh = panel.getBoundingClientRect().height || panel.offsetHeight || 214;
-      const minX = Math.min(8, Math.max(0, (vw - sw) * 0.5));
-      const maxX = Math.max(minX, vw - sw - 8);
-      const minY = Math.min(8, Math.max(0, (vh - sh) * 0.5));
-      const maxY = Math.max(minY, vh - sh - 8);
-
-      const nextLeft = Math.round(Math.max(minX, Math.min(maxX, dragState.startLeft + (clientX - dragState.startClientX))));
-      const nextTop = Math.round(Math.max(minY, Math.min(maxY, dragState.startTop + (clientY - dragState.startClientY))));
-      panel.style.setProperty("left", `${nextLeft}px`, "important");
-      panel.style.setProperty("top", `${nextTop}px`, "important");
-
-      const normX = Number((Math.max(0, Math.min(1, (nextLeft - minX) / Math.max(1, maxX - minX)))).toFixed(4));
-      const normY = Number((Math.max(0, Math.min(1, (nextTop - minY) / Math.max(1, maxY - minY)))).toFixed(4));
-      this.cfg.anchor = "custom";
-      this.cfg.customX = normX;
-      this.cfg.customY = normY;
-      this.liveCustomPos = { x: normX, y: normY };
-      this.reconcileAdaptiveQamLift(inst, doc, panel, true);
-      triggerKeyboardGeometryScan();
+      dragState.latestClientX = clientX;
+      dragState.latestClientY = clientY;
+      if (!dragState.rafId) {
+        dragState.rafId = win.requestAnimationFrame(flushDragFrame);
+      }
     };
 
     const endDrag = () => {
       bar.classList.remove("is-dragging");
-      if (!dragState) return;
+      if (!dragState) {
+        kbRoot.removeAttribute("data-kb-dragging");
+        return;
+      }
+      if (dragState.rafId) {
+        win.cancelAnimationFrame(dragState.rafId);
+        dragState.rafId = 0;
+      }
+      const { nextLeft, nextTop, normX, normY } = computeClampedFromPointer(
+        dragState,
+        dragState.latestClientX,
+        dragState.latestClientY,
+      );
       dragState = undefined;
-      const saved = this.liveCustomPos;
+
+      kbRoot.removeAttribute("data-kb-dragging");
+      panel.style.setProperty("left", `${nextLeft}px`, "important");
+      panel.style.setProperty("top", `${nextTop}px`, "important");
+      panel.style.removeProperty("transform");
+
+      this.cfg.anchor = "custom";
+      this.cfg.customX = normX;
+      this.cfg.customY = normY;
       this.liveCustomPos = undefined;
+
       this.reconcileAdaptiveQamLift(inst, doc, panel, true);
       triggerKeyboardGeometryScan();
-      if (saved) {
-        this.schedulePersist({ anchor: "custom", customX: saved.x, customY: saved.y });
-      }
+      this.schedulePersist({ anchor: "custom", customX: normX, customY: normY });
     };
 
     const onTouchStart = (e: TouchEvent) => {
@@ -1120,6 +1518,11 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
     win.addEventListener("mouseup", onMouseUp, true);
 
     this.dragCleanups.set(panel, () => {
+      if (dragState?.rafId) {
+        win.cancelAnimationFrame(dragState.rafId);
+      }
+      dragState = undefined;
+      kbRoot.removeAttribute("data-kb-dragging");
       bar.removeEventListener("touchstart", onTouchStart, true);
       win.removeEventListener("touchmove", onTouchMove, true);
       win.removeEventListener("touchend", onTouchEnd, true);
@@ -1131,16 +1534,24 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   }
 
   private schedulePersist(patch: Partial<AppearanceConfig>): void {
+    this.livePatchHoldUntil = nowMs() + 1800;
     if (this.saveTimer !== undefined) clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => {
       this.saveTimer = undefined;
       if (!this.disposed) {
         void setAppearanceConfig(patch).catch(() => undefined);
       }
-    }, 240);
+    }, 220);
   }
 
-  private applyPanelFloatingGeometry(win: Window, panel: HTMLElement, floatingActive: boolean): void {
+  /**
+   * Anchors vertical position to the 5-row key body (`keysBodyHeight = actualHeight - imeExtraH`)
+   * so `.Row_IME` always grows UPWARD and `Backspace` / `.Row_0` shift by 0px when candidates mount/unmount!
+   */
+  private applyPanelFloatingGeometry(win: Window, kbRoot: HTMLElement, panel: HTMLElement, floatingActive: boolean): void {
+    if (kbRoot.getAttribute("data-kb-dragging") === "1") {
+      return;
+    }
     if (!floatingActive) {
       panel.style.removeProperty("width");
       panel.style.removeProperty("left");
@@ -1150,7 +1561,6 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
     }
     const vw = win.innerWidth || 854;
     const vh = win.innerHeight || 534;
-    // Set target fluid width FIRST so offsetHeight reflects true row layout height
     const prelim = computeFloatingPlacement({
       viewportWidth: vw,
       viewportHeight: vh,
@@ -1163,18 +1573,23 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
     });
     panel.style.setProperty("width", `${prelim.targetWidth}px`, "important");
     const actualHeight = panel.offsetHeight || 214;
-    const placed = computeFloatingPlacement({
+    const imeExtraH = this.measureImeExtraHeight(panel);
+    const keysBodyHeight = Math.max(120, actualHeight - imeExtraH);
+
+    const placedBody = computeFloatingPlacement({
       viewportWidth: vw,
       viewportHeight: vh,
-      panelHeight: actualHeight,
+      panelHeight: keysBodyHeight,
       widthPct: this.cfg.widthPct,
       scale: this.cfg.scale,
       anchor: this.cfg.anchor,
       customX: this.cfg.customX,
       customY: this.cfg.customY,
     });
-    panel.style.setProperty("left", `${placed.left}px`, "important");
-    panel.style.setProperty("top", `${placed.top}px`, "important");
+
+    const stableTop = Math.max(4, Math.min(Math.max(4, vh - actualHeight - 4), placedBody.top - imeExtraH));
+    panel.style.setProperty("left", `${placedBody.left}px`, "important");
+    panel.style.setProperty("top", `${stableTop}px`, "important");
     panel.style.removeProperty("transform");
   }
 
@@ -1184,6 +1599,10 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
     kbRoot.removeAttribute("data-kb-compact");
     kbRoot.removeAttribute("data-kb-no-focus");
     kbRoot.removeAttribute("data-kb-custom-colors");
+    kbRoot.removeAttribute("data-kb-dragging");
+    for (const prop of KB_ROOT_VAR_NAMES) {
+      kbRoot.style.removeProperty(prop);
+    }
     const panel = kbRoot.querySelector<HTMLElement>('[data-kb-osk-panel="1"]') || this.findPanel(kbRoot);
     if (panel) {
       this.reconcilePassiveTouchFocus(inst, doc, kbRoot, panel, false);
@@ -1198,6 +1617,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
       panel.style.removeProperty("left");
       panel.style.removeProperty("top");
       panel.style.removeProperty("transform");
+      panel.style.removeProperty("--key-pointer-background-color");
     }
     for (const node of Array.from(kbRoot.querySelectorAll("[data-kb-injected]"))) {
       node.remove();
@@ -1208,25 +1628,28 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
     if (this.disposed) return;
     const windows = this.discoverSteamWindows();
     const theme = resolveOskTheme(this.cfg);
+    const pureStock = isPureNativeStockConfig(this.cfg);
 
     for (const { instance, doc } of windows) {
       this.observeDoc(doc);
+      this.reconcileMenuStoreHook(instance, doc);
       this.reconcileVkmHook(instance);
 
       const isStandalone = Boolean(instance?.IsStandaloneKeyboardWindow?.());
       const isDesktopOverlay = Boolean(instance?.IsDesktopOverlayWindow?.());
-      const floatingHere = Boolean(this.cfg.enabled && this.cfg.floating && !isStandalone && !isDesktopOverlay);
+      const styleActive = Boolean(this.cfg.enabled && !pureStock);
+      const floatingHere = Boolean(styleActive && this.cfg.floating && !isStandalone && !isDesktopOverlay);
       const compactHere = Boolean(floatingHere && this.cfg.compactLayout);
       const passiveFocusHere = Boolean(floatingHere && this.cfg.passiveTouchFocus);
 
-      this.ensureDocStyle(doc, this.cfg.enabled);
-      const wpCssUrl = this.resolveWindowWallpaperUrl(doc, this.cfg.wallpaperId);
+      this.ensureDocStyle(doc, styleActive);
+      const wpCssUrl = styleActive ? this.resolveWindowWallpaperUrl(doc, this.cfg.wallpaperId) : this.resolveWindowWallpaperUrl(doc, "");
       const hasWallpaper = wpCssUrl !== "none";
 
       let activePanel: HTMLElement | undefined;
       const roots = Array.from(doc.querySelectorAll<HTMLElement>('[id="virtual keyboard"]'));
       for (const kbRoot of roots) {
-        if (!this.cfg.enabled) {
+        if (!styleActive) {
           this.cleanupKeyboardDom(instance, doc, kbRoot);
           continue;
         }
@@ -1246,26 +1669,59 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
         const scrimRgb: [number, number, number] = hasWallpaper ? [10, 14, 20] : theme.backplateRgb;
 
         const effWidthPct = floatingHere ? this.cfg.widthPct : 100;
-        const imeFontPx = Number(Math.max(11.4, Math.min(15.2, 8.8 + effWidthPct * 0.064)).toFixed(2));
-        const imePreeditPx = Number(Math.max(9.8, Math.min(12.8, imeFontPx - 1.6)).toFixed(2));
-        const imeRowHeightPx = Math.max(25, Math.min(34, Math.round(this.cfg.keyHeightPx * 0.68)));
-        const imeBaseRgb: [number, number, number] = theme.respectNativeColors ? [22, 29, 39] : theme.keyRgb;
+        const effKeyH = floatingHere ? this.cfg.keyHeightPx : 44;
+
+        // Proportional keycap & IME typography scaled smoothly by widthPct & keyHeightPx
+        const mainKeyFontPx = Number(
+          Math.max(11.6, Math.min(16.2, 8.8 + effWidthPct * 0.052 + (effKeyH - 40) * 0.13)).toFixed(2),
+        );
+        const numKeyFontPx = Number(Math.max(11.0, mainKeyFontPx - 0.8).toFixed(2));
+        const subKeyFontPx = Number(Math.max(7.6, Math.min(10.2, mainKeyFontPx * 0.65)).toFixed(2));
+        const modKeyFontPx = Number(Math.max(9.8, Math.min(13.0, mainKeyFontPx * 0.84)).toFixed(2));
+        const keyIconPx = Number(Math.max(13.0, Math.min(19.0, mainKeyFontPx * 1.15)).toFixed(1));
+
+        const imeFontPx = Number(Math.max(11.2, Math.min(15.0, 8.6 + effWidthPct * 0.062)).toFixed(2));
+        const imePreeditPx = Number(Math.max(9.6, Math.min(12.6, imeFontPx - 1.6)).toFixed(2));
+        const imeRowHeightPx = Math.max(25, Math.min(33, Math.round(effKeyH * 0.66)));
+        const imeBottomGap = floatingHere ? "5px" : "3px";
+        const imeRightGuard = compactHere ? "14.5%" : floatingHere ? "8.5%" : "6.5%";
+
+        const imeBaseRgb: [number, number, number] = theme.respectNativeColors ? [14, 20, 27] : theme.keyRgb;
         const imePillAlpha = Number(
-          Math.max(0.05, Math.min(0.95, this.cfg.keyOpacity * (0.24 + 0.72 * scrimAlpha))).toFixed(3)
+          Math.max(0.05, Math.min(0.96, this.cfg.keyOpacity * (0.24 + 0.74 * scrimAlpha))).toFixed(3),
         );
+
+        // Flat borderless fidelity when using native-compat with 0px radius, tactile border when rounded/glass
+        const flatStockKeys =
+          theme.respectNativeColors &&
+          this.cfg.keyRadiusPx === 0 &&
+          !hasWallpaper &&
+          this.cfg.keyOpacity >= 0.98;
         const keyBorderAlpha = Number(
-          Math.max(0.11, Math.min(0.32, 0.1 + this.cfg.keyOpacity * 0.14)).toFixed(3)
+          Math.max(0.11, Math.min(0.32, 0.1 + this.cfg.keyOpacity * 0.14)).toFixed(3),
         );
+        const keyBorderCss = flatStockKeys ? "transparent" : `rgba(255, 255, 255, ${keyBorderAlpha})`;
+        const keyShadowCss = flatStockKeys
+          ? "none"
+          : "inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 3px rgba(0, 0, 0, 0.34)";
 
         kbRoot.style.setProperty("--kb-key-height", `${this.cfg.keyHeightPx}px`);
         kbRoot.style.setProperty("--kb-key-gap", `${this.cfg.keyGapPx}px`);
         kbRoot.style.setProperty("--kb-backdrop-blur", `${this.cfg.backdropBlurPx}px`);
         kbRoot.style.setProperty("--kb-key-radius", `${this.cfg.keyRadiusPx}px`);
         kbRoot.style.setProperty("--kb-key-pad", `${Number((this.cfg.keyGapPx * 0.5).toFixed(2))}px`);
-        kbRoot.style.setProperty("--kb-key-border", `rgba(255, 255, 255, ${keyBorderAlpha})`);
+        kbRoot.style.setProperty("--kb-key-border", keyBorderCss);
+        kbRoot.style.setProperty("--kb-key-shadow", keyShadowCss);
+        kbRoot.style.setProperty("--kb-key-font-size", `${mainKeyFontPx}px`);
+        kbRoot.style.setProperty("--kb-key-num-font-size", `${numKeyFontPx}px`);
+        kbRoot.style.setProperty("--kb-key-sub-font-size", `${subKeyFontPx}px`);
+        kbRoot.style.setProperty("--kb-key-mod-font-size", `${modKeyFontPx}px`);
+        kbRoot.style.setProperty("--kb-key-icon-size", `${keyIconPx}px`);
         kbRoot.style.setProperty("--kb-ime-font-size", `${imeFontPx}px`);
         kbRoot.style.setProperty("--kb-ime-preedit-size", `${imePreeditPx}px`);
         kbRoot.style.setProperty("--kb-ime-row-height", `${imeRowHeightPx}px`);
+        kbRoot.style.setProperty("--kb-ime-bottom-gap", imeBottomGap);
+        kbRoot.style.setProperty("--kb-ime-right-guard", imeRightGuard);
         kbRoot.style.setProperty("--kb-ime-pill-bg", rgbaString(imeBaseRgb, imePillAlpha));
         kbRoot.style.setProperty("--kb-ime-primary-border", rgbaString(theme.accentRgb, Math.max(0.28, imePillAlpha * 0.75)));
         kbRoot.style.setProperty("--kb-wallpaper-url", wpCssUrl);
@@ -1286,17 +1742,17 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
         panel.style.setProperty("--key-pointer-background-color", rgbaString(theme.accentRgb, this.cfg.pointerOpacity));
 
         this.ensureUnderlayStack(doc, panel);
-        this.ensureDragBar(instance, doc, panel, floatingHere && this.cfg.dragBarEnabled);
+        this.ensureDragBar(instance, doc, kbRoot, panel, floatingHere && this.cfg.dragBarEnabled);
         this.reconcilePassiveTouchFocus(instance, doc, kbRoot, panel, passiveFocusHere);
 
         const win = doc.defaultView;
         if (win) {
-          this.applyPanelFloatingGeometry(win, panel, floatingHere);
+          this.applyPanelFloatingGeometry(win, kbRoot, panel, floatingHere);
           if (!this.panelResizers.has(panel) && typeof win.ResizeObserver === "function") {
             const ro = new win.ResizeObserver(() => {
-              if (this.disposed || !panel.isConnected) return;
+              if (this.disposed || !panel.isConnected || kbRoot.getAttribute("data-kb-dragging") === "1") return;
               const liveFloating = kbRoot.getAttribute("data-kb-floating") === "1";
-              this.applyPanelFloatingGeometry(win, panel, liveFloating);
+              this.applyPanelFloatingGeometry(win, kbRoot, panel, liveFloating);
               triggerKeyboardGeometryScan();
             });
             ro.observe(panel);
@@ -1314,6 +1770,9 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
     this.disposed = true;
     if (this.scanTimer !== undefined) clearInterval(this.scanTimer);
     if (this.saveTimer !== undefined) clearTimeout(this.saveTimer);
+
+    for (const fn of this.menuStoreCleanups.values()) fn();
+    this.menuStoreCleanups.clear();
 
     for (const obs of this.observedDocs.values()) obs.disconnect();
     this.observedDocs.clear();
