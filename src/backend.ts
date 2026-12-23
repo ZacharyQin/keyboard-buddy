@@ -51,6 +51,14 @@ export const swipeDecodeTrace = callable<
   ],
   SwipeDecodeResult
 >("swipe_decode_trace");
+export const previewSwipeDecode = callable<
+  [
+    language: "en" | "pinyin",
+    trace: Record<string, unknown>,
+    keys: Array<{ key: string; x: number; y: number; width: number; height: number }>,
+  ],
+  SwipeDecodeResult
+>("preview_swipe_decode");
 export const swipeInjectPinyin = callable<[pinyin: string], SwipeInjectResult>("swipe_inject_pinyin");
 export const ibusCommitText = callable<[text: string], { ok: boolean; error?: string }>("ibus_commit_text");
 export const ibusClearComposition = callable<[], { ok: boolean; error?: string }>("ibus_clear_composition");

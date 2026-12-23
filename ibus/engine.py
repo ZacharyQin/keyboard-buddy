@@ -1459,6 +1459,84 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
 
             return {"ok": False, "candidates": [], "error": f"Unsupported swipe language: {req_lang}"}
 
+        if action == "preview_swipe":
+            trace = request.get("trace")
+            keys = request.get("keys")
+            req_lang = str(request.get("language") or "pinyin").strip().lower()
+            if not isinstance(trace, dict) or not isinstance(keys, list):
+                return {"ok": False, "candidates": [], "error": "Invalid swipe trace payload"}
+            if req_lang == "auto":
+                req_lang = "pinyin" if rime is not None else "en"
+            if req_lang == "pinyin":
+                _sync_mandarin_decoder()
+                en_dec = _sync_bilingual_english_decoder()
+                py_paths = decoder.decode_pinyin(trace, keys, top_k=6)
+                en_cands = en_dec.decode_english(trace, keys, top_k=5)
+                reranked = (
+                    rerank_pinyin_paths_with_rime(rime, probe_sid, py_paths, known_phrase_fn=decoder.is_known_phrase)
+                    if (rime is not None and probe_sid and py_paths)
+                    else None
+                )
+                fused = merge_bilingual_pinyin_candidates(reranked, py_paths, en_cands)
+                if fused is None:
+                    return {"ok": False, "language": "pinyin", "candidates": [], "error": "No valid Pinyin or English swipe match"}
+                cands_out = list((fused.override_page0 or fused.candidates)[:5])
+                if rime is not None and probe_sid and fused.best_pinyin and len(cands_out) < 5:
+                    rime.clear_composition(probe_sid)
+                    rime.set_input(probe_sid, fused.best_pinyin)
+                    snap = rime.get_context_snapshot(probe_sid)
+                    for cand in snap.candidates:
+                        if cand.text not in cands_out:
+                            cands_out.append(cand.text)
+                            if len(cands_out) >= 5:
+                                break
+                    rime.clear_composition(probe_sid)
+                if not cands_out:
+                    return {"ok": False, "language": "pinyin", "candidates": [], "error": "No candidates"}
+                return {
+                    "ok": True,
+                    "language": "pinyin",
+                    "committed": False,
+                    "word": cands_out[0],
+                    "pinyin": fused.best_pinyin,
+                    "paths": [p.text for p in py_paths],
+                    "candidates": cands_out,
+                }
+            if req_lang == "en":
+                if not _sync_english_decoder():
+                    return {"ok": False, "language": "en", "candidates": [], "error": "English swipe lexicon is not enabled"}
+                en_cands = decoder.decode_english(trace, keys, top_k=8)
+                words = [c.text for c in en_cands[:5]]
+                if not words:
+                    return {"ok": False, "language": "en", "candidates": [], "error": "No matching English swipe word"}
+                return {
+                    "ok": True,
+                    "language": "en",
+                    "committed": False,
+                    "word": words[0],
+                    "candidates": words,
+                }
+            return {"ok": False, "candidates": [], "error": f"Unsupported swipe language: {req_lang}"}
+
+        if action == "preview_pinyin":
+            pinyin = request.get("pinyin")
+            trad = bool(request.get("traditional", False))
+            if not isinstance(pinyin, str) or re.fullmatch(r"[a-z']{1,96}", pinyin) is None:
+                return {"ok": False, "preedit": "", "candidates": [], "error": "Invalid pinyin"}
+            clean_py = pinyin.strip("'")
+            if not clean_py or re.search(r"[a-z]", clean_py) is None or rime is None or not probe_sid:
+                return {"ok": False, "preedit": "", "candidates": [], "error": "Rime probe unavailable"}
+            rime.clear_composition(probe_sid)
+            rime.set_simplified(probe_sid, not trad)
+            rime.set_input(probe_sid, clean_py)
+            snap = rime.get_context_snapshot(probe_sid)
+            out_preedit = snap.preedit
+            out_cands = [c.text for c in snap.candidates[:10]]
+            rime.clear_composition(probe_sid)
+            if trad:
+                rime.set_simplified(probe_sid, True)
+            return {"ok": True, "input": clean_py, "preedit": out_preedit, "candidates": out_cands}
+
         if action == "set_pinyin":
             pinyin = request.get("pinyin")
             if not isinstance(pinyin, str) or re.fullmatch(r"[a-z']{1,96}", pinyin) is None:

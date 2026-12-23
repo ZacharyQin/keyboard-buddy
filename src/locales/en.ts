@@ -262,7 +262,7 @@ export const en = {
   repoWorkspaceDesc: "Recompile active schema, extensions, and custom phrases into build/",
   simStageBadge: "{width}% · ~{mm}mm · H {height}px · Gap {gap}px",
   simPreviewLabel: "Live Tryout:",
-  simPreviewPlaceholder: "Tap keys to type or swipe across keys (tap 🌐 for 中/EN)...",
+  simPreviewPlaceholder: "Tap or swipe to type...",
   simStageStockOff: "Style Engine OFF · Stock SteamOS DefaultTheme",
   simToggleLang: "Switch simulator language (Pinyin / English)",
   simHintInteractive: "Glide across keys to test swipe trail & candidates · drag top bar to position · tap 6 corner dots to snap",

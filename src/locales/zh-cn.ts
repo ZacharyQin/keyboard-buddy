@@ -109,7 +109,7 @@ export const zhCn: Record<MessageKey, string> = {
   repoWorkspaceDesc: "将当前启用方案、扩展词典与个人短语重新编译至 build/",
   simStageBadge: "宽 {width}% · ≈{mm}mm · 键高 {height}px · 键缝 {gap}px",
   simPreviewLabel: "实时试滑/试点：",
-  simPreviewPlaceholder: "支持直接点选打字或滑动划词，点 🌐 可切换中/英…",
+  simPreviewPlaceholder: "点选或划词试打…",
   simStageStockOff: "外观总控已关闭 · SteamOS 原厂默认样式",
   simToggleLang: "切换模拟键盘语言（中文拼音 / English）",
   simHintInteractive: "可直接在模拟键盘上滑动划词、点按选词、按住顶部隐形横条自由拖动，或点击四角/上下 6 个锚点吸附",

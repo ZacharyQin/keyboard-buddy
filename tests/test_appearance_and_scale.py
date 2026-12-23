@@ -185,6 +185,43 @@ class TestAppearanceAndScaleInvariance(unittest.TestCase):
             dx_norm = rec["points"][1]["x"] - rec["points"][0]["x"]
             self.assertAlmostEqual(dx_norm, 1.0, places=3)
 
+    def test_preview_swipe_decode_returns_words_without_recording_trace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp) / "kb"
+            plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=tmp_path)
+            paths = KBPaths.resolve(tmp_path)
+            save_state(paths, {"swipeTraceRecordingEnabled": True, "enabledBundles": ["swipe-en-lexicon"]})
+            en_dir = paths.bundles_dir / "swipe-en-lexicon"
+            en_dir.mkdir(parents=True, exist_ok=True)
+            (en_dir / "en.json").write_text(
+                json.dumps({"version": "v1", "entries": [["hello", 1000], ["steam", 980], ["keyboard", 960]]}),
+                encoding="utf-8",
+            )
+            base_keys, centers = steam_deck_osk_keys()
+            pts = []
+            t = 100.0
+            word = "hello"
+            for i in range(len(word) - 1):
+                ax, ay = centers[word[i]]
+                bx, by = centers[word[i + 1]]
+                for s in range(10):
+                    r = s / 10.0
+                    pts.append({"x": ax + r * (bx - ax), "y": ay + r * (by - ay), "t": t, "seg": 0})
+                    t += 12.0
+            ex, ey = centers[word[-1]]
+            pts.append({"x": ex, "y": ey, "t": t, "seg": 0})
+            res = asyncio.run(
+                plugin.preview_swipe_decode(
+                    "en",
+                    {"mode": "touch", "sensitive": True, "points": {"touch": pts}},
+                    base_keys,
+                )
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["word"], "hello")
+            self.assertEqual(res["candidates"][0], "hello")
+            self.assertFalse(paths.swipe_traces_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

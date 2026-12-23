@@ -420,7 +420,7 @@ class Plugin:
                 }
             # If IPC engine is up and explicitly rejected (e.g. no match), only fallback when English engine wasn't registered yet
             err_msg = str(res.get("error") or "")
-            if not res.get("transportError") and (lang != "en" or "not active" not in err_msg):
+            if not res.get("transportError") and "not active" not in err_msg:
                 return {
                     "ok": False,
                     "via": "ipc",
@@ -431,6 +431,129 @@ class Plugin:
                 }
 
         return await asyncio.to_thread(self._local_decode_fallback, paths, "en" if lang == "auto" else lang, trace, keys)
+
+    async def preview_swipe_decode(
+        self,
+        language: str,
+        trace: dict[str, Any],
+        keys: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Pure read-only swipe decode for Appearance Studio preview (no active focus needed, no trace writes)."""
+        paths = self._paths()
+        lang = "en" if str(language or "pinyin").strip().lower() == "en" else "pinyin"
+        if not isinstance(trace, dict) or not isinstance(keys, list):
+            return {"ok": False, "via": "none", "language": lang, "committed": False, "candidates": [], "error": "Invalid trace"}
+
+        if is_ibus_socket_ready(paths.ibus_socket_file):
+            res = await asyncio.to_thread(
+                send_ibus_command,
+                paths.ibus_socket_file,
+                {"action": "preview_swipe", "language": lang, "trace": trace, "keys": keys},
+            )
+            if res.get("ok") and res.get("candidates"):
+                return {
+                    "ok": True,
+                    "via": "ipc",
+                    "language": lang,
+                    "committed": False,
+                    "word": str(res.get("word") or res["candidates"][0]),
+                    "pinyin": str(res.get("pinyin") or ""),
+                    "paths": [str(x) for x in (res.get("paths") or [])],
+                    "candidates": [str(x) for x in (res.get("candidates") or [])],
+                }
+
+        def _decode_local() -> tuple[list[tuple[str, float, bool]], list[str]]:
+            if self._fallback_decoder is None:
+                self._fallback_decoder = SwipeDecoder.for_paths(paths)
+            dec = self._fallback_decoder
+            if lang == "en":
+                ver, entries = load_english_swipe_lexicon(paths)
+                if not entries:
+                    return [], []
+                dec.set_english_lexicon(ver or "v1", entries)
+                return [], [c.text for c in dec.decode_english(trace, keys, top_k=5)]
+            try:
+                if not (dec.has_native_ptrie and dec.set_mandarin_dict_sources(paths)):
+                    ver_zh, phrases_zh, bigrams_zh = get_pinyin_phrase_skeletons(paths)
+                    dec.set_mandarin_lexicon(ver_zh, phrases_zh, bigrams_zh)
+            except Exception:
+                pass
+            cands = dec.decode_pinyin(trace, keys, top_k=6)
+            scored = [(c.text.strip("'"), float(c.cost), bool(dec.is_known_phrase(c.text.strip("'")))) for c in cands if c.text.strip("'")]
+            return scored, []
+
+        py_scored, en_items = await asyncio.to_thread(_decode_local)
+        if lang == "en":
+            if not en_items:
+                return {"ok": False, "via": "local", "language": "en", "committed": False, "candidates": []}
+            return {"ok": True, "via": "local", "language": "en", "committed": False, "word": en_items[0], "candidates": en_items[:5]}
+
+        if not py_scored or not paths.librime_so.is_file() or not (paths.rime_user_dir / "build" / "default.yaml").is_file():
+            return {"ok": False, "via": "local", "language": "pinyin", "committed": False, "candidates": []}
+
+        st = load_state(paths)
+        schema = str(st.get("activeSchema") or "rime_ice")
+        rerank_script = "\n".join([
+            "import json, sys",
+            "from pathlib import Path",
+            f"sys.path.insert(0, {str(self._plugin_dir / 'py_modules')!r})",
+            "from keyboard_buddy.rime_api import RimeLibrary",
+            f"items = {py_scored!r}",
+            f"lib = RimeLibrary(Path({str(paths.librime_so)!r}))",
+            f"lib.initialize(Path({str(paths.shared_data_dir)!r}), Path({str(paths.rime_user_dir)!r}))",
+            f"sid = lib.create_session({schema!r})",
+            "lib.set_simplified(sid, True)",
+            "ev = []",
+            "for code, cost, is_known in items[:6]:",
+            "    lib.clear_composition(sid)",
+            "    if not lib.set_input(sid, code): continue",
+            "    snap = lib.get_context_snapshot(sid)",
+            "    words = [c.text for c in snap.candidates[:8] if c.text]",
+            "    if not words: continue",
+            "    n_syl = max(1, len([p for p in code.split(chr(39)) if p]))",
+            "    top_cjk = sum(1 for ch in words[0] if '\u4e00' <= ch <= '\u9fff')",
+            "    best_cjk = max((sum(1 for ch in w if '\u4e00' <= ch <= '\u9fff') for w in words[:5]), default=0)",
+            "    if n_syl >= 2:",
+            "        if (not words[0].isascii()) and top_cjk >= n_syl:",
+            "            bonus = (0.72 + 0.12 * min(3, n_syl - 2)) if is_known else (0.18 if n_syl >= 3 else 0.26)",
+            "        elif best_cjk >= n_syl: bonus = 0.32",
+            "        else: bonus = -0.52 * max(1, n_syl - max(top_cjk, 1))",
+            "    else: bonus = 0.30 if ((not words[0].isascii()) and top_cjk >= 1) else 0.0",
+            "    ev.append((cost - bonus, cost, code, snap.preedit, words))",
+            "lib.destroy_session(sid)",
+            "lib.finalize()",
+            "ev.sort(key=lambda x: (x[0], x[1]))",
+            "out = {'ok': False, 'candidates': []}",
+            "if ev:", 
+            "    bf, _, bcode, bpre, bwords = ev[0]",
+            "    cands = [bwords[0]]; seen = {bwords[0]}; alt = 0",
+            "    for f, _, _, _, ws in ev[1:]:",
+            "        if alt >= 3 or (f - bf) > 1.85: continue",
+            "        if ws[0] not in seen and ws[0] not in bwords[:2]: cands.append(ws[0]); seen.add(ws[0]); alt += 1",
+            "    for w in bwords[1:]:",
+            "        if len(cands) >= 5: break",
+            "        if w not in seen: cands.append(w); seen.add(w)",
+            "    out = {'ok': True, 'pinyin': bpre or bcode.replace(chr(39), ' '), 'candidates': cands[:5], 'word': cands[0]}",
+            "print(json.dumps(out, ensure_ascii=False))",
+        ])
+        res = await asyncio.to_thread(
+            run_as_target_user, [shutil.which("python3") or "/usr/bin/python3", "-c", rerank_script], paths.user, None, 15.0
+        )
+        lines = [ln for ln in (res.stdout or "").splitlines() if ln.strip().startswith("{")]
+        parsed = json.loads(lines[-1]) if (res.returncode == 0 and lines) else {}
+        cands_list = [str(x) for x in (parsed.get("candidates") or [])]
+        if not parsed.get("ok") or not cands_list:
+            return {"ok": False, "via": "local", "language": "pinyin", "committed": False, "candidates": []}
+        return {
+            "ok": True,
+            "via": "local",
+            "language": "pinyin",
+            "committed": False,
+            "word": cands_list[0],
+            "pinyin": str(parsed.get("pinyin") or ""),
+            "paths": [x[0] for x in py_scored],
+            "candidates": cands_list[:5],
+        }
 
     async def swipe_inject_pinyin(self, pinyin: str) -> dict[str, Any]:
         result = await asyncio.to_thread(send_ibus_command, self._paths().ibus_socket_file, {"action": "set_pinyin", "pinyin": pinyin})
@@ -635,6 +758,18 @@ class Plugin:
         clean = "".join(ch for ch in (pinyin or "").strip().lower() if 0x21 <= ord(ch) <= 0x7E)[:48]
         if not clean:
             return {"input": "", "preedit": "", "candidates": []}
+        if is_ibus_socket_ready(paths.ibus_socket_file):
+            ipc_res = await asyncio.to_thread(
+                send_ibus_command,
+                paths.ibus_socket_file,
+                {"action": "preview_pinyin", "pinyin": clean, "traditional": bool(traditional)},
+            )
+            if ipc_res.get("ok"):
+                return {
+                    "input": clean,
+                    "preedit": str(ipc_res.get("preedit") or ""),
+                    "candidates": [str(x) for x in (ipc_res.get("candidates") or [])],
+                }
         if not paths.librime_so.is_file() or not (paths.rime_user_dir / "build" / "default.yaml").is_file():
             raise ValueError("运行时或 Rime 方案尚未部署就绪")
 

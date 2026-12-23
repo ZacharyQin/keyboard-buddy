@@ -1213,63 +1213,51 @@ export const kbStyles = `
 .kb-fullpage .kb-sim-hud {
   position: relative;
   z-index: 2;
-  height: 26px;
-  padding: 0 10px;
-  background: rgba(6, 10, 16, 0.68);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.075);
+  height: 28px;
+  padding: 0 12px;
+  background: rgba(6, 10, 16, 0.62);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-.kb-fullpage .kb-sim-hud-badge {
-  font-family: var(--kb-mono);
-  font-size: 9px;
-  font-weight: 700;
-  color: var(--kb-mint);
-  white-space: nowrap;
-}
-.kb-fullpage .kb-sim-lang-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  height: 18px;
-  padding: 0 7px;
-  border-radius: 999px;
-  font-size: 9px;
-  font-weight: 750;
-  color: #ebfffb;
-  background: rgba(123, 220, 197, 0.16);
-  border: 1px solid rgba(123, 220, 197, 0.44);
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: all 130ms ease;
-}
-.kb-fullpage .kb-sim-lang-btn:is(:hover, .gpfocus, :focus-visible) {
-  background: rgba(123, 220, 197, 0.28);
-  border-color: rgba(123, 220, 197, 0.92);
-  box-shadow: 0 0 0 1.5px rgba(123, 220, 197, 0.42);
-  outline: none;
+  justify-content: center;
 }
 .kb-fullpage .kb-sim-hud-output {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-width: 0;
-  max-width: 58%;
-  padding: 1px 7px;
+  justify-content: center;
+  gap: 6px;
+  min-width: 160px;
+  max-width: 76%;
+  height: 20px;
+  padding: 0 12px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.055);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.kb-fullpage .kb-sim-hud-output.has-text {
+  background: rgba(12, 18, 28, 0.72);
+  border-color: rgba(123, 220, 197, 0.34);
 }
 .kb-fullpage .kb-sim-hud-typed {
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 700;
-  color: #eef5fc;
+  color: #f3f8ff;
+  text-align: center;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.kb-fullpage .kb-sim-hud-typed.is-placeholder {
+  font-size: 9.8px;
+  font-weight: 500;
+  color: rgba(188, 202, 219, 0.48);
+}
+.kb-fullpage .kb-sim-hud-composing {
+  color: var(--kb-cyan);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .kb-fullpage .kb-sim-hud-clear {
   font-size: 11px;

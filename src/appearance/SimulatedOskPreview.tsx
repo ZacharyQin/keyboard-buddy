@@ -1,6 +1,6 @@
 import { Focusable } from "@decky/ui";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { getKeyboardWallpaperData, previewCandidates, swipeDecodeTrace } from "../backend";
+import { getKeyboardWallpaperData, previewCandidates, previewSwipeDecode } from "../backend";
 import { t } from "../i18n";
 import type { AppearanceConfig, OskAnchorPreset } from "../types";
 import {
@@ -136,17 +136,14 @@ const FULL_ROWS: SimKeyDef[][] = [
   ],
 ];
 
-const DEFAULT_ZH_CANDS = ["你好", "游戏", "键盘", "测试", "Steam"];
-const DEFAULT_EN_CANDS = ["steam", "deck", "keyboard", "hello", "game"];
-
 const ANCHOR_HOTSPOTS: Array<{
   id: OskAnchorPreset;
   labelKey: Parameters<typeof t>[0];
   style: { left?: string; right?: string; top?: string; bottom?: string; transform?: string };
 }> = [
-  { id: "upper-left", labelKey: "appearanceAnchorUpperLeft", style: { left: "8px", top: "30px" } },
-  { id: "center-top", labelKey: "appearanceAnchorTop", style: { left: "50%", top: "30px", transform: "translateX(-50%)" } },
-  { id: "upper-right", labelKey: "appearanceAnchorUpperRight", style: { right: "8px", top: "30px" } },
+  { id: "upper-left", labelKey: "appearanceAnchorUpperLeft", style: { left: "8px", top: "32px" } },
+  { id: "center-top", labelKey: "appearanceAnchorTop", style: { left: "50%", top: "32px", transform: "translateX(-50%)" } },
+  { id: "upper-right", labelKey: "appearanceAnchorUpperRight", style: { right: "8px", top: "32px" } },
   { id: "lower-left", labelKey: "appearanceAnchorLowerLeft", style: { left: "8px", bottom: "8px" } },
   { id: "center-bottom", labelKey: "appearanceAnchorBottom", style: { left: "50%", bottom: "8px", transform: "translateX(-50%)" } },
   { id: "lower-right", labelKey: "appearanceAnchorLowerRight", style: { right: "8px", bottom: "8px" } },
@@ -182,16 +179,15 @@ function DismissKeyboardGlyph({ size }: { size: number }) {
 
 export function SimulatedOskPreview({
   cfg,
-  physicalMm,
   onLivePatch,
 }: {
   cfg: AppearanceConfig;
-  physicalMm: number;
+  physicalMm?: number;
   onLivePatch: (updates: Partial<AppearanceConfig>, flushImmediate?: boolean) => void;
 }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const oskRef = useRef<HTMLDivElement | null>(null);
-  const [stageSize, setStageSize] = useState({ w: 780, h: 268 });
+  const [stageSize, setStageSize] = useState({ w: 780, h: 252 });
   const [wpDataUrl, setWpDataUrl] = useState<string>("");
 
   const [isDraggingBar, setIsDraggingBar] = useState(false);
@@ -206,13 +202,13 @@ export function SimulatedOskPreview({
     maxY: number;
   } | null>(null);
 
-  // Interactive bilingual tap + swipe input simulation state
+  // Interactive bilingual tap + swipe input simulation state (clean start, zero raw traversed-letter injection!)
   const [simLang, setSimLang] = useState<"zh" | "en">("zh");
   const [shifted, setShifted] = useState(false);
   const [capsLocked, setCapsLocked] = useState(false);
   const [tapPinyin, setTapPinyin] = useState("");
-  const [simPreedit, setSimPreedit] = useState("pin yin");
-  const [simCands, setSimCands] = useState<string[]>(DEFAULT_ZH_CANDS);
+  const [simPreedit, setSimPreedit] = useState("");
+  const [simCands, setSimCands] = useState<string[]>([]);
   const [typedText, setTypedText] = useState("");
   const [lastSwipeLen, setLastSwipeLen] = useState(0);
   const [trailPts, setTrailPts] = useState<Array<{ x: number; y: number }>>([]);
@@ -220,6 +216,7 @@ export function SimulatedOskPreview({
   const [sweptKeys, setSweptKeys] = useState<string[]>([]);
 
   const pinyinReqRef = useRef(0);
+  const swipeReqRef = useRef(0);
   const swipeSessionRef = useRef<{
     active: boolean;
     startClientX: number;
@@ -227,12 +224,11 @@ export function SimulatedOskPreview({
     maxDist: number;
     startKey: string;
     relPts: Array<{ x: number; y: number }>;
-    clientPts: Array<{ x: number; y: number; t: number }>;
+    clientPts: Array<{ x: number; y: number; t: number; seg: number }>;
     keysHit: string[];
   } | null>(null);
   const fadeTimerRef = useRef<number | undefined>(undefined);
 
-  // Measure inner padding-box dimensions (clientWidth/clientHeight) via ownerDocument's ResizeObserver + transition hooks
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -261,7 +257,6 @@ export function SimulatedOskPreview({
     };
   }, []);
 
-  // Load actual selected custom wallpaper for live preview
   useEffect(() => {
     let cancelled = false;
     if (!cfg.enabled || !cfg.wallpaperId) {
@@ -288,7 +283,7 @@ export function SimulatedOskPreview({
     if (!nextPy) {
       pinyinReqRef.current += 1;
       setSimPreedit("");
-      setSimCands(DEFAULT_ZH_CANDS);
+      setSimCands([]);
       return;
     }
     setSimPreedit(nextPy);
@@ -300,45 +295,44 @@ export function SimulatedOskPreview({
           setSimPreedit(res.preedit || nextPy);
           setSimCands(res.candidates.slice(0, 5));
         } else {
-          setSimCands([nextPy, ...DEFAULT_ZH_CANDS.slice(0, 4)]);
+          setSimCands([]);
         }
       })
       .catch(() => {
         if (pinyinReqRef.current === reqId) {
-          setSimCands([nextPy, ...DEFAULT_ZH_CANDS.slice(0, 4)]);
+          setSimCands([]);
         }
       });
   };
 
   const toggleLanguage = () => {
     pinyinReqRef.current += 1;
+    swipeReqRef.current += 1;
     if (simLang === "zh") {
       if (tapPinyin) {
-        setTypedText((prev) => (prev + tapPinyin).slice(-32));
+        setTypedText((prev) => (prev + (simCands[0] || tapPinyin)).slice(-36));
         setTapPinyin("");
       }
       setSimLang("en");
-      setSimPreedit("en");
-      setSimCands(DEFAULT_EN_CANDS);
-      setLastSwipeLen(0);
     } else {
       setSimLang("zh");
       setShifted(false);
       setCapsLocked(false);
       setTapPinyin("");
-      setSimPreedit("pin yin");
-      setSimCands(DEFAULT_ZH_CANDS);
-      setLastSwipeLen(0);
     }
+    setSimPreedit("");
+    setSimCands([]);
+    setLastSwipeLen(0);
   };
 
   const commitCandidate = (cand: string) => {
     if (!cand) return;
     if (simLang === "zh" && tapPinyin) {
       pinyinReqRef.current += 1;
-      setTypedText((prev) => (prev + cand).slice(-32));
+      setTypedText((prev) => (prev + cand).slice(-36));
       setTapPinyin("");
       setSimPreedit("");
+      setSimCands([]);
       setLastSwipeLen(0);
       return;
     }
@@ -346,14 +340,14 @@ export function SimulatedOskPreview({
       setTypedText((prev) => {
         const chars = Array.from(prev);
         const kept = chars.slice(0, Math.max(0, chars.length - lastSwipeLen)).join("");
-        return (kept + cand).slice(-32);
+        return (kept + cand).slice(-36);
       });
       setLastSwipeLen(Array.from(cand).length);
       return;
     }
     const needSpace = simLang === "en" && /[a-zA-Z0-9]$/.test(typedText);
     const piece = needSpace ? ` ${cand}` : cand;
-    setTypedText((prev) => (prev + piece).slice(-32));
+    setTypedText((prev) => (prev + piece).slice(-36));
     setLastSwipeLen(0);
   };
 
@@ -382,8 +376,7 @@ export function SimulatedOskPreview({
   const effKeyHeightPx = effFloating ? effCfg.keyHeightPx : 44;
   const rows = effCompact ? COMPACT_ROWS : FULL_ROWS;
 
-  // Proportional scaling factor from real 854px Deck viewport to stageSize.w
-  const stageTopHud = 26;
+  const stageTopHud = 28;
   const usableH = Math.max(160, stageSize.h - stageTopHud);
   const rawHorizScale = stageSize.w / 854;
   const imeRowBaseH = Math.max(25, Math.min(33, Math.round(effKeyHeightPx * 0.66)));
@@ -446,7 +439,6 @@ export function SimulatedOskPreview({
     simTop = Math.round(minY + ny * (maxY - minY));
   }
 
-  // Exact visual token formulas matching OskAppearanceController.ts & Stock SteamOS DefaultTheme (#23262e / #0e141b / #000000)
   const hasWallpaper = Boolean(cfg.enabled && !pureStock && wpDataUrl);
   const scrimAlpha = pureStock ? 1 : hasWallpaper ? effCfg.wallpaperScrim : effCfg.bgOpacity;
   const scrimRgb: [number, number, number] = hasWallpaper ? [10, 14, 20] : theme.backplateRgb;
@@ -472,7 +464,6 @@ export function SimulatedOskPreview({
     ? "transparent"
     : rgbaString(theme.accentRgb, Math.max(0.32, imePillAlpha * 0.8));
 
-  // Proportional typography scaling matching OskAppearanceController.ts
   const baseMainFont = Math.max(11.6, Math.min(16.2, 8.8 + effWidthPct * 0.052 + (effKeyHeightPx - 40) * 0.13));
   const simKeyFontPx = Math.max(8.2, Number((baseMainFont * unitScale).toFixed(1)));
   const simNumFontPx = Math.max(7.8, Number(((baseMainFont - 0.8) * unitScale).toFixed(1)));
@@ -536,10 +527,24 @@ export function SimulatedOskPreview({
   };
 
   const hitKeyAtPoint = (clientX: number, clientY: number): string => {
-    const doc = oskRef.current?.ownerDocument || document;
-    const el = doc.elementFromPoint(clientX, clientY) as HTMLElement | null;
-    const keyNode = el?.closest?.("[data-sim-key]") as HTMLElement | null;
-    return keyNode?.getAttribute("data-sim-key") || "";
+    const panelEl = oskRef.current;
+    if (!panelEl) return "";
+    const doc = panelEl.ownerDocument || document;
+    if (typeof doc.elementsFromPoint === "function") {
+      for (const el of doc.elementsFromPoint(clientX, clientY)) {
+        const keyNode = (el as HTMLElement)?.closest?.("[data-sim-key]") as HTMLElement | null;
+        if (keyNode && panelEl.contains(keyNode)) {
+          return keyNode.getAttribute("data-sim-key") || "";
+        }
+      }
+    }
+    for (const node of Array.from(panelEl.querySelectorAll<HTMLElement>("[data-sim-key]"))) {
+      const r = node.getBoundingClientRect();
+      if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+        return node.getAttribute("data-sim-key") || "";
+      }
+    }
+    return "";
   };
 
   const handleSingleKeyTap = (k: string) => {
@@ -563,6 +568,8 @@ export function SimulatedOskPreview({
       } else {
         setTypedText((prev) => Array.from(prev).slice(0, -1).join(""));
         setLastSwipeLen(0);
+        setSimPreedit("");
+        setSimCands([]);
       }
       return;
     }
@@ -570,7 +577,7 @@ export function SimulatedOskPreview({
       if (simLang === "zh" && tapPinyin) {
         commitCandidate(simCands[0] || tapPinyin);
       } else {
-        setTypedText((prev) => `${prev} `.slice(-32));
+        setTypedText((prev) => `${prev} `.slice(-36));
         setLastSwipeLen(0);
       }
       return;
@@ -578,9 +585,10 @@ export function SimulatedOskPreview({
     if (k === "Enter") {
       if (simLang === "zh" && tapPinyin) {
         pinyinReqRef.current += 1;
-        setTypedText((prev) => (prev + tapPinyin).slice(-32));
+        setTypedText((prev) => (prev + tapPinyin).slice(-36));
         setTapPinyin("");
         setSimPreedit("");
+        setSimCands([]);
         setLastSwipeLen(0);
       }
       return;
@@ -589,23 +597,20 @@ export function SimulatedOskPreview({
       return;
     }
 
-    // Letter key tap
     if (/^[a-z]$/.test(k)) {
       if (simLang === "zh" && !isUpper) {
         queryTapPinyin((tapPinyin + k).slice(0, 24));
       } else {
         const ch = isUpper ? k.toUpperCase() : k;
-        setTypedText((prev) => (prev + ch).slice(-32));
+        setTypedText((prev) => (prev + ch).slice(-36));
         setLastSwipeLen(0);
+        setSimPreedit("");
+        setSimCands([]);
         if (shifted) setShifted(false);
-        if (simLang === "en") {
-          setSimPreedit(ch);
-        }
       }
       return;
     }
 
-    // Number / punctuation key tap
     if (k.length === 1) {
       if (simLang === "zh" && tapPinyin && !shifted && /^[1-5]$/.test(k)) {
         const idx = Number(k) - 1;
@@ -622,11 +627,12 @@ export function SimulatedOskPreview({
       if (simLang === "zh" && tapPinyin) {
         const committed = simCands[0] || tapPinyin;
         pinyinReqRef.current += 1;
-        setTypedText((prev) => (prev + committed + outChar).slice(-32));
+        setTypedText((prev) => (prev + committed + outChar).slice(-36));
         setTapPinyin("");
         setSimPreedit("");
+        setSimCands([]);
       } else {
-        setTypedText((prev) => (prev + outChar).slice(-32));
+        setTypedText((prev) => (prev + outChar).slice(-36));
       }
       setLastSwipeLen(0);
       if (shifted) setShifted(false);
@@ -664,7 +670,14 @@ export function SimulatedOskPreview({
       maxDist: 0,
       startKey: k,
       relPts: [{ x: rx, y: ry }],
-      clientPts: [{ x: Number(e.clientX.toFixed(2)), y: Number(e.clientY.toFixed(2)), t: Math.round(performance.now()) }],
+      clientPts: [
+        {
+          x: Number(e.clientX.toFixed(2)),
+          y: Number(e.clientY.toFixed(2)),
+          t: Math.round(performance.now()),
+          seg: 0,
+        },
+      ],
       keysHit: [...initialHit],
     };
   };
@@ -687,7 +700,12 @@ export function SimulatedOskPreview({
     const ry = Math.max(0, Math.min(panelRect.height, e.clientY - panelRect.top));
 
     sess.relPts.push({ x: rx, y: ry });
-    sess.clientPts.push({ x: Number(e.clientX.toFixed(2)), y: Number(e.clientY.toFixed(2)), t: Math.round(performance.now()) });
+    sess.clientPts.push({
+      x: Number(e.clientX.toFixed(2)),
+      y: Number(e.clientY.toFixed(2)),
+      t: Math.round(performance.now()),
+      seg: 0,
+    });
     setTrailPts([...sess.relPts]);
 
     const k = hitKeyAtPoint(e.clientX, e.clientY);
@@ -718,10 +736,7 @@ export function SimulatedOskPreview({
       return;
     }
 
-    // Multi-key swipe gesture -> live pitch-canonical decode via swipeDecodeTrace(sensitive=true)!
-    const fallbackSeq = sess.keysHit.join("");
-    if (fallbackSeq) setSimPreedit(sess.keysHit.join(" "));
-
+    // Multi-key swipe gesture -> authentic Rime/neural swipe decoder ONLY (NEVER inject raw traversed letters!)
     if (panelEl && sess.clientPts.length >= 3) {
       const keyBoxes: Array<{ key: string; x: number; y: number; width: number; height: number }> = [];
       for (const node of Array.from(panelEl.querySelectorAll<HTMLElement>("[data-sim-key]"))) {
@@ -735,7 +750,8 @@ export function SimulatedOskPreview({
       }
       if (keyBoxes.length === 26) {
         const decodeLang = simLang === "en" ? "en" : "pinyin";
-        void swipeDecodeTrace(
+        const reqId = ++swipeReqRef.current;
+        void previewSwipeDecode(
           decodeLang,
           {
             mode: "touch",
@@ -745,24 +761,24 @@ export function SimulatedOskPreview({
           keyBoxes,
         )
           .then((res) => {
+            if (swipeReqRef.current !== reqId) return;
             if (res?.ok && res.candidates?.length) {
               const topWord = res.candidates[0] || res.word || "";
+              const flushedTap = simLang === "zh" && tapPinyin ? simCands[0] || tapPinyin : "";
+              pinyinReqRef.current += 1;
               setTapPinyin("");
               setSimCands(res.candidates.slice(0, 5));
-              setSimPreedit(res.pinyin || res.word || fallbackSeq);
+              setSimPreedit(decodeLang === "pinyin" ? (res.pinyin || "").replace(/'/g, " ") : "");
               setTypedText((prev) => {
-                const needSpace = decodeLang === "en" && /[a-zA-Z0-9]$/.test(prev);
+                const base = prev + flushedTap;
+                const needSpace = decodeLang === "en" && /[a-zA-Z0-9]$/.test(base);
                 const piece = needSpace ? ` ${topWord}` : topWord;
                 setLastSwipeLen(Array.from(topWord).length);
-                return (prev + piece).slice(-32);
+                return (base + piece).slice(-36);
               });
-            } else if (fallbackSeq) {
-              setSimCands([fallbackSeq, ...simCands.slice(0, 4)]);
             }
           })
-          .catch(() => {
-            if (fallbackSeq) setSimCands([fallbackSeq, ...simCands.slice(0, 4)]);
-          });
+          .catch(() => undefined);
       }
     }
   };
@@ -771,64 +787,47 @@ export function SimulatedOskPreview({
 
   const spaceLabel =
     simLang === "en"
-      ? effCompact
-        ? "English · Swipe / Tap"
-        : "English (US)"
+      ? "English (US)"
       : effCompact
-        ? "简体中文 · 点按/划词"
+        ? "简体中文"
         : "简体中文（拼音）";
+
+  const hasContent = Boolean(typedText || tapPinyin);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       <div ref={stageRef} className="kb-sim-stage" aria-label={t("appearancePreviewStage")}>
-        {/* Simulated SteamOS Top HUD Bar with Bilingual Switcher */}
+        {/* Minimalist Top-Centered Typed Output Display (zero dimension telemetry, zero redundant language badges) */}
         <div className="kb-sim-hud">
-          <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-            <span className="kb-sim-hud-badge">
-              {!cfg.enabled
-                ? t("simStageStockOff")
-                : effFloating
-                  ? t("simStageBadge", {
-                      width: effWidthPct,
-                      mm: physicalMm,
-                      height: effKeyHeightPx,
-                      gap: effCfg.keyGapPx,
-                    })
-                  : t("appearanceModeDocked")}
+          <div className={`kb-sim-hud-output${hasContent ? " has-text" : ""}`}>
+            <span className={`kb-sim-hud-typed${hasContent ? "" : " is-placeholder"}`}>
+              {hasContent ? (
+                <>
+                  {typedText}
+                  {tapPinyin && (
+                    <span className="kb-sim-hud-composing">
+                      {typedText ? " " : ""}
+                      {simPreedit || tapPinyin}
+                    </span>
+                  )}
+                </>
+              ) : (
+                t("simPreviewPlaceholder")
+              )}
             </span>
-            <Focusable
-              noFocusRing
-              className="kb-sim-lang-btn"
-              onActivate={toggleLanguage}
-              onOKButton={toggleLanguage}
-              onClick={toggleLanguage}
-              onOKActionDescription={t("simToggleLang")}
-              role="button"
-              aria-label={t("simToggleLang")}
-            >
-              🌐 {simLang === "zh" ? "拼 中" : "EN"}
-            </Focusable>
-          </div>
-          <div className="kb-sim-hud-output">
-            <span className="kb-muted" style={{ fontSize: "9px", flexShrink: 0 }}>
-              {t("simPreviewLabel")}
-            </span>
-            <span className="kb-sim-hud-typed">
-              {typedText
-                ? `${typedText}${tapPinyin ? ` [${tapPinyin}]` : ""}`
-                : tapPinyin
-                  ? `[${tapPinyin}] → ${simCands[0] || ""}`
-                  : t("simPreviewPlaceholder")}
-            </span>
-            {(typedText || tapPinyin) && (
+            {hasContent && (
               <span
                 className="kb-sim-hud-clear"
                 role="button"
+                aria-label={t("commonClear")}
                 onClick={() => {
+                  pinyinReqRef.current += 1;
+                  swipeReqRef.current += 1;
                   setTypedText("");
                   setTapPinyin("");
+                  setSimPreedit("");
+                  setSimCands([]);
                   setLastSwipeLen(0);
-                  setSimPreedit(simLang === "zh" ? "pin yin" : "en");
                 }}
               >
                 ×
@@ -874,7 +873,7 @@ export function SimulatedOskPreview({
             </Focusable>
           ))}
 
-        {/* Live Simulated Keyboard Panel — 100% edge-to-edge when docked, fluid % when floating */}
+        {/* Live Simulated Keyboard Panel */}
         <div
           ref={oskRef}
           className={`kb-sim-osk${effFloating ? " floating" : " docked"}`}
@@ -948,7 +947,7 @@ export function SimulatedOskPreview({
             />
           )}
 
-          {/* Simulated Row_IME Candidate Bar (with right-guard inset clear of Backspace!) */}
+          {/* Simulated Row_IME Candidate Bar (only renders authentic Rime/neural decoded candidates) */}
           <div
             className="kb-sim-ime-row"
             style={{
@@ -957,29 +956,34 @@ export function SimulatedOskPreview({
               paddingRight: imeRightGuardCss,
             }}
           >
-            <div
-              className="kb-sim-ime-preedit"
-              style={{
-                padding: `${simPad}px`,
-                fontSize: `${simPreeditFontPx}px`,
-                color: pureStock ? "#ffffff" : theme.accentHex,
-              }}
-            >
-              <span>{simPreedit || (simLang === "zh" ? "拼" : "EN")}</span>
-            </div>
+            {simPreedit && (
+              <div
+                className="kb-sim-ime-preedit"
+                style={{
+                  padding: `${simPad}px`,
+                  fontSize: `${simPreeditFontPx}px`,
+                  color: pureStock ? "#ffffff" : theme.accentHex,
+                }}
+              >
+                <span>{simPreedit}</span>
+              </div>
+            )}
             {Array.from({ length: 5 }, (_, idx) => {
               const cand = simCands[idx] || "";
               return (
                 <div
                   key={idx}
                   className="kb-sim-ime-cell"
-                  style={{ padding: `${simPad}px` }}
+                  style={{
+                    padding: `${simPad}px`,
+                    cursor: cand ? "pointer" : "default",
+                  }}
                   onPointerDown={(ev) => {
                     ev.stopPropagation();
                   }}
                   onClick={(ev) => {
                     ev.stopPropagation();
-                    commitCandidate(cand);
+                    if (cand) commitCandidate(cand);
                   }}
                 >
                   <div
@@ -987,20 +991,21 @@ export function SimulatedOskPreview({
                     style={{
                       background: imePillFill,
                       borderRadius: `${pureStock ? 0 : Math.max(2, Number((simRadius * 0.82).toFixed(1)))}px`,
-                      borderColor: idx === 0 ? imePrimaryBorder : keyBorder,
+                      borderColor: cand && idx === 0 ? imePrimaryBorder : keyBorder,
                       boxShadow: flatStockKeys ? "none" : "inset 0 1px 0 rgba(255, 255, 255, 0.09)",
                       fontSize: `${simImeFontPx}px`,
                       color: theme.keyTextHex,
+                      opacity: cand ? 1 : 0.45,
                     }}
                   >
-                    <span>{cand || "·"}</span>
+                    <span>{cand}</span>
                   </div>
                 </div>
               );
             })}
           </div>
 
-          {/* Simulated Key Rows with Proportional Fonts, Top-Right Secondary Symbols & Stock Fidelity */}
+          {/* Simulated Key Rows */}
           {rows.map((row, rIdx) => {
             const rowOuterH = (rIdx === 0 ? simRow0H : simKeyH) + simGap;
             const isCompactRow2 = effCompact && rIdx === 2;
