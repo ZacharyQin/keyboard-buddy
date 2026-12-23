@@ -41,8 +41,27 @@ const OPTIONS: Array<{ id: Locale; key: "localeChinese" | "localeEnglish" }> = [
   { id: "en", key: "localeEnglish" },
 ];
 
-export function LocaleSwitcher() {
+export function LocaleSwitcher({ compact = false }: { compact?: boolean }) {
   const locale = useLocale();
+  if (compact) {
+    const nextLocale: Locale = locale === "zh-cn" ? "en" : "zh-cn";
+    const toggle = () => setLocale(nextLocale);
+    return (
+      <Focusable
+        noFocusRing
+        className="kb-locale-pill active"
+        style={{ justifyContent: "center", width: "100%", padding: 0, height: 26 }}
+        onActivate={toggle}
+        onOKButton={toggle}
+        onClick={toggle}
+        onOKActionDescription={locale === "zh-cn" ? "EN" : "中文"}
+        aria-label={locale === "zh-cn" ? "中文" : "EN"}
+        role="button"
+      >
+        {locale === "zh-cn" ? <ChinaFlag /> : <UsFlag />}
+      </Focusable>
+    );
+  }
   return (
     <Focusable className="kb-locale-switcher" flow-children="row">
       {OPTIONS.map((opt) => {

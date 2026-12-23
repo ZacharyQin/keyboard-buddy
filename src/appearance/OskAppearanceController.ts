@@ -269,6 +269,133 @@ export class OskAppearanceController {
     }
   }
 
+  private resolveQamHostInfo(doc: Document): {
+    host?: HTMLElement;
+    qamBrowser?: Record<string, any>;
+    qamWin?: Window;
+  } {
+    const host = doc.querySelector<HTMLElement>(".vAH3wKorak0-") || undefined;
+    if (!host) return {};
+    const fk = Object.getOwnPropertyNames(host).find(k => k.startsWith("__reactFiber$"));
+    let cur = fk ? asRec((host as any)[fk]) : undefined;
+    let qamBrowser: Record<string, any> | undefined;
+    let qamWin: Window | undefined;
+    let steps = 0;
+    while (cur && steps < 14) {
+      steps++;
+      const props = asRec(cur.memoizedProps);
+      if (!qamBrowser && props?.browser && typeof props.browser.SetBounds === "function") {
+        qamBrowser = props.browser;
+        const sibProps = asRec(cur.sibling?.memoizedProps);
+        if (sibProps?.ownerWindow?.document) {
+          qamWin = sibProps.ownerWindow as Window;
+        }
+      }
+      if (!qamWin && props?.ownerWindow?.document) {
+        qamWin = props.ownerWindow as Window;
+      }
+      if (qamBrowser && qamWin) break;
+      cur = asRec(cur.return);
+    }
+    return { host, qamBrowser, qamWin };
+  }
+
+  private ensureQamDocLiftStyle(qamDoc: Document, active: boolean): void {
+    const existing = qamDoc.querySelector<HTMLStyleElement>('style[data-kb-qam-lift-style="1"]');
+    if (!active) {
+      existing?.remove();
+      qamDoc.documentElement?.style?.removeProperty("--kb-qam-lift");
+      return;
+    }
+    const css = `
+.BasicUI {
+  transform: translateY(var(--kb-qam-lift, 0px)) !important;
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+  will-change: transform;
+}
+`;
+    if (existing) {
+      if (existing.textContent !== css) existing.textContent = css;
+      return;
+    }
+    const style = qamDoc.createElement("style");
+    style.setAttribute("data-kb-qam-lift-style", "1");
+    style.textContent = css;
+    (qamDoc.head || qamDoc.documentElement)?.appendChild(style);
+  }
+
+  private reconcileAdaptiveQamLift(
+    inst: Record<string, any> | undefined,
+    doc: Document,
+    panel: HTMLElement | undefined,
+    floatingHere: boolean,
+  ): void {
+    try {
+      if (doc.body) {
+        if (floatingHere) doc.body.setAttribute("data-kb-floating-mode", "1");
+        else doc.body.removeAttribute("data-kb-floating-mode");
+      }
+
+      const { host, qamBrowser, qamWin } = this.resolveQamHostInfo(doc);
+      const qamDoc = qamWin?.document;
+      if (!floatingHere) {
+        if (qamDoc) this.ensureQamDocLiftStyle(qamDoc, false);
+        doc.documentElement?.style?.removeProperty("--kb-qam-lift");
+        if (qamBrowser && typeof qamBrowser.SetWindowStackingOrder === "function") {
+          qamBrowser.SetWindowStackingOrder(1);
+        }
+        return;
+      }
+
+      if (qamDoc) this.ensureQamDocLiftStyle(qamDoc, true);
+
+      const openSideMenu = inst?.MenuStore?.GetOpenSideMenu?.();
+      const qamOpen = openSideMenu === 2;
+      const vkm = asRec(inst?.VirtualKeyboardManager);
+      const vkmShowing =
+        Boolean(vkm?.m_bIsVirtualKeyboardShowing?.Value) ||
+        Boolean(vkm?.IsShowingVirtualKeyboard?.());
+      const kbRect = panel?.isConnected ? panel.getBoundingClientRect() : undefined;
+      const kbVisible = Boolean(vkmShowing && kbRect && kbRect.width > 40 && kbRect.height > 40);
+
+      if (qamBrowser) {
+        if (qamOpen && host) {
+          const hr = host.getBoundingClientRect();
+          if (hr.width > 40 && hr.height > 40 && typeof qamBrowser.SetBounds === "function") {
+            qamBrowser.SetBounds(Math.round(hr.left), Math.round(hr.top), Math.round(hr.width), Math.round(hr.height));
+          }
+        }
+        if (typeof qamBrowser.SetWindowStackingOrder === "function") {
+          qamBrowser.SetWindowStackingOrder(qamOpen && kbVisible ? 2 : 1);
+        }
+      }
+
+      let liftPx = 0;
+      if (qamOpen && kbVisible && kbRect) {
+        const hr = host?.getBoundingClientRect();
+        const isExpanded = Boolean(host?.classList?.contains("Zvt57afU2Ro-")) || Boolean(hr && hr.width > 500 && hr.left < 50);
+        const qamLeft = isExpanded ? 0 : 506;
+        const qamRight = hr && hr.right > qamLeft ? hr.right : 854;
+        const qamTop = hr && hr.height > 100 ? hr.top : 40;
+        const qamBottom = hr && hr.height > 100 ? hr.bottom : 494;
+        const qamHeight = Math.max(200, qamBottom - qamTop);
+
+        const horizOverlap = kbRect.right > qamLeft + 14 && kbRect.left < qamRight - 14;
+        const underLowerQam = kbRect.top >= qamTop + qamHeight * 0.34 && kbRect.top < qamBottom - 10;
+
+        if (horizOverlap && underLowerQam) {
+          liftPx = Math.round(Math.min(qamHeight * 0.56, Math.max(0, qamBottom - kbRect.top + 8)));
+        }
+      }
+
+      const liftCss = liftPx > 0 ? `-${liftPx}px` : "0px";
+      qamDoc?.documentElement?.style?.setProperty("--kb-qam-lift", liftCss);
+      doc.documentElement?.style?.setProperty("--kb-qam-lift", liftCss);
+    } catch {
+      /* resilient across SteamUI updates */
+    }
+  }
+
   /**
    * Locate the live VirtualKeyboard class instance & its NavTree via React Fiber.
    * Used to prevent the floating touch keyboard from hijacking NavTree focus or locking Store/Workshop scrolling.
@@ -445,13 +572,16 @@ export class OskAppearanceController {
         const subObj = vkm.m_bIsVirtualKeyboardShowing;
         if (subObj && typeof subObj.Subscribe === "function") {
           const sub = subObj.Subscribe((showing: boolean) => {
-            if (showing && !this.disposed && this.cfg.enabled && this.cfg.floating) {
+            if (this.disposed) return;
+            if (showing && this.cfg.enabled && this.cfg.floating) {
               if (vkm.m_bIsVirtualKeyboardModal?.Value === false) {
                 vkm.m_bIsVirtualKeyboardModal?.Set?.(true);
               }
               this.enforceStoreUnderlayIfShowing(inst, true);
-              queueMicrotask(() => this.reconcileAll());
             }
+            queueMicrotask(() => {
+              if (!this.disposed) this.reconcileAll();
+            });
           });
           unsubShowing = () => {
             try {
@@ -502,6 +632,20 @@ export class OskAppearanceController {
 
   private buildStyleSheetText(): string {
     return `
+/* Prevent SteamOS from unconditionally chopping QAM BrowserView height by 279-307px when floating OSK opens */
+body[data-kb-floating-mode="1"] .vAH3wKorak0-.-eJ3d4HHysw- {
+  height: auto !important;
+}
+body[data-kb-floating-mode="1"] .zubxFHIEp78-:not(.nCn4C6x8X-Y-).-eJ3d4HHysw- {
+  height: calc(100% - 80px) !important;
+}
+body[data-kb-floating-mode="1"] .zubxFHIEp78-.nCn4C6x8X-Y-.-eJ3d4HHysw- {
+  height: 100% !important;
+}
+body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
+  transform: translateY(var(--kb-qam-lift, 0px));
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
 /* Crucial: -valve-app-region: pass-through lets touch-drag & scroll pass straight through SP into Store/Workshop BrowserView */
 [id="virtual keyboard"][data-kb-floating="1"] {
   position: fixed !important;
@@ -872,7 +1016,7 @@ export class OskAppearanceController {
     }
   }
 
-  private ensureDragBar(doc: Document, panel: HTMLElement, wantDragBar: boolean): void {
+  private ensureDragBar(inst: Record<string, any> | undefined, doc: Document, panel: HTMLElement, wantDragBar: boolean): void {
     const existing = panel.querySelector<HTMLElement>(':scope > .kb-osk-dragbar[data-kb-injected="dragbar"]');
     if (!wantDragBar) {
       this.dragCleanups.get(panel)?.();
@@ -934,6 +1078,7 @@ export class OskAppearanceController {
       this.cfg.customX = normX;
       this.cfg.customY = normY;
       this.liveCustomPos = { x: normX, y: normY };
+      this.reconcileAdaptiveQamLift(inst, doc, panel, true);
       triggerKeyboardGeometryScan();
     };
 
@@ -943,6 +1088,7 @@ export class OskAppearanceController {
       dragState = undefined;
       const saved = this.liveCustomPos;
       this.liveCustomPos = undefined;
+      this.reconcileAdaptiveQamLift(inst, doc, panel, true);
       triggerKeyboardGeometryScan();
       if (saved) {
         this.schedulePersist({ anchor: "custom", customX: saved.x, customY: saved.y });
@@ -1077,6 +1223,7 @@ export class OskAppearanceController {
       const wpCssUrl = this.resolveWindowWallpaperUrl(doc, this.cfg.wallpaperId);
       const hasWallpaper = wpCssUrl !== "none";
 
+      let activePanel: HTMLElement | undefined;
       const roots = Array.from(doc.querySelectorAll<HTMLElement>('[id="virtual keyboard"]'));
       for (const kbRoot of roots) {
         if (!this.cfg.enabled) {
@@ -1085,6 +1232,7 @@ export class OskAppearanceController {
         }
         const panel = this.findPanel(kbRoot);
         if (!panel) continue;
+        activePanel = panel;
 
         kbRoot.setAttribute("data-kb-styled", "1");
         if (floatingHere) kbRoot.setAttribute("data-kb-floating", "1");
@@ -1138,7 +1286,7 @@ export class OskAppearanceController {
         panel.style.setProperty("--key-pointer-background-color", rgbaString(theme.accentRgb, this.cfg.pointerOpacity));
 
         this.ensureUnderlayStack(doc, panel);
-        this.ensureDragBar(doc, panel, floatingHere && this.cfg.dragBarEnabled);
+        this.ensureDragBar(instance, doc, panel, floatingHere && this.cfg.dragBarEnabled);
         this.reconcilePassiveTouchFocus(instance, doc, kbRoot, panel, passiveFocusHere);
 
         const win = doc.defaultView;
@@ -1156,6 +1304,7 @@ export class OskAppearanceController {
           }
         }
       }
+      this.reconcileAdaptiveQamLift(instance, doc, activePanel, floatingHere);
     }
     triggerKeyboardGeometryScan();
   }
@@ -1189,6 +1338,7 @@ export class OskAppearanceController {
     this.wallpaperBytesCache.clear();
 
     for (const { instance, doc } of this.discoverSteamWindows()) {
+      this.reconcileAdaptiveQamLift(instance, doc, undefined, false);
       const vkm = asRec(instance?.VirtualKeyboardManager);
       if (vkm) {
         const rec = this.patchedVkms.get(vkm);

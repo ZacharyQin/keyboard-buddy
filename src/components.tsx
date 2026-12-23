@@ -136,12 +136,14 @@ export function SegmentedSwitch<T extends string>({
 export function ToggleRow({
   title,
   description,
+  icon,
   checked,
   disabled = false,
   onChange,
 }: {
   title: string;
   description?: string;
+  icon?: ReactNode;
   checked: boolean;
   disabled?: boolean;
   onChange: (next: boolean) => void;
@@ -162,9 +164,12 @@ export function ToggleRow({
       onClick={disabled ? undefined : toggle}
       aria-label={title}
     >
-      <div style={{ minWidth: 0 }}>
-        <div className="kb-list-title">{title}</div>
-        {description && <div className="kb-muted">{description}</div>}
+      <div style={{ minWidth: 0, display: "flex", alignItems: "center", gap: 8 }}>
+        {icon && <span className="kb-tile-icon">{icon}</span>}
+        <div style={{ minWidth: 0 }}>
+          <div className="kb-list-title">{title}</div>
+          {description && <div className="kb-muted">{description}</div>}
+        </div>
       </div>
       <span className={`kb-mini-toggle${checked ? " on" : ""}`} role="switch" aria-checked={checked}>
         <i />
@@ -316,6 +321,7 @@ export function confirmDestructive({
 export function KbSliderTile({
   label,
   hint,
+  icon,
   value,
   min,
   max,
@@ -327,6 +333,7 @@ export function KbSliderTile({
 }: {
   label: string;
   hint?: string;
+  icon?: ReactNode;
   value: number;
   min: number;
   max: number;
@@ -338,10 +345,14 @@ export function KbSliderTile({
 }) {
   const [draft, setDraft] = useState(value);
   const dragging = useRef(false);
+  const lastEmittedRef = useRef(value);
   const trackRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!dragging.current) setDraft(value);
+    if (!dragging.current) {
+      setDraft(value);
+      lastEmittedRef.current = value;
+    }
   }, [value]);
 
   const snap = (raw: number) => {
@@ -353,12 +364,15 @@ export function KbSliderTile({
   const commit = (nextRaw: number) => {
     const next = snap(nextRaw);
     setDraft(next);
-    if (next !== value) onChange(next);
+    if (next !== lastEmittedRef.current) {
+      lastEmittedRef.current = next;
+      onChange(next);
+    }
   };
 
   const pct = Math.max(0, Math.min(100, ((draft - min) / Math.max(1e-6, max - min)) * 100));
 
-  const updateFromClientX = (clientX: number, shouldCommit: boolean) => {
+  const updateFromClientX = (clientX: number, forceCommit: boolean) => {
     const el = trackRef.current;
     if (!el || disabled) return;
     const rect = el.getBoundingClientRect();
@@ -366,7 +380,10 @@ export function KbSliderTile({
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     const next = snap(min + ratio * (max - min));
     setDraft(next);
-    if (shouldCommit) onChange(next);
+    if (forceCommit || next !== lastEmittedRef.current) {
+      lastEmittedRef.current = next;
+      onChange(next);
+    }
   };
 
   return (
@@ -395,7 +412,10 @@ export function KbSliderTile({
       }}
     >
       <div className="kb-slider-top">
-        <div className="kb-list-title" style={{ fontSize: "10.5px" }}>{label}</div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          {icon}
+          <div className="kb-list-title" style={{ fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}</div>
+        </div>
         <span
           className="kb-slider-val"
           onClick={() => {

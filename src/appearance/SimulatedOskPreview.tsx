@@ -113,21 +113,29 @@ function buildSmoothSvgPath(pts: Array<{ x: number; y: number }>): string {
 export function SimulatedOskPreview({
   cfg,
   physicalMm,
-  onPatch,
+  onLivePatch,
 }: {
   cfg: AppearanceConfig;
   physicalMm: number;
-  onPatch: (updates: Partial<AppearanceConfig>) => void;
+  onLivePatch: (updates: Partial<AppearanceConfig>, flushImmediate?: boolean) => void;
 }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const oskRef = useRef<HTMLDivElement | null>(null);
-  const [stageSize, setStageSize] = useState({ w: 640, h: 278 });
+  const [stageSize, setStageSize] = useState({ w: 778, h: 232 });
   const [wpDataUrl, setWpDataUrl] = useState<string>("");
 
-  // Live drag state for the simulated drag handle
+  // Zero-jitter drag state: draftCfg in parent updates synchronously on every frame!
   const [isDraggingBar, setIsDraggingBar] = useState(false);
-  const [liveNormPos, setLiveNormPos] = useState<{ x: number; y: number } | null>(null);
-  const dragOriginRef = useRef<{ startX: number; startY: number; startLeft: number; startTop: number } | null>(null);
+  const dragOriginRef = useRef<{
+    startX: number;
+    startY: number;
+    startLeft: number;
+    startTop: number;
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+  } | null>(null);
 
   // Live swipe / tap simulation state
   const [simPreedit, setSimPreedit] = useState("wo men shi");
@@ -189,9 +197,7 @@ export function SimulatedOskPreview({
     };
   }, [cfg.enabled, cfg.wallpaperId]);
 
-  useEffect(() => {
-    if (!isDraggingBar) setLiveNormPos(null);
-  }, [cfg.anchor, cfg.customX, cfg.customY, isDraggingBar]);
+
 
   const theme = useMemo(() => resolveOskTheme(cfg), [cfg]);
   const effFloating = Boolean(cfg.enabled && cfg.floating);
@@ -231,10 +237,10 @@ export function SimulatedOskPreview({
       4 * (simKeyH + simGap),
   );
 
-  // Compute placement inside the stage using the exact same normalized anchor logic
-  const activeAnchor: OskAnchorPreset = liveNormPos ? "custom" : cfg.anchor;
-  const activeCustomX = liveNormPos ? liveNormPos.x : cfg.customX;
-  const activeCustomY = liveNormPos ? liveNormPos.y : cfg.customY;
+  // Compute placement inside the stage directly from synchronous draftCfg (zero snap-back gap!)
+  const activeAnchor: OskAnchorPreset = cfg.anchor;
+  const activeCustomX = cfg.customX;
+  const activeCustomY = cfg.customY;
 
   const minX = effFloating ? 8 : 0;
   const maxX = Math.max(minX, stageSize.w - simPanelW - (effFloating ? 8 : 0));
@@ -283,43 +289,53 @@ export function SimulatedOskPreview({
   const simPreeditFontPx = Math.max(7.5, Number((simImeFontPx - 1.1).toFixed(1)));
   const simKeyFontPx = Math.max(8.5, Number((12.5 * Math.max(0.7, unitScale)).toFixed(1)));
 
-  // Dragbar pointer handlers
+  // Zero-jitter dragbar pointer handlers (locks min/max bounds at drag start & updates draftCfg synchronously)
+  const computeNormFromPointer = (clientX: number, clientY: number) => {
+    const orig = dragOriginRef.current;
+    if (!orig) return null;
+    const nextL = Math.max(orig.minX, Math.min(orig.maxX, orig.startLeft + (clientX - orig.startX)));
+    const nextT = Math.max(orig.minY, Math.min(orig.maxY, orig.startTop + (clientY - orig.startY)));
+    const nx = Number((Math.max(0, Math.min(1, (nextL - orig.minX) / Math.max(1, orig.maxX - orig.minX)))).toFixed(4));
+    const ny = Number((Math.max(0, Math.min(1, (nextT - orig.minY) / Math.max(1, orig.maxY - orig.minY)))).toFixed(4));
+    return { x: nx, y: ny };
+  };
+
   const onDragBarDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!effFloating) return;
     e.preventDefault();
     e.stopPropagation();
     e.currentTarget.setPointerCapture?.(e.pointerId);
-    setIsDraggingBar(true);
     dragOriginRef.current = {
       startX: e.clientX,
       startY: e.clientY,
       startLeft: simLeft,
       startTop: simTop,
+      minX,
+      maxX,
+      minY,
+      maxY,
     };
+    setIsDraggingBar(true);
   };
 
   const onDragBarMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const orig = dragOriginRef.current;
-    if (!orig) return;
+    const next = computeNormFromPointer(e.clientX, e.clientY);
+    if (!next) return;
     e.preventDefault();
     e.stopPropagation();
-    const nextL = Math.max(minX, Math.min(maxX, orig.startLeft + (e.clientX - orig.startX)));
-    const nextT = Math.max(minY, Math.min(maxY, orig.startTop + (e.clientY - orig.startY)));
-    const nx = Number((Math.max(0, Math.min(1, (nextL - minX) / Math.max(1, maxX - minX)))).toFixed(4));
-    const ny = Number((Math.max(0, Math.min(1, (nextT - minY) / Math.max(1, maxY - minY)))).toFixed(4));
-    setLiveNormPos({ x: nx, y: ny });
+    onLivePatch({ anchor: "custom", customX: next.x, customY: next.y }, false);
   };
 
   const onDragBarUp = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!dragOriginRef.current) return;
     e.preventDefault();
     e.stopPropagation();
+    const finalPos = computeNormFromPointer(e.clientX, e.clientY);
     dragOriginRef.current = null;
-    const finalPos = liveNormPos;
-    setIsDraggingBar(false);
     if (finalPos) {
-      onPatch({ anchor: "custom", customX: finalPos.x, customY: finalPos.y });
+      onLivePatch({ anchor: "custom", customX: finalPos.x, customY: finalPos.y }, true);
     }
+    setIsDraggingBar(false);
   };
 
   // Interactive swipe & tap handlers on simulated key grid
@@ -530,10 +546,10 @@ export function SimulatedOskPreview({
               noFocusRing
               className={`kb-screen-anchor-dot${cfg.anchor === spot.id ? " active" : ""}`}
               style={spot.style}
-              onActivate={() => onPatch({ anchor: spot.id })}
-              onOKButton={() => onPatch({ anchor: spot.id })}
+              onActivate={() => onLivePatch({ anchor: spot.id }, true)}
+              onOKButton={() => onLivePatch({ anchor: spot.id }, true)}
               onOKActionDescription={t(spot.labelKey)}
-              onClick={() => onPatch({ anchor: spot.id })}
+              onClick={() => onLivePatch({ anchor: spot.id }, true)}
               aria-label={t(spot.labelKey)}
             >
               <span />
@@ -720,9 +736,7 @@ export function SimulatedOskPreview({
         </div>
       </div>
 
-      <div className="kb-muted" style={{ fontSize: "9.2px", textAlign: "center" }}>
-        {t("simHintInteractive")}
-      </div>
+
     </div>
   );
 }

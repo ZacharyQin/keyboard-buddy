@@ -1,27 +1,43 @@
 import { openFilePicker, type FileSelectionType } from "@decky/api";
 import { Focusable } from "@decky/ui";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { SimulatedOskPreview } from "../appearance/SimulatedOskPreview";
+import {
+  BlurGlyph,
+  FocalYGlyph,
+  FormFactorGlyph,
+  GapGlyph,
+  HeightGlyph,
+  OpacityGlyph,
+  PointerGlyph,
+  RadiusGlyph,
+  StudioNavIcon,
+  ThemeSwatchGlyph,
+  WidthGlyph,
+} from "../appearance/StudioIcons";
+import {
+  buildLayoutPresetPatch,
+  DEFAULT_APPEARANCE_CONFIG,
+} from "../appearance/themes";
 import {
   importKeyboardWallpaper,
   removeKeyboardWallpaper,
   setAppearanceConfig,
 } from "../backend";
-import { SimulatedOskPreview } from "../appearance/SimulatedOskPreview";
-import {
-  buildLayoutPresetPatch,
-  DEFAULT_APPEARANCE_CONFIG,
-} from "../appearance/themes";
-import { ActionButton, Card, KbSliderTile, SegmentedSwitch, StatusPill, ToggleRow } from "../components";
+import { ActionButton, KbSliderTile, SegmentedSwitch } from "../components";
 import { t } from "../i18n";
 import { formatBytes } from "../oskState";
 import type {
   AppearanceConfig,
+  AppearanceState,
   AppearanceThemeId,
-  OskAnchorPreset,
   OskLayoutPresetId,
   PluginState,
 } from "../types";
 
 const FILE_SELECTION_FILE = 0 as FileSelectionType;
+
+type StudioDockId = "layout" | "geometry" | "theme" | "wallpaper";
 
 const CURATED_ORIGINAL_TRIADS: Array<{
   id: string;
@@ -45,17 +61,58 @@ export function AppearancePage({
   state: PluginState | null;
   runAction: (action: () => Promise<PluginState | void>) => Promise<void>;
 }) {
-  const cfg = state?.appearance ?? { ...DEFAULT_APPEARANCE_CONFIG, wallpapers: [] };
+  const serverCfg: AppearanceState = state?.appearance ?? { ...DEFAULT_APPEARANCE_CONFIG, wallpapers: [] };
+  const [draftCfg, setDraftCfg] = useState<AppearanceState>(serverCfg);
+  const [dock, setDock] = useState<StudioDockId>("layout");
 
-  const patch = (updates: Partial<AppearanceConfig>) => {
-    void runAction(() => setAppearanceConfig(updates));
+  const pendingPatchRef = useRef<Partial<AppearanceConfig>>({});
+  const debounceTimerRef = useRef<number | undefined>(undefined);
+  const inFlightRef = useRef(0);
+
+  // Sync external state changes (e.g. wallpaper import/remove) when user is not actively scrubbing
+  useEffect(() => {
+    const incoming = state?.appearance;
+    if (!incoming) return;
+    if (debounceTimerRef.current === undefined && inFlightRef.current === 0 && Object.keys(pendingPatchRef.current).length === 0) {
+      setDraftCfg(incoming);
+    } else {
+      setDraftCfg((prev) => ({ ...prev, wallpapers: incoming.wallpapers }));
+    }
+  }, [state?.appearance]);
+
+  const flushPending = () => {
+    if (debounceTimerRef.current !== undefined) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = undefined;
+    }
+    const payload = pendingPatchRef.current;
+    if (Object.keys(payload).length === 0) return;
+    pendingPatchRef.current = {};
+    inFlightRef.current += 1;
+    void setAppearanceConfig(payload)
+      .catch(() => undefined)
+      .finally(() => {
+        inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+      });
   };
 
-  const applyPreset = (preset: OskLayoutPresetId) => {
-    patch(buildLayoutPresetPatch(preset));
+  useEffect(() => () => flushPending(), []);
+
+  const patchLive = (updates: Partial<AppearanceConfig>, flushImmediate = false) => {
+    setDraftCfg((prev) => ({ ...prev, ...updates }));
+    pendingPatchRef.current = { ...pendingPatchRef.current, ...updates };
+    if (flushImmediate) {
+      flushPending();
+      return;
+    }
+    if (debounceTimerRef.current !== undefined) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = window.setTimeout(flushPending, 110);
   };
 
   const pickWallpaper = async (startDir: string) => {
+    flushPending();
     const res = await openFilePicker(
       FILE_SELECTION_FILE,
       startDir,
@@ -66,433 +123,439 @@ export function AppearancePage({
     );
     const chosen = res?.realpath || res?.path;
     if (chosen) {
-      await runAction(() => importKeyboardWallpaper(chosen));
+      await runAction(async () => {
+        const next = await importKeyboardWallpaper(chosen);
+        if (next.appearance) setDraftCfg(next.appearance);
+        return next;
+      });
     }
   };
 
-  const effWidthPct = cfg.floating ? cfg.widthPct : 100;
+  const effWidthPct = draftCfg.floating ? draftCfg.widthPct : 100;
   const physicalMm = Math.round(150 * (effWidthPct / 100));
 
-  const activePreset: OskLayoutPresetId = !cfg.floating
+  const activePreset: OskLayoutPresetId = !draftCfg.floating
     ? "native-docked"
-    : cfg.layoutPreset === "phone-compact" || (cfg.compactLayout && cfg.widthPct <= 62)
+    : draftCfg.layoutPreset === "phone-compact" || (draftCfg.compactLayout && draftCfg.widthPct <= 62)
       ? "phone-compact"
-      : cfg.layoutPreset === "balanced-float" && !cfg.compactLayout
+      : draftCfg.layoutPreset === "balanced-float" && !draftCfg.compactLayout
         ? "balanced-float"
         : "custom";
 
-  const activeWp = cfg.wallpapers.find(w => w.id === cfg.wallpaperId);
+  const docks: Array<{ id: StudioDockId; labelKey: Parameters<typeof t>[0]; icon: ReactNode }> = [
+    { id: "layout", labelKey: "appearanceDockLayout", icon: <StudioNavIcon kind="layout" /> },
+    { id: "geometry", labelKey: "appearanceDockGeometry", icon: <StudioNavIcon kind="geometry" /> },
+    { id: "theme", labelKey: "appearanceDockTheme", icon: <StudioNavIcon kind="theme" /> },
+    { id: "wallpaper", labelKey: "appearanceDockWallpaper", icon: <StudioNavIcon kind="wallpaper" /> },
+  ];
+
+  const quickChips: Array<{
+    id: string;
+    labelKey: Parameters<typeof t>[0];
+    active: boolean;
+    disabled: boolean;
+    icon: ReactNode;
+    onToggle: () => void;
+  }> = [
+    {
+      id: "nofocus",
+      labelKey: "appearanceChipNoFocus",
+      active: Boolean(draftCfg.passiveTouchFocus),
+      disabled: !state || !draftCfg.enabled || !draftCfg.floating,
+      icon: <StudioNavIcon kind="nofocus" />,
+      onToggle: () => patchLive({ passiveTouchFocus: !draftCfg.passiveTouchFocus }, true),
+    },
+    {
+      id: "10col",
+      labelKey: "appearanceChip10Col",
+      active: Boolean(draftCfg.compactLayout),
+      disabled: !state || !draftCfg.enabled || !draftCfg.floating,
+      icon: <StudioNavIcon kind="compact" />,
+      onToggle: () => patchLive({ compactLayout: !draftCfg.compactLayout, layoutPreset: "custom" }, true),
+    },
+    {
+      id: "drag",
+      labelKey: "appearanceChipDrag",
+      active: Boolean(draftCfg.dragBarEnabled),
+      disabled: !state || !draftCfg.enabled || !draftCfg.floating,
+      icon: <StudioNavIcon kind="drag" />,
+      onToggle: () => patchLive({ dragBarEnabled: !draftCfg.dragBarEnabled }, true),
+    },
+    {
+      id: "master",
+      labelKey: "appearanceChipMaster",
+      active: Boolean(draftCfg.enabled),
+      disabled: !state,
+      icon: <StudioNavIcon kind="engine" />,
+      onToggle: () => patchLive({ enabled: !draftCfg.enabled }, true),
+    },
+  ];
 
   const presets: Array<{
     id: OskLayoutPresetId;
+    kind: "phone" | "balanced" | "docked";
     titleKey: Parameters<typeof t>[0];
-    descKey: Parameters<typeof t>[0];
     badge: string;
   }> = [
-    {
-      id: "phone-compact",
-      titleKey: "appearancePresetPhone",
-      descKey: "appearancePresetPhoneDesc",
-      badge: "54% · 10col",
-    },
-    {
-      id: "balanced-float",
-      titleKey: "appearancePresetBalanced",
-      descKey: "appearancePresetBalancedDesc",
-      badge: "76% · Full",
-    },
-    {
-      id: "native-docked",
-      titleKey: "appearancePresetDocked",
-      descKey: "appearancePresetDockedDesc",
-      badge: "100%",
-    },
+    { id: "phone-compact", kind: "phone", titleKey: "appearancePresetPhone", badge: "54% · 10col" },
+    { id: "balanced-float", kind: "balanced", titleKey: "appearancePresetBalanced", badge: "76% · Full" },
+    { id: "native-docked", kind: "docked", titleKey: "appearancePresetDocked", badge: "100%" },
   ];
 
   const themes: Array<{
     id: AppearanceThemeId;
     labelKey: Parameters<typeof t>[0];
-    descKey: Parameters<typeof t>[0];
     dots: [string, string, string];
   }> = [
-    {
-      id: "native-compat",
-      labelKey: "appearanceThemeNative",
-      descKey: "appearanceThemeNativeShort",
-      dots: ["#23262e", "#0e141b", "#62d9f5"],
-    },
-    {
-      id: "kb-slate-glass",
-      labelKey: "appearanceThemeSlate",
-      descKey: "appearanceThemeSlateShort",
-      dots: ["#121720", "#202836", "#62d9f5"],
-    },
-    {
-      id: "custom",
-      labelKey: "appearanceThemeCustom",
-      descKey: "appearanceThemeCustomShort",
-      dots: [cfg.customBackplateColor, cfg.customKeyColor, cfg.customAccentColor],
-    },
+    { id: "native-compat", labelKey: "appearanceThemeNative", dots: ["#23262e", "#0e141b", "#62d9f5"] },
+    { id: "kb-slate-glass", labelKey: "appearanceThemeSlate", dots: ["#121720", "#202836", "#62d9f5"] },
+    { id: "custom", labelKey: "appearanceThemeCustom", dots: [draftCfg.customBackplateColor, draftCfg.customKeyColor, draftCfg.customAccentColor] },
   ];
 
   return (
-    <>
-      <Card
-        title={t("appearanceLayoutTitle")}
-        right={
-          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-            <StatusPill ok={Boolean(cfg.floating && cfg.passiveTouchFocus)}>
-              {cfg.floating ? `${effWidthPct}% · ≈${physicalMm}mm` : t("appearanceModeDocked")}
-            </StatusPill>
-            <ActionButton
-              variant="primary"
-              disabled={!state}
-              onClick={() => patch(buildLayoutPresetPatch("phone-compact"))}
+    <div className="kb-wysiwyg-studio">
+      {/* Upper Pinned Live Simulator Stage — ALWAYS stays in view while adjusting any slider below */}
+      <SimulatedOskPreview cfg={draftCfg} physicalMm={physicalMm} onLivePatch={patchLive} />
+
+      {/* Middle Iconic Studio Dock Switcher + Quick Toggle Chips */}
+      <div className="kb-studio-dockbar">
+        <Focusable className="kb-dock-tabs" flow-children="row">
+          {docks.map((d) => {
+            const isAct = dock === d.id;
+            return (
+              <Focusable
+                key={d.id}
+                noFocusRing
+                className={`kb-dock-tab${isAct ? " active" : ""}`}
+                onActivate={() => setDock(d.id)}
+                onOKButton={() => setDock(d.id)}
+                onClick={() => setDock(d.id)}
+                onOKActionDescription={t(d.labelKey)}
+                role="tab"
+                aria-selected={isAct}
+              >
+                {d.icon}
+                <span>{t(d.labelKey)}</span>
+              </Focusable>
+            );
+          })}
+        </Focusable>
+
+        <Focusable className="kb-quick-chips" flow-children="row">
+          {quickChips.map((chip) => (
+            <Focusable
+              key={chip.id}
+              noFocusRing
+              className={`kb-icon-chip${chip.active ? " on" : ""}${chip.disabled ? " disabled" : ""}`}
+              onActivate={chip.disabled ? undefined : chip.onToggle}
+              onOKButton={chip.disabled ? undefined : chip.onToggle}
+              onClick={chip.disabled ? undefined : chip.onToggle}
+              onOKActionDescription={t(chip.labelKey)}
+              role="switch"
+              aria-checked={chip.active}
             >
-              {t("appearanceQuickPhone")}
-            </ActionButton>
-          </div>
-        }
-      >
-        <SimulatedOskPreview cfg={cfg} physicalMm={physicalMm} onPatch={patch} />
-
-        <Focusable className="kb-studio-grid-3" flow-children="row" style={{ marginTop: 10 }}>
-          {presets.map(p => {
-            const isAct = activePreset === p.id;
-            return (
-              <Focusable
-                key={p.id}
-                noFocusRing
-                className={`kb-preset-card${isAct ? " active" : ""}`}
-                onActivate={() => applyPreset(p.id)}
-                onOKButton={() => applyPreset(p.id)}
-                onOKActionDescription={t(p.titleKey)}
-                onClick={() => applyPreset(p.id)}
-              >
-                <div className="kb-preset-head">
-                  <span className="kb-list-title" style={{ fontSize: "11px" }}>{t(p.titleKey)}</span>
-                  <span className="kb-preset-badge">{p.badge}</span>
-                </div>
-                <div className="kb-muted" style={{ fontSize: "9px", lineHeight: 1.35 }}>{t(p.descKey)}</div>
-              </Focusable>
-            );
-          })}
+              {chip.icon}
+              <span>{t(chip.labelKey)}</span>
+            </Focusable>
+          ))}
         </Focusable>
+      </div>
 
-        <div className="kb-studio-grid-2" style={{ marginTop: 8 }}>
-          <ToggleRow
-            title={t("appearancePassiveFocus")}
-            description={t("appearancePassiveFocusDesc")}
-            checked={Boolean(cfg.passiveTouchFocus)}
-            disabled={!state || !cfg.enabled || !cfg.floating}
-            onChange={next => patch({ passiveTouchFocus: next })}
-          />
-          <ToggleRow
-            title={t("appearanceCompactKeys")}
-            description={t("appearanceCompactKeysDesc")}
-            checked={Boolean(cfg.compactLayout)}
-            disabled={!state || !cfg.enabled || !cfg.floating}
-            onChange={next => patch({ compactLayout: next, layoutPreset: "custom" })}
-          />
-          <ToggleRow
-            title={t("appearanceDragBar")}
-            description={t("appearanceDragBarShort")}
-            checked={Boolean(cfg.dragBarEnabled)}
-            disabled={!state || !cfg.enabled || !cfg.floating}
-            onChange={next => patch({ dragBarEnabled: next })}
-          />
-          <ToggleRow
-            title={t("appearanceEnable")}
-            description={t("appearanceEnableShort")}
-            checked={Boolean(cfg.enabled)}
-            disabled={!state}
-            onChange={next => patch({ enabled: next })}
-          />
-        </div>
-
-        <div className="kb-studio-grid-2" style={{ marginTop: 10 }}>
-          <KbSliderTile
-            label={t("appearanceWidthPct")}
-            hint={t("appearanceWidthPctHint", { mm: physicalMm })}
-            value={cfg.widthPct}
-            min={44}
-            max={100}
-            step={2}
-            unit="%"
-            defaultValue={54}
-            disabled={!state || !cfg.enabled || !cfg.floating}
-            onChange={val => patch({ widthPct: val, scale: Number((val / 100).toFixed(2)), layoutPreset: "custom" })}
-          />
-          <KbSliderTile
-            label={t("appearanceKeyHeight")}
-            hint={t("appearanceKeyHeightHint")}
-            value={cfg.keyHeightPx}
-            min={30}
-            max={54}
-            step={2}
-            unit=" px"
-            defaultValue={42}
-            disabled={!state || !cfg.enabled || !cfg.floating}
-            onChange={val => patch({ keyHeightPx: val, layoutPreset: "custom" })}
-          />
-        </div>
-      </Card>
-
-      <Card title={t("appearanceThemeTitle")}>
-        <Focusable className="kb-studio-grid-3" flow-children="row">
-          {themes.map(item => {
-            const isAct = cfg.themeId === item.id;
-            return (
-              <Focusable
-                key={item.id}
-                noFocusRing
-                className={`kb-preset-card${isAct ? " active" : ""}`}
-                onActivate={() => patch({ themeId: item.id })}
-                onOKButton={() => patch({ themeId: item.id })}
-                onOKActionDescription={t(item.labelKey)}
-                onClick={() => patch({ themeId: item.id })}
-              >
-                <div className="kb-preset-head">
-                  <span className="kb-list-title" style={{ fontSize: "11px" }}>{t(item.labelKey)}</span>
-                  <span className="kb-swatch-row">
-                    {item.dots.map((hex, i) => (
-                      <i className="kb-swatch-dot" key={i} style={{ background: hex }} />
-                    ))}
-                  </span>
-                </div>
-                <div className="kb-muted" style={{ fontSize: "9px" }}>{t(item.descKey)}</div>
-              </Focusable>
-            );
-          })}
-        </Focusable>
-
-        {cfg.themeId === "custom" && (
-          <Focusable style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 9 }} flow-children="row">
-            {CURATED_ORIGINAL_TRIADS.map(triad => {
-              const activeTriad = cfg.customAccentColor.toLowerCase() === triad.accent.toLowerCase();
-              return (
-                <Focusable
-                  key={triad.id}
-                  noFocusRing
-                  className={`kb-color-chip${activeTriad ? " active" : ""}`}
-                  onActivate={() =>
-                    patch({
-                      customAccentColor: triad.accent,
-                      customBackplateColor: triad.backplate,
-                      customKeyColor: triad.key,
-                    })
-                  }
-                  onOKButton={() =>
-                    patch({
-                      customAccentColor: triad.accent,
-                      customBackplateColor: triad.backplate,
-                      customKeyColor: triad.key,
-                    })
-                  }
-                  onClick={() =>
-                    patch({
-                      customAccentColor: triad.accent,
-                      customBackplateColor: triad.backplate,
-                      customKeyColor: triad.key,
-                    })
-                  }
-                >
-                  <i className="kb-swatch-dot" style={{ background: triad.accent }} />
-                  {t(triad.labelKey)}
-                </Focusable>
-              );
-            })}
-          </Focusable>
-        )}
-
-        <div className="kb-studio-grid-3" style={{ marginTop: 10 }}>
-          <KbSliderTile
-            label={t("appearanceKeyRadius")}
-            value={cfg.keyRadiusPx}
-            min={0}
-            max={22}
-            step={1}
-            unit=" px"
-            defaultValue={9}
-            disabled={!state || !cfg.enabled}
-            onChange={val => patch({ keyRadiusPx: val })}
-          />
-          <KbSliderTile
-            label={t("appearanceKeyGap")}
-            value={cfg.keyGapPx}
-            min={0}
-            max={10}
-            step={1}
-            unit=" px"
-            defaultValue={4}
-            disabled={!state || !cfg.enabled}
-            onChange={val => patch({ keyGapPx: val })}
-          />
-          <KbSliderTile
-            label={t("appearanceBackdropBlur")}
-            value={cfg.backdropBlurPx}
-            min={0}
-            max={28}
-            step={2}
-            unit=" px"
-            defaultValue={12}
-            disabled={!state || !cfg.enabled}
-            onChange={val => patch({ backdropBlurPx: val })}
-          />
-          <KbSliderTile
-            label={t("appearanceBgOpacity")}
-            value={Math.round(cfg.bgOpacity * 100)}
-            min={5}
-            max={100}
-            step={5}
-            unit="%"
-            defaultValue={92}
-            disabled={!state || !cfg.enabled}
-            onChange={val => patch({ bgOpacity: Number((val / 100).toFixed(2)) })}
-          />
-          <KbSliderTile
-            label={t("appearanceKeyOpacity")}
-            value={Math.round(cfg.keyOpacity * 100)}
-            min={15}
-            max={100}
-            step={5}
-            unit="%"
-            defaultValue={94}
-            disabled={!state || !cfg.enabled}
-            onChange={val => patch({ keyOpacity: Number((val / 100).toFixed(2)) })}
-          />
-          <KbSliderTile
-            label={t("appearancePointerOpacity")}
-            value={Math.round(cfg.pointerOpacity * 100)}
-            min={0}
-            max={100}
-            step={5}
-            unit="%"
-            defaultValue={90}
-            disabled={!state || !cfg.enabled}
-            onChange={val => patch({ pointerOpacity: Number((val / 100).toFixed(2)) })}
-          />
-        </div>
-      </Card>
-
-      <Card
-        title={t("appearanceWallpaperTitle")}
-        right={
-          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-            <StatusPill ok={Boolean(activeWp)}>{activeWp ? activeWp.name : t("commonNone")}</StatusPill>
-            <SegmentedSwitch
-              value={cfg.wallpaperFit === "contain" ? "contain" : "cover"}
-              disabled={!state || !cfg.enabled || !cfg.wallpaperId}
-              options={[
-                { id: "cover", label: "Cover" },
-                { id: "contain", label: "Contain" },
-              ]}
-              onChange={(fit) => patch({ wallpaperFit: fit })}
-            />
-          </div>
-        }
-      >
-        <div className="kb-studio-grid-2" style={{ alignItems: "start" }}>
-          <div>
-            <div className="kb-muted">{t("appearanceWallpaperDesc")}</div>
-            <Focusable style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }} flow-children="row">
-              <ActionButton disabled={!state || !cfg.enabled} onClick={() => void pickWallpaper("/home/deck/Pictures")}>
-                {t("appearancePickPictures")}
-              </ActionButton>
-              <ActionButton
-                disabled={!state || !cfg.enabled}
-                onClick={() => void pickWallpaper("/home/deck/.local/share/Steam/userdata")}
-              >
-                {t("appearancePickScreenshots")}
-              </ActionButton>
-              {cfg.wallpaperId && (
-                <ActionButton disabled={!state} onClick={() => patch({ wallpaperId: "" })}>
-                  {t("appearanceClearWallpaper")}
-                </ActionButton>
-              )}
+      {/* Lower Active Control Dock — Fits directly below the live keyboard with zero off-screen scrolling */}
+      <div className="kb-studio-dock-pane">
+        {dock === "layout" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+            <Focusable className="kb-studio-grid-3" flow-children="row">
+              {presets.map((p) => {
+                const isAct = activePreset === p.id;
+                return (
+                  <Focusable
+                    key={p.id}
+                    noFocusRing
+                    className={`kb-iconic-card${isAct ? " active" : ""}`}
+                    onActivate={() => patchLive(buildLayoutPresetPatch(p.id), true)}
+                    onOKButton={() => patchLive(buildLayoutPresetPatch(p.id), true)}
+                    onOKActionDescription={t(p.titleKey)}
+                    onClick={() => patchLive(buildLayoutPresetPatch(p.id), true)}
+                  >
+                    <FormFactorGlyph kind={p.kind} />
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="kb-list-title" style={{ fontSize: "11px" }}>{t(p.titleKey)}</div>
+                      <span className="kb-preset-badge" style={{ marginTop: 2, display: "inline-block" }}>{p.badge}</span>
+                    </div>
+                  </Focusable>
+                );
+              })}
             </Focusable>
 
-            {cfg.wallpapers.length > 0 && (
-              <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 5 }}>
-                {cfg.wallpapers.map(wp => {
-                  const isCurrent = wp.id === cfg.wallpaperId;
-                  return (
-                    <div
-                      key={wp.id}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        padding: "5px 8px",
-                        borderRadius: 8,
-                        background: "rgba(6, 9, 14, 0.34)",
-                        border: `1px solid ${isCurrent ? "rgba(123, 220, 197, 0.45)" : "rgba(255,255,255,0.07)"}`,
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <div className="kb-list-title" style={{ fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {wp.name}
-                        </div>
-                        <div className="kb-muted" style={{ fontSize: "9px" }}>{formatBytes(wp.sizeBytes)}</div>
-                      </div>
-                      <Focusable style={{ display: "flex", gap: 5 }} flow-children="row">
-                        <ActionButton
-                          variant={isCurrent ? "active" : "primary"}
-                          onClick={() => patch({ wallpaperId: isCurrent ? "" : wp.id })}
-                        >
-                          {isCurrent ? t("repoActive") : t("appearanceUseWallpaper")}
-                        </ActionButton>
-                        <ActionButton variant="danger" onClick={() => void runAction(() => removeKeyboardWallpaper(wp.id))}>
-                          {t("commonDelete")}
-                        </ActionButton>
-                      </Focusable>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          <div className="kb-studio-grid-3" style={{ gridTemplateColumns: "repeat(1, minmax(0, 1fr))" }}>
             <div className="kb-studio-grid-2">
               <KbSliderTile
+                icon={<WidthGlyph widthPct={draftCfg.widthPct} />}
+                label={t("appearanceWidthPct")}
+                value={draftCfg.widthPct}
+                min={44}
+                max={100}
+                step={2}
+                unit="%"
+                defaultValue={54}
+                disabled={!state || !draftCfg.enabled || !draftCfg.floating}
+                onChange={(val) => patchLive({ widthPct: val, scale: Number((val / 100).toFixed(2)), layoutPreset: "custom" })}
+              />
+              <KbSliderTile
+                icon={<HeightGlyph heightPx={draftCfg.keyHeightPx} />}
+                label={t("appearanceKeyHeight")}
+                value={draftCfg.keyHeightPx}
+                min={30}
+                max={54}
+                step={2}
+                unit=" px"
+                defaultValue={42}
+                disabled={!state || !draftCfg.enabled || !draftCfg.floating}
+                onChange={(val) => patchLive({ keyHeightPx: val, layoutPreset: "custom" })}
+              />
+            </div>
+          </div>
+        )}
+
+        {dock === "geometry" && (
+          <div className="kb-studio-grid-3">
+            <KbSliderTile
+              icon={<RadiusGlyph radiusPx={draftCfg.keyRadiusPx} />}
+              label={t("appearanceKeyRadius")}
+              value={draftCfg.keyRadiusPx}
+              min={0}
+              max={22}
+              step={1}
+              unit=" px"
+              defaultValue={9}
+              disabled={!state || !draftCfg.enabled}
+              onChange={(val) => patchLive({ keyRadiusPx: val })}
+            />
+            <KbSliderTile
+              icon={<GapGlyph gapPx={draftCfg.keyGapPx} />}
+              label={t("appearanceKeyGap")}
+              value={draftCfg.keyGapPx}
+              min={0}
+              max={10}
+              step={1}
+              unit=" px"
+              defaultValue={4}
+              disabled={!state || !draftCfg.enabled}
+              onChange={(val) => patchLive({ keyGapPx: val })}
+            />
+            <KbSliderTile
+              icon={<BlurGlyph blurPx={draftCfg.backdropBlurPx} />}
+              label={t("appearanceBackdropBlur")}
+              value={draftCfg.backdropBlurPx}
+              min={0}
+              max={28}
+              step={2}
+              unit=" px"
+              defaultValue={12}
+              disabled={!state || !draftCfg.enabled}
+              onChange={(val) => patchLive({ backdropBlurPx: val })}
+            />
+            <KbSliderTile
+              icon={<OpacityGlyph alpha={draftCfg.bgOpacity} />}
+              label={t("appearanceBgOpacity")}
+              value={Math.round(draftCfg.bgOpacity * 100)}
+              min={5}
+              max={100}
+              step={5}
+              unit="%"
+              defaultValue={92}
+              disabled={!state || !draftCfg.enabled}
+              onChange={(val) => patchLive({ bgOpacity: Number((val / 100).toFixed(2)) })}
+            />
+            <KbSliderTile
+              icon={<OpacityGlyph alpha={draftCfg.keyOpacity} accent="var(--kb-cyan)" />}
+              label={t("appearanceKeyOpacity")}
+              value={Math.round(draftCfg.keyOpacity * 100)}
+              min={15}
+              max={100}
+              step={5}
+              unit="%"
+              defaultValue={94}
+              disabled={!state || !draftCfg.enabled}
+              onChange={(val) => patchLive({ keyOpacity: Number((val / 100).toFixed(2)) })}
+            />
+            <KbSliderTile
+              icon={<PointerGlyph alpha={draftCfg.pointerOpacity} />}
+              label={t("appearancePointerOpacity")}
+              value={Math.round(draftCfg.pointerOpacity * 100)}
+              min={0}
+              max={100}
+              step={5}
+              unit="%"
+              defaultValue={90}
+              disabled={!state || !draftCfg.enabled}
+              onChange={(val) => patchLive({ pointerOpacity: Number((val / 100).toFixed(2)) })}
+            />
+          </div>
+        )}
+
+        {dock === "theme" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <Focusable className="kb-studio-grid-3" flow-children="row">
+              {themes.map((item) => {
+                const isAct = draftCfg.themeId === item.id;
+                return (
+                  <Focusable
+                    key={item.id}
+                    noFocusRing
+                    className={`kb-iconic-card${isAct ? " active" : ""}`}
+                    onActivate={() => patchLive({ themeId: item.id }, true)}
+                    onOKButton={() => patchLive({ themeId: item.id }, true)}
+                    onOKActionDescription={t(item.labelKey)}
+                    onClick={() => patchLive({ themeId: item.id }, true)}
+                  >
+                    <ThemeSwatchGlyph dots={item.dots} />
+                    <span className="kb-list-title" style={{ fontSize: "10.8px" }}>{t(item.labelKey)}</span>
+                  </Focusable>
+                );
+              })}
+            </Focusable>
+
+            <Focusable style={{ display: "flex", gap: 6, flexWrap: "wrap" }} flow-children="row">
+              {CURATED_ORIGINAL_TRIADS.map((triad) => {
+                const activeTriad =
+                  draftCfg.themeId === "custom" &&
+                  draftCfg.customAccentColor.toLowerCase() === triad.accent.toLowerCase();
+                const pick = () =>
+                  patchLive(
+                    {
+                      themeId: "custom",
+                      customAccentColor: triad.accent,
+                      customBackplateColor: triad.backplate,
+                      customKeyColor: triad.key,
+                    },
+                    true,
+                  );
+                return (
+                  <Focusable
+                    key={triad.id}
+                    noFocusRing
+                    className={`kb-color-chip${activeTriad ? " active" : ""}`}
+                    onActivate={pick}
+                    onOKButton={pick}
+                    onClick={pick}
+                  >
+                    <i className="kb-swatch-dot" style={{ background: triad.accent }} />
+                    {t(triad.labelKey)}
+                  </Focusable>
+                );
+              })}
+            </Focusable>
+          </div>
+        )}
+
+        {dock === "wallpaper" && (
+          <div className="kb-wallpaper-dock">
+            <div className="kb-bento-tile" style={{ gap: 6, padding: "8px 10px" }}>
+              <Focusable style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }} flow-children="row">
+                <ActionButton
+                  variant="primary"
+                  disabled={!state || !draftCfg.enabled}
+                  onClick={() => void pickWallpaper("/home/deck/Pictures")}
+                >
+                  {t("appearancePickPicturesShort")}
+                </ActionButton>
+                <ActionButton
+                  disabled={!state || !draftCfg.enabled}
+                  onClick={() => void pickWallpaper("/home/deck/.local/share/Steam/userdata")}
+                >
+                  {t("appearancePickScreenshotsShort")}
+                </ActionButton>
+                {draftCfg.wallpaperId && (
+                  <ActionButton disabled={!state} onClick={() => patchLive({ wallpaperId: "" }, true)}>
+                    {t("appearanceClearShort")}
+                  </ActionButton>
+                )}
+                <SegmentedSwitch
+                  value={draftCfg.wallpaperFit === "contain" ? "contain" : "cover"}
+                  disabled={!state || !draftCfg.enabled || !draftCfg.wallpaperId}
+                  options={[
+                    { id: "cover", label: "Cover" },
+                    { id: "contain", label: "Contain" },
+                  ]}
+                  onChange={(fit) => patchLive({ wallpaperFit: fit }, true)}
+                />
+              </Focusable>
+
+              {draftCfg.wallpapers.length > 0 && (
+                <div className="kb-wp-strip">
+                  {draftCfg.wallpapers.map((wp) => {
+                    const isCurrent = wp.id === draftCfg.wallpaperId;
+                    return (
+                      <div key={wp.id} className={`kb-wp-pill${isCurrent ? " active" : ""}`}>
+                        <span
+                          className="kb-wp-name"
+                          role="button"
+                          onClick={() => patchLive({ wallpaperId: isCurrent ? "" : wp.id }, true)}
+                        >
+                          {wp.name} · {formatBytes(wp.sizeBytes)}
+                        </span>
+                        <span
+                          className="kb-wp-del"
+                          role="button"
+                          onClick={() =>
+                            void runAction(async () => {
+                              const next = await removeKeyboardWallpaper(wp.id);
+                              if (next.appearance) setDraftCfg(next.appearance);
+                              return next;
+                            })
+                          }
+                        >
+                          ×
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="kb-studio-grid-3">
+              <KbSliderTile
+                icon={<OpacityGlyph alpha={draftCfg.wallpaperScrim} accent="var(--kb-amber)" />}
                 label={t("appearanceWallpaperScrim")}
-                value={Math.round(cfg.wallpaperScrim * 100)}
+                value={Math.round(draftCfg.wallpaperScrim * 100)}
                 min={0}
                 max={90}
                 step={5}
                 unit="%"
                 defaultValue={45}
-                disabled={!state || !cfg.enabled || !cfg.wallpaperId}
-                onChange={val => patch({ wallpaperScrim: Number((val / 100).toFixed(2)) })}
+                disabled={!state || !draftCfg.enabled || !draftCfg.wallpaperId}
+                onChange={(val) => patchLive({ wallpaperScrim: Number((val / 100).toFixed(2)) })}
               />
               <KbSliderTile
+                icon={<BlurGlyph blurPx={draftCfg.wallpaperBlurPx} />}
                 label={t("appearanceWallpaperBlur")}
-                value={cfg.wallpaperBlurPx}
+                value={draftCfg.wallpaperBlurPx}
                 min={0}
-                max={20}
+                max={24}
                 step={1}
                 unit=" px"
-                defaultValue={2}
-                disabled={!state || !cfg.enabled || !cfg.wallpaperId}
-                onChange={val => patch({ wallpaperBlurPx: val })}
+                defaultValue={0}
+                disabled={!state || !draftCfg.enabled || !draftCfg.wallpaperId}
+                onChange={(val) => patchLive({ wallpaperBlurPx: val })}
+              />
+              <KbSliderTile
+                icon={<FocalYGlyph posY={draftCfg.wallpaperPosY} />}
+                label={t("appearanceWallpaperPosY")}
+                value={draftCfg.wallpaperPosY}
+                min={0}
+                max={100}
+                step={5}
+                unit="%"
+                defaultValue={50}
+                disabled={!state || !draftCfg.enabled || !draftCfg.wallpaperId}
+                onChange={(val) => patchLive({ wallpaperPosY: val })}
               />
             </div>
-            <KbSliderTile
-              label={t("appearanceWallpaperPosY")}
-              value={cfg.wallpaperPosY}
-              min={0}
-              max={100}
-              step={5}
-              unit="%"
-              defaultValue={50}
-              disabled={!state || !cfg.enabled || !cfg.wallpaperId}
-              onChange={val => patch({ wallpaperPosY: val })}
-            />
           </div>
-        </div>
-      </Card>
-    </>
+        )}
+      </div>
+    </div>
   );
 }

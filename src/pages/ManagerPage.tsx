@@ -1,5 +1,6 @@
 import { DialogBody, Focusable } from "@decky/ui";
-import { FaBook, FaChevronLeft, FaCommentAlt, FaFileAlt, FaHandPointer, FaMicrochip, FaPalette, FaVial } from "react-icons/fa";
+import { useEffect, useRef, useState } from "react";
+import { FaAngleDoubleLeft, FaAngleDoubleRight, FaBook, FaChevronLeft, FaCommentAlt, FaFileAlt, FaHandPointer, FaMicrochip, FaPalette, FaVial } from "react-icons/fa";
 import { ActionButton, ErrorBanner, StatusPill } from "../components";
 import { t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
@@ -41,7 +42,7 @@ const pageTitle: Record<ManagerPageId, Parameters<typeof t>[0]> = {
 function pageContent(
   page: ManagerPageId,
   state: ReturnType<typeof useManagerState>["state"],
-  runAction: ReturnType<typeof useManagerState>["runAction"]
+  runAction: ReturnType<typeof useManagerState>["runAction"],
 ) {
   if (page === "repos") return <RepositoriesPage state={state} runAction={runAction} />;
   if (page === "swipe") return <SwipePage state={state} runAction={runAction} />;
@@ -60,6 +61,23 @@ export function ManagerPage() {
   const activeRepo = state?.repositories.find((repo) => repo.id === state.activeRepoId);
   const ready = Boolean(state?.enabled && state?.runtime.installed && state?.deployed);
 
+  // Auto-collapse rail when entering Appearance Studio for ~94% 1:1 physical screen preview width, while honoring manual toggle
+  const [navCollapsed, setNavCollapsed] = useState(page === "appearance");
+  const manualOverrideRef = useRef(false);
+
+  useEffect(() => {
+    if (!manualOverrideRef.current) {
+      setNavCollapsed(page === "appearance");
+    }
+  }, [page]);
+
+  const toggleRail = () => {
+    manualOverrideRef.current = true;
+    setNavCollapsed((prev) => !prev);
+  };
+
+  const isPinnedStudio = page === "appearance";
+
   return (
     <DialogBody
       className="kb-fullpage"
@@ -75,17 +93,38 @@ export function ManagerPage() {
           closeManager();
         }}
       >
-        <Focusable className="kb-page-nav" flow-children="column" aria-label={t("appName")}>
+        <Focusable
+          className={`kb-page-nav${navCollapsed ? " collapsed" : ""}`}
+          flow-children="column"
+          aria-label={t("appName")}
+        >
           <div className="kb-rail-brand">
-            <h1 className="kb-rail-title">{t("appName")}</h1>
-            <span className={`kb-rail-rec${ready ? "" : " warn"}`}>
-              <i />
-              {state?.enabled ? t("commonEnabled") : t("commonDisabled")}
-            </span>
-            <span className="kb-rail-sub">
-              {activeRepo?.name || t("commonNone")}
-              {state?.runtime.librimeVersion ? ` · ${state.runtime.librimeVersion}` : ""}
-            </span>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: navCollapsed ? "center" : "space-between", gap: 4 }}>
+              {!navCollapsed && (
+                <div style={{ minWidth: 0 }}>
+                  <h1 className="kb-rail-title">{t("appName")}</h1>
+                  <span className={`kb-rail-rec${ready ? "" : " warn"}`}>
+                    <i />
+                    {state?.enabled ? t("commonEnabled") : t("commonDisabled")}
+                  </span>
+                </div>
+              )}
+              <ActionButton
+                variant="ghost"
+                className="kb-rail-collapse-btn"
+                onClick={toggleRail}
+                ariaLabel={navCollapsed ? t("navExpand") : t("navCollapse")}
+                description={navCollapsed ? t("navExpand") : t("navCollapse")}
+              >
+                {navCollapsed ? <FaAngleDoubleRight aria-hidden="true" /> : <FaAngleDoubleLeft aria-hidden="true" />}
+              </ActionButton>
+            </div>
+            {!navCollapsed && (
+              <span className="kb-rail-sub">
+                {activeRepo?.name || t("commonNone")}
+                {state?.runtime.librimeVersion ? ` · ${state.runtime.librimeVersion}` : ""}
+              </span>
+            )}
           </div>
 
           {destinations.map(({ id, label, icon: Icon }) => (
@@ -96,41 +135,46 @@ export function ManagerPage() {
               ariaLabel={t(label)}
               description={t(label)}
             >
-              <Icon aria-hidden="true" style={{ flexShrink: 0 }} />
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t(label)}</span>
+              <Icon aria-hidden="true" style={{ flexShrink: 0, fontSize: navCollapsed ? "13px" : "11.5px" }} />
+              {!navCollapsed && (
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t(label)}</span>
+              )}
             </ActionButton>
           ))}
 
           <div className="kb-rail-footer">
-            <LocaleSwitcher />
+            <LocaleSwitcher compact={navCollapsed} />
             <ActionButton
               className="kb-rail-btn"
               onClick={closeManager}
               ariaLabel={t("navClose")}
               description={t("commonBack")}
             >
-              <FaChevronLeft aria-hidden="true" /> {t("commonBack")}
+              <FaChevronLeft aria-hidden="true" style={{ flexShrink: 0 }} />
+              {!navCollapsed && <span>{t("commonBack")}</span>}
             </ActionButton>
           </div>
         </Focusable>
 
         <div className="kb-page-main">
-          <div className="kb-main-header">
-            <div>
-              <div className="kb-title">{t(pageTitle[page])}</div>
-              <div className="kb-subtitle">{t("qamSubtitle")}</div>
+          {!isPinnedStudio && (
+            <div className="kb-main-header">
+              <div>
+                <div className="kb-title">{t(pageTitle[page])}</div>
+                <div className="kb-subtitle">{t("qamSubtitle")}</div>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <StatusPill ok={Boolean(state?.runtime.installed)}>
+                  {state?.runtime.librimeVersion ? `librime ${state.runtime.librimeVersion}` : t("runtimeNotInstalled")}
+                </StatusPill>
+                <StatusPill ok={Boolean(state?.ibus.serviceActive)}>
+                  IBus {state?.ibus.serviceActive ? t("qamReady") : t("qamNotReady")}
+                </StatusPill>
+              </div>
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <StatusPill ok={Boolean(state?.runtime.installed)}>
-                {state?.runtime.librimeVersion ? `librime ${state.runtime.librimeVersion}` : t("runtimeNotInstalled")}
-              </StatusPill>
-              <StatusPill ok={Boolean(state?.ibus.serviceActive)}>
-                IBus {state?.ibus.serviceActive ? t("qamReady") : t("qamNotReady")}
-              </StatusPill>
-            </div>
-          </div>
+          )}
 
-          <main className="kb-content" tabIndex={-1}>
+          <main className={`kb-content${isPinnedStudio ? " kb-content-studio" : ""}`} tabIndex={-1}>
             <ErrorBanner error={error} />
             {pageContent(page, state, runAction)}
           </main>

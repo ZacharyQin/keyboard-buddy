@@ -1,3 +1,4 @@
+import { FaBolt, FaDotCircle, FaGamepad, FaHandPointer, FaMagic } from "react-icons/fa";
 import { openFilePicker, type FileSelectionType } from "@decky/api";
 import { Focusable } from "@decky/ui";
 import { useEffect, useState } from "react";
@@ -90,6 +91,7 @@ export function SwipePage({
       >
         <div className="kb-studio-grid-2">
           <ToggleRow
+            icon={<FaBolt />}
             title={t("swipeMaster")}
             description={t("swipeMasterDesc")}
             checked={Boolean(swipe?.enabled)}
@@ -97,6 +99,7 @@ export function SwipePage({
             onChange={(next) => update(next)}
           />
           <ToggleRow
+            icon={<FaHandPointer />}
             title={t("swipeTouch")}
             description={t("swipeTouchDesc")}
             checked={Boolean(swipe?.touchEnabled)}
@@ -104,6 +107,7 @@ export function SwipePage({
             onChange={(next) => update(Boolean(swipe?.enabled), next)}
           />
           <ToggleRow
+            icon={<FaGamepad />}
             title={t("swipePads")}
             description={t("swipePadsDesc")}
             checked={Boolean(swipe?.padsEnabled)}
@@ -111,6 +115,7 @@ export function SwipePage({
             onChange={(next) => update(Boolean(swipe?.enabled), undefined, next)}
           />
           <ToggleRow
+            icon={<FaMagic />}
             title={t("swipeTrail")}
             description={t("swipeTrailDesc")}
             checked={Boolean(swipe?.trailEnabled)}
@@ -130,6 +135,7 @@ export function SwipePage({
       >
         <div className="kb-studio-grid-2" style={{ alignItems: "stretch" }}>
           <ToggleRow
+            icon={<FaDotCircle />}
             title={t("swipeTraceEnable")}
             description={t("swipeTraceDesc")}
             checked={Boolean(swipe?.traceRecordingEnabled)}

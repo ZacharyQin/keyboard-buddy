@@ -264,6 +264,19 @@ export const en = {
   simPreviewLabel: "Live Tryout:",
   simPreviewPlaceholder: "Swipe across keys or drag top handle...",
   simHintInteractive: "Glide across keys to test swipe trail & candidates · drag top bar to position · tap 6 corner dots to snap",
+  navCollapse: "Collapse sidebar",
+  navExpand: "Expand sidebar",
+  appearanceDockLayout: "Layout & Size",
+  appearanceDockGeometry: "Key & Glass",
+  appearanceDockTheme: "Theme & Color",
+  appearanceDockWallpaper: "Wallpaper",
+  appearanceChipNoFocus: "Pass-Through",
+  appearanceChip10Col: "10-Col Keys",
+  appearanceChipDrag: "Stealth Bar",
+  appearanceChipMaster: "Style Engine",
+  appearancePickPicturesShort: "Pictures...",
+  appearancePickScreenshotsShort: "Screenshots...",
+  appearanceClearShort: "Clear",
 } as const;
 
 export type MessageKey = keyof typeof en;
