@@ -178,9 +178,9 @@ export function AppearancePage({
     titleKey: Parameters<typeof t>[0];
     badge: string;
   }> = [
-    { id: "direct-sweetspot", kind: "magic", titleKey: "trackpadPresetBalanced", badge: "1.65x · +6% · 1€" },
-    { id: "direct-compact", kind: "agile", titleKey: "trackpadPresetAgile", badge: "1.95x · +8% · 1€" },
-    { id: "stock-linear", kind: "linear", titleKey: "trackpadPresetLinear", badge: "1.25x · 26mm" },
+    { id: "direct-sweetspot", kind: "magic", titleKey: "trackpadPresetBalanced", badge: t("trackpadBadgeBalanced") },
+    { id: "direct-compact", kind: "agile", titleKey: "trackpadPresetAgile", badge: t("trackpadBadgeAgile") },
+    { id: "stock-linear", kind: "linear", titleKey: "trackpadPresetLinear", badge: t("trackpadBadgeLinear") },
   ];
 
   const quickChips: Array<{

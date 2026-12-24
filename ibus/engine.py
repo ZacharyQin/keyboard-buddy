@@ -1480,16 +1480,20 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
                 fused = merge_bilingual_pinyin_candidates(reranked, py_paths, en_cands)
                 if fused is None:
                     return {"ok": False, "language": "pinyin", "candidates": [], "error": "No valid Pinyin or English swipe match"}
-                cands_out = list((fused.override_page0 or fused.candidates)[:5])
-                if rime is not None and probe_sid and fused.best_pinyin and len(cands_out) < 5:
+                cands_out = list((fused.candidates or fused.override_page0)[:15])
+                if rime is not None and probe_sid and fused.best_pinyin and len(cands_out) < 12:
                     rime.clear_composition(probe_sid)
                     rime.set_input(probe_sid, fused.best_pinyin)
                     snap = rime.get_context_snapshot(probe_sid)
-                    for cand in snap.candidates:
-                        if cand.text not in cands_out:
-                            cands_out.append(cand.text)
-                            if len(cands_out) >= 5:
-                                break
+                    for _ in range(3):
+                        for cand in snap.candidates:
+                            if cand.text and cand.text not in cands_out:
+                                cands_out.append(cand.text)
+                                if len(cands_out) >= 15:
+                                    break
+                        if snap.is_last_page or len(cands_out) >= 15 or not rime.change_page(probe_sid, False):
+                            break
+                        snap = rime.get_context_snapshot(probe_sid)
                     rime.clear_composition(probe_sid)
                 if not cands_out:
                     return {"ok": False, "language": "pinyin", "candidates": [], "error": "No candidates"}
@@ -1505,8 +1509,8 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             if req_lang == "en":
                 if not _sync_english_decoder():
                     return {"ok": False, "language": "en", "candidates": [], "error": "English swipe lexicon is not enabled"}
-                en_cands = decoder.decode_english(trace, keys, top_k=8)
-                words = [c.text for c in en_cands[:5]]
+                en_cands = decoder.decode_english(trace, keys, top_k=12)
+                words = [c.text for c in en_cands[:12]]
                 if not words:
                     return {"ok": False, "language": "en", "candidates": [], "error": "No matching English swipe word"}
                 return {
@@ -1531,7 +1535,14 @@ def run_ibus_engine(data_dir: Path, ibus_mode: bool = True) -> None:
             rime.set_input(probe_sid, clean_py)
             snap = rime.get_context_snapshot(probe_sid)
             out_preedit = snap.preedit
-            out_cands = [c.text for c in snap.candidates[:10]]
+            out_cands: list[str] = []
+            for _ in range(3):
+                for c in snap.candidates:
+                    if c.text and c.text not in out_cands:
+                        out_cands.append(c.text)
+                if snap.is_last_page or len(out_cands) >= 15 or not rime.change_page(probe_sid, False):
+                    break
+                snap = rime.get_context_snapshot(probe_sid)
             rime.clear_composition(probe_sid)
             if trad:
                 rime.set_simplified(probe_sid, True)

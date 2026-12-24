@@ -293,8 +293,11 @@ export function SimulatedOskPreview({
   const [stagedWord, setStagedWord] = useState("");
   const [simPreedit, setSimPreedit] = useState("");
   const [simCands, setSimCands] = useState<string[]>([]);
+  const [imeExpanded, setImeExpanded] = useState(false);
   const [typedText, setTypedText] = useState("");
   const [pressedTapKey, setPressedTapKey] = useState("");
+  const simImeRowRef = useRef<HTMLDivElement | null>(null);
+  const imeScrollDragRef = useRef<{ pointerId: number; startX: number; startScroll: number; moved: boolean } | null>(null);
 
   const pinyinReqRef = useRef(0);
   const swipeReqRef = useRef(0);
@@ -373,6 +376,7 @@ export function SimulatedOskPreview({
     setStagedWord("");
     setSimPreedit("");
     setSimCands([]);
+    setImeExpanded(false);
   };
 
   const queryTapPinyin = (nextPy: string) => {
@@ -391,7 +395,7 @@ export function SimulatedOskPreview({
         if (pinyinReqRef.current !== reqId) return;
         if (res?.candidates?.length) {
           setSimPreedit(res.preedit || nextPy);
-          setSimCands(res.candidates.slice(0, 5));
+          setSimCands(res.candidates.slice(0, 15));
         } else {
           setSimCands([]);
         }
@@ -459,6 +463,11 @@ export function SimulatedOskPreview({
 
   // Conditional .Row_IME mounting: 5-row keyboard at rest, grows UPWARD only when preedit/candidates exist (0px key shift!)
   const hasActiveIme = Boolean(simPreedit || simCands.length > 0);
+  useEffect(() => {
+    if (simImeRowRef.current) {
+      simImeRowRef.current.scrollLeft = 0;
+    }
+  }, [simPreedit, simCands]);
 
   const stageTopHud = 28;
   const usableH = Math.max(160, stageSize.h - stageTopHud);
@@ -487,7 +496,9 @@ export function SimulatedOskPreview({
   const simRadius = pureStock ? 0 : Math.max(0, Number((effCfg.keyRadiusPx * unitScale).toFixed(1)));
   const simPanelPad = pureStock ? Math.max(1, Math.round(2 * unitScale)) : Math.max(3, Math.round(5 * unitScale));
 
-  const simImeTotalH = Math.round(simImeH + simGap + simImeBottomGap);
+  const simPreeditLipH = simPreedit ? Math.max(10, Math.round(13 * unitScale)) : 0;
+  const simImeReserveMaxH = Math.round(simImeH + Math.max(10, Math.round(13 * unitScale)) + simGap + simImeBottomGap);
+  const simImeTotalH = Math.round(simPreeditLipH + simImeH + simGap + simImeBottomGap);
   const simKeysBodyH = Math.round(
     simPanelPad * 2 +
       (simRow0H + simGap) +
@@ -502,7 +513,7 @@ export function SimulatedOskPreview({
   const minX = effFloating ? 8 : 0;
   const maxX = Math.max(minX, stageSize.w - simPanelW - (effFloating ? 8 : 0));
   // Anchor vertical range strictly by 5-row key body so .Row_IME grows UPWARD with 0px Backspace shift!
-  const bodyMinY = effFloating ? stageTopHud + (effCfg.dragBarEnabled ? 13 : 5) + simImeTotalH : stageSize.h - simKeysBodyH;
+  const bodyMinY = effFloating ? stageTopHud + (effCfg.dragBarEnabled ? 13 : 5) + simImeReserveMaxH : stageSize.h - simKeysBodyH;
   const bodyMaxY = Math.max(bodyMinY, stageSize.h - simKeysBodyH - (effFloating ? 6 : 0));
 
   let simLeft = 0;
@@ -584,7 +595,7 @@ export function SimulatedOskPreview({
     if (!effFloating) return;
     e.preventDefault();
     e.stopPropagation();
-    e.currentTarget.setPointerCapture?.(e.pointerId);
+    try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore synthetic/CEF pointerId */ }
     dragOriginRef.current = {
       startX: e.clientX,
       startY: e.clientY,
@@ -624,13 +635,13 @@ export function SimulatedOskPreview({
     const doc = panelEl.ownerDocument || document;
     if (typeof doc.elementsFromPoint === "function") {
       for (const el of doc.elementsFromPoint(clientX, clientY)) {
-        const targetNode = (el as HTMLElement)?.closest?.("[data-sim-cand-idx], [data-sim-key]") as HTMLElement | null;
+        const targetNode = (el as HTMLElement)?.closest?.("[data-sim-ime-expand], [data-sim-cand-idx], [data-sim-key]") as HTMLElement | null;
         if (targetNode && panelEl.contains(targetNode)) {
           return targetNode;
         }
       }
     }
-    for (const node of Array.from(panelEl.querySelectorAll<HTMLElement>("[data-sim-cand-idx], [data-sim-key]"))) {
+    for (const node of Array.from(panelEl.querySelectorAll<HTMLElement>("[data-sim-ime-expand], [data-sim-cand-idx], [data-sim-key]"))) {
       const r = node.getBoundingClientRect();
       if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
         return node;
@@ -756,11 +767,11 @@ export function SimulatedOskPreview({
     const panelEl = oskRef.current;
     if (!panelEl) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest?.(".kb-sim-dragbar") || target?.closest?.(".kb-sim-ime-row")) return;
+    if (target?.closest?.(".kb-sim-dragbar") || target?.closest?.(".kb-sim-ime-shell")) return;
 
     e.preventDefault();
     e.stopPropagation();
-    e.currentTarget.setPointerCapture?.(e.pointerId);
+    try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore synthetic/CEF pointerId */ }
 
     const keyNode = hitKeyNodeAtPoint(e.clientX, e.clientY);
     const k = keyNode?.getAttribute("data-sim-key") || "";
@@ -928,7 +939,7 @@ export function SimulatedOskPreview({
           }
           setTapPinyin("");
           setStagedWord(topWord);
-          setSimCands(res.candidates.slice(0, 5));
+          setSimCands(res.candidates.slice(0, 15));
           setSimPreedit(decodeLang === "pinyin" ? (res.pinyin || "").replace(/'/g, " ") : "");
         }
       })
@@ -956,6 +967,7 @@ export function SimulatedOskPreview({
     directScaleY,
     directThumbBias,
     triggerSoftPullPct,
+    toggleImeExpanded: () => setImeExpanded((prev) => !prev),
     handleSingleKeyTap,
     commitCandidate,
     hitSimTargetAtPoint,
@@ -977,6 +989,7 @@ export function SimulatedOskPreview({
     directScaleY,
     directThumbBias,
     triggerSoftPullPct,
+    toggleImeExpanded: () => setImeExpanded((prev) => !prev),
     handleSingleKeyTap,
     commitCandidate,
     hitSimTargetAtPoint,
@@ -1145,6 +1158,9 @@ export function SimulatedOskPreview({
       }
       if (nextEl) {
         nextEl.setAttribute("data-sim-pad-hover", "1");
+        if (nextEl.hasAttribute("data-sim-cand-idx")) {
+          nextEl.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+        }
       }
     };
 
@@ -1466,6 +1482,17 @@ export function SimulatedOskPreview({
         return;
       }
 
+      if (btn === 4) {
+        if (isDown) {
+          const curBr = latestSimBridgeRef.current;
+          const hasHeroText = Boolean(curBr.typedText || curBr.stagedWord || curBr.tapPinyin);
+          if (hasHeroText || padActive.left || padActive.right) {
+            curBr.handleSingleKeyTap(" ");
+          }
+        }
+        return;
+      }
+
       let pHand: PadHand | undefined;
       if (btn === 20) pHand = "left";
       else if (btn === 22) pHand = "right";
@@ -1487,6 +1514,12 @@ export function SimulatedOskPreview({
         if (!pt) return;
 
         const targetNode = hoveredEl[pHand] ?? br.hitSimTargetAtPoint(pt.x, pt.y);
+        if (targetNode?.hasAttribute("data-sim-ime-expand")) {
+          pressed[pHand] = { kind: "cand" };
+          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y, true);
+          br.toggleImeExpanded();
+          return;
+        }
         const candIdxAttr = targetNode?.getAttribute("data-sim-cand-idx");
         if (candIdxAttr !== null && candIdxAttr !== undefined) {
           if (padSwipeSess?.claimed && handoffTimer !== undefined) commitPadSwipeNow();
@@ -1907,67 +1940,185 @@ export function SimulatedOskPreview({
             />
           )}
 
-          {/* Conditional Row_IME Candidate Bar: mounts UPWARD only during active composition/swipe (exact real OSK parity!) */}
-          {hasActiveIme && (
-            <Focusable
-              className="kb-sim-ime-row"
-              flow-children="row"
-              navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
-              style={{
-                height: `${simImeH + simGap}px`,
-                marginBottom: `${simImeBottomGap}px`,
-                paddingRight: imeRightGuardCss,
-              }}
-            >
-              {simPreedit && (
-                <div
-                  className="kb-sim-ime-preedit"
-                  style={{
-                    padding: `${simPad}px`,
-                    fontSize: `${simPreeditFontPx}px`,
-                    color: pureStock ? "#ffffff" : theme.accentHex,
-                  }}
-                >
-                  <span>{simPreedit}</span>
-                </div>
-              )}
-              {simCands.map((cand, idx) => (
-                <Focusable
-                  key={idx}
-                  noFocusRing
-                  data-sim-cand-idx={idx}
-                  className="kb-sim-ime-cell"
-                  style={{ padding: `${simPad}px` }}
-                  onActivate={() => commitCandidate(cand)}
-                  onOKButton={() => commitCandidate(cand)}
-                  onOKActionDescription={cand}
-                  onPointerDown={(ev) => {
-                    ev.stopPropagation();
-                  }}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    commitCandidate(cand);
-                  }}
-                  role="button"
-                  aria-label={cand}
-                >
+          {/* Apple iOS-Style 2-Tier Pinyin Lip + Non-Truncating Scroll Ribbon + Expandable Candidate Sheet */}
+          {hasActiveIme && (() => {
+            const expandBtnW = Math.max(18, Math.round(24 * unitScale));
+            const rowH = simImeH + simGap;
+            return (
+              <div
+                className="kb-sim-ime-shell"
+                style={{
+                  height: `${simPreeditLipH + rowH}px`,
+                  marginBottom: `${simImeBottomGap}px`,
+                }}
+              >
+                {simPreedit && (
                   <div
-                    className="kb-sim-ime-pill"
+                    className="kb-sim-ime-preedit-lip"
                     style={{
-                      background: imePillFill,
-                      borderRadius: `${pureStock ? 0 : Math.max(2, Number((simRadius * 0.82).toFixed(1)))}px`,
-                      borderColor: idx === 0 ? imePrimaryBorder : keyBorder,
-                      boxShadow: flatStockKeys ? "none" : "inset 0 1px 0 rgba(255, 255, 255, 0.09)",
-                      fontSize: `${simImeFontPx}px`,
-                      color: theme.keyTextHex,
+                      height: `${simPreeditLipH}px`,
+                      fontSize: `${simPreeditFontPx}px`,
+                      color: pureStock ? "#ffffff" : theme.accentHex,
                     }}
                   >
-                    <span>{cand}</span>
+                    {simPreedit}
                   </div>
-                </Focusable>
-              ))}
-            </Focusable>
-          )}
+                )}
+                <div
+                  ref={simImeRowRef}
+                  style={{
+                    width: imeExpanded ? undefined : `calc(100% - ${expandBtnW + 3}px)`,
+                    ...(imeExpanded
+                      ? {
+                          position: "absolute",
+                          left: 0,
+                          right: 0,
+                          top: `${simPreeditLipH}px`,
+                          height: `${rowH + simImeBottomGap + Math.round(simKeysBodyH - simPanelPad * 2)}px`,
+                          padding: `${Math.max(2, Math.round(3 * unitScale))}px ${expandBtnW + 4}px ${Math.max(3, Math.round(4 * unitScale))}px ${Math.max(2, Math.round(2 * unitScale))}px`,
+                          background: rgbaString(scrimRgb, Math.max(0.92, scrimAlpha)),
+                          borderRadius: `${Math.max(4, Math.round(simRadius * 0.9))}px`,
+                          border: `1px solid ${keyBorder}`,
+                          zIndex: 10,
+                        }
+                      : {
+                          height: `${rowH}px`,
+                        }),
+                  }}
+                  className={`kb-sim-ime-row${imeExpanded ? " is-expanded" : ""}`}
+                  onPointerDown={(ev) => {
+                    ev.stopPropagation();
+                    if (imeExpanded || !simImeRowRef.current) return;
+                    imeScrollDragRef.current = {
+                      pointerId: ev.pointerId,
+                      startX: ev.clientX,
+                      startScroll: simImeRowRef.current.scrollLeft,
+                      moved: false,
+                    };
+                  }}
+                  onPointerMove={(ev) => {
+                    const drag = imeScrollDragRef.current;
+                    if (!drag || drag.pointerId !== ev.pointerId || !simImeRowRef.current) return;
+                    const dx = ev.clientX - drag.startX;
+                    if (!drag.moved && Math.abs(dx) >= 5) {
+                      drag.moved = true;
+                      try { simImeRowRef.current.setPointerCapture?.(ev.pointerId); } catch { /* ignore synthetic/CEF pointerId */ }
+                    }
+                    if (drag.moved) {
+                      simImeRowRef.current.scrollLeft = drag.startScroll - dx;
+                    }
+                  }}
+                  onPointerUp={(ev) => {
+                    const drag = imeScrollDragRef.current;
+                    if (drag && drag.pointerId === ev.pointerId) {
+                      if (drag.moved) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                      }
+                      setTimeout(() => {
+                        if (imeScrollDragRef.current?.pointerId === ev.pointerId) {
+                          imeScrollDragRef.current = null;
+                        }
+                      }, 0);
+                    }
+                  }}
+                  onPointerCancel={() => {
+                    imeScrollDragRef.current = null;
+                  }}
+                >
+                  <Focusable
+                    style={{ display: "contents" }}
+                    flow-children="row"
+                    navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
+                  >
+                    {simCands.map((cand, idx) => (
+                      <Focusable
+                        key={idx}
+                        noFocusRing
+                        data-sim-cand-idx={idx}
+                        className="kb-sim-ime-cell"
+                        style={{
+                          padding: `${simPad}px`,
+                          height: `${rowH}px`,
+                        }}
+                        onActivate={() => commitCandidate(cand)}
+                        onOKButton={() => commitCandidate(cand)}
+                        onOKActionDescription={cand}
+                        onPointerDown={(ev) => {
+                          ev.stopPropagation();
+                        }}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          if (imeScrollDragRef.current?.moved) return;
+                          commitCandidate(cand);
+                        }}
+                        role="button"
+                        aria-label={cand}
+                      >
+                        <div
+                          className="kb-sim-ime-pill"
+                          style={{
+                            background: imePillFill,
+                            borderRadius: `${pureStock ? 0 : Math.max(2, Number((simRadius * 0.82).toFixed(1)))}px`,
+                            borderColor: idx === 0 ? imePrimaryBorder : keyBorder,
+                            boxShadow: flatStockKeys ? "none" : "inset 0 1px 0 rgba(255, 255, 255, 0.09)",
+                            fontSize: `${simImeFontPx}px`,
+                            color: theme.keyTextHex,
+                          }}
+                        >
+                          <span>{cand}</span>
+                        </div>
+                      </Focusable>
+                    ))}
+                  </Focusable>
+                </div>
+                {simCands.length > 0 && (
+                  <div
+                    data-sim-ime-expand="1"
+                    className="kb-sim-ime-expand-btn"
+                    role="button"
+                    aria-label={imeExpanded ? t("imeCollapseCandidates") : t("imeExpandCandidates")}
+                    style={{
+                      top: `${simPreeditLipH + simPad}px`,
+                      width: `${expandBtnW}px`,
+                      height: `${Math.max(12, rowH - simPad * 2)}px`,
+                      borderRadius: `${pureStock ? 0 : Math.max(2, Number((simRadius * 0.82).toFixed(1)))}px`,
+                    }}
+                    onPointerDown={(ev) => {
+                      ev.preventDefault();
+                      ev.stopPropagation();
+                    }}
+                    onClick={(ev) => {
+                      ev.preventDefault();
+                      ev.stopPropagation();
+                      setImeExpanded((prev) => !prev);
+                    }}
+                  >
+                    <svg
+                      width={Math.max(9, Math.round(12 * unitScale))}
+                      height={Math.max(9, Math.round(12 * unitScale))}
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      aria-hidden="true"
+                      style={{
+                        pointerEvents: "none",
+                        transform: imeExpanded ? "rotate(180deg)" : "none",
+                        transition: "transform 130ms ease",
+                      }}
+                    >
+                      <path
+                        d="M4.2 6.2L8 10L11.8 6.2"
+                        stroke="currentColor"
+                        strokeWidth="1.9"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* 5 Key Rows matching SteamOS DOM structure & column proportions 1:1 */}
           {rows.map((row, rIdx) => {

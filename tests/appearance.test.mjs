@@ -161,3 +161,34 @@ test("Pstack 2D geometric focus hierarchy & slider non-trap invariants across al
     assert.match(read(pageRel), /<FocusGrid/, `${pageRel} must use 2D FocusGrid for multi-column/wrapped controls`);
   }
 });
+
+test("KbSliderTile supports edge-safe drag promotion off -/+ buttons and inset frosted rail", () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const compSrc = fs.readFileSync(path.join(rootDir, "src/components.tsx"), "utf8");
+  const stylesSrc = fs.readFileSync(path.join(rootDir, "src/styles.tsx"), "utf8");
+
+  assert.match(compSrc, /className="kb-slider-ctrl"[\s\S]*?onPointerDown=/);
+  assert.match(compSrc, /Math\.abs\(e\.clientX - g\.startX\) >= 5/);
+  assert.match(compSrc, /className="kb-slider-rail"/);
+  assert.match(stylesSrc, /\.kb-fullpage \.kb-slider-rail/);
+});
+
+test("Apple iOS 2-tier Pinyin preedit lip, non-truncating horizontal scroll ribbon, and expandable multi-row candidate sheet", () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const ctrlSrc = fs.readFileSync(path.join(rootDir, "src/appearance/OskAppearanceController.ts"), "utf8");
+  const simSrc = fs.readFileSync(path.join(rootDir, "src/appearance/SimulatedOskPreview.tsx"), "utf8");
+  const stylesSrc = fs.readFileSync(path.join(rootDir, "src/styles.tsx"), "utf8");
+
+  // Real SteamOS OSK: top preedit lip, 0-shrink candidate pills with overflow: visible, fixed-width pagers, expandable sheet
+  assert.match(ctrlSrc, /kb-osk-ime-preedit-lip/);
+  assert.match(ctrlSrc, /kb-osk-ime-expand-btn/);
+  assert.match(ctrlSrc, /\[data-kb-styled="1"\] \[data-kb-ime-cell="1"\][\s\S]*?flex: 1 0 auto !important/);
+  assert.match(ctrlSrc, /\[data-kb-styled="1"\] \[data-kb-ime-pager="1"\][\s\S]*?flex: 0 0 24px !important/);
+  assert.match(ctrlSrc, /\[data-kb-styled="1"\] \[data-kb-ime-text="1"\][\s\S]*?overflow: visible !important/);
+
+  // Hero Simulator: 1:1 parity
+  assert.match(simSrc, /kb-sim-ime-preedit-lip/);
+  assert.match(simSrc, /kb-sim-ime-expand-btn/);
+  assert.match(stylesSrc, /\.kb-fullpage \.kb-sim-ime-cell[\s\S]*?flex: 1 0 auto/);
+  assert.match(stylesSrc, /\.kb-fullpage \.kb-sim-ime-pill > span[\s\S]*?overflow: visible/);
+});

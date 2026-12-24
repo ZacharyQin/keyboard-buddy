@@ -779,20 +779,29 @@ class Plugin:
 
         st = load_state(paths)
         schema = str(st.get("activeSchema") or "rime_ice")
-        script = (
-            "import json, sys; from pathlib import Path; "
-            f"sys.path.insert(0, {str(self._plugin_dir / 'py_modules')!r}); "
-            "from keyboard_buddy.rime_api import RimeLibrary; "
-            f"lib = RimeLibrary(Path({str(paths.librime_so)!r})); "
-            f"lib.initialize(Path({str(paths.shared_data_dir)!r}), Path({str(paths.rime_user_dir)!r})); "
-            f"sid = lib.create_session({schema!r}); "
-            f"lib.set_simplified(sid, {not bool(traditional)!r}); "
-            f"lib.set_input(sid, {clean!r}); "
-            "snap = lib.get_context_snapshot(sid); "
-            "out = {'input': " + repr(clean) + ", 'preedit': snap.preedit, 'candidates': [c.text for c in snap.candidates[:10]]}; "
-            "lib.destroy_session(sid); lib.finalize(); "
-            "print(json.dumps(out, ensure_ascii=False))"
-        )
+        script = "\n".join([
+            "import json, sys",
+            "from pathlib import Path",
+            f"sys.path.insert(0, {str(self._plugin_dir / 'py_modules')!r})",
+            "from keyboard_buddy.rime_api import RimeLibrary",
+            f"lib = RimeLibrary(Path({str(paths.librime_so)!r}))",
+            f"lib.initialize(Path({str(paths.shared_data_dir)!r}), Path({str(paths.rime_user_dir)!r}))",
+            f"sid = lib.create_session({schema!r})",
+            f"lib.set_simplified(sid, {not bool(traditional)!r})",
+            f"lib.set_input(sid, {clean!r})",
+            "snap = lib.get_context_snapshot(sid)",
+            "pre = snap.preedit",
+            "cands = []",
+            "for _ in range(3):",
+            "    cands.extend([c.text for c in snap.candidates if c.text and c.text not in cands])",
+            "    if snap.is_last_page or len(cands) >= 15 or not lib.change_page(sid, False):",
+            "        break",
+            "    snap = lib.get_context_snapshot(sid)",
+            f"out = {{'input': {clean!r}, 'preedit': pre, 'candidates': cands[:15]}}",
+            "lib.destroy_session(sid)",
+            "lib.finalize()",
+            "print(json.dumps(out, ensure_ascii=False))",
+        ])
         res = await asyncio.to_thread(
             run_as_target_user, [shutil.which("python3") or "/usr/bin/python3", "-c", script], paths.user, None, 15.0
         )

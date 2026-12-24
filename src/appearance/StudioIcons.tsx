@@ -168,9 +168,10 @@ export function StudioNavIcon({ kind }: { kind: "layout" | "geometry" | "trackpa
   if (kind === "trackpad") {
     return (
       <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-        <rect x="1.5" y="1.8" width="11" height="10.4" rx="2.2" stroke="currentColor" strokeWidth="1.3" />
-        <path d="M3.4 10 C 6.4 9.8, 7.6 4.2, 10.6 4" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
-        <circle cx="10.6" cy="4" r="1.1" fill="currentColor" />
+        <rect x="1.5" y="1.5" width="11" height="11" rx="2.4" stroke="currentColor" strokeWidth="1.3" />
+        <circle cx="7.8" cy="6.2" r="2.2" stroke="currentColor" strokeWidth="1.2" />
+        <circle cx="7.8" cy="6.2" r="0.85" fill="currentColor" />
+        <path d="M7.8 2.9v1.1M7.8 8.4v1.1M4.5 6.2h1.1M10 6.2h1.1" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" />
       </svg>
     );
   }

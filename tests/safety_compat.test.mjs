@@ -253,6 +253,26 @@ test("Gate 4 [Runtime Fault Fuse & Mid-Hold Disconnect]: unexpected SteamUI erro
   assert.equal(isSteamVkmShowing({ IsShowingVirtualKeyboard: false }), false);
   assert.equal(isSteamVkmShowing({ IsShowingVirtualKeyboard: true }), true);
   assert.equal(isSteamVkmShowing({ IsShowingVirtualKeyboard: () => true }), true);
+  // Real SteamOS 3.6+ CSubscribableValue<boolean> object when keyboard is closed MUST evaluate to false (never truthy object!)
+  assert.equal(
+    isSteamVkmShowing({
+      m_bIsVirtualKeyboardShowing: { m_callbacks: { m_vecCallbacks: [{}] }, m_currentValue: false, get Value() { return false; } },
+      IsShowingVirtualKeyboard: { m_callbacks: { m_vecCallbacks: [{}] }, m_currentValue: false, get Value() { return false; } },
+    }),
+    false,
+  );
+  assert.equal(
+    isSteamVkmShowing({
+      IsShowingVirtualKeyboard: { m_callbacks: { m_vecCallbacks: [{}] }, m_currentValue: false },
+    }),
+    false,
+  );
+  assert.equal(
+    isSteamVkmShowing({
+      m_bIsVirtualKeyboardShowing: { m_callbacks: { m_vecCallbacks: [{}] }, m_currentValue: true, get Value() { return true; } },
+    }),
+    true,
+  );
   assert.equal(
     isSteamVkmShowing({
       get IsShowingVirtualKeyboard() {

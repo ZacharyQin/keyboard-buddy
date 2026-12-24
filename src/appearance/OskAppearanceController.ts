@@ -56,10 +56,12 @@ const KB_ROOT_VAR_NAMES = [
   "--kb-ime-font-size",
   "--kb-ime-preedit-size",
   "--kb-ime-row-height",
+  "--kb-ime-preedit-band",
   "--kb-ime-bottom-gap",
   "--kb-ime-right-guard",
   "--kb-ime-pill-bg",
   "--kb-ime-primary-border",
+  "--kb-panel-pad",
   "--kb-wallpaper-url",
   "--kb-wallpaper-fit",
   "--kb-wallpaper-posy",
@@ -206,11 +208,16 @@ const KB_STAMP_ATTRS = [
   "data-kb-num-main",
   "data-kb-arrow-span",
   "data-kb-arrow-empty",
+  "data-kb-has-ime",
+  "data-kb-ime-has-aux",
+  "data-kb-ime-expanded",
   "data-kb-ime-row",
   "data-kb-ime-slot",
   "data-kb-ime-aux",
   "data-kb-ime-aux-text",
   "data-kb-ime-cell",
+  "data-kb-ime-pager",
+  "data-kb-ime-empty",
   "data-kb-ime-pill",
   "data-kb-ime-primary",
   "data-kb-ime-text",
@@ -295,20 +302,45 @@ function stampKeyButton(btn: HTMLElement, rowIdxHint = -1): void {
   }
 }
 
-function stampImeRow(imeRow: HTMLElement): void {
+function stampImeRow(imeRow: HTMLElement): { auxText: string; candCount: number } {
   toggleAttr(imeRow, "data-kb-ime-row", true);
+  let auxText = "";
+  let candCount = 0;
   const kids = Array.from(imeRow.children) as HTMLElement[];
   for (let i = 0; i < kids.length; i++) {
     const slot = kids[i];
     toggleAttr(slot, "data-kb-ime-slot", true);
     const dk = slot.getAttribute("data-key") || "";
-    const isCol = dk.startsWith("IME_LUT_") || slot.hasAttribute("data-key-col");
-    if (!isCol && i === 0) {
+    const isPager = dk === "IME_LUT_Up" || dk === "IME_LUT_Down";
+    const isCol = !isPager && (dk.startsWith("IME_LUT_") || slot.hasAttribute("data-key-col"));
+    if (!isPager && !isCol && i === 0) {
+      auxText = (slot.textContent || "").trim();
       toggleAttr(slot, "data-kb-ime-aux", true);
+      toggleAttr(slot, "data-kb-ime-cell", false);
+      toggleAttr(slot, "data-kb-ime-pager", false);
+      toggleAttr(slot, "data-kb-ime-empty", false);
       const sp = slot.querySelector("span");
       if (sp) toggleAttr(sp, "data-kb-ime-aux-text", true);
+    } else if (isPager) {
+      toggleAttr(slot, "data-kb-ime-pager", true);
+      toggleAttr(slot, "data-kb-ime-cell", false);
+      toggleAttr(slot, "data-kb-ime-aux", false);
+      toggleAttr(slot, "data-kb-ime-empty", false);
+      const pill = slot.firstElementChild as HTMLElement | null;
+      if (pill && pill.tagName === "DIV") {
+        toggleAttr(pill, "data-kb-ime-pill", true);
+        toggleAttr(pill, "data-kb-ime-primary", false);
+      }
+      const sp = slot.querySelector("span");
+      if (sp) toggleAttr(sp, "data-kb-ime-text", true);
     } else if (isCol) {
+      const txt = (slot.textContent || "").trim();
+      const isEmpty = txt.length === 0;
+      if (!isEmpty) candCount += 1;
       toggleAttr(slot, "data-kb-ime-cell", true);
+      toggleAttr(slot, "data-kb-ime-pager", false);
+      toggleAttr(slot, "data-kb-ime-aux", false);
+      toggleAttr(slot, "data-kb-ime-empty", isEmpty);
       const pill = slot.firstElementChild as HTMLElement | null;
       if (pill && pill.tagName === "DIV") {
         toggleAttr(pill, "data-kb-ime-pill", true);
@@ -318,17 +350,42 @@ function stampImeRow(imeRow: HTMLElement): void {
       if (sp) toggleAttr(sp, "data-kb-ime-text", true);
     }
   }
+  return { auxText, candCount };
+}
+
+function syncImeChromeOverlay(panel: HTMLElement, hasIme: boolean, auxText: string, candCount: number): void {
+  toggleAttr(panel, "data-kb-has-ime", hasIme);
+  toggleAttr(panel, "data-kb-ime-has-aux", hasIme && auxText.length > 0);
+  if (!hasIme || candCount === 0) {
+    toggleAttr(panel, "data-kb-ime-expanded", false);
+  }
+  const lip = panel.querySelector<HTMLElement>(':scope > .kb-osk-ime-chrome > .kb-osk-ime-preedit-lip');
+  if (lip && lip.textContent !== auxText) {
+    lip.textContent = auxText;
+  }
+  const btn = panel.querySelector<HTMLElement>(':scope > .kb-osk-ime-chrome > .kb-osk-ime-expand-btn');
+  if (btn) {
+    const showBtn = hasIme && candCount > 0;
+    toggleAttr(btn, "data-kb-visible", showBtn);
+    toggleAttr(btn, "data-kb-expanded", showBtn && panel.getAttribute("data-kb-ime-expanded") === "1");
+  }
 }
 
 function stampKeyboardStructure(panel: HTMLElement): void {
   let hasStandardRows = false;
+  let foundIme = false;
+  let imeAuxText = "";
+  let imeCandCount = 0;
   for (const raw of Array.from(panel.children)) {
     if (raw.nodeType !== 1) continue;
     const child = raw as HTMLElement;
     if (child.hasAttribute("data-kb-injected")) continue;
 
     if (child.classList.contains("Row_IME")) {
-      stampImeRow(child);
+      const info = stampImeRow(child);
+      foundIme = info.candCount > 0 || info.auxText.length > 0;
+      imeAuxText = info.auxText;
+      imeCandCount = info.candCount;
       continue;
     }
 
@@ -365,6 +422,7 @@ function stampKeyboardStructure(panel: HTMLElement): void {
     }
   }
   toggleAttr(panel, "data-kb-std-layout", hasStandardRows);
+  syncImeChromeOverlay(panel, foundIme, imeAuxText, imeCandCount);
 }
 
 function unstampKeyboardStructure(panel: HTMLElement): void {
@@ -446,6 +504,7 @@ export class OskAppearanceController {
   private panelObservers = new Map<HTMLElement, MutationObserver>();
   private panelResizers = new Map<HTMLElement, ResizeObserver>();
   private dragCleanups = new Map<HTMLElement, () => void>();
+  private imeCleanups = new Map<HTMLElement, () => void>();
   private focusGuardCleanups = new Map<HTMLElement, () => void>();
   private focusGuardTrackpadInputs = new WeakMap<HTMLElement, object>();
   private wallpaperBytesCache = new Map<string, { mime: string; bytes: Uint8Array }>();
@@ -1415,11 +1474,22 @@ export class OskAppearanceController {
           el.firstElementChild?.tagName?.toLowerCase() === "svg"
         );
       };
+      const isInsideInjected = (node: Node | null): boolean => {
+        let cur: Node | null = node;
+        while (cur && cur !== panel) {
+          if (cur.nodeType === 1 && (cur as HTMLElement).hasAttribute("data-kb-injected")) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      };
       const obs = new MutationObserver((mutations) => {
         if (this.disposed || !panel.isConnected || !panel.hasAttribute("data-kb-osk-panel")) return;
         let needFullPanelPass = false;
         for (const m of mutations) {
-          if (m.type === "attributes") {
+          if (isInsideInjected(m.target)) continue;
+          if (m.type === "characterData") {
+            needFullPanelPass = true;
+          } else if (m.type === "attributes") {
             const target = m.target as HTMLElement;
             if (target?.nodeType === 1 && target.hasAttribute("data-key")) {
               stampKeyButton(target);
@@ -1427,7 +1497,10 @@ export class OskAppearanceController {
           } else if (m.type === "childList") {
             for (let i = 0; i < m.addedNodes.length; i++) {
               const n = m.addedNodes[i];
-              if (n.nodeType !== 1) continue;
+              if (n.nodeType !== 1) {
+                needFullPanelPass = true;
+                continue;
+              }
               if (isPadCursorLayerNode(n)) {
                 n.setAttribute("data-kb-pad-layer", "1");
               } else if (!(n as HTMLElement).hasAttribute("data-kb-injected")) {
@@ -1437,7 +1510,10 @@ export class OskAppearanceController {
             if (!needFullPanelPass) {
               for (let i = 0; i < m.removedNodes.length; i++) {
                 const n = m.removedNodes[i];
-                if (n.nodeType !== 1) continue;
+                if (n.nodeType !== 1) {
+                  needFullPanelPass = true;
+                  break;
+                }
                 if (!isPadCursorLayerNode(n) && !(n as HTMLElement).hasAttribute("data-kb-injected")) {
                   needFullPanelPass = true;
                   break;
@@ -1448,11 +1524,14 @@ export class OskAppearanceController {
         }
         if (needFullPanelPass) {
           stampKeyboardStructure(panel);
+          const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
+          if (imeRow) imeRow.scrollLeft = 0;
         }
       });
       obs.observe(panel, {
         childList: true,
         subtree: true,
+        characterData: true,
         attributes: true,
         attributeFilter: ["data-key"],
       });
@@ -1494,6 +1573,12 @@ export class OskAppearanceController {
             prevEl?.removeAttribute?.("data-kb-pad-hover");
             if (!this.disposed && nextEl && kbNode.m_keyboardDiv?.hasAttribute?.("data-kb-osk-panel")) {
               nextEl.setAttribute("data-kb-pad-hover", "1");
+              if (
+                nextEl.hasAttribute("data-kb-ime-cell") ||
+                nextEl.hasAttribute("data-kb-ime-pager")
+              ) {
+                nextEl.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+              }
             }
           }
           return res;
@@ -1906,7 +1991,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
 [data-kb-styled="1"] [data-kb-pad-layer="1"],
 [data-kb-styled="1"] [data-kb-std-layout="1"] > .Panel:not(.Row_0):not(.Row_1):not(.Row_2):not(.Row_3):not(.Row_4):not(.Row_IME) {
   width: var(--kb-pad-span-pct, 55%) !important;
-  z-index: 5 !important;
+  z-index: 7 !important;
 }
 
 /* Suppress white key focus ring at rest in Passive Touch-First mode, while keeping active trackpad hover crisp */
@@ -2017,18 +2102,65 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   letter-spacing: -0.02em !important;
 }
 
-/* Row_IME Translucent Candidate Pills + Right/Bottom Guard Clear of Backspace */
+/* Apple iOS 2-Tier Pinyin Syllable Lip + Non-Truncating Scroll Ribbon + Expandable Candidate Sheet */
+[data-kb-styled="1"] [data-kb-ime-aux="1"],
+[data-kb-styled="1"] [data-kb-ime-empty="1"] {
+  display: none !important;
+}
 [data-kb-styled="1"] [data-kb-ime-row="1"] {
   position: relative;
   z-index: 2;
+  display: flex !important;
+  flex-wrap: nowrap !important;
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+  scrollbar-width: none !important;
   min-height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px)) !important;
   max-height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px)) !important;
-  margin: 0 0 var(--kb-ime-bottom-gap, 5px) 0 !important;
-  padding: 0 var(--kb-ime-right-guard, 14.5%) 0 0 !important;
+  margin: 0 var(--kb-ime-right-guard, 28px) var(--kb-ime-bottom-gap, 5px) 0 !important;
+  padding: 0 !important;
   box-sizing: border-box !important;
   align-items: stretch !important;
   background: transparent !important;
   background-color: transparent !important;
+}
+[data-kb-styled="1"] [data-kb-ime-row="1"]::-webkit-scrollbar {
+  display: none !important;
+}
+[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-ime-has-aux="1"] [data-kb-ime-row="1"] {
+  margin-top: var(--kb-ime-preedit-band, 15px) !important;
+}
+[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-has-ime="1"][data-kb-ime-expanded="1"] {
+  padding-top: calc(var(--kb-panel-pad, 5px) + var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px) + var(--kb-ime-bottom-gap, 5px)) !important;
+}
+[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-has-ime="1"][data-kb-ime-has-aux="1"][data-kb-ime-expanded="1"] {
+  padding-top: calc(var(--kb-panel-pad, 5px) + var(--kb-ime-preedit-band, 15px) + var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px) + var(--kb-ime-bottom-gap, 5px)) !important;
+}
+[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-ime-expanded="1"] [data-kb-ime-row="1"] {
+  position: absolute !important;
+  left: var(--kb-panel-pad, 5px) !important;
+  right: var(--kb-panel-pad, 5px) !important;
+  top: var(--kb-panel-pad, 5px) !important;
+  bottom: var(--kb-panel-pad, 5px) !important;
+  height: auto !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 4px 30px 6px 4px !important;
+  z-index: 4 !important;
+  flex-wrap: wrap !important;
+  align-content: flex-start !important;
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+  background: var(--kb-scrim-fill, rgba(16, 22, 31, 0.95)) !important;
+  backdrop-filter: blur(14px) !important;
+  -webkit-backdrop-filter: blur(14px) !important;
+  border-radius: calc(var(--kb-key-radius, 8px) * 0.9) !important;
+  border: 1px solid var(--kb-key-border, rgba(255, 255, 255, 0.14)) !important;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45) !important;
+}
+[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-ime-has-aux="1"][data-kb-ime-expanded="1"] [data-kb-ime-row="1"] {
+  top: calc(var(--kb-panel-pad, 5px) + var(--kb-ime-preedit-band, 15px)) !important;
 }
 [data-kb-styled="1"] [data-kb-ime-slot="1"] {
   background: transparent !important;
@@ -2040,30 +2172,17 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   margin: 0 !important;
   box-sizing: border-box !important;
 }
-[data-kb-styled="1"] [data-kb-ime-aux="1"] {
-  flex: 0 1 auto !important;
-  width: auto !important;
-  max-width: 19% !important;
-  min-width: 28px !important;
-  display: flex !important;
-  align-items: center !important;
-}
-[data-kb-styled="1"] [data-kb-ime-aux-text="1"] {
-  pointer-events: none !important;
-  font-size: var(--kb-ime-preedit-size, 10px) !important;
-  line-height: 1.15 !important;
-  font-weight: 700 !important;
-  color: var(--kb-accent-color, #62d9f5) !important;
-  margin: 0 !important;
-  padding: 0 3px !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
-  white-space: nowrap !important;
-}
 [data-kb-styled="1"] [data-kb-ime-cell="1"] {
-  flex: 1 1 auto !important;
+  flex: 1 0 auto !important;
   width: auto !important;
-  min-width: 26px !important;
+  max-width: none !important;
+  min-width: 34px !important;
+}
+[data-kb-styled="1"] [data-kb-ime-pager="1"] {
+  flex: 0 0 24px !important;
+  width: 24px !important;
+  max-width: 24px !important;
+  min-width: 24px !important;
 }
 [data-kb-styled="1"] [data-kb-ime-pill="1"] {
   pointer-events: none !important;
@@ -2072,7 +2191,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   min-height: 0 !important;
   max-height: none !important;
   margin: 0 !important;
-  padding: 0 4px !important;
+  padding: 0 8px !important;
   box-sizing: border-box !important;
   display: flex !important;
   align-items: center !important;
@@ -2082,6 +2201,9 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   border-radius: calc(var(--kb-key-radius, 0px) * 0.82) !important;
   border: 1px solid var(--kb-key-border, rgba(255, 255, 255, 0.13)) !important;
   box-shadow: var(--kb-key-shadow, none) !important;
+}
+[data-kb-styled="1"] [data-kb-ime-pager="1"] [data-kb-ime-pill="1"] {
+  padding: 0 2px !important;
 }
 [data-kb-styled="1"] [data-kb-ime-primary="1"] {
   border-color: var(--kb-ime-primary-border, rgba(123, 220, 197, 0.48)) !important;
@@ -2095,8 +2217,77 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   margin: 0 !important;
   letter-spacing: -0.01em !important;
   white-space: nowrap !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+}
+[data-kb-styled="1"] .kb-osk-ime-chrome {
+  position: absolute;
+  left: var(--kb-panel-pad, 5px);
+  right: var(--kb-panel-pad, 5px);
+  top: var(--kb-panel-pad, 5px);
+  height: 0;
+  pointer-events: none;
+  z-index: 6;
+  display: none;
+}
+[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-has-ime="1"] .kb-osk-ime-chrome {
+  display: block;
+}
+[data-kb-styled="1"] .kb-osk-ime-preedit-lip {
+  display: none;
+  height: var(--kb-ime-preedit-band, 15px);
+  line-height: var(--kb-ime-preedit-band, 15px);
+  padding: 0 30px 0 4px;
+  font-size: var(--kb-ime-preedit-size, 10.5px);
+  font-weight: 750;
+  letter-spacing: 0.01em;
+  color: var(--kb-accent-color, #62d9f5);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-ime-has-aux="1"] .kb-osk-ime-preedit-lip {
+  display: block;
+}
+[data-kb-styled="1"] .kb-osk-ime-expand-btn {
+  display: none;
+  position: absolute;
+  right: 1px;
+  top: var(--kb-key-pad, 1.5px);
+  width: 24px;
+  height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px) - (var(--kb-key-pad, 1.5px) * 2));
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  cursor: pointer;
+  user-select: none;
+  box-sizing: border-box;
+  border-radius: calc(var(--kb-key-radius, 6px) * 0.82);
+  border: 1px solid var(--kb-key-border, rgba(255, 255, 255, 0.16));
+  background: var(--kb-ime-pill-bg, rgba(20, 27, 38, 0.82));
+  color: var(--kb-key-fg, #f2f6fc);
+  transition: background-color 90ms ease, border-color 90ms ease;
+}
+[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-ime-has-aux="1"] .kb-osk-ime-expand-btn {
+  top: calc(var(--kb-ime-preedit-band, 15px) + var(--kb-key-pad, 1.5px));
+}
+[data-kb-styled="1"] .kb-osk-ime-expand-btn[data-kb-visible="1"] {
+  display: flex;
+}
+[data-kb-styled="1"] .kb-osk-ime-expand-btn:hover,
+[data-kb-styled="1"] .kb-osk-ime-expand-btn[data-kb-pad-hover="1"] {
+  border-color: var(--kb-accent-color, #62d9f5) !important;
+  background: color-mix(in srgb, var(--kb-accent-color, #62d9f5) 32%, rgba(20, 27, 38, 0.9)) !important;
+}
+[data-kb-styled="1"] .kb-osk-ime-chevron {
+  width: 13px;
+  height: 13px;
+  pointer-events: none;
+  transition: transform 130ms ease;
+}
+[data-kb-styled="1"] .kb-osk-ime-expand-btn[data-kb-expanded="1"] .kb-osk-ime-chevron {
+  transform: rotate(180deg);
 }
 
 /* iPhone Portrait 10-Column Compact Ergonomic Mode (single O(1) rules) */
@@ -2298,11 +2489,167 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   private measureImeExtraHeight(panel: HTMLElement): number {
     const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
     if (!imeRow) return 0;
+    if (panel.getAttribute("data-kb-ime-expanded") === "1") {
+      const hasAux = panel.getAttribute("data-kb-ime-has-aux") === "1";
+      const effKeyH = this.cfg.floating ? this.cfg.keyHeightPx : 44;
+      const rowH = Math.max(25, Math.min(33, Math.round(effKeyH * 0.66)));
+      const gap = this.cfg.keyGapPx || 4;
+      const bottomGap = this.cfg.floating ? 5 : 3;
+      return Math.round(rowH + gap + bottomGap + (hasAux ? 15 : 0));
+    }
     const h = imeRow.offsetHeight || 0;
     if (h <= 0) return 0;
     const win = panel.ownerDocument?.defaultView;
-    const mb = win ? parseFloat(win.getComputedStyle(imeRow).marginBottom || "0") || 0 : 5;
-    return Math.round(h + mb);
+    const cs = win ? win.getComputedStyle(imeRow) : undefined;
+    const mt = cs ? parseFloat(cs.marginTop || "0") || 0 : 0;
+    const mb = cs ? parseFloat(cs.marginBottom || "0") || 0 : 5;
+    return Math.round(h + mt + mb);
+  }
+
+  private ensureImeChrome(doc: Document, panel: HTMLElement): void {
+    let chrome = panel.querySelector<HTMLElement>(':scope > .kb-osk-ime-chrome[data-kb-injected="ime-chrome"]');
+    if (chrome) return;
+
+    chrome = doc.createElement("div");
+    chrome.className = "kb-osk-ime-chrome";
+    chrome.setAttribute("data-kb-injected", "ime-chrome");
+
+    const lip = doc.createElement("div");
+    lip.className = "kb-osk-ime-preedit-lip";
+    lip.setAttribute("aria-hidden", "true");
+
+    const btn = doc.createElement("div");
+    btn.className = "kb-osk-ime-expand-btn";
+    btn.setAttribute("role", "button");
+    btn.setAttribute("aria-label", "Toggle candidate sheet");
+
+    const svgNs = "http://www.w3.org/2000/svg";
+    const svg = doc.createElementNS(svgNs, "svg");
+    svg.setAttribute("class", "kb-osk-ime-chevron");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+    const pathEl = doc.createElementNS(svgNs, "path");
+    pathEl.setAttribute("d", "M4.2 6.2L8 10L11.8 6.2");
+    pathEl.setAttribute("stroke", "currentColor");
+    pathEl.setAttribute("stroke-width", "1.9");
+    pathEl.setAttribute("stroke-linecap", "round");
+    pathEl.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(pathEl);
+    btn.appendChild(svg);
+
+    chrome.append(lip, btn);
+    panel.appendChild(chrome);
+
+    let lastToggleAt = 0;
+    const toggleExpand = (ev: Event) => {
+      ev.preventDefault?.();
+      ev.stopPropagation?.();
+      const tNow = nowMs();
+      if (tNow - lastToggleAt < 90) return;
+      lastToggleAt = tNow;
+      const next = panel.getAttribute("data-kb-ime-expanded") !== "1";
+      toggleAttr(panel, "data-kb-ime-expanded", next);
+      toggleAttr(btn, "data-kb-expanded", next);
+      const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
+      if (imeRow) {
+        imeRow.scrollLeft = 0;
+        imeRow.scrollTop = 0;
+      }
+    };
+    const preventFocus = (ev: Event) => {
+      ev.preventDefault?.();
+      ev.stopPropagation?.();
+    };
+
+    btn.addEventListener("mousedown", preventFocus, true);
+    btn.addEventListener("touchstart", preventFocus, { capture: true, passive: false });
+    btn.addEventListener("click", toggleExpand, true);
+    btn.addEventListener("touchend", toggleExpand, { capture: true, passive: false });
+    btn.addEventListener("vgp_onbuttonup", toggleExpand as EventListener);
+
+    // Touch horizontal scroll on 1-row .Row_IME + auto-collapse expanded sheet on word candidate tap/click
+    let touchScroll: { startX: number; startScroll: number; moved: boolean } | undefined;
+    const onPanelTouchStart = (ev: TouchEvent) => {
+      if (panel.getAttribute("data-kb-ime-expanded") === "1" || ev.touches.length !== 1) {
+        touchScroll = undefined;
+        return;
+      }
+      const target = ev.target as HTMLElement | null;
+      const imeRow = target?.closest?.(".Row_IME") as HTMLElement | null;
+      if (!imeRow || !panel.contains(imeRow)) {
+        touchScroll = undefined;
+        return;
+      }
+      touchScroll = {
+        startX: ev.touches[0].clientX,
+        startScroll: imeRow.scrollLeft,
+        moved: false,
+      };
+    };
+    const onPanelTouchMove = (ev: TouchEvent) => {
+      if (!touchScroll || ev.touches.length !== 1) return;
+      const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
+      if (!imeRow) return;
+      const dx = ev.touches[0].clientX - touchScroll.startX;
+      if (!touchScroll.moved && Math.abs(dx) >= 6) {
+        touchScroll.moved = true;
+      }
+      if (touchScroll.moved) {
+        imeRow.scrollLeft = touchScroll.startScroll - dx;
+        ev.stopPropagation();
+      }
+    };
+    const onPanelClickCapture = (ev: Event) => {
+      if (touchScroll?.moved) {
+        touchScroll = undefined;
+        ev.preventDefault?.();
+        ev.stopPropagation?.();
+        return;
+      }
+      touchScroll = undefined;
+      if (panel.getAttribute("data-kb-ime-expanded") === "1") {
+        const target = ev.target as HTMLElement | null;
+        const cell = target?.closest?.('[data-kb-ime-cell="1"]');
+        if (cell && panel.contains(cell)) {
+          queueMicrotask(() => {
+            toggleAttr(panel, "data-kb-ime-expanded", false);
+            toggleAttr(btn, "data-kb-expanded", false);
+          });
+        }
+      }
+    };
+    const onPanelVgpUp = (ev: Event) => {
+      if (panel.getAttribute("data-kb-ime-expanded") === "1") {
+        const target = ev.target as HTMLElement | null;
+        const cell = target?.closest?.('[data-kb-ime-cell="1"]');
+        if (cell && panel.contains(cell)) {
+          queueMicrotask(() => {
+            toggleAttr(panel, "data-kb-ime-expanded", false);
+            toggleAttr(btn, "data-kb-expanded", false);
+          });
+        }
+      }
+    };
+
+    panel.addEventListener("touchstart", onPanelTouchStart, { capture: true, passive: true });
+    panel.addEventListener("touchmove", onPanelTouchMove, { capture: true, passive: true });
+    panel.addEventListener("click", onPanelClickCapture, true);
+    panel.addEventListener("vgp_onbuttonup", onPanelVgpUp, false);
+
+    stampKeyboardStructure(panel);
+
+    this.imeCleanups.set(panel, () => {
+      btn.removeEventListener("mousedown", preventFocus, true);
+      btn.removeEventListener("touchstart", preventFocus, true);
+      btn.removeEventListener("click", toggleExpand, true);
+      btn.removeEventListener("touchend", toggleExpand, true);
+      btn.removeEventListener("vgp_onbuttonup", toggleExpand as EventListener);
+      panel.removeEventListener("touchstart", onPanelTouchStart, true);
+      panel.removeEventListener("touchmove", onPanelTouchMove, true);
+      panel.removeEventListener("click", onPanelClickCapture, true);
+      panel.removeEventListener("vgp_onbuttonup", onPanelVgpUp, false);
+    });
   }
 
   private ensureDragBar(
@@ -2316,6 +2663,8 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
     if (!wantDragBar) {
       this.dragCleanups.get(panel)?.();
       this.dragCleanups.delete(panel);
+      this.imeCleanups.get(panel)?.();
+      this.imeCleanups.delete(panel);
       existing?.remove();
       return;
     }
@@ -2776,7 +3125,8 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
         const imePreeditPx = Number(Math.max(9.6, Math.min(12.6, imeFontPx - 1.6)).toFixed(2));
         const imeRowHeightPx = Math.max(25, Math.min(33, Math.round(effKeyH * 0.66)));
         const imeBottomGap = floatingHere ? "5px" : "3px";
-        const imeRightGuard = compactHere ? "14.5%" : floatingHere ? "8.5%" : "6.5%";
+        const imeRightGuard = "28px";
+        const panelPadCss = floatingHere ? "5px" : "2px";
 
         const imeBaseRgb: [number, number, number] = theme.respectNativeColors ? [14, 20, 27] : theme.keyRgb;
         const imePillAlpha = Number(
@@ -2812,8 +3162,10 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
         kbRoot.style.setProperty("--kb-ime-font-size", `${imeFontPx}px`);
         kbRoot.style.setProperty("--kb-ime-preedit-size", `${imePreeditPx}px`);
         kbRoot.style.setProperty("--kb-ime-row-height", `${imeRowHeightPx}px`);
+        kbRoot.style.setProperty("--kb-ime-preedit-band", "15px");
         kbRoot.style.setProperty("--kb-ime-bottom-gap", imeBottomGap);
         kbRoot.style.setProperty("--kb-ime-right-guard", imeRightGuard);
+        kbRoot.style.setProperty("--kb-panel-pad", panelPadCss);
         kbRoot.style.setProperty("--kb-ime-pill-bg", rgbaString(imeBaseRgb, imePillAlpha));
         kbRoot.style.setProperty("--kb-ime-primary-border", rgbaString(theme.accentRgb, Math.max(0.28, imePillAlpha * 0.75)));
         kbRoot.style.setProperty("--kb-wallpaper-url", wpCssUrl);
@@ -2835,6 +3187,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
         kbRoot.style.setProperty("--kb-pad-span-pct", `${Number((initSpanRatio * 100).toFixed(2))}%`);
         panel.style.setProperty("--key-pointer-background-color", rgbaString(theme.accentRgb, this.cfg.pointerOpacity));
 
+        this.ensureImeChrome(doc, panel);
         this.reconcileKeyboardStructureAndHooks(kbRoot, panel);
         this.ensureUnderlayStack(doc, panel);
         this.ensureDragBar(instance, doc, kbRoot, panel, floatingHere && this.cfg.dragBarEnabled);
@@ -2873,6 +3226,12 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
       if (!p.isConnected) {
         cleanup();
         this.dragCleanups.delete(p);
+      }
+    }
+    for (const [p, cleanup] of Array.from(this.imeCleanups.entries())) {
+      if (!p.isConnected) {
+        cleanup();
+        this.imeCleanups.delete(p);
       }
     }
     for (const [p, obs] of Array.from(this.panelObservers.entries())) {
@@ -2919,6 +3278,9 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
 
     for (const fn of this.dragCleanups.values()) fn();
     this.dragCleanups.clear();
+
+    for (const fn of this.imeCleanups.values()) fn();
+    this.imeCleanups.clear();
 
     for (const fn of this.focusGuardCleanups.values()) fn();
     this.focusGuardCleanups.clear();

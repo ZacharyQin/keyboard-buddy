@@ -416,7 +416,14 @@ export function KbSliderTile({
   const [adjusting, setAdjusting] = useState(false);
   const dragging = useRef(false);
   const lastEmittedRef = useRef(value);
-  const trackRef = useRef<HTMLDivElement | null>(null);
+  const railRef = useRef<HTMLDivElement | null>(null);
+  const gestureRef = useRef<{
+    pointerId: number;
+    mode: "track" | "step";
+    stepDelta: number;
+    startX: number;
+    moved: boolean;
+  } | null>(null);
 
   useEffect(() => {
     if (!dragging.current) {
@@ -449,7 +456,7 @@ export function KbSliderTile({
   const pct = Math.max(0, Math.min(100, ((draft - min) / Math.max(1e-6, max - min)) * 100));
 
   const updateFromClientX = (clientX: number, forceCommit: boolean) => {
-    const el = trackRef.current;
+    const el = railRef.current;
     if (!el || disabled) return;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0) return;
@@ -479,56 +486,95 @@ export function KbSliderTile({
           {adjusting ? `◀ ${draft}${unit} ▶` : `${draft}${unit}`}
         </span>
       </div>
-      <div className="kb-slider-ctrl">
+      <div
+        className="kb-slider-ctrl"
+        onPointerDown={(e) => {
+          if (disabled) return;
+          e.stopPropagation();
+          try { (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId); } catch { /* ignore synthetic/CEF pointerId */ }
+          const stepEl = (e.target as HTMLElement | null)?.closest?.("[data-step-dir]") as HTMLElement | null;
+          if (stepEl) {
+            const dir = stepEl.getAttribute("data-step-dir") === "-1" ? -1 : 1;
+            gestureRef.current = {
+              pointerId: e.pointerId,
+              mode: "step",
+              stepDelta: dir * step,
+              startX: e.clientX,
+              moved: false,
+            };
+            return;
+          }
+          dragging.current = true;
+          gestureRef.current = {
+            pointerId: e.pointerId,
+            mode: "track",
+            stepDelta: 0,
+            startX: e.clientX,
+            moved: true,
+          };
+          updateFromClientX(e.clientX, false);
+        }}
+        onPointerMove={(e) => {
+          const g = gestureRef.current;
+          if (!g || g.pointerId !== e.pointerId || disabled) return;
+          if (g.mode === "step") {
+            if (Math.abs(e.clientX - g.startX) >= 5) {
+              g.mode = "track";
+              g.moved = true;
+              dragging.current = true;
+              updateFromClientX(e.clientX, false);
+            }
+            return;
+          }
+          updateFromClientX(e.clientX, false);
+        }}
+        onPointerUp={(e) => {
+          const g = gestureRef.current;
+          if (!g || g.pointerId !== e.pointerId) return;
+          gestureRef.current = null;
+          if (g.mode === "step" && !g.moved) {
+            if (!disabled) commit(draft + g.stepDelta);
+            return;
+          }
+          dragging.current = false;
+          updateFromClientX(e.clientX, true);
+        }}
+        onPointerCancel={(e) => {
+          const g = gestureRef.current;
+          if (!g || g.pointerId !== e.pointerId) return;
+          gestureRef.current = null;
+          if (dragging.current) {
+            dragging.current = false;
+            onChange(draft);
+          }
+        }}
+      >
         <span
           className="kb-step-btn"
+          data-step-dir="-1"
           role="button"
           aria-label={`${label} -`}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (!disabled) commit(draft - step);
-          }}
+          onClick={(e) => e.stopPropagation()}
         >
           −
         </span>
-        <div
-          ref={trackRef}
-          className="kb-slider-track-wrap"
-          onPointerDown={(e) => {
-            if (disabled) return;
-            e.stopPropagation();
-            dragging.current = true;
-            (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-            updateFromClientX(e.clientX, false);
-          }}
-          onPointerMove={(e) => {
-            if (!dragging.current || disabled) return;
-            updateFromClientX(e.clientX, false);
-          }}
-          onPointerUp={(e) => {
-            if (!dragging.current) return;
-            dragging.current = false;
-            updateFromClientX(e.clientX, true);
-          }}
-          onPointerCancel={() => {
-            if (!dragging.current) return;
-            dragging.current = false;
-            onChange(draft);
-          }}
-        >
+        <div className="kb-slider-track-wrap">
           <div className="kb-slider-track">
-            <div className="kb-slider-fill" style={{ width: `${pct}%` }} />
-            <div className="kb-slider-thumb" style={{ left: `${pct}%` }} />
+            <div
+              className="kb-slider-fill"
+              style={{ width: `calc(14px + (100% - 14px) * ${(pct / 100).toFixed(4)})` }}
+            />
+            <div ref={railRef} className="kb-slider-rail">
+              <div className="kb-slider-thumb" style={{ left: `${pct}%` }} />
+            </div>
           </div>
         </div>
         <span
           className="kb-step-btn"
+          data-step-dir="1"
           role="button"
           aria-label={`${label} +`}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (!disabled) commit(draft + step);
-          }}
+          onClick={(e) => e.stopPropagation()}
         >
           +
         </span>

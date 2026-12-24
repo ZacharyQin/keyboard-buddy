@@ -227,15 +227,36 @@ export class OskSafetyFuse {
  * (e.g. `VirtualKeyboardManager.IsShowingVirtualKeyboard` is a boolean getter in SteamOS 3.6+, whereas
  * calling `vkm.IsShowingVirtualKeyboard?.()` on `false` throws `TypeError: false is not a function`!).
  */
+export function unwrapSteamBoolValue(val: unknown, owner?: unknown, depth = 0): boolean {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "number") return val !== 0 && !Number.isNaN(val);
+  if (typeof val === "function" && depth < 3) {
+    try {
+      return unwrapSteamBoolValue(val.call(owner), owner, depth + 1);
+    } catch {
+      return false;
+    }
+  }
+  const obj = asObj(val);
+  if (!obj || depth >= 3) return false;
+  try {
+    if ("Value" in obj) {
+      return unwrapSteamBoolValue(obj.Value, obj, depth + 1);
+    }
+    if ("m_currentValue" in obj) {
+      return unwrapSteamBoolValue(obj.m_currentValue, obj, depth + 1);
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export function safeBoolPropOrCall(target: unknown, key: string): boolean {
   const obj = asObj(target);
   if (!obj) return false;
   try {
-    const val = obj[key];
-    if (typeof val === "function") {
-      return Boolean(val.call(obj));
-    }
-    return Boolean(val);
+    return unwrapSteamBoolValue(obj[key], obj);
   } catch {
     return false;
   }
@@ -245,11 +266,12 @@ export function isSteamVkmShowing(vkm: unknown): boolean {
   const obj = asObj(vkm);
   if (!obj) return false;
   try {
-    if (Boolean(asObj(obj.m_bIsVirtualKeyboardShowing)?.Value)) {
-      return true;
+    const sub = obj.m_bIsVirtualKeyboardShowing;
+    if (sub !== undefined && sub !== null) {
+      return unwrapSteamBoolValue(sub, obj);
     }
   } catch {
-    /* ignore */
+    /* fall through */
   }
   return safeBoolPropOrCall(obj, "IsShowingVirtualKeyboard");
 }
