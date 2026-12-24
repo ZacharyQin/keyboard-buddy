@@ -24,6 +24,11 @@ export interface FeedbackKey {
   rect: FeedbackRect;
 }
 
+interface ResolvedFeedbackKey {
+  face: HTMLElement;
+  rect: FeedbackRect;
+}
+
 interface Point {
   x: number;
   y: number;
@@ -37,17 +42,19 @@ interface TrailPoint extends Point {
 interface Stroke {
   points: TrailPoint[];
   down: boolean;
+  wasDrawnNonEmpty: boolean;
 }
 
 const HANDS: readonly Hand[] = ["touch", "left", "right"];
 const COLORS: Record<Hand, string> = { touch: "#62d9f5", left: "#7bdcc5", right: "#c2a5ff" };
 export const TAIL_MS = 320;
 export const KEY_MS = 100;
-const MAX_POINTS = 128;
+const MAX_POINTS = 96;
 const SVG = "http://www.w3.org/2000/svg";
+const SHARED_STYLE_ATTR = "data-kb-swipe-shared-style";
 
 const finite = (point: Point) => Number.isFinite(point.x) && Number.isFinite(point.y);
-const coordinate = (value: number) => Number(value.toFixed(2));
+const coordinate = (value: number) => Number(value.toFixed(1));
 
 function parseHexRgb(hex: string): [number, number, number] {
   const m = /^#?([0-9a-f]{6})$/i.exec((hex || "").trim());
@@ -105,23 +112,122 @@ export interface CaptureFeedback {
   finish(status: "completed" | "canceled"): void;
 }
 
-/** Visual-only 60fps curve and key highlight layer aligned in getBoundingClientRect() space. */
+interface PooledSvgEntry {
+  svg: SVGSVGElement;
+  paths: Map<Hand, SVGPathElement[]>;
+  heads: Map<Hand, SVGCircleElement>;
+  owner?: KeyboardFeedback;
+  lastBoxKey: string;
+  lastStrokeScale: number;
+  lastColors: Record<Hand, string>;
+}
+
+const pooledSvgs = new Map<Document, PooledSvgEntry>();
+const mountedStyles = new Set<HTMLStyleElement>();
+
+function ensureSharedSwipeStyle(doc: Document): void {
+  if (!doc.head) return;
+  const existing = doc.head.querySelector<HTMLStyleElement>(`style[${SHARED_STYLE_ATTR}="1"]`);
+  if (existing) {
+    mountedStyles.add(existing);
+    return;
+  }
+  const style = doc.createElement("style");
+  style.setAttribute(SHARED_STYLE_ATTR, "1");
+  style.setAttribute("data-kb-injected", "1");
+  style.textContent =
+    `[data-kb-swipe-key="1"]{` +
+    `background-color:var(--kb-swipe-key-bg,rgba(98,217,245,.64))!important;` +
+    `box-shadow:inset 0 0 0 1.5px rgba(255,255,255,.82)!important;` +
+    `transition:none!important}`;
+  doc.head.append(style);
+  mountedStyles.add(style);
+}
+
+function acquirePooledSvg(doc: Document): PooledSvgEntry {
+  const existing = pooledSvgs.get(doc);
+  if (existing && existing.svg.isConnected) {
+    return existing;
+  }
+  const svg = doc.createElementNS(SVG, "svg");
+  svg.setAttribute("data-kb-swipe-trail", "pooled");
+  svg.setAttribute("data-kb-injected", "1");
+  svg.setAttribute("aria-hidden", "true");
+  svg.style.cssText =
+    "position:fixed;left:0px;top:0px;width:0px;height:0px;opacity:0;pointer-events:none;overflow:hidden;contain:strict;z-index:2147483646";
+
+  const paths = new Map<Hand, SVGPathElement[]>();
+  const heads = new Map<Hand, SVGCircleElement>();
+  const specs: Array<[number, number]> = [
+    [4.4, 0.28],
+    [2.1, 0.92],
+  ];
+  for (const hand of HANDS) {
+    const color = COLORS[hand];
+    const handPaths: SVGPathElement[] = [];
+    for (const [w, op] of specs) {
+      const path = doc.createElementNS(SVG, "path");
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke", color);
+      path.setAttribute("stroke-width", String(w));
+      path.setAttribute("stroke-opacity", String(op));
+      path.setAttribute("stroke-linecap", "round");
+      path.setAttribute("stroke-linejoin", "round");
+      svg.append(path);
+      handPaths.push(path);
+    }
+    paths.set(hand, handPaths);
+    const head = doc.createElementNS(SVG, "circle");
+    head.setAttribute("fill", color);
+    head.setAttribute("r", "4.2");
+    head.setAttribute("opacity", "0");
+    svg.append(head);
+    heads.set(hand, head);
+  }
+
+  doc.body?.append(svg);
+  const entry: PooledSvgEntry = {
+    svg,
+    paths,
+    heads,
+    lastBoxKey: "",
+    lastStrokeScale: 1,
+    lastColors: { ...COLORS },
+  };
+  pooledSvgs.set(doc, entry);
+  return entry;
+}
+
+export function cleanupSharedSwipeFeedback(): void {
+  for (const entry of pooledSvgs.values()) {
+    entry.owner?.dispose();
+    entry.svg.remove();
+  }
+  pooledSvgs.clear();
+  for (const style of mountedStyles) {
+    style.remove();
+  }
+  mountedStyles.clear();
+}
+
+/**
+ * Zero-DOM-Churn 60fps requestAnimationFrame-coalesced swipe curve & key highlight layer.
+ * - Reuses a single persistent `<style>` and `<svg>` per Document so starting/ending swipes causes
+ *   ZERO `document.head` StyleEngine invalidations and ZERO `document.body` MutationObserver storms.
+ */
 export class KeyboardFeedback implements CaptureFeedback {
   private readonly view: Window;
-  private readonly id = `kb-swipe-${Math.random().toString(36).slice(2)}`;
-  private readonly style: HTMLStyleElement;
-  private readonly svg: SVGSVGElement;
+  private readonly pool: PooledSvgEntry;
   private readonly strokes = new Map<Hand, Stroke>();
+  private readonly dirtyHands = new Set<Hand>();
   private readonly hits = new Map<HTMLElement, number>();
   private readonly painted = new Set<HTMLElement>();
-  private readonly paths = new Map<Hand, SVGPathElement[]>();
-  private readonly heads = new Map<Hand, SVGCircleElement>();
+  private readonly resolvedKeys: readonly ResolvedFeedbackKey[];
   private frame: number | undefined;
   private ended = false;
   private disposed = false;
 
   readonly root: HTMLElement;
-  private readonly keys: readonly FeedbackKey[];
   private readonly valid: () => boolean;
 
   constructor(
@@ -132,12 +238,22 @@ export class KeyboardFeedback implements CaptureFeedback {
     strokeScale = 1,
   ) {
     this.root = root;
-    this.keys = keys;
     this.valid = valid;
+    this.resolvedKeys = keys.map(k => {
+      const firstChild = k.element.firstElementChild as HTMLElement | null;
+      const face =
+        firstChild && firstChild.tagName === "DIV" && !firstChild.hasAttribute("parent-row")
+          ? firstChild
+          : k.element;
+      return { face, rect: k.rect };
+    });
+
     const document = root.ownerDocument;
     if (!document.defaultView) throw new Error("native keyboard document unavailable");
     this.view = document.defaultView;
-    const targetPanel = (typeof root.querySelector === "function" ? root.querySelector<HTMLElement>('[data-kb-osk-panel="1"]') : null) || root;
+    const targetPanel =
+      (typeof root.querySelector === "function" ? root.querySelector<HTMLElement>('[data-kb-osk-panel="1"]') : null) ||
+      root;
     const rect = targetPanel.getBoundingClientRect();
     const scale = Number.isFinite(rectToViewportScale) && rectToViewportScale > 0 ? rectToViewportScale : 1;
     const sScale = Number.isFinite(strokeScale) && strokeScale > 0 ? strokeScale : 1;
@@ -149,53 +265,63 @@ export class KeyboardFeedback implements CaptureFeedback {
     };
     const [tr, tg, tb] = parseHexRgb(customColors.touch || COLORS.touch);
 
-    this.style = document.createElement("style");
-    this.style.textContent =
-      `[data-kb-swipe-key="${this.id}"]{` +
-      `background-color:rgba(${tr},${tg},${tb},.72)!important;` +
-      `box-shadow:inset 0 0 0 2px rgba(255,255,255,.78),inset 0 -3px 0 rgba(0,0,0,.24)!important;` +
-      `filter:brightness(1.18)!important;` +
-      `transform:translateY(2px) scale(.96)!important;` +
-      `transform-origin:center!important}`;
-
-    this.svg = document.createElementNS(SVG, "svg");
-    this.svg.setAttribute("data-kb-swipe-trail", this.id);
-    this.svg.setAttribute("aria-hidden", "true");
-    this.svg.setAttribute("viewBox", `${rect.x} ${rect.y} ${rect.width} ${rect.height}`);
-    let radiusCss = "";
-    try {
-      const br = this.view.getComputedStyle(targetPanel)?.borderRadius;
-      if (br && br !== "0px") radiusCss = `border-radius:${br};`;
-    } catch {
-      /* ignore */
+    ensureSharedSwipeStyle(document);
+    const desiredKeyBg = `rgba(${tr},${tg},${tb},.64)`;
+    if (targetPanel.style?.getPropertyValue?.("--kb-swipe-key-bg") !== desiredKeyBg) {
+      targetPanel.style?.setProperty?.("--kb-swipe-key-bg", desiredKeyBg);
     }
-    this.svg.style.cssText = `position:fixed;left:${rect.x * scale}px;top:${rect.y * scale}px;width:${rect.width * scale}px;height:${rect.height * scale}px;${radiusCss}pointer-events:none;overflow:hidden;z-index:2147483646`;
+
+    const pool = acquirePooledSvg(document);
+    if (pool.owner && pool.owner !== this) {
+      pool.owner.dispose();
+    }
+    pool.owner = this;
+    this.pool = pool;
+
+    const isFloating =
+      root.getAttribute?.("data-kb-floating") === "1" || targetPanel.classList?.contains?.("floating");
+    const radiusPx = isFloating ? Math.max(8, Math.round(16 * sScale)) : 0;
+    const rx = Number(rect.x.toFixed(1));
+    const ry = Number(rect.y.toFixed(1));
+    const rw = Number(rect.width.toFixed(1));
+    const rh = Number(rect.height.toFixed(1));
+    const boxKey = `${rx},${ry},${rw},${rh},${scale},${radiusPx}`;
+
+    if (pool.lastBoxKey !== boxKey) {
+      pool.lastBoxKey = boxKey;
+      pool.svg.setAttribute("viewBox", `${rx} ${ry} ${rw} ${rh}`);
+      pool.svg.style.left = `${rx * scale}px`;
+      pool.svg.style.top = `${ry * scale}px`;
+      pool.svg.style.width = `${rw * scale}px`;
+      pool.svg.style.height = `${rh * scale}px`;
+      pool.svg.style.borderRadius = radiusPx > 0 ? `${radiusPx}px` : "0px";
+    }
+    pool.svg.style.opacity = "1";
+
+    const specs: readonly number[] = [4.4, 2.1];
+    const scaleChanged = Math.abs(pool.lastStrokeScale - sScale) > 0.01;
+    if (scaleChanged) pool.lastStrokeScale = sScale;
 
     for (const hand of HANDS) {
       const strokeColor = customColors[hand] || COLORS[hand];
-      const paths: SVGPathElement[] = [];
-      for (let layer = 0; layer < 3; layer++) {
-        const path = document.createElementNS(SVG, "path");
-        path.setAttribute("fill", "none");
-        path.setAttribute("stroke", strokeColor);
-        path.setAttribute("stroke-width", String(Number(((2 + layer * 1.5) * sScale).toFixed(2))));
-        path.setAttribute("stroke-opacity", String(layer === 0 ? 0.92 : layer === 1 ? 0.45 : 0.2));
-        path.setAttribute("stroke-linecap", "round");
-        path.setAttribute("stroke-linejoin", "round");
-        this.svg.append(path);
-        paths.push(path);
+      const colorChanged = pool.lastColors[hand] !== strokeColor;
+      if (colorChanged) pool.lastColors[hand] = strokeColor;
+      const handPaths = pool.paths.get(hand) || [];
+      for (let i = 0; i < handPaths.length; i++) {
+        const p = handPaths[i];
+        p.setAttribute("d", "");
+        if (colorChanged) p.setAttribute("stroke", strokeColor);
+        if (scaleChanged) p.setAttribute("stroke-width", String(Number((specs[i] * sScale).toFixed(2))));
       }
-      this.paths.set(hand, paths);
-      const head = document.createElementNS(SVG, "circle");
-      head.setAttribute("fill", strokeColor);
-      head.setAttribute("r", String(Number((4.5 * sScale).toFixed(2))));
-      head.setAttribute("opacity", "0");
-      this.svg.append(head);
-      this.heads.set(hand, head);
-      this.strokes.set(hand, { points: [], down: false });
+      const head = pool.heads.get(hand);
+      if (head) {
+        head.setAttribute("opacity", "0");
+        if (colorChanged) head.setAttribute("fill", strokeColor);
+        if (scaleChanged) head.setAttribute("r", String(Number((4.2 * sScale).toFixed(2))));
+      }
+      this.strokes.set(hand, { points: [], down: false, wasDrawnNonEmpty: false });
     }
-    document.head.append(this.style);
-    document.body.append(this.svg);
+
     document.addEventListener("visibilitychange", this.onVisibility);
     this.view.addEventListener("blur", this.onBlur);
   }
@@ -217,12 +343,15 @@ export class KeyboardFeedback implements CaptureFeedback {
     if (!stroke) return;
     const now = performance.now();
     const prev = stroke.points[stroke.points.length - 1];
+    if (prev && prev.seg === point.seg && Math.hypot(point.x - prev.x, point.y - prev.y) < 1.2 && now - prev.at < 8) {
+      return;
+    }
     const sameSeg = prev && (point.seg === undefined || prev.seg === undefined || point.seg === prev.seg);
     stroke.down = true;
     stroke.points.push({ x: point.x, y: point.y, seg: point.seg, at: now });
     if (stroke.points.length > MAX_POINTS) stroke.points.splice(0, stroke.points.length - MAX_POINTS);
     this.paintKey(sameSeg ? prev : undefined, point, now);
-    this.draw(hand);
+    this.dirtyHands.add(hand);
     this.schedule();
   }
 
@@ -230,51 +359,64 @@ export class KeyboardFeedback implements CaptureFeedback {
     const stroke = this.strokes.get(hand);
     if (!stroke) return;
     stroke.down = false;
-    this.draw(hand);
+    this.dirtyHands.add(hand);
     this.schedule();
   }
 
   finish(status: "completed" | "canceled"): void {
     if (this.ended) return;
     this.ended = true;
-    for (const hand of HANDS) this.release(hand);
+    for (const hand of HANDS) {
+      const s = this.strokes.get(hand);
+      if (s && (s.down || s.points.length > 0)) {
+        s.down = false;
+        this.dirtyHands.add(hand);
+      }
+    }
     if (status === "canceled") this.dispose();
     else this.schedule();
   }
 
   private paintKey(prev: Point | undefined, curr: Point, now: number): void {
-    for (const key of this.keys) {
+    const until = now + KEY_MS;
+    for (let i = 0; i < this.resolvedKeys.length; i++) {
+      const key = this.resolvedKeys[i];
+      const r = key.rect;
       const hit = prev
-        ? crossesKey(prev, curr, key.rect)
-        : curr.x >= key.rect.x && curr.x <= key.rect.x + key.rect.width && curr.y >= key.rect.y && curr.y <= key.rect.y + key.rect.height;
+        ? crossesKey(prev, curr, r)
+        : curr.x >= r.x && curr.x <= r.x + r.width && curr.y >= r.y && curr.y <= r.y + r.height;
       if (!hit) continue;
-      const firstChild = key.element.firstElementChild as HTMLElement | null;
-      const face =
-        firstChild && firstChild.tagName === "DIV" && !firstChild.hasAttribute("parent-row")
-          ? firstChild
-          : key.element;
-      face.setAttribute("data-kb-swipe-key", this.id);
-      this.hits.set(face, now + KEY_MS);
-      this.painted.add(face);
+      const face = key.face;
+      if (!this.painted.has(face)) {
+        face.setAttribute("data-kb-swipe-key", "1");
+        this.painted.add(face);
+      }
+      this.hits.set(face, until);
     }
   }
 
   private draw(hand: Hand): void {
+    if (this.pool.owner !== this) return;
     const stroke = this.strokes.get(hand);
-    const points = stroke?.points || [];
-    const path = smoothPath(points);
-    for (const node of this.paths.get(hand) || []) node.setAttribute("d", path);
-    const head = this.heads.get(hand);
+    if (!stroke) return;
+    const points = stroke.points;
+    if (!points.length && !stroke.wasDrawnNonEmpty && !this.dirtyHands.has(hand)) {
+      return;
+    }
+    const path = points.length ? smoothPath(points) : "";
+    for (const node of this.pool.paths.get(hand) || []) node.setAttribute("d", path);
+    const head = this.pool.heads.get(hand);
     const last = points[points.length - 1];
     if (head) {
-      if (last && stroke?.down) {
+      if (last && stroke.down) {
         head.setAttribute("cx", String(coordinate(last.x)));
         head.setAttribute("cy", String(coordinate(last.y)));
         head.setAttribute("opacity", "1");
-      } else {
+      } else if (stroke.wasDrawnNonEmpty || this.dirtyHands.has(hand)) {
         head.setAttribute("opacity", "0");
       }
     }
+    stroke.wasDrawnNonEmpty = points.length > 0;
   }
 
   private schedule(): void {
@@ -296,16 +438,34 @@ export class KeyboardFeedback implements CaptureFeedback {
         this.painted.delete(element);
       }
     }
+    let anyActivePoints = false;
     for (const hand of HANDS) {
       const stroke = this.strokes.get(hand)!;
-      stroke.points = stroke.points.filter(point => point.at + TAIL_MS > now);
-      this.draw(hand);
+      if (stroke.points.length > 0) {
+        const cutoff = now - TAIL_MS;
+        let dropCount = 0;
+        while (dropCount < stroke.points.length && stroke.points[dropCount].at <= cutoff) {
+          dropCount++;
+        }
+        if (dropCount > 0) {
+          stroke.points.splice(0, dropCount);
+          this.dirtyHands.add(hand);
+        }
+      }
+      if (stroke.points.length > 0) anyActivePoints = true;
+      if (this.dirtyHands.has(hand) || stroke.points.length > 0 || stroke.wasDrawnNonEmpty) {
+        this.draw(hand);
+      }
     }
-    if (this.ended && !this.hits.size && HANDS.every(hand => !this.strokes.get(hand)!.points.length)) {
+    this.dirtyHands.clear();
+
+    if (this.ended && !this.hits.size && !anyActivePoints) {
       this.dispose();
       return;
     }
-    this.schedule();
+    if (anyActivePoints || this.hits.size > 0) {
+      this.schedule();
+    }
   }
 
   private onVisibility = (): void => {
@@ -322,7 +482,15 @@ export class KeyboardFeedback implements CaptureFeedback {
     this.root.ownerDocument.removeEventListener("visibilitychange", this.onVisibility);
     for (const element of this.painted) element.removeAttribute("data-kb-swipe-key");
     this.painted.clear();
-    this.style.remove();
-    this.svg.remove();
+    this.hits.clear();
+    this.dirtyHands.clear();
+    if (this.pool.owner === this) {
+      this.pool.owner = undefined;
+      this.pool.svg.style.opacity = "0";
+      for (const hand of HANDS) {
+        for (const p of this.pool.paths.get(hand) || []) p.setAttribute("d", "");
+        this.pool.heads.get(hand)?.setAttribute("opacity", "0");
+      }
+    }
   }
 }

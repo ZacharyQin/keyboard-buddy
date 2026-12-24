@@ -1,7 +1,7 @@
 import { swipeDecodeTrace } from "../backend";
 import type { PluginState } from "../types";
 // @ts-expect-error Node test runner resolves explicit TypeScript modules.
-import { KeyboardFeedback, type FeedbackKey } from "./feedback.ts";
+import { cleanupSharedSwipeFeedback, KeyboardFeedback, type FeedbackKey } from "./feedback.ts";
 import {
   DualPadSwipeCapture,
   extractSwipeGeometry,
@@ -51,6 +51,7 @@ export class InputCoordinator {
     this.state = state;
     if (!state?.swipe?.enabled) {
       this.teardown();
+    cleanupSharedSwipeFeedback();
       return;
     }
     if (!this.watcher) this.startWatcher();

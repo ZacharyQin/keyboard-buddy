@@ -1234,6 +1234,19 @@ export class OskAppearanceController {
     stampKeyboardStructure(panel);
 
     if (!this.panelObservers.has(panel) && typeof MutationObserver !== "undefined") {
+      const isPadCursorLayerNode = (node: Node): node is HTMLElement => {
+        if (node.nodeType !== 1) return false;
+        const el = node as HTMLElement;
+        if (el.hasAttribute("data-kb-pad-layer")) return true;
+        return (
+          el.tagName === "DIV" &&
+          !el.hasAttribute("data-kb-row") &&
+          !el.hasAttribute("data-kb-ime-row") &&
+          !el.hasAttribute("data-kb-injected") &&
+          el.childElementCount === 1 &&
+          el.firstElementChild?.tagName?.toLowerCase() === "svg"
+        );
+      };
       const obs = new MutationObserver((mutations) => {
         if (this.disposed || !panel.isConnected || !panel.hasAttribute("data-kb-osk-panel")) return;
         let needFullPanelPass = false;
@@ -1243,8 +1256,26 @@ export class OskAppearanceController {
             if (target?.nodeType === 1 && target.hasAttribute("data-key")) {
               stampKeyButton(target);
             }
-          } else if (m.type === "childList" && (m.addedNodes.length > 0 || m.removedNodes.length > 0)) {
-            needFullPanelPass = true;
+          } else if (m.type === "childList") {
+            for (let i = 0; i < m.addedNodes.length; i++) {
+              const n = m.addedNodes[i];
+              if (n.nodeType !== 1) continue;
+              if (isPadCursorLayerNode(n)) {
+                n.setAttribute("data-kb-pad-layer", "1");
+              } else if (!(n as HTMLElement).hasAttribute("data-kb-injected")) {
+                needFullPanelPass = true;
+              }
+            }
+            if (!needFullPanelPass) {
+              for (let i = 0; i < m.removedNodes.length; i++) {
+                const n = m.removedNodes[i];
+                if (n.nodeType !== 1) continue;
+                if (!isPadCursorLayerNode(n) && !(n as HTMLElement).hasAttribute("data-kb-injected")) {
+                  needFullPanelPass = true;
+                  break;
+                }
+              }
+            }
           }
         }
         if (needFullPanelPass) {
@@ -1298,12 +1329,13 @@ export class OskAppearanceController {
           y: number,
           controller: number,
         ) => {
+          const wasPadActive = Boolean(padState?.active);
           const livePanel = kbNode.m_keyboardDiv as HTMLElement | undefined;
-          if (!this.disposed && active && livePanel?.hasAttribute?.("data-kb-osk-panel")) {
-            for (const raw of Array.from(livePanel.children)) {
-              const ch = raw as HTMLElement;
+          if (!this.disposed && active && !wasPadActive && livePanel?.hasAttribute?.("data-kb-osk-panel")) {
+            const children = livePanel.children;
+            for (let i = 0; i < children.length; i++) {
+              const ch = children[i] as HTMLElement;
               if (
-                ch.nodeType === 1 &&
                 ch.tagName === "DIV" &&
                 !ch.hasAttribute("data-kb-pad-layer") &&
                 !ch.hasAttribute("data-kb-row") &&
@@ -1477,11 +1509,10 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
 }
 [data-kb-styled="1"] [data-kb-osk-panel="1"] {
   position: relative;
-  isolation: isolate;
   background: transparent !important;
   background-color: transparent !important;
-  backdrop-filter: blur(var(--kb-backdrop-blur, 0px));
-  -webkit-backdrop-filter: blur(var(--kb-backdrop-blur, 0px));
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 [data-kb-floating="1"] [data-kb-osk-panel="1"] {
   position: fixed !important;
@@ -1501,21 +1532,25 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   transform: none !important;
 }
 
-/* 60fps GPU-composited drag mode: zero backdrop-blur framebuffer re-sampling & zero CSS transition lag */
+/* 60fps GPU-composited drag & active trackpad mode: zero backdrop-blur re-sampling & zero CSS transition lag */
 [data-kb-dragging="1"] [data-kb-osk-panel="1"],
-[data-kb-dragging="1"] [data-kb-keycap="1"] {
+[data-kb-dragging="1"] [data-kb-keycap="1"],
+[data-kb-osk-panel="1"][data-kb-pad-active="1"] [data-kb-keycap="1"] {
   transition: none !important;
 }
 [data-kb-dragging="1"] [data-kb-osk-panel="1"] {
+  will-change: transform !important;
+}
+[data-kb-dragging="1"] .kb-osk-underlay-stack {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
-  will-change: transform !important;
 }
 
 /* Width-Adaptive Single-Pad Coverage Span (Frame-0 .Panel fallback + stamped [data-kb-pad-layer="1"]) */
 [data-kb-styled="1"] [data-kb-pad-layer="1"],
 [data-kb-styled="1"] [data-kb-std-layout="1"] > .Panel:not(.Row_0):not(.Row_1):not(.Row_2):not(.Row_3):not(.Row_4):not(.Row_IME) {
   width: var(--kb-pad-span-pct, 55%) !important;
+  z-index: 5 !important;
 }
 
 /* Suppress white key focus ring at rest in Passive Touch-First mode, while keeping active trackpad hover crisp */
@@ -1530,11 +1565,15 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
 
 /* Fluid Row & Symmetric Horizontal/Vertical Key Spacing */
 [data-kb-styled="1"] [data-kb-row] {
+  position: relative;
+  z-index: 1;
   background: transparent !important;
   background-color: transparent !important;
   margin: 0 !important;
 }
 [data-kb-styled="1"] [data-kb-subpanel="1"] {
+  position: relative;
+  z-index: 1;
   background: transparent !important;
   background-color: transparent !important;
 }
@@ -1624,6 +1663,8 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
 
 /* Row_IME Translucent Candidate Pills + Right/Bottom Guard Clear of Backspace */
 [data-kb-styled="1"] [data-kb-ime-row="1"] {
+  position: relative;
+  z-index: 2;
   min-height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px)) !important;
   max-height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px)) !important;
   margin: 0 0 var(--kb-ime-bottom-gap, 5px) 0 !important;
@@ -1733,10 +1774,14 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
 [data-kb-styled="1"] .kb-osk-underlay-stack {
   position: absolute;
   inset: 0;
-  z-index: -1;
+  z-index: 0;
   border-radius: inherit;
   overflow: hidden;
   pointer-events: none;
+  contain: strict;
+  transform: translateZ(0);
+  backdrop-filter: blur(var(--kb-backdrop-blur, 0px));
+  -webkit-backdrop-filter: blur(var(--kb-backdrop-blur, 0px));
 }
 [data-kb-styled="1"] .kb-osk-layer-wallpaper {
   position: absolute;

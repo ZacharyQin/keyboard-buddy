@@ -577,11 +577,34 @@ export function watchKeyboards(
       if (observedDocs.has(doc) || typeof MutationObserver === "undefined") continue;
       const target = doc.body || doc.documentElement;
       if (!target) continue;
+      const isIgnorableTransientNode = (node: Node): boolean => {
+        if (node.nodeType !== 1) return true;
+        const el = node as HTMLElement;
+        if (
+          el.hasAttribute("data-kb-injected") ||
+          el.hasAttribute("data-kb-swipe-trail") ||
+          el.hasAttribute("data-kb-pad-layer")
+        ) {
+          return true;
+        }
+        if (el.tagName === "DIV" && el.childElementCount === 1 && el.firstElementChild?.tagName?.toLowerCase() === "svg") {
+          return true;
+        }
+        return false;
+      };
       const observer = new MutationObserver(mutations => {
         for (const m of mutations) {
-          if (m.addedNodes.length > 0 || m.removedNodes.length > 0) {
-            queueScan();
-            return;
+          for (let i = 0; i < m.addedNodes.length; i++) {
+            if (!isIgnorableTransientNode(m.addedNodes[i])) {
+              queueScan();
+              return;
+            }
+          }
+          for (let i = 0; i < m.removedNodes.length; i++) {
+            if (!isIgnorableTransientNode(m.removedNodes[i])) {
+              queueScan();
+              return;
+            }
           }
         }
       });
@@ -1229,6 +1252,14 @@ export class DualPadSwipeCapture {
   private streamLengths: { left: number; right: number } = { left: 0, right: 0 };
   private segIds: { left: number; right: number } = { left: -1, right: -1 };
   private inputScale = 1.25;
+  private cachedPanelMetrics?: {
+    kbRect?: { x: number; y: number; width: number; height: number };
+    spanRatio: number;
+    at: number;
+  };
+  private lastSeenPadPos: { left?: { x: number; y: number }; right?: { x: number; y: number } } = {};
+  private lastSeenRawForSubframe: { left?: { x: number; y: number }; right?: { x: number; y: number } } = {};
+  private touchExpiryTimers: { left?: ReturnType<typeof setTimeout>; right?: ReturnType<typeof setTimeout> } = {};
   private feedbackView?: CaptureFeedback;
   private trailStarted = false;
   private handoffTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1240,6 +1271,67 @@ export class DualPadSwipeCapture {
 
   setGeometry(geometry: SwipeGeometry): void {
     this.geometry = geometry;
+    this.cachedPanelMetrics = undefined;
+  }
+
+  private getPanelMetrics(forceRefresh = false): {
+    kbRect?: { x: number; y: number; width: number; height: number };
+    spanRatio: number;
+  } {
+    const now = performance.now();
+    if (
+      !forceRefresh &&
+      this.cachedPanelMetrics &&
+      (this.handPressed.left !== undefined ||
+        this.handPressed.right !== undefined ||
+        now - this.cachedPanelMetrics.at < 250)
+    ) {
+      return this.cachedPanelMetrics;
+    }
+    const measured = measureKeyboardPanelAndSpan(this.binding);
+    const rectSnap = measured.kbRect
+      ? {
+          x: measured.kbRect.x,
+          y: measured.kbRect.y,
+          width: measured.kbRect.width,
+          height: measured.kbRect.height,
+        }
+      : undefined;
+    this.cachedPanelMetrics = { kbRect: rectSnap, spanRatio: measured.spanRatio, at: now };
+    return this.cachedPanelMetrics;
+  }
+
+  private clearTouchExpiryTimer(hand: "left" | "right"): void {
+    const t = this.touchExpiryTimers[hand];
+    if (t !== undefined) {
+      clearTimeout(t);
+      delete this.touchExpiryTimers[hand];
+    }
+  }
+
+  private armTouchExpiryTimer(hand: "left" | "right"): void {
+    this.clearTouchExpiryTimer(hand);
+    this.touchExpiryTimers[hand] = setTimeout(() => {
+      delete this.touchExpiryTimers[hand];
+      if (this.disposed || this.handPressed[hand]) return;
+      const padObj = hand === "left" ? this.binding.keyboard.m_leftTrackpad : this.binding.keyboard.m_rightTrackpad;
+      if (!padObj?.active) {
+        this.touching[hand] = false;
+        if (
+          this.swipeClaimed &&
+          this.handoffTimer !== undefined &&
+          !this.handPressed.left &&
+          !this.handPressed.right &&
+          !this.touching.left &&
+          !this.touching.right &&
+          this.options.handoffGraceMs === undefined &&
+          this.getPanelMetrics(false).spanRatio >= 0.99
+        ) {
+          this.clearHandoffTimer();
+          this.completeIfValid();
+        }
+      }
+    }, 115);
   }
 
   constructor(binding: KeyboardBinding, geometry: SwipeGeometry, options: PadCaptureOptions) {
@@ -1373,6 +1465,7 @@ export class DualPadSwipeCapture {
     source: number,
   ): void {
     if (this.handPressed[hand]) return;
+    this.getPanelMetrics(true);
     this.clearHandoffTimer();
     this.ensureSession();
     purgeLongPressSlots(this.binding, [source]);
@@ -1491,7 +1584,7 @@ export class DualPadSwipeCapture {
 
     if (!this.handPressed.left && !this.handPressed.right && this.trace) {
       const otherHand = hand === "left" ? "right" : "left";
-      const { spanRatio } = measureKeyboardPanelAndSpan(this.binding);
+      const { spanRatio } = this.getPanelMetrics(false);
       const singlePadFullCoverage =
         this.options.handoffGraceMs === undefined && spanRatio >= 0.99 && !this.touching[otherHand];
       const grace = singlePadFullCoverage ? 0 : (this.options.handoffGraceMs ?? BIMANUAL_HANDOFF_MS);
@@ -1606,7 +1699,10 @@ export class DualPadSwipeCapture {
     if (tHand) {
       this.touching[tHand] = down;
       if (!down) {
+        this.clearTouchExpiryTimer(tHand);
         this.lastHoverCoords[tHand] = undefined;
+        this.lastSeenPadPos[tHand] = undefined;
+        this.lastSeenRawForSubframe[tHand] = undefined;
         if (
           this.swipeClaimed &&
           this.handoffTimer !== undefined &&
@@ -1615,7 +1711,7 @@ export class DualPadSwipeCapture {
           !this.touching.left &&
           !this.touching.right &&
           this.options.handoffGraceMs === undefined &&
-          measureKeyboardPanelAndSpan(this.binding).spanRatio >= 0.99
+          this.getPanelMetrics(false).spanRatio >= 0.99
         ) {
           this.clearHandoffTimer();
           this.completeIfValid();
@@ -1658,7 +1754,7 @@ export class DualPadSwipeCapture {
           let hover = this.currentHoverCoords(pHand);
           if (!hover) {
             const raw = this.lastRawAnalog[pHand];
-            const { kbRect, spanRatio } = measureKeyboardPanelAndSpan(this.binding);
+            const { kbRect, spanRatio } = this.getPanelMetrics(false);
             if (kbRect && (raw.x !== 0 || raw.y !== 0)) {
               const projected = projectTrackpadAnalog(pHand, raw.x, raw.y, kbRect, this.inputScale, spanRatio);
               if (projected) {
@@ -1700,7 +1796,7 @@ export class DualPadSwipeCapture {
     rawY: number,
   ): { x: number; y: number } | undefined {
     const position = hand === "left" ? this.binding.keyboard.m_leftTrackpad : this.binding.keyboard.m_rightTrackpad;
-    const { kbRect, spanRatio } = measureKeyboardPanelAndSpan(this.binding);
+    const { kbRect, spanRatio } = this.getPanelMetrics(false);
 
     const clampedToPopup =
       Boolean(this.handPressed[hand]?.extendedMenuOpened) || isPadClampedToExtendedPopup(this.binding, hand);
@@ -1710,14 +1806,28 @@ export class DualPadSwipeCapture {
     }
 
     if (position?.active && Number.isFinite(position.x) && Number.isFinite(position.y)) {
-      if (!clampedToPopup && kbRect && kbRect.width > 0 && Math.abs(rawX) > 0.15) {
+      const prevPos = this.lastSeenPadPos[hand];
+      const prevRaw = this.lastSeenRawForSubframe[hand];
+      const posChanged = !prevPos || Math.abs(position.x - prevPos.x) > 0.05 || Math.abs(position.y - prevPos.y) > 0.05;
+      const rawChanged =
+        Boolean(prevRaw) && (Math.abs(rawX - prevRaw!.x) > 0.002 || Math.abs(rawY - prevRaw!.y) > 0.002);
+      this.lastSeenPadPos[hand] = { x: position.x, y: position.y };
+      this.lastSeenRawForSubframe[hand] = { x: rawX, y: rawY };
+
+      // Between 60Hz rAF cursor updates, Valve's `position.x/y` stands still while 250Hz `(rawX, rawY)` advances:
+      // project directly via cached `kbRect` (0 DOM reflows!) for sub-frame smooth trajectories.
+      if (!posChanged && rawChanged && !clampedToPopup && kbRect && kbRect.width > 0 && (rawX !== 0 || rawY !== 0)) {
+        return projectTrackpadAnalog(hand, rawX, rawY, kbRect, this.inputScale, spanRatio);
+      }
+
+      if (posChanged && !clampedToPopup && kbRect && kbRect.width > 0 && Math.abs(rawX) > 0.2) {
         const spanW = kbRect.width * spanRatio;
         const left = hand === "left" ? kbRect.x : kbRect.x + kbRect.width * (1 - spanRatio);
         const tx = (position.x - left) / spanW;
         const unclamped = 2 * tx - 1;
         if (Math.abs(unclamped) < 0.96) {
           const est = unclamped / rawX;
-          if (Number.isFinite(est) && est >= 0.5 && est <= 2.5) {
+          if (Number.isFinite(est) && est >= 1.0 && est <= 1.6) {
             this.inputScale = est;
           }
         }
@@ -1737,6 +1847,7 @@ export class DualPadSwipeCapture {
     if (!hand) return;
 
     this.touching[hand] = true;
+    this.armTouchExpiryTimer(hand);
     this.lastRawAnalog[hand] = { x: rawX, y: rawY };
     const press = this.handPressed[hand];
     if (press) {
@@ -1765,7 +1876,7 @@ export class DualPadSwipeCapture {
         return;
       }
 
-      const { kbRect, spanRatio } = measureKeyboardPanelAndSpan(this.binding);
+      const { kbRect, spanRatio } = this.getPanelMetrics(false);
       if (brokeOutByRawY && kbRect && (rawX !== 0 || rawY !== 0)) {
         const projected = projectTrackpadAnalog(hand, rawX, rawY, kbRect, this.inputScale, spanRatio);
         if (projected) {
@@ -1866,6 +1977,8 @@ export class DualPadSwipeCapture {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clearTouchExpiryTimer("left");
+    this.clearTouchExpiryTimer("right");
     try {
       this.binding.root.removeAttribute?.("data-kb-pad-swipe-active");
       this.binding.keyboard.m_keyboardDiv?.removeAttribute?.("data-kb-pad-swipe-active");

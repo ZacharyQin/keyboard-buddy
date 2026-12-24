@@ -1482,7 +1482,9 @@ export const kbStyles = `
   top: 0;
   bottom: 0;
   pointer-events: none;
-  overflow: visible;
+  overflow: hidden;
+  border-radius: inherit;
+  contain: layout paint;
   z-index: 12;
 }
 .kb-fullpage .kb-sim-pad-layer.is-left {

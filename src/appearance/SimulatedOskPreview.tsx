@@ -970,17 +970,28 @@ export function SimulatedOskPreview({
 
     const doc = panelEl.ownerDocument || document;
     const win = (doc.defaultView || (typeof window !== "undefined" ? window : undefined)) as any;
-    const candidateWins = [win, win?.opener, typeof window !== "undefined" ? (window as any) : undefined].filter(Boolean);
+    const sharedWin = typeof window !== "undefined" ? (window as any) : undefined;
+    // IMPORTANT: `SP` (`doc.defaultView`) has a stub `SteamUIStore` WITHOUT `m_GamepadNavigationManager` (`spNavSources: 0`)
+    // and without `SteamClient.Input`! Prioritize `SharedJSContext` (`sharedWin`) and require real `m_rgGamepadInputSources`.
+    const candidateWins = [sharedWin, sharedWin?.opener, win?.opener, win].filter(Boolean);
     let steamUiStore: any;
     let steamClientInput: any;
     for (const w of candidateWins) {
-      if (!steamUiStore && w?.SteamUIStore) steamUiStore = w.SteamUIStore;
-      if (!steamClientInput && w?.SteamClient?.Input) steamClientInput = w.SteamClient.Input;
+      if (
+        !steamUiStore &&
+        Array.isArray(w?.SteamUIStore?.m_GamepadNavigationManager?.m_rgGamepadInputSources) &&
+        w.SteamUIStore.m_GamepadNavigationManager.m_rgGamepadInputSources.length > 0
+      ) {
+        steamUiStore = w.SteamUIStore;
+      }
+      if (!steamClientInput && typeof w?.SteamClient?.Input?.SetKeyboardActionset === "function") {
+        steamClientInput = w.SteamClient.Input;
+      }
     }
-    if (!steamClientInput) {
-      for (const uiWin of steamUiStore?.m_WindowStore?.SteamUIWindows || []) {
-        if (uiWin?.BrowserWindow?.SteamClient?.Input) {
-          steamClientInput = uiWin.BrowserWindow.SteamClient.Input;
+    if (!steamUiStore) {
+      for (const w of candidateWins) {
+        if (w?.SteamUIStore) {
+          steamUiStore = w.SteamUIStore;
           break;
         }
       }
@@ -1102,12 +1113,55 @@ export function SimulatedOskPreview({
       }
     };
 
+    let cachedRects: {
+      at: number;
+      panel: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+      leftW: number;
+      leftH: number;
+      rightW: number;
+      rightH: number;
+    } | null = null;
+    let cursorRafId: number | undefined;
+    const dirtyVisualHands = new Set<PadHand>();
+
+    const getSimRects = (force = false) => {
+      const now = performance.now();
+      if (!force && cachedRects && (pressed.left || pressed.right || now - cachedRects.at < 180)) {
+        return cachedRects;
+      }
+      const livePanel = oskRef.current;
+      if (!livePanel) return null;
+      const pr = livePanel.getBoundingClientRect();
+      if (pr.width <= 20 || pr.height <= 20) return null;
+      const ll = leftPadLayerRef.current?.getBoundingClientRect();
+      const rl = rightPadLayerRef.current?.getBoundingClientRect();
+      const spanW = pr.width * latestSimBridgeRef.current.padSpanRatio;
+      cachedRects = {
+        at: now,
+        panel: {
+          left: pr.left,
+          top: pr.top,
+          right: pr.right,
+          bottom: pr.bottom,
+          width: pr.width,
+          height: pr.height,
+        },
+        leftW: ll && ll.width > 10 ? ll.width : spanW,
+        leftH: ll && ll.height > 10 ? ll.height : pr.height,
+        rightW: rl && rl.width > 10 ? rl.width : spanW,
+        rightH: rl && rl.height > 10 ? rl.height : pr.height,
+      };
+      return cachedRects;
+    };
+
     const hidePadCursor = (hand: PadHand) => {
       if (hideTimers[hand] !== undefined) {
         clearTimeout(hideTimers[hand]);
         hideTimers[hand] = undefined;
       }
       padActive[hand] = false;
+      touching[hand] = false;
+      dirtyVisualHands.delete(hand);
       const curSvg = hand === "left" ? leftPadCursorRef.current : rightPadCursorRef.current;
       if (curSvg) {
         curSvg.style.opacity = "0";
@@ -1115,12 +1169,50 @@ export function SimulatedOskPreview({
       setHoveredNode(hand, null);
     };
 
-    const updateCursorAndHover = (hand: PadHand, rx: number, ry: number): { x: number; y: number } | undefined => {
-      const livePanel = oskRef.current;
-      if (!livePanel) return undefined;
-      const panelRect = livePanel.getBoundingClientRect();
-      if (panelRect.width <= 20 || panelRect.height <= 20) return undefined;
+    const renderCursorAndHoverNow = (hand: PadHand) => {
+      if (disposed || !padActive[hand]) return;
+      const rects = getSimRects(false);
+      if (!rects) return;
+      const br = latestSimBridgeRef.current;
+      const raw = lastRaw[hand];
+      const curSvg = hand === "left" ? leftPadCursorRef.current : rightPadCursorRef.current;
+      if (curSvg) {
+        const lw = hand === "left" ? rects.leftW : rects.rightW;
+        const lh = hand === "left" ? rects.leftH : rects.rightH;
+        const sz = br.simCursorSize;
+        const nx = 0.5 * (1 + clampNum(raw.x * 1.25, -1, 1));
+        const ny = 0.5 * (1 - clampNum(raw.y * 1.25, -1, 1));
+        const lx = clampNum(nx * lw - 0.5 * sz, 0, Math.max(0, lw - sz));
+        const ly = clampNum(ny * lh - 0.5 * sz, 0, Math.max(0, lh - sz));
+        const scale = pressed[hand] ? 0.84 : 1;
+        curSvg.style.opacity = "1";
+        curSvg.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0) scale(${scale})`;
+      }
+      const pt = lastClient[hand];
+      if (pt) {
+        const hitNode = br.hitSimTargetAtPoint(pt.x, pt.y);
+        setHoveredNode(hand, hitNode);
+      }
+    };
 
+    const flushDirtyCursors = () => {
+      cursorRafId = undefined;
+      for (const h of Array.from(dirtyVisualHands)) {
+        dirtyVisualHands.delete(h);
+        renderCursorAndHoverNow(h);
+      }
+    };
+
+    const updateCursorAndHover = (
+      hand: PadHand,
+      rx: number,
+      ry: number,
+      immediateDom = false,
+    ): { x: number; y: number } | undefined => {
+      const wasInactive = !padActive[hand];
+      const rects = getSimRects(wasInactive);
+      if (!rects) return undefined;
+      const panelRect = rects.panel;
       const br = latestSimBridgeRef.current;
       const pt = projectTrackpadAnalog(
         hand,
@@ -1135,29 +1227,35 @@ export function SimulatedOskPreview({
       const cyClient = clampNum(pt.y, panelRect.top + 1, panelRect.bottom - 1);
       lastClient[hand] = { x: cxClient, y: cyClient };
       padActive[hand] = true;
-
-      const layerEl = hand === "left" ? leftPadLayerRef.current : rightPadLayerRef.current;
-      const curSvg = hand === "left" ? leftPadCursorRef.current : rightPadCursorRef.current;
-      if (layerEl && curSvg) {
-        const lr = layerEl.getBoundingClientRect();
-        const sz = br.simCursorSize;
-        const nx = 0.5 * (1 + clampNum(rx * 1.25, -1, 1));
-        const ny = 0.5 * (1 - clampNum(ry * 1.25, -1, 1));
-        const lx = clampNum(nx * lr.width - 0.5 * sz, 0, Math.max(0, lr.width - sz));
-        const ly = clampNum(ny * lr.height - 0.5 * sz, 0, Math.max(0, lr.height - sz));
-        const scale = pressed[hand] ? 0.84 : 1;
-        curSvg.style.opacity = "1";
-        curSvg.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0) scale(${scale})`;
-      }
+      touching[hand] = true;
 
       if (hideTimers[hand] !== undefined) clearTimeout(hideTimers[hand]);
       hideTimers[hand] = setTimeout(() => {
         hideTimers[hand] = undefined;
-        if (!pressed[hand]) hidePadCursor(hand);
-      }, 100);
+        if (!pressed[hand]) {
+          hidePadCursor(hand);
+          if (
+            padSwipeSess?.claimed &&
+            handoffTimer !== undefined &&
+            !pressed.left &&
+            !pressed.right &&
+            !touching.left &&
+            !touching.right &&
+            latestSimBridgeRef.current.padSpanRatio >= 0.99
+          ) {
+            commitPadSwipeNow();
+          }
+        }
+      }, 105);
 
-      const hitNode = br.hitSimTargetAtPoint(cxClient, cyClient);
-      setHoveredNode(hand, hitNode);
+      if (immediateDom || wasInactive || typeof win?.requestAnimationFrame !== "function") {
+        renderCursorAndHoverNow(hand);
+      } else {
+        dirtyVisualHands.add(hand);
+        if (cursorRafId === undefined) {
+          cursorRafId = win.requestAnimationFrame(flushDirtyCursors);
+        }
+      }
       return { x: cxClient, y: cyClient };
     };
 
@@ -1301,7 +1399,7 @@ export function SimulatedOskPreview({
         if (pressed[pHand]) return;
         const pt =
           lastClient[pHand] ??
-          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y);
+          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y, true);
         if (!pt) return;
 
         const targetNode = hoveredEl[pHand] ?? br.hitSimTargetAtPoint(pt.x, pt.y);
@@ -1310,7 +1408,7 @@ export function SimulatedOskPreview({
           if (padSwipeSess?.claimed && handoffTimer !== undefined) commitPadSwipeNow();
           const cand = br.simCands[Number(candIdxAttr)];
           pressed[pHand] = { kind: "cand" };
-          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y);
+          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y, true);
           if (cand) br.commitCandidate(cand);
           return;
         }
@@ -1325,7 +1423,7 @@ export function SimulatedOskPreview({
           if (padSwipeSess?.claimed && handoffTimer !== undefined) commitPadSwipeNow();
           pressed[pHand] = { kind: "meta", keyId };
           setPressedTapKey(keyId);
-          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y);
+          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y, true);
           br.handleSingleKeyTap(keyId);
           if (keyId === "Backspace") {
             clearBackspaceTimers(pHand);
@@ -1381,7 +1479,7 @@ export function SimulatedOskPreview({
           seg,
         };
         padSwipeSess.points[pHand].push(firstPt);
-        updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y);
+        updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y, true);
 
         const otherHand: PadHand = pHand === "left" ? "right" : "left";
         if (padSwipeSess.claimed || pressed[otherHand]?.kind === "alpha") {
@@ -1396,7 +1494,7 @@ export function SimulatedOskPreview({
         delete pressed[pHand];
         setPressedTapKey("");
         if (padActive[pHand]) {
-          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y);
+          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y, true);
         }
         if (!curPress) return;
 
@@ -1464,7 +1562,13 @@ export function SimulatedOskPreview({
       );
     }
 
-    (panelEl as any).__kbSimTrackpad = { onAnalog, onPadButton, syncActionset };
+    (panelEl as any).__kbSimTrackpad = {
+      onAnalog,
+      onPadButton,
+      syncActionset,
+      hasNativeTpInput: Boolean(tpInput),
+      hasSteamClientInput: Boolean(steamClientInput),
+    };
     syncActionset();
     const watchdog = setInterval(syncActionset, 1000);
     const scroller = stageEl.closest(".kb-wysiwyg-studio") || stageEl.parentElement;
@@ -1482,6 +1586,10 @@ export function SimulatedOskPreview({
 
     return () => {
       disposed = true;
+      if (cursorRafId !== undefined && typeof win?.cancelAnimationFrame === "function") {
+        win.cancelAnimationFrame(cursorRafId);
+        cursorRafId = undefined;
+      }
       clearInterval(watchdog);
       scroller?.removeEventListener("scroll", syncActionset);
       doc.removeEventListener("visibilitychange", syncActionset);
@@ -1636,14 +1744,8 @@ export function SimulatedOskPreview({
             boxShadow: effFloating
               ? "0 16px 42px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.14)"
               : "none",
-            backdropFilter:
-              cfg.enabled && !pureStock && effCfg.backdropBlurPx > 0
-                ? `blur(${Math.round(effCfg.backdropBlurPx * 0.75)}px)`
-                : "none",
-            WebkitBackdropFilter:
-              cfg.enabled && !pureStock && effCfg.backdropBlurPx > 0
-                ? `blur(${Math.round(effCfg.backdropBlurPx * 0.75)}px)`
-                : "none",
+            backdropFilter: "none",
+            WebkitBackdropFilter: "none",
             ["--sim-accent" as any]: theme.accentHex,
             ["--kb-trail-touch" as any]: theme.trailTouchHex,
             ["--kb-trail-left" as any]: theme.trailLeftHex,
@@ -1657,8 +1759,21 @@ export function SimulatedOskPreview({
           onPointerUp={finishKeysPointer}
           onPointerCancel={finishKeysPointer}
         >
-          {/* Underlay Stack: Custom Wallpaper + Scrim */}
-          <div className="kb-sim-underlay" aria-hidden="true">
+          {/* Underlay Stack: Isolated Static GPU Backdrop-Blur + Custom Wallpaper + Scrim */}
+          <div
+            className="kb-sim-underlay"
+            aria-hidden="true"
+            style={{
+              backdropFilter:
+                cfg.enabled && !pureStock && !isDraggingBar && effCfg.backdropBlurPx > 0
+                  ? `blur(${Math.round(effCfg.backdropBlurPx * 0.75)}px)`
+                  : "none",
+              WebkitBackdropFilter:
+                cfg.enabled && !pureStock && !isDraggingBar && effCfg.backdropBlurPx > 0
+                  ? `blur(${Math.round(effCfg.backdropBlurPx * 0.75)}px)`
+                  : "none",
+            }}
+          >
             {hasWallpaper && (
               <div
                 className="kb-sim-wallpaper"
