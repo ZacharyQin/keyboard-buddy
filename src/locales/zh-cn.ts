@@ -136,4 +136,5 @@ export const zhCn: Record<MessageKey, string> = {
   trackpadScaleXLabel: "横向跨度倍率",
   trackpadScaleYLabel: "纵向跨度倍率",
   trackpadBiasLabel: "握持中心偏置",
+  trackpadTriggerPullLabel: "扳机触发深度",
 };

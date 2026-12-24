@@ -8,6 +8,7 @@ import {
   DualPadSwipeCapture,
   ENGLISH_EXTENDED_LONG_PRESS_MS,
   EXTENDED_LONG_PRESS_MS,
+  SoftTriggerArbitrator,
   TrackpadDirectMapper,
   isPinyinKeyboardLayout,
   isSensitiveInputContext,
@@ -1169,5 +1170,143 @@ test("DualPadSwipeCapture eliminates 16ms rAF vs 250Hz sub-frame coordinate ping
   for (let i = 1; i < xs.length; i++) {
     assert.ok(xs[i] >= xs[i - 1] - 1e-6, `detected backward rAF ping-pong at idx ${i}: ${xs[i - 1]} -> ${xs[i]}`);
   }
+  capture.dispose();
+});
+
+test("SoftTriggerArbitrator enables L2/R2 half-pull swipe trail drawing, suppresses 95% full-pull duplicate/premature-up, and ignores off-pad half-pull", () => {
+  const geom = makeGeometry();
+  const panelRect = { x: 0, y: 0, width: 640, height: 180 };
+  const makeCbList = () => {
+    const subs = new Set();
+    return {
+      Register(fn) {
+        subs.add(fn);
+        return { Unregister() { subs.delete(fn); } };
+      },
+      Dispatch(...args) {
+        for (const fn of Array.from(subs)) fn(...args);
+      },
+    };
+  };
+  const tpInput = {
+    m_AnalogCallbacks: makeCbList(),
+    m_ButtonDownCallbacks: makeCbList(),
+    m_ButtonUpCallbacks: makeCbList(),
+    RegisterForAnalog(cb) { return this.m_AnalogCallbacks.Register(cb); },
+    RegisterForGamepadButtonDown(cb) { return this.m_ButtonDownCallbacks.Register(cb); },
+    RegisterForGamepadButtonUp(cb) { return this.m_ButtonUpCallbacks.Register(cb); },
+  };
+  const makeEl = (key) => ({
+    getAttribute: (attr) => (attr === "data-key" ? key : null),
+    hasAttribute: (attr) => attr === "data-key",
+    closest: (sel) => (sel === "[data-key]" ? makeEl(key) : null),
+  });
+  const panelEl = {
+    isConnected: true,
+    getBoundingClientRect: () => panelRect,
+    setAttribute() {},
+    removeAttribute() {},
+    style: { getPropertyValue: (k) => (k === "--kb-pad-span-pct" ? "100%" : "") },
+  };
+  const root = {
+    ownerDocument: { defaultView: { innerWidth: 1280 } },
+    style: { getPropertyValue: (k) => (k === "--kb-pad-span-pct" ? "100%" : "") },
+    getBoundingClientRect: () => panelRect,
+    querySelector: () => panelEl,
+    setAttribute() {},
+    removeAttribute() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const keyboard = {
+    m_keyboardDiv: panelEl,
+    m_leftTrackpad: { active: false, x: 0, y: 0, lastElement: undefined },
+    m_rightTrackpad: { active: false, x: 0, y: 0, lastElement: undefined },
+    m_trackpadInput: tpInput,
+    TypeKey() {},
+  };
+  const binding = {
+    id: 108,
+    root,
+    keyboard,
+    manager: { HandleVirtualKeyDown() {} },
+    padButtons: { left: 19, right: 21 },
+  };
+
+  const completed = [];
+  const rawButtonEvents = [];
+  tpInput.RegisterForGamepadButtonDown((b) => { if (b === 7 || b === 8) rawButtonEvents.push(`down:${b}`); });
+  tpInput.RegisterForGamepadButtonUp((b) => { if (b === 7 || b === 8) rawButtonEvents.push(`up:${b}`); });
+
+  const capture = new DualPadSwipeCapture(binding, geom, {
+    onComplete: (tr) => completed.push(tr),
+  });
+  const arb = new SoftTriggerArbitrator(tpInput, {
+    isEnabled: () => true,
+    isPadTouched: (side) => Boolean(side === "left" ? keyboard.m_leftTrackpad.active : keyboard.m_rightTrackpad.active),
+  });
+
+  // 1. Off-pad half-pull on R2 (< 500ms ago, then cancelled without touching pad): MUST NOT fire spurious Enter (btn 8)!
+  arb.handleSoftTrigger("right", true, Date.now() - 1000);
+  arb.handleSoftTrigger("right", false, Date.now() - 900);
+  assert.deepEqual(rawButtonEvents, [], "off-pad half-pull without trackpad touch must not fire R2 Enter");
+
+  // 2. Touch right trackpad on 'z', half-pull R2 (35%), glide -> full-pull (95%) -> ease back to 60% (native ButtonUp(8)!) -> finish on 'u' -> release half-pull!
+  const zPt = centerOf(geom, "z");
+  keyboard.m_rightTrackpad.active = true;
+  keyboard.m_rightTrackpad.x = zPt.x;
+  keyboard.m_rightTrackpad.y = zPt.y;
+  keyboard.m_rightTrackpad.lastElement = makeEl("z");
+  const toRaw = (pt) => ({
+    rx: (((pt.x - panelRect.x) / panelRect.width) * 2 - 1) / 1.25,
+    ry: ((panelRect.y + panelRect.height * 0.5 - pt.y) / (panelRect.height * 0.5)) / 1.25,
+  });
+  tpInput.m_ButtonDownCallbacks.Dispatch(21, 1, 0, false);
+  const zRaw = toRaw(zPt);
+  tpInput.m_AnalogCallbacks.Dispatch(21, 0, zRaw.rx, zRaw.ry);
+
+  // Half-pull engages immediately without full-pull!
+  arb.handleSoftTrigger("right", true);
+  assert.deepEqual(rawButtonEvents, ["down:8"], "half-pull R2 while touching pad must immediately engage trigger press");
+
+  const part1 = ["x", "c", "v", "h", "o", "n"];
+  for (const ch of part1) {
+    const pt = centerOf(geom, ch);
+    const r = toRaw(pt);
+    keyboard.m_rightTrackpad.x = pt.x;
+    keyboard.m_rightTrackpad.y = pt.y;
+    keyboard.m_rightTrackpad.lastElement = makeEl(ch);
+    tpInput.m_AnalogCallbacks.Dispatch(21, 0, r.rx, r.ry);
+  }
+
+  // User pulls deeper to 95% full-pull mid-swipe, then eases back to 60% (Steam Input fires native down:8 then up:8!)
+  tpInput.m_ButtonDownCallbacks.Dispatch(8, 1, 0, false);
+  tpInput.m_ButtonUpCallbacks.Dispatch(8, 1, 0);
+  assert.deepEqual(rawButtonEvents, ["down:8"], "duplicate full-pull down and premature 88% up must be absorbed while half-pull holds");
+  assert.equal(completed.length, 0, "easing from 95% to 60% must NOT prematurely break the active swipe");
+
+  // Continue swiping g -> q -> i -> u while still holding 60% half-pull
+  for (const ch of ["g", "q", "i", "u"]) {
+    const pt = centerOf(geom, ch);
+    const r = toRaw(pt);
+    keyboard.m_rightTrackpad.x = pt.x;
+    keyboard.m_rightTrackpad.y = pt.y;
+    keyboard.m_rightTrackpad.lastElement = makeEl(ch);
+    tpInput.m_AnalogCallbacks.Dispatch(21, 0, r.rx, r.ry);
+  }
+
+  // Release half-pull below 23% -> commits single unbroken word immediately!
+  arb.handleSoftTrigger("right", false);
+  assert.deepEqual(rawButtonEvents, ["down:8", "up:8"]);
+  assert.equal(completed.length, 1, "releasing half-pull must commit the complete unbroken swipe");
+  assert.ok(completed[0].points.right.length >= 9);
+
+  // Late 15ms-delayed Steam IPC ButtonUp(8) after hardware release must also be absorbed cleanly
+  tpInput.m_ButtonUpCallbacks.Dispatch(8, 1, 0);
+  assert.deepEqual(rawButtonEvents, ["down:8", "up:8"]);
+
+  tpInput.m_ButtonUpCallbacks.Dispatch(21, 1, 0);
+  keyboard.m_rightTrackpad.active = false;
+  arb.detach();
   capture.dispose();
 });

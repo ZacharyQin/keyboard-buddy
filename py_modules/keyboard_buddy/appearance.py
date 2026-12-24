@@ -76,6 +76,7 @@ DEFAULT_APPEARANCE: dict[str, Any] = {
     "trackpadScaleX": 1.65,
     "trackpadScaleY": 1.55,
     "trackpadThumbBias": 0.06,
+    "trackpadTriggerSoftPullPct": 35,
 }
 
 
@@ -253,6 +254,7 @@ def normalize_appearance_config(
         "trackpadScaleX": _clamp_float(src.get("trackpadScaleX"), 1.00, 2.40, DEFAULT_APPEARANCE["trackpadScaleX"], 2),
         "trackpadScaleY": _clamp_float(src.get("trackpadScaleY"), 1.00, 2.20, DEFAULT_APPEARANCE["trackpadScaleY"], 2),
         "trackpadThumbBias": _clamp_float(src.get("trackpadThumbBias"), -0.18, 0.18, DEFAULT_APPEARANCE["trackpadThumbBias"], 2),
+        "trackpadTriggerSoftPullPct": _clamp_int(src.get("trackpadTriggerSoftPullPct"), 15, 95, DEFAULT_APPEARANCE["trackpadTriggerSoftPullPct"]),
     }
 
 

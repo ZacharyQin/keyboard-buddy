@@ -241,3 +241,14 @@ export function StudioNavIcon({ kind }: { kind: "layout" | "geometry" | "trackpa
     </svg>
   );
 }
+
+export function TriggerPullGlyph({ pullPct }: { pullPct: number }) {
+  const ratio = Math.max(0.15, Math.min(0.95, pullPct / 100));
+  const fillW = Number((10.4 * ratio).toFixed(1));
+  return (
+    <svg width="16" height="16" viewBox="0 0 18 18" fill="none" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <rect x="2.8" y="4.5" width="12.4" height="9" rx="3.2" stroke="var(--kb-cyan)" strokeWidth="1.3" />
+      <rect x="3.8" y="5.7" width={fillW} height="6.6" rx="2.1" fill="var(--kb-mint)" fillOpacity="0.65" />
+    </svg>
+  );
+}

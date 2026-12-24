@@ -914,9 +914,15 @@ export const kbStyles = `
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
+.kb-fullpage .kb-studio-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
 @container kb-page (max-width: 560px) {
   .kb-fullpage .kb-studio-grid-2,
   .kb-fullpage .kb-studio-grid-3,
+  .kb-fullpage .kb-studio-grid-4,
   .kb-fullpage .kb-phrase-form-grid {
     grid-template-columns: 1fr;
   }

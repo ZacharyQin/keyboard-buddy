@@ -7,9 +7,11 @@ import {
   computeTrackpadSpanRatio,
   normalizePadButtonArgs,
   projectTrackpadAnalog,
+  SoftTriggerArbitrator,
   TrackpadDirectMapper,
   type PadButtonCallbackArg,
 } from "../swipe/native-osk";
+import { setSoftTriggerLease, subscribeSoftTrigger } from "./softTriggerBridge";
 import type { AppearanceConfig, OskAnchorPreset } from "../types";
 import {
   computeFloatingPlacement,
@@ -936,6 +938,7 @@ export function SimulatedOskPreview({
   const directScaleX = effCfg.trackpadScaleX ?? 1.65;
   const directScaleY = effCfg.trackpadScaleY ?? 1.55;
   const directThumbBias = effCfg.trackpadThumbBias ?? 0.06;
+  const triggerSoftPullPct = cfg.enabled ? (effCfg.trackpadTriggerSoftPullPct ?? 35) : 95;
 
   const latestSimBridgeRef = useRef({
     simLang,
@@ -951,6 +954,7 @@ export function SimulatedOskPreview({
     directScaleX,
     directScaleY,
     directThumbBias,
+    triggerSoftPullPct,
     handleSingleKeyTap,
     commitCandidate,
     hitSimTargetAtPoint,
@@ -971,6 +975,7 @@ export function SimulatedOskPreview({
     directScaleX,
     directScaleY,
     directThumbBias,
+    triggerSoftPullPct,
     handleSingleKeyTap,
     commitCandidate,
     hitSimTargetAtPoint,
@@ -1606,6 +1611,8 @@ export function SimulatedOskPreview({
     const syncActionset = () => {
       if (disposed) return;
       const shouldOwn = isHeroOnScreen() && !isAnyRealVkmShowing();
+      const pullPct = latestSimBridgeRef.current.triggerSoftPullPct ?? 35;
+      setSoftTriggerLease("hero-sim", shouldOwn && pullPct < 92, pullPct);
       try {
         if (shouldOwn) {
           tpInput?.EnableAnalogInputMessages?.(true);
@@ -1628,6 +1635,8 @@ export function SimulatedOskPreview({
     let subAnalog: any;
     let subDown: any;
     let subUp: any;
+    let softArb: SoftTriggerArbitrator | undefined;
+    let unsubSoftTrigger: (() => void) | undefined;
     if (tpInput) {
       subAnalog = tpInput.RegisterForAnalog(onAnalog);
       subDown = tpInput.RegisterForGamepadButtonDown(
@@ -1638,6 +1647,17 @@ export function SimulatedOskPreview({
         (btnOrEv: PadButtonCallbackArg, src?: number, ctrl?: number) =>
           onPadButton(false, btnOrEv, src, ctrl, false),
       );
+      softArb = new SoftTriggerArbitrator(tpInput, {
+        isEnabled: () =>
+          !disposed &&
+          isHeroOnScreen() &&
+          !isAnyRealVkmShowing() &&
+          (latestSimBridgeRef.current.triggerSoftPullPct ?? 35) < 92,
+        isPadTouched: (side) => Boolean(touching[side] || padActive[side]),
+      });
+      unsubSoftTrigger = subscribeSoftTrigger((side, down) => {
+        softArb?.handleSoftTrigger(side, down);
+      });
     }
 
     (panelEl as any).__kbSimTrackpad = {
@@ -1678,6 +1698,9 @@ export function SimulatedOskPreview({
       hidePadCursor("left");
       hidePadCursor("right");
       delete (panelEl as any).__kbSimTrackpad;
+      setSoftTriggerLease("hero-sim", false);
+      unsubSoftTrigger?.();
+      softArb?.detach();
       unreg(subAnalog);
       unreg(subDown);
       unreg(subUp);

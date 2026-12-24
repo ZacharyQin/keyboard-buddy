@@ -53,6 +53,7 @@ from .swipe_trace_recorder import (
     record_swipe_trace,
 )
 from .swipe_lexicon import get_pinyin_phrase_skeletons, get_pinyin_swipe_entries
+from .trigger_monitor import NeptuneTriggerMonitor
 from .version import __version__ as PLUGIN_VERSION
 
 
@@ -69,6 +70,7 @@ class Plugin:
         self._bg_lock: asyncio.Lock | None = None
         self._bg_lock_loop: asyncio.AbstractEventLoop | None = None
         self._fallback_decoder: SwipeDecoder | None = None
+        self._trigger_monitor = NeptuneTriggerMonitor(self._emit_soft_trigger)
 
     def _lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -109,7 +111,7 @@ class Plugin:
         await self._reconcile_ibus(paths, force_restart=False)
 
     async def _unload(self) -> None:
-        pass
+        self._trigger_monitor.close()
 
     def _swipe_state(self, paths: KBPaths, state: dict[str, Any], bundles: list[dict[str, Any]]) -> dict[str, Any]:
         installed = any(item.get("id") == "swipe-en-lexicon" and item.get("installed") for item in bundles)
@@ -156,6 +158,8 @@ class Plugin:
             bundles = []
         deployed = (paths.rime_user_dir / "build" / "default.yaml").is_file()
         phrases = list_phrases(paths)
+        app_state = get_appearance_state(paths, st)
+        self._trigger_monitor.set_threshold_pct(app_state.get("trackpadTriggerSoftPullPct", 35))
         return {
             "enabled": bool(st.get("enabled", False)),
             "activeRepoId": st.get("activeRepoId"),
@@ -170,7 +174,7 @@ class Plugin:
             "task": dict(self._task),
             "bundles": bundles,
             "swipe": self._swipe_state(paths, st, bundles),
-            "appearance": get_appearance_state(paths, st),
+            "appearance": app_state,
         }
 
     async def set_cdn_base_url(self, cdn_base_url: str) -> dict[str, Any]:
@@ -862,9 +866,25 @@ class Plugin:
             "runtimeFiles": runtime_files,
         }
 
+    async def _emit_soft_trigger(self, side: str, is_down: bool) -> None:
+        try:
+            import decky  # type: ignore[import-not-found]
+
+            await decky.emit("kb_soft_trigger", side, bool(is_down))
+        except Exception:
+            pass
+
+    async def set_trigger_watch(self, active: bool, threshold_pct: int | None = None) -> dict[str, Any]:
+        eff_pct = threshold_pct
+        if eff_pct is None:
+            app = get_appearance_state(self._paths())
+            eff_pct = int(app.get("trackpadTriggerSoftPullPct", 35))
+        return self._trigger_monitor.set_watch(bool(active), eff_pct)
+
     async def set_appearance_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         paths = self._paths()
-        await asyncio.to_thread(update_appearance_config, paths, patch if isinstance(patch, dict) else {})
+        updated = await asyncio.to_thread(update_appearance_config, paths, patch if isinstance(patch, dict) else {})
+        self._trigger_monitor.set_threshold_pct(updated.get("trackpadTriggerSoftPullPct", 35))
         return await self.get_state()
 
     async def import_keyboard_wallpaper(self, source_path: str) -> dict[str, Any]:

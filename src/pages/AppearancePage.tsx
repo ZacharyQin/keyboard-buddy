@@ -18,6 +18,7 @@ import {
   RadiusGlyph,
   StudioNavIcon,
   ThemeSwatchGlyph,
+  TriggerPullGlyph,
   WidthGlyph,
 } from "../appearance/StudioIcons";
 import {
@@ -469,7 +470,7 @@ export function AppearancePage({
             </FocusGrid>
 
             <FocusGrid
-              className="kb-studio-grid-3"
+              className="kb-studio-grid-4"
               focusable={Boolean(state && draftCfg.enabled)}
             >
               <KbSliderTile
@@ -507,6 +508,18 @@ export function AppearancePage({
                 defaultValue={6}
                 disabled={!state || !draftCfg.enabled}
                 onChange={(val) => patchLive({ trackpadDirectEnabled: true, trackpadThumbBias: Number((val / 100).toFixed(2)) })}
+              />
+              <KbSliderTile
+                icon={<TriggerPullGlyph pullPct={draftCfg.trackpadTriggerSoftPullPct ?? 35} />}
+                label={t("trackpadTriggerPullLabel")}
+                value={draftCfg.trackpadTriggerSoftPullPct ?? 35}
+                min={15}
+                max={95}
+                step={5}
+                unit="%"
+                defaultValue={35}
+                disabled={!state || !draftCfg.enabled}
+                onChange={(val) => patchLive({ trackpadTriggerSoftPullPct: val })}
               />
             </FocusGrid>
           </div>

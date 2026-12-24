@@ -160,6 +160,7 @@ export interface AppearanceConfig {
   trackpadScaleX: number;
   trackpadScaleY: number;
   trackpadThumbBias: number;
+  trackpadTriggerSoftPullPct?: number;
 }
 
 export type TrackpadCurvePresetId = "direct-sweetspot" | "direct-compact" | "stock-linear";

@@ -47,6 +47,7 @@ export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
   trackpadScaleX: 1.65,
   trackpadScaleY: 1.55,
   trackpadThumbBias: 0.06,
+  trackpadTriggerSoftPullPct: 35,
 };
 
 export function buildTrackpadPresetPatch(preset: TrackpadCurvePresetId): Partial<AppearanceConfig> {

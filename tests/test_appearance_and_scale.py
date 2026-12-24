@@ -246,5 +246,39 @@ class TestAppearanceAndScaleInvariance(unittest.TestCase):
         self.assertAlmostEqual(cfg_clamped["trackpadThumbBias"], -0.18, places=2)
 
 
+    def test_neptune_trigger_hid_parser_and_schmitt_half_pull_hysteresis(self) -> None:
+        import struct
+        from keyboard_buddy.appearance import normalize_appearance_config
+        from keyboard_buddy.trigger_monitor import TriggerSchmittState, parse_neptune_triggers
+
+        cfg = normalize_appearance_config({"trackpadTriggerSoftPullPct": 5})
+        self.assertEqual(cfg["trackpadTriggerSoftPullPct"], 15)
+        cfg_def = normalize_appearance_config({})
+        self.assertEqual(cfg_def["trackpadTriggerSoftPullPct"], 35)
+
+        pkt = bytearray(64)
+        pkt[0] = 0x01
+        pkt[2] = 0x09
+        pkt[3] = 0x40
+        struct.pack_into("<HH", pkt, 44, 4200, 12100)
+        parsed = parse_neptune_triggers(bytes(pkt))
+        self.assertEqual(parsed, (4200, 12100))
+
+        # Reject non-0x09 packets
+        bad_pkt = bytearray(pkt)
+        bad_pkt[2] = 0x04
+        self.assertIsNone(parse_neptune_triggers(bytes(bad_pkt)))
+
+        schmitt = TriggerSchmittState(35)  # ON >= 11468 (35%), OFF <= 7536 (23%)
+        self.assertEqual(schmitt.update(0, 9000), [])  # 27% < 35%: not engaged yet
+        self.assertEqual(schmitt.update(0, 11600), [("right", True)])  # 35.4% half-pull engages!
+        self.assertEqual(schmitt.update(0, 8200), [])  # 25% > 23% hysteresis holds steady without bounce!
+        self.assertEqual(schmitt.update(0, 7400), [("right", False)])  # 22.5% <= 23% cleanly releases!
+
+        # Raising threshold >= 92% while held disables soft-pull and emits clean release edge
+        self.assertEqual(schmitt.update(13000, 0), [("left", True)])
+        self.assertEqual(schmitt.set_threshold_pct(95), [("left", False)])
+        self.assertFalse(schmitt.enabled)
+
 if __name__ == "__main__":
     unittest.main()

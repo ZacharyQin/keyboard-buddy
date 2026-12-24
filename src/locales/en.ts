@@ -289,6 +289,7 @@ export const en = {
   trackpadScaleXLabel: "Horizontal Reach",
   trackpadScaleYLabel: "Vertical Reach",
   trackpadBiasLabel: "Grip Center Bias",
+  trackpadTriggerPullLabel: "Trigger Pull Depth",
 } as const;
 
 export type MessageKey = keyof typeof en;

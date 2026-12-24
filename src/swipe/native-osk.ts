@@ -668,6 +668,213 @@ export class TrackpadDirectMapper {
   }
 }
 
+export type SoftTriggerSide = "left" | "right";
+
+export interface SoftTriggerArbitratorOptions {
+  isEnabled: () => boolean;
+  isPadTouched?: (side: SoftTriggerSide) => boolean;
+  onSyntheticTriggerEdge?: (btnCode: number, isDown: boolean, side: SoftTriggerSide) => void;
+  preTouchWindowMs?: number;
+}
+
+/**
+ * Arbitrates half-pull analog L2/R2 trigger edges (`kb_soft_trigger` from Neptune 0x09 HID report)
+ * with Steam Input's native full-pull (`edge -> Full_Press`) `TRIGGER_LEFT=7` / `TRIGGER_RIGHT=8`:
+ * - Engages swipe/tap press immediately on half-pull while the matching trackpad is touched (or within
+ *   a 280ms simultaneous pull-then-touch window right after the first analog hover coordinate lands).
+ * - Suppresses duplicate `ButtonDown` if the user continues pulling past 95% full-pull mid-swipe.
+ * - Suppresses premature native `ButtonUp` if the user eases from 95% back to 60% while still holding half-pull.
+ * - Releases immediately at hardware `off_units` (`<= threshold - 12%`) and absorbs any late 15ms-batched native `ButtonUp`.
+ */
+export class SoftTriggerArbitrator {
+  private readonly tpInput: Record<string, any>;
+  private readonly opts: SoftTriggerArbitratorOptions;
+  private readonly btnDownList?: Record<string, any>;
+  private readonly btnUpList?: Record<string, any>;
+  private readonly origBtnDownDispatch?: (...args: any[]) => any;
+  private readonly origBtnUpDispatch?: (...args: any[]) => any;
+  private analogSub?: Subscription;
+  private readonly touching: Record<SoftTriggerSide, boolean> = { left: false, right: false };
+  private readonly touchTimers: { left?: ReturnType<typeof setTimeout>; right?: ReturnType<typeof setTimeout> } = {};
+  private readonly softDown: Record<SoftTriggerSide, boolean> = { left: false, right: false };
+  private readonly softDownAt: Record<SoftTriggerSide, number> = { left: 0, right: 0 };
+  private readonly nativeDown: Record<SoftTriggerSide, boolean> = { left: false, right: false };
+  private readonly logicalDown: Record<SoftTriggerSide, boolean> = { left: false, right: false };
+  private lastCtrlIdx = 0;
+  private inSyntheticDispatch = false;
+  private detached = false;
+
+  constructor(tpInput: Record<string, any>, opts: SoftTriggerArbitratorOptions) {
+    this.tpInput = tpInput;
+    this.opts = opts;
+    const downList = asRecord(tpInput?.m_ButtonDownCallbacks);
+    const upList = asRecord(tpInput?.m_ButtonUpCallbacks);
+    this.btnDownList = downList;
+    this.btnUpList = upList;
+    this.origBtnDownDispatch = typeof downList?.Dispatch === "function" ? downList.Dispatch : undefined;
+    this.origBtnUpDispatch = typeof upList?.Dispatch === "function" ? upList.Dispatch : undefined;
+
+    if (downList && this.origBtnDownDispatch) {
+      const origDown = this.origBtnDownDispatch;
+      downList.Dispatch = (btn: number, src?: number, ctrl?: number, rep?: boolean, ...rest: any[]) => {
+        if (typeof ctrl === "number" && ctrl >= 0) this.lastCtrlIdx = ctrl;
+        if (btn === DEFAULT_LPAD_TOUCH) this.touching.left = true;
+        else if (btn === DEFAULT_RPAD_TOUCH) this.touching.right = true;
+
+        if (!this.inSyntheticDispatch && (btn === BUTTON_TRIGGER_LEFT || btn === BUTTON_TRIGGER_RIGHT)) {
+          const side: SoftTriggerSide = btn === BUTTON_TRIGGER_LEFT ? "left" : "right";
+          if (!rep) {
+            this.nativeDown[side] = true;
+            if (this.logicalDown[side]) {
+              return;
+            }
+            this.logicalDown[side] = true;
+          }
+        }
+        return origDown.call(downList, btn, src, ctrl, rep, ...rest);
+      };
+    }
+
+    if (upList && this.origBtnUpDispatch) {
+      const origUp = this.origBtnUpDispatch;
+      upList.Dispatch = (btn: number, src?: number, ctrl?: number, ...rest: any[]) => {
+        if (typeof ctrl === "number" && ctrl >= 0) this.lastCtrlIdx = ctrl;
+        if (btn === DEFAULT_LPAD_TOUCH) {
+          this.touching.left = false;
+          this.clearTouchTimer("left");
+        } else if (btn === DEFAULT_RPAD_TOUCH) {
+          this.touching.right = false;
+          this.clearTouchTimer("right");
+        }
+
+        if (!this.inSyntheticDispatch && (btn === BUTTON_TRIGGER_LEFT || btn === BUTTON_TRIGGER_RIGHT)) {
+          const side: SoftTriggerSide = btn === BUTTON_TRIGGER_LEFT ? "left" : "right";
+          this.nativeDown[side] = false;
+          if (this.softDown[side] && this.logicalDown[side] && this.opts.isEnabled()) {
+            return;
+          }
+          if (!this.logicalDown[side]) {
+            return;
+          }
+          this.logicalDown[side] = false;
+        }
+        return origUp.call(upList, btn, src, ctrl, ...rest);
+      };
+    }
+
+    if (typeof tpInput?.RegisterForAnalog === "function") {
+      this.analogSub = tpInput.RegisterForAnalog((pad: number, ctrl: number) => {
+        if (this.detached) return;
+        const side: SoftTriggerSide | undefined =
+          pad === DEFAULT_LPAD_TOUCH ? "left" : pad === DEFAULT_RPAD_TOUCH ? "right" : undefined;
+        if (!side) return;
+        if (typeof ctrl === "number" && ctrl >= 0) this.lastCtrlIdx = ctrl;
+        this.touching[side] = true;
+        this.armTouchTimer(side);
+
+        if (
+          this.softDown[side] &&
+          !this.logicalDown[side] &&
+          this.opts.isEnabled() &&
+          Date.now() - this.softDownAt[side] <= (this.opts.preTouchWindowMs ?? 280)
+        ) {
+          this.engageSoftDown(side);
+        }
+      });
+    }
+  }
+
+  private clearTouchTimer(side: SoftTriggerSide): void {
+    const t = this.touchTimers[side];
+    if (t !== undefined) {
+      clearTimeout(t);
+      delete this.touchTimers[side];
+    }
+  }
+
+  private armTouchTimer(side: SoftTriggerSide): void {
+    this.clearTouchTimer(side);
+    this.touchTimers[side] = setTimeout(() => {
+      delete this.touchTimers[side];
+      if (!this.opts.isPadTouched?.(side)) {
+        this.touching[side] = false;
+      }
+    }, 130);
+  }
+
+  private isPadActiveNow(side: SoftTriggerSide): boolean {
+    return Boolean(this.touching[side] || this.opts.isPadTouched?.(side));
+  }
+
+  private engageSoftDown(side: SoftTriggerSide): void {
+    if (this.detached || this.logicalDown[side]) return;
+    this.logicalDown[side] = true;
+    const btnCode = side === "left" ? BUTTON_TRIGGER_LEFT : BUTTON_TRIGGER_RIGHT;
+    if (this.btnDownList && this.origBtnDownDispatch) {
+      this.inSyntheticDispatch = true;
+      try {
+        this.origBtnDownDispatch.call(this.btnDownList, btnCode, 1, this.lastCtrlIdx, false);
+      } finally {
+        this.inSyntheticDispatch = false;
+      }
+    }
+    this.opts.onSyntheticTriggerEdge?.(btnCode, true, side);
+  }
+
+  private releaseSoftUp(side: SoftTriggerSide): void {
+    if (this.detached || !this.logicalDown[side]) return;
+    this.logicalDown[side] = false;
+    const btnCode = side === "left" ? BUTTON_TRIGGER_LEFT : BUTTON_TRIGGER_RIGHT;
+    if (this.btnUpList && this.origBtnUpDispatch) {
+      this.inSyntheticDispatch = true;
+      try {
+        this.origBtnUpDispatch.call(this.btnUpList, btnCode, 1, this.lastCtrlIdx);
+      } finally {
+        this.inSyntheticDispatch = false;
+      }
+    }
+    this.opts.onSyntheticTriggerEdge?.(btnCode, false, side);
+  }
+
+  handleSoftTrigger(side: SoftTriggerSide, isDown: boolean, nowMs = Date.now()): void {
+    if (this.detached) return;
+    if (isDown) {
+      this.softDown[side] = true;
+      this.softDownAt[side] = nowMs;
+      if (!this.logicalDown[side] && this.opts.isEnabled() && this.isPadActiveNow(side)) {
+        this.engageSoftDown(side);
+      }
+    } else {
+      this.softDown[side] = false;
+      // Hardware trigger is provably <= off_units (below soft-pull release hysteresis), so full-pull cannot still hold.
+      this.nativeDown[side] = false;
+      if (this.logicalDown[side]) {
+        this.releaseSoftUp(side);
+      }
+    }
+  }
+
+  detach(): void {
+    if (this.detached) return;
+    this.detached = true;
+    this.clearTouchTimer("left");
+    this.clearTouchTimer("right");
+    try {
+      this.analogSub?.Unregister?.();
+      this.analogSub?.unregister?.();
+    } catch {
+      /* ignore */
+    }
+    this.analogSub = undefined;
+    if (this.btnDownList && this.origBtnDownDispatch) {
+      this.btnDownList.Dispatch = this.origBtnDownDispatch;
+    }
+    if (this.btnUpList && this.origBtnUpDispatch) {
+      this.btnUpList.Dispatch = this.origBtnUpDispatch;
+    }
+  }
+}
+
 export function computeTrackpadSpanRatio(kbWidth: number, viewportWidth = 854): number {
   if (!Number.isFinite(kbWidth) || kbWidth <= 0 || !Number.isFinite(viewportWidth) || viewportWidth <= 0) {
     return TRACKPAD_HALF_SPAN_RATIO;

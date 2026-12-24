@@ -3,10 +3,17 @@ import {
   computeTrackpadSpanRatio,
   normalizePadButtonArgs,
   projectTrackpadAnalog,
+  SoftTriggerArbitrator,
   TrackpadDirectMapper,
   triggerKeyboardGeometryScan,
   type PadButtonCallbackArg,
 } from "../swipe/native-osk";
+import {
+  setSoftTriggerLease,
+  subscribeSoftTrigger,
+  syncSoftTriggerThreshold,
+  teardownSoftTriggerBridge,
+} from "./softTriggerBridge";
 import type { AppearanceConfig, OskAnchorPreset, PluginState } from "../types";
 import {
   computeFloatingPlacement,
@@ -102,6 +109,8 @@ interface PatchedKbNodeRecord {
   origAnalogDispatch?: (...args: any[]) => any;
   btnDownCbList?: Record<string, any>;
   origBtnDownDispatch?: (...args: any[]) => any;
+  softTriggerArb?: SoftTriggerArbitrator;
+  unsubSoftTrigger?: () => void;
   unsubTpTouchReset?: any;
 }
 
@@ -483,6 +492,9 @@ export class OskAppearanceController {
       ...this.cfg,
       ...patch,
     };
+    if (patch.trackpadTriggerSoftPullPct !== undefined) {
+      syncSoftTriggerThreshold(patch.trackpadTriggerSoftPullPct);
+    }
     if (this.cfg.wallpaperId && (this.cfg.wallpaperId !== prevWp || !this.wallpaperBytesCache.has(this.cfg.wallpaperId))) {
       void this.ensureWallpaperLoaded(this.cfg.wallpaperId);
     }
@@ -526,6 +538,7 @@ export class OskAppearanceController {
       trackpadScaleX: next.trackpadScaleX ?? 1.65,
       trackpadScaleY: next.trackpadScaleY ?? 1.55,
       trackpadThumbBias: next.trackpadThumbBias ?? 0.06,
+      trackpadTriggerSoftPullPct: next.trackpadTriggerSoftPullPct ?? 35,
     };
     if (next.wallpaperId && (next.wallpaperId !== prevWp || !this.wallpaperBytesCache.has(next.wallpaperId))) {
       void this.ensureWallpaperLoaded(next.wallpaperId);
@@ -1618,6 +1631,39 @@ export class OskAppearanceController {
         }
       }
 
+      let softTriggerArb: SoftTriggerArbitrator | undefined;
+      let unsubSoftTrigger: (() => void) | undefined;
+      if (tpObj) {
+        softTriggerArb = new SoftTriggerArbitrator(tpObj, {
+          isEnabled: () => {
+            if (this.disposed || !this.cfg.enabled || (this.cfg.trackpadTriggerSoftPullPct ?? 35) >= 92) {
+              return false;
+            }
+            const livePanel = kbNode.m_keyboardDiv as HTMLElement | undefined;
+            const doc = livePanel?.ownerDocument;
+            if (!livePanel || !doc || !this.isPanelActuallyVisible(doc, livePanel)) return false;
+            const liveVkm = asRec(kbNode?.props?.VirtualKeyboardManager);
+            if (liveVkm) {
+              return Boolean(liveVkm.m_bIsVirtualKeyboardShowing?.Value || liveVkm.IsShowingVirtualKeyboard?.());
+            }
+            return true;
+          },
+          isPadTouched: (side) =>
+            Boolean(side === "left" ? kbNode.m_leftTrackpad?.active : kbNode.m_rightTrackpad?.active),
+          onSyntheticTriggerEdge: (btnCode, isDown) => {
+            // In stock non-passive mode (where NavTree is still active so forwardPadClick defers),
+            // forward synthetic soft-pull trigger edges to HandleTrackpadClick for non-[a-z] keys too.
+            const curNav = asRec(kbNode?.m_keyboardNavRef?.current?.NavTree?.());
+            if (curNav?.BIsActive?.() && typeof kbNode.HandleTrackpadClick === "function") {
+              kbNode.HandleTrackpadClick(btnCode, isDown);
+            }
+          },
+        });
+        unsubSoftTrigger = subscribeSoftTrigger((side, down) => {
+          softTriggerArb?.handleSoftTrigger(side, down);
+        });
+      }
+
       this.patchedKbNodes.set(kbNode, {
         origHover,
         origAnalog,
@@ -1625,6 +1671,8 @@ export class OskAppearanceController {
         origAnalogDispatch,
         btnDownCbList,
         origBtnDownDispatch,
+        softTriggerArb,
+        unsubSoftTrigger,
         unsubTpTouchReset,
       });
     }
@@ -1640,9 +1688,10 @@ export class OskAppearanceController {
     if (!vkm || typeof vkm.ShowVirtualKeyboard !== "function") return;
 
     const wantFloating = Boolean(this.cfg.enabled && this.cfg.floating);
+    const wantVkmHook = Boolean(this.cfg.enabled && (this.cfg.floating || (this.cfg.trackpadTriggerSoftPullPct ?? 35) < 92));
     let record = this.patchedVkms.get(vkm);
 
-    if (wantFloating) {
+    if (wantVkmHook) {
       if (!record) {
         const origShow = vkm.ShowVirtualKeyboard;
         const origRotate = typeof vkm.RotateKeyboardLocation === "function" ? vkm.RotateKeyboardLocation : undefined;
@@ -1707,15 +1756,22 @@ export class OskAppearanceController {
         this.patchedVkms.set(vkm, record);
       }
 
-      vkm.k_rgKeyboardLocations = [...ALL_SIX_LOCATIONS];
-      const anchorIdx = (ALL_SIX_LOCATIONS as string[]).indexOf(this.cfg.anchor);
-      if (anchorIdx >= 0 && typeof vkm.m_iKeyboardLocation === "number") {
-        vkm.m_iKeyboardLocation = anchorIdx;
+      if (wantFloating) {
+        vkm.k_rgKeyboardLocations = [...ALL_SIX_LOCATIONS];
+        const anchorIdx = (ALL_SIX_LOCATIONS as string[]).indexOf(this.cfg.anchor);
+        if (anchorIdx >= 0 && typeof vkm.m_iKeyboardLocation === "number") {
+          vkm.m_iKeyboardLocation = anchorIdx;
+        }
+        if (vkm.m_bIsVirtualKeyboardModal?.Value === false) {
+          vkm.m_bIsVirtualKeyboardModal?.Set?.(true);
+        }
+        this.enforceStoreUnderlayIfShowing(inst, true);
+      } else {
+        vkm.k_rgKeyboardLocations = [...record.origLocations];
+        if (typeof vkm.m_iKeyboardLocation === "number" && vkm.m_iKeyboardLocation >= record.origLocations.length) {
+          vkm.m_iKeyboardLocation = 0;
+        }
       }
-      if (vkm.m_bIsVirtualKeyboardModal?.Value === false) {
-        vkm.m_bIsVirtualKeyboardModal?.Set?.(true);
-      }
-      this.enforceStoreUnderlayIfShowing(inst, true);
     } else if (record) {
       this.restoreVkm(vkm, record);
     }
@@ -2550,6 +2606,8 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
       if (kbNode) {
         const rec = this.patchedKbNodes.get(kbNode);
         if (rec) {
+          rec.unsubSoftTrigger?.();
+          rec.softTriggerArb?.detach();
           if (rec.origHover) kbNode.OnTrackpadHover = rec.origHover;
           if (rec.origAnalog) kbNode.OnTrackpadAnalogInternal = rec.origAnalog;
           if (rec.analogCbList && rec.origAnalogDispatch) rec.analogCbList.Dispatch = rec.origAnalogDispatch;
@@ -2576,11 +2634,16 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
     const windows = this.discoverSteamWindows();
     const theme = resolveOskTheme(this.cfg);
     const pureStock = isPureNativeStockConfig(this.cfg);
+    let anyRealOskShowing = false;
 
     for (const { instance, doc } of windows) {
       this.observeDoc(doc);
       this.reconcileMenuStoreHook(instance, doc);
       this.reconcileVkmHook(instance);
+      const winVkm = asRec(instance?.VirtualKeyboardManager);
+      if (Boolean(winVkm?.m_bIsVirtualKeyboardShowing?.Value) || Boolean(winVkm?.IsShowingVirtualKeyboard?.())) {
+        anyRealOskShowing = true;
+      }
 
       const isStandalone = Boolean(instance?.IsStandaloneKeyboardWindow?.());
       const isDesktopOverlay = Boolean(instance?.IsDesktopOverlayWindow?.());
@@ -2595,9 +2658,23 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
 
       let activePanel: HTMLElement | undefined;
       const roots = Array.from(doc.querySelectorAll<HTMLElement>('[id="virtual keyboard"]'));
+      const wantInputHooksOnly = Boolean(
+        !styleActive &&
+          this.cfg.enabled &&
+          ((this.cfg.trackpadDirectEnabled ?? true) || (this.cfg.trackpadTriggerSoftPullPct ?? 35) < 92),
+      );
       for (const kbRoot of roots) {
+        const panelForCheck = this.findPanel(kbRoot);
+        if (!anyRealOskShowing && panelForCheck && this.isPanelActuallyVisible(doc, panelForCheck)) {
+          const r = panelForCheck.getBoundingClientRect();
+          if (r.width > 40 && r.height > 40) anyRealOskShowing = true;
+        }
         if (!styleActive) {
-          this.cleanupKeyboardDom(instance, doc, kbRoot);
+          if (wantInputHooksOnly && panelForCheck) {
+            this.reconcileKeyboardStructureAndHooks(kbRoot, panelForCheck);
+          } else {
+            this.cleanupKeyboardDom(instance, doc, kbRoot);
+          }
           continue;
         }
         const panel = this.findPanel(kbRoot);
@@ -2712,6 +2789,8 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
       }
       this.reconcileAdaptiveQamLift(instance, doc, activePanel, floatingHere);
     }
+    const pullPct = this.cfg.trackpadTriggerSoftPullPct ?? 35;
+    setSoftTriggerLease("real-osk", Boolean(this.cfg.enabled && anyRealOskShowing && pullPct < 92), pullPct);
     for (const [p, cleanup] of Array.from(this.focusGuardCleanups.entries())) {
       if (!p.isConnected) {
         cleanup();
@@ -2742,6 +2821,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    teardownSoftTriggerBridge();
     if (this.scanTimer !== undefined) clearInterval(this.scanTimer);
     if (this.saveTimer !== undefined) clearTimeout(this.saveTimer);
 

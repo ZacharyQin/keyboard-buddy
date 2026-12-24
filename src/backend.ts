@@ -67,3 +67,8 @@ export const setAppearanceConfig = callable<[patch: Partial<AppearanceConfig>], 
 export const importKeyboardWallpaper = callable<[source_path: string], PluginState>("import_keyboard_wallpaper");
 export const removeKeyboardWallpaper = callable<[wallpaper_id: string], PluginState>("remove_keyboard_wallpaper");
 export const getKeyboardWallpaperData = callable<[wallpaper_id: string], WallpaperDataPayload>("get_keyboard_wallpaper_data");
+
+export const setTriggerWatch = callable<
+  [active: boolean, threshold_pct?: number],
+  { ok: boolean; active: boolean; thresholdPct: number; device: string | null }
+>("set_trigger_watch");
