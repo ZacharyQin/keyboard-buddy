@@ -1,7 +1,7 @@
 import { Focusable } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { getCustomPhrases, removeCustomPhrase, saveCustomPhrase } from "../backend";
-import { ActionButton, Card, confirmDestructive, EmptyState, SegmentedSwitch, StatusPill, TextInputField } from "../components";
+import { ActionButton, Card, confirmDestructive, EmptyState, FocusGrid, SegmentedSwitch, StatusPill, TextInputField } from "../components";
 import { t } from "../i18n";
 import type { PhraseItem } from "../types";
 
@@ -49,7 +49,7 @@ export function PhrasesPage({ runAction }: { runAction: (action: () => Promise<u
       <Card
         title={t("phraseAdd")}
         right={
-          <Focusable style={{ display: "flex", gap: 7, alignItems: "center", flexWrap: "wrap" }} flow-children="row">
+          <FocusGrid style={{ display: "flex", gap: 7, alignItems: "center", flexWrap: "wrap" }}>
             <SegmentedSwitch
               value={weightTier}
               options={[
@@ -62,10 +62,10 @@ export function PhrasesPage({ runAction }: { runAction: (action: () => Promise<u
             <ActionButton variant="primary" disabled={!canSave} onClick={save}>
               {t("phraseSave")}
             </ActionButton>
-          </Focusable>
+          </FocusGrid>
         }
       >
-        <div className="kb-phrase-form-grid">
+        <FocusGrid className="kb-phrase-form-grid">
           <TextInputField
             label={t("phraseWord")}
             value={word}
@@ -92,7 +92,7 @@ export function PhrasesPage({ runAction }: { runAction: (action: () => Promise<u
             onChange={setWeight}
             onEnter={save}
           />
-        </div>
+        </FocusGrid>
       </Card>
 
       <Card
@@ -100,7 +100,7 @@ export function PhrasesPage({ runAction }: { runAction: (action: () => Promise<u
         right={<StatusPill ok={phrases.length > 0}>{phrases.length}</StatusPill>}
       >
         {phrases.length ? (
-          <div className="kb-studio-grid-2">
+          <FocusGrid className="kb-studio-grid-2">
             {phrases.map((item) => (
               <div
                 className="kb-bento-tile"
@@ -119,7 +119,7 @@ export function PhrasesPage({ runAction }: { runAction: (action: () => Promise<u
                 </ActionButton>
               </div>
             ))}
-          </div>
+          </FocusGrid>
         ) : (
           <EmptyState>{t("phraseEmpty")}</EmptyState>
         )}

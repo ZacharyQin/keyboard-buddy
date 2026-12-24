@@ -126,4 +126,7 @@ export const zhCn: Record<MessageKey, string> = {
   appearancePickPicturesShort: "图片目录…",
   appearancePickScreenshotsShort: "Steam截图…",
   appearanceClearShort: "清除",
+  sliderEnterAdjust: "调整数值",
+  sliderDoneAdjust: "完成调整",
+  sliderResetDefault: "重置默认",
 };

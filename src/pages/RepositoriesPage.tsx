@@ -1,7 +1,7 @@
 import { Focusable } from "@decky/ui";
 import { useMemo } from "react";
 import { activateRepo, installAndActivateRepo, redeployRime, setEnabled, uninstallRepo } from "../backend";
-import { ActionButton, Card, confirmDestructive, EmptyState, StatusPill, ToggleRow } from "../components";
+import { ActionButton, Card, confirmDestructive, EmptyState, FocusGrid, StatusPill, ToggleRow } from "../components";
 import { t } from "../i18n";
 import type { PluginState, RepoItem } from "../types";
 
@@ -47,7 +47,7 @@ export function RepositoriesPage({
           </StatusPill>
         </div>
 
-        <Focusable style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }} flow-children="row">
+        <FocusGrid style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
           <ActionButton
             variant={!repo.installed ? "primary" : "default"}
             description={isSchema ? t("repoSchema") : t("repoAddon")}
@@ -73,7 +73,7 @@ export function RepositoriesPage({
               {t("repoUninstall")}
             </ActionButton>
           )}
-        </Focusable>
+        </FocusGrid>
       </div>
     );
   };
@@ -81,7 +81,7 @@ export function RepositoriesPage({
   return (
     <>
       <Card title={t("repoControl")}>
-        <div className="kb-studio-grid-2" style={{ alignItems: "stretch" }}>
+        <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "stretch" }} focusable={Boolean(state)}>
           <ToggleRow
             title={t("repoEnabled")}
             description={t("repoEnabledDesc")}
@@ -115,14 +115,14 @@ export function RepositoriesPage({
               </div>
             )}
           </div>
-        </div>
+        </FocusGrid>
       </Card>
 
       <Card title={t("repoSchema")}>
         {schemaPacks.length ? (
-          <div className={schemaPacks.length > 1 ? "kb-studio-grid-2" : undefined} style={schemaPacks.length === 1 ? { display: "flex", flexDirection: "column", gap: 8 } : undefined}>
+          <FocusGrid className={schemaPacks.length > 1 ? "kb-studio-grid-2" : undefined} style={schemaPacks.length === 1 ? { display: "flex", flexDirection: "column", gap: 8 } : undefined}>
             {schemaPacks.map(renderRepo)}
-          </div>
+          </FocusGrid>
         ) : (
           <EmptyState>{t("commonNone")}</EmptyState>
         )}
@@ -130,9 +130,9 @@ export function RepositoriesPage({
 
       <Card title={t("repoAddon")}>
         {addons.length ? (
-          <div className={addons.length > 1 ? "kb-studio-grid-2" : undefined} style={addons.length === 1 ? { display: "flex", flexDirection: "column", gap: 8 } : undefined}>
+          <FocusGrid className={addons.length > 1 ? "kb-studio-grid-2" : undefined} style={addons.length === 1 ? { display: "flex", flexDirection: "column", gap: 8 } : undefined}>
             {addons.map(renderRepo)}
-          </div>
+          </FocusGrid>
         ) : (
           <EmptyState>{t("commonNone")}</EmptyState>
         )}

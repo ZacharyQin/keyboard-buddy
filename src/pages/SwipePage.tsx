@@ -3,7 +3,7 @@ import { openFilePicker, type FileSelectionType } from "@decky/api";
 import { Focusable } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { clearSwipeTraces, importLocalBundle, installBundle, removeBundle, setSwipeConfig, setSwipeTraceRecording } from "../backend";
-import { ActionButton, Card, confirmDestructive, StatusPill, TextInputField, ToggleRow } from "../components";
+import { ActionButton, Card, confirmDestructive, FocusGrid, StatusPill, TextInputField, ToggleRow } from "../components";
 import { t } from "../i18n";
 import { isValidSha256 } from "../oskState";
 import type { PluginState } from "../types";
@@ -89,7 +89,7 @@ export function SwipePage({
           </div>
         }
       >
-        <div className="kb-studio-grid-2">
+        <FocusGrid className="kb-studio-grid-2" focusable={Boolean(state)}>
           <ToggleRow
             icon={<FaBolt />}
             title={t("swipeMaster")}
@@ -122,7 +122,7 @@ export function SwipePage({
             disabled={!state || !swipe?.enabled}
             onChange={(next) => update(Boolean(swipe?.enabled), undefined, undefined, next)}
           />
-        </div>
+        </FocusGrid>
       </Card>
 
       <Card
@@ -133,7 +133,7 @@ export function SwipePage({
           </StatusPill>
         }
       >
-        <div className="kb-studio-grid-2" style={{ alignItems: "stretch" }}>
+        <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "stretch" }} focusable={Boolean(state)}>
           <ToggleRow
             icon={<FaDotCircle />}
             title={t("swipeTraceEnable")}
@@ -164,13 +164,13 @@ export function SwipePage({
               </div>
             )}
           </div>
-        </div>
+        </FocusGrid>
       </Card>
 
       <Card
         title={t("swipeEnglishTitle")}
         right={
-          <Focusable style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }} flow-children="row">
+          <FocusGrid style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }} focusable={Boolean(state?.cdnBaseUrl?.trim())}>
             <StatusPill ok={Boolean(bundle?.installed)}>
               {bundle?.installed ? t("swipeBundleInstalled") : t("swipeBundleMissing")}
             </StatusPill>
@@ -181,10 +181,10 @@ export function SwipePage({
             >
               {t("swipeDownload")}
             </ActionButton>
-          </Focusable>
+          </FocusGrid>
         }
       >
-        <div className="kb-studio-grid-2" style={{ alignItems: "stretch" }}>
+        <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "stretch" }} focusable={Boolean(bundle?.installed && swipe?.enabled)}>
           <ToggleRow
             title={t("swipeEnglishEnabled")}
             description={bundle?.installed ? t("swipeEnglishDesc") : t("swipeEnglishDisabled")}
@@ -202,9 +202,9 @@ export function SwipePage({
               {!state?.cdnBaseUrl?.trim() ? t("swipeCdnUnavailable") : t("swipeEnglishDesc")}
             </div>
           </div>
-        </div>
+        </FocusGrid>
 
-        <div className="kb-studio-grid-2" style={{ marginTop: 8, alignItems: "start" }}>
+        <FocusGrid className="kb-studio-grid-2" style={{ marginTop: 8, alignItems: "start" }}>
           <div className="kb-bento-tile">
             <TextInputField
               label={t("swipeDirect")}
@@ -249,7 +249,7 @@ export function SwipePage({
                 </ActionButton>
               }
             />
-            <Focusable style={{ display: "flex", gap: 7, flexWrap: "wrap", justifyContent: "flex-end", marginTop: 4 }} flow-children="row">
+            <FocusGrid style={{ display: "flex", gap: 7, flexWrap: "wrap", justifyContent: "flex-end", marginTop: 4 }} focusable={Boolean(bundle?.installed || local.trim())}>
               {bundle?.installed && (
                 <ActionButton variant="danger" onClick={remove}>
                   {t("swipeRemove")}
@@ -262,9 +262,9 @@ export function SwipePage({
               >
                 {t("swipeImport")}
               </ActionButton>
-            </Focusable>
+            </FocusGrid>
           </div>
-        </div>
+        </FocusGrid>
       </Card>
     </>
   );

@@ -28,7 +28,7 @@ import {
   removeKeyboardWallpaper,
   setAppearanceConfig,
 } from "../backend";
-import { ActionButton, KbSliderTile, SegmentedSwitch } from "../components";
+import { ActionButton, FocusGrid, KbSliderTile, SegmentedSwitch } from "../components";
 import { t } from "../i18n";
 import { formatBytes } from "../oskState";
 import type {
@@ -219,13 +219,13 @@ export function AppearancePage({
   ];
 
   return (
-    <div className="kb-wysiwyg-studio">
+    <Focusable className="kb-wysiwyg-studio" flow-children="column">
       {/* Upper Pinned Live Simulator Stage — ALWAYS stays in view while adjusting any slider below */}
       <SimulatedOskPreview cfg={draftCfg} trailEnabled={state?.swipe?.trailEnabled ?? true} onLivePatch={patchLive} />
 
       {/* Middle Iconic Studio Dock Switcher + Quick Toggle Chips */}
-      <div className="kb-studio-dockbar">
-        <Focusable className="kb-dock-tabs" flow-children="row">
+      <FocusGrid className="kb-studio-dockbar">
+        <div className="kb-dock-tabs">
           {docks.map((d) => {
             const isAct = dock === d.id;
             return (
@@ -245,33 +245,46 @@ export function AppearancePage({
               </Focusable>
             );
           })}
-        </Focusable>
+        </div>
 
-        <Focusable className="kb-quick-chips" flow-children="row">
-          {quickChips.map((chip) => (
-            <Focusable
-              key={chip.id}
-              noFocusRing
-              className={`kb-icon-chip${chip.active ? " on" : ""}${chip.disabled ? " disabled" : ""}`}
-              onActivate={chip.disabled ? undefined : chip.onToggle}
-              onOKButton={chip.disabled ? undefined : chip.onToggle}
-              onClick={chip.disabled ? undefined : chip.onToggle}
-              onOKActionDescription={t(chip.labelKey)}
-              role="switch"
-              aria-checked={chip.active}
-            >
-              {chip.icon}
-              <span>{t(chip.labelKey)}</span>
-            </Focusable>
-          ))}
-        </Focusable>
-      </div>
+        <div className="kb-quick-chips">
+          {quickChips.map((chip) =>
+            chip.disabled ? (
+              <div
+                key={chip.id}
+                className={`kb-icon-chip${chip.active ? " on" : ""} disabled`}
+                role="switch"
+                aria-checked={chip.active}
+                aria-disabled="true"
+              >
+                {chip.icon}
+                <span>{t(chip.labelKey)}</span>
+              </div>
+            ) : (
+              <Focusable
+                key={chip.id}
+                noFocusRing
+                className={`kb-icon-chip${chip.active ? " on" : ""}`}
+                onActivate={chip.onToggle}
+                onOKButton={chip.onToggle}
+                onClick={chip.onToggle}
+                onOKActionDescription={t(chip.labelKey)}
+                role="switch"
+                aria-checked={chip.active}
+              >
+                {chip.icon}
+                <span>{t(chip.labelKey)}</span>
+              </Focusable>
+            ),
+          )}
+        </div>
+      </FocusGrid>
 
       {/* Lower Active Control Dock — Fits directly below the live keyboard with zero off-screen scrolling */}
       <div className="kb-studio-dock-pane">
         {dock === "layout" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-            <Focusable className="kb-studio-grid-3" flow-children="row">
+            <FocusGrid className="kb-studio-grid-3">
               {presets.map((p) => {
                 const isAct = activePreset === p.id;
                 return (
@@ -292,9 +305,12 @@ export function AppearancePage({
                   </Focusable>
                 );
               })}
-            </Focusable>
+            </FocusGrid>
 
-            <div className="kb-studio-grid-2">
+            <FocusGrid
+              className="kb-studio-grid-2"
+              focusable={Boolean(state && draftCfg.enabled && draftCfg.floating)}
+            >
               <KbSliderTile
                 icon={<WidthGlyph widthPct={draftCfg.widthPct} />}
                 label={t("appearanceWidthPct")}
@@ -319,12 +335,12 @@ export function AppearancePage({
                 disabled={!state || !draftCfg.enabled || !draftCfg.floating}
                 onChange={(val) => patchLive({ keyHeightPx: val, layoutPreset: "custom" })}
               />
-            </div>
+            </FocusGrid>
           </div>
         )}
 
         {dock === "geometry" && (
-          <div className="kb-studio-grid-3">
+          <FocusGrid className="kb-studio-grid-3" focusable={Boolean(state && draftCfg.enabled)}>
             <KbSliderTile
               icon={<RadiusGlyph radiusPx={draftCfg.keyRadiusPx} />}
               label={t("appearanceKeyRadius")}
@@ -397,12 +413,12 @@ export function AppearancePage({
               disabled={!state || !draftCfg.enabled}
               onChange={(val) => patchLive({ pointerOpacity: Number((val / 100).toFixed(2)) })}
             />
-          </div>
+          </FocusGrid>
         )}
 
         {dock === "theme" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <Focusable className="kb-studio-grid-3" flow-children="row">
+            <FocusGrid className="kb-studio-grid-3">
               {themes.map((item) => {
                 const isAct = draftCfg.themeId === item.id;
                 return (
@@ -420,9 +436,9 @@ export function AppearancePage({
                   </Focusable>
                 );
               })}
-            </Focusable>
+            </FocusGrid>
 
-            <Focusable style={{ display: "flex", gap: 6, flexWrap: "wrap" }} flow-children="row">
+            <FocusGrid style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               {CURATED_ORIGINAL_TRIADS.map((triad) => {
                 const activeTriad =
                   draftCfg.themeId === "custom" &&
@@ -451,14 +467,17 @@ export function AppearancePage({
                   </Focusable>
                 );
               })}
-            </Focusable>
+            </FocusGrid>
           </div>
         )}
 
         {dock === "wallpaper" && (
           <div className="kb-wallpaper-dock">
             <div className="kb-bento-tile" style={{ gap: 6, padding: "8px 10px" }}>
-              <Focusable style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }} flow-children="row">
+              <FocusGrid
+                style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}
+                focusable={Boolean(state && (draftCfg.enabled || draftCfg.wallpaperId))}
+              >
                 <ActionButton
                   variant="primary"
                   disabled={!state || !draftCfg.enabled}
@@ -486,43 +505,57 @@ export function AppearancePage({
                   ]}
                   onChange={(fit) => patchLive({ wallpaperFit: fit }, true)}
                 />
-              </Focusable>
+              </FocusGrid>
 
               {draftCfg.wallpapers.length > 0 && (
-                <div className="kb-wp-strip">
+                <FocusGrid className="kb-wp-strip">
                   {draftCfg.wallpapers.map((wp) => {
                     const isCurrent = wp.id === draftCfg.wallpaperId;
+                    const toggleWp = () => patchLive({ wallpaperId: isCurrent ? "" : wp.id }, true);
+                    const deleteWp = () =>
+                      void runAction(async () => {
+                        const next = await removeKeyboardWallpaper(wp.id);
+                        if (next.appearance) setDraftCfg(next.appearance);
+                        notifyAppearanceStateChanged(next);
+                        return next;
+                      });
                     return (
                       <div key={wp.id} className={`kb-wp-pill${isCurrent ? " active" : ""}`}>
-                        <span
+                        <Focusable
+                          noFocusRing
                           className="kb-wp-name"
                           role="button"
-                          onClick={() => patchLive({ wallpaperId: isCurrent ? "" : wp.id }, true)}
+                          onActivate={toggleWp}
+                          onOKButton={toggleWp}
+                          onOKActionDescription={wp.name}
+                          onClick={toggleWp}
+                          aria-pressed={isCurrent}
                         >
                           {wp.name} · {formatBytes(wp.sizeBytes)}
-                        </span>
-                        <span
+                        </Focusable>
+                        <Focusable
+                          noFocusRing
                           className="kb-wp-del"
                           role="button"
-                          onClick={() =>
-                            void runAction(async () => {
-                              const next = await removeKeyboardWallpaper(wp.id);
-                              if (next.appearance) setDraftCfg(next.appearance);
-                              notifyAppearanceStateChanged(next);
-                              return next;
-                            })
-                          }
+                          aria-label={t("commonDelete")}
+                          onActivate={deleteWp}
+                          onOKButton={deleteWp}
+                          onOKActionDescription={t("commonDelete")}
+                          onClick={deleteWp}
                         >
                           ×
-                        </span>
+                        </Focusable>
                       </div>
                     );
                   })}
-                </div>
+                </FocusGrid>
               )}
             </div>
 
-            <div className="kb-studio-grid-3">
+            <FocusGrid
+              className="kb-studio-grid-3"
+              focusable={Boolean(state && draftCfg.enabled && draftCfg.wallpaperId)}
+            >
               <KbSliderTile
                 icon={<OpacityGlyph alpha={draftCfg.wallpaperScrim} accent="var(--kb-amber)" />}
                 label={t("appearanceWallpaperScrim")}
@@ -559,10 +592,10 @@ export function AppearancePage({
                 disabled={!state || !draftCfg.enabled || !draftCfg.wallpaperId}
                 onChange={(val) => patchLive({ wallpaperPosY: val })}
               />
-            </div>
+            </FocusGrid>
           </div>
         )}
       </div>
-    </div>
+    </Focusable>
   );
 }

@@ -1,7 +1,37 @@
-import { Focusable, ModalRoot, TextField, showModal } from "@decky/ui";
-import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
+import { Focusable, GamepadButton, ModalRoot, NavEntryPositionPreferences, TextField, showModal } from "@decky/ui";
+import { useEffect, useRef, useState, type CSSProperties, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
 import { t } from "./i18n";
 import { KeyboardBuddyStyles } from "./styles";
+
+export function FocusGrid({
+  children,
+  className = "",
+  style,
+  focusable = true,
+}: {
+  children: ReactNode;
+  className?: string;
+  style?: CSSProperties;
+  focusable?: boolean;
+}) {
+  if (!focusable) {
+    return (
+      <div className={className || undefined} style={style}>
+        {children}
+      </div>
+    );
+  }
+  return (
+    <Focusable
+      className={className || undefined}
+      style={style}
+      flow-children="grid"
+      navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
+    >
+      {children}
+    </Focusable>
+  );
+}
 
 export function Card({ title, right, children, className = "" }: { title?: ReactNode; right?: ReactNode; children: ReactNode; className?: string }) {
   return (
@@ -73,22 +103,30 @@ export function ActionButton({
   variant?: ButtonVariant;
   className?: string;
 }) {
+  const cls = `kb-compact-button kb-btn-${variant}${disabled ? " disabled" : ""} ${className}`.trim();
+  if (disabled) {
+    return (
+      <div className={cls} aria-label={ariaLabel} aria-disabled="true" role="button">
+        {children}
+      </div>
+    );
+  }
   const fire = () => {
-    if (!disabled) onClick?.();
+    onClick?.();
   };
   return (
     <Focusable
       noFocusRing
-      className={`kb-compact-button kb-btn-${variant}${disabled ? " disabled" : ""} ${className}`.trim()}
-      onActivate={disabled ? undefined : fire}
-      onOKButton={disabled ? undefined : fire}
-      onOKActionDescription={disabled ? undefined : description || ariaLabel}
+      className={cls}
+      onActivate={fire}
+      onOKButton={fire}
+      onOKActionDescription={description || ariaLabel}
       onGamepadFocus={(event) => {
         (event.currentTarget as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
       }}
-      onClick={disabled ? undefined : fire}
+      onClick={fire}
       aria-label={ariaLabel}
-      aria-disabled={disabled}
+      aria-disabled={false}
       role="button"
     >
       {children}
@@ -107,21 +145,36 @@ export function SegmentedSwitch<T extends string>({
   disabled?: boolean;
   onChange: (next: T) => void;
 }) {
+  if (disabled) {
+    return (
+      <div className="kb-seg-switch disabled" aria-disabled="true" style={{ opacity: 0.45, pointerEvents: "none" }}>
+        {options.map((opt) => (
+          <span key={opt.id} className={`kb-seg-pill${opt.id === value ? " active" : ""}`}>
+            {opt.label}
+          </span>
+        ))}
+      </div>
+    );
+  }
   return (
-    <Focusable className="kb-seg-switch" flow-children="row" style={disabled ? { opacity: 0.45, pointerEvents: "none" } : undefined}>
+    <Focusable
+      className="kb-seg-switch"
+      flow-children="row"
+      navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
+    >
       {options.map((opt) => {
         const active = opt.id === value;
         const choose = () => {
-          if (!disabled && opt.id !== value) onChange(opt.id);
+          if (opt.id !== value) onChange(opt.id);
         };
         return (
           <Focusable
             key={opt.id}
             noFocusRing
             className={`kb-seg-pill${active ? " active" : ""}`}
-            onActivate={disabled ? undefined : choose}
-            onOKButton={disabled ? undefined : choose}
-            onClick={disabled ? undefined : choose}
+            onActivate={choose}
+            onOKButton={choose}
+            onClick={choose}
             aria-pressed={active}
             role="button"
           >
@@ -148,22 +201,8 @@ export function ToggleRow({
   disabled?: boolean;
   onChange: (next: boolean) => void;
 }) {
-  const toggle = () => {
-    if (!disabled) onChange(!checked);
-  };
-  return (
-    <Focusable
-      noFocusRing
-      className={`kb-toggle-row${disabled ? " disabled" : ""}`}
-      onActivate={disabled ? undefined : toggle}
-      onOKButton={disabled ? undefined : toggle}
-      onOKActionDescription={disabled ? undefined : title}
-      onGamepadFocus={(event) => {
-        (event.currentTarget as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
-      }}
-      onClick={disabled ? undefined : toggle}
-      aria-label={title}
-    >
+  const inner = (
+    <>
       <div style={{ minWidth: 0, display: "flex", alignItems: "center", gap: 8 }}>
         {icon && <span className="kb-tile-icon">{icon}</span>}
         <div style={{ minWidth: 0 }}>
@@ -174,6 +213,32 @@ export function ToggleRow({
       <span className={`kb-mini-toggle${checked ? " on" : ""}`} role="switch" aria-checked={checked}>
         <i />
       </span>
+    </>
+  );
+  if (disabled) {
+    return (
+      <div className="kb-toggle-row disabled" aria-label={title} aria-disabled="true">
+        {inner}
+      </div>
+    );
+  }
+  const toggle = () => {
+    onChange(!checked);
+  };
+  return (
+    <Focusable
+      noFocusRing
+      className="kb-toggle-row"
+      onActivate={toggle}
+      onOKButton={toggle}
+      onOKActionDescription={title}
+      onGamepadFocus={(event) => {
+        (event.currentTarget as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
+      }}
+      onClick={toggle}
+      aria-label={title}
+    >
+      {inner}
     </Focusable>
   );
 }
@@ -215,7 +280,11 @@ export function TextInputField({
           {hint && <span className="kb-field-hint">{hint}</span>}
         </div>
       )}
-      <Focusable className="kb-field-row" flow-children="row">
+      <Focusable
+        className="kb-field-row"
+        flow-children="row"
+        navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
+      >
         <div className="kb-field-box">
           {prefix && <span className="kb-field-prefix">{prefix}</span>}
           <div className={`kb-field-core${mono ? " mono" : ""}`}>
@@ -344,6 +413,7 @@ export function KbSliderTile({
   onChange: (next: number) => void;
 }) {
   const [draft, setDraft] = useState(value);
+  const [adjusting, setAdjusting] = useState(false);
   const dragging = useRef(false);
   const lastEmittedRef = useRef(value);
   const trackRef = useRef<HTMLDivElement | null>(null);
@@ -354,6 +424,12 @@ export function KbSliderTile({
       lastEmittedRef.current = value;
     }
   }, [value]);
+
+  useEffect(() => {
+    if (disabled && adjusting) {
+      setAdjusting(false);
+    }
+  }, [disabled, adjusting]);
 
   const snap = (raw: number) => {
     const clamped = Math.max(min, Math.min(max, raw));
@@ -386,31 +462,8 @@ export function KbSliderTile({
     }
   };
 
-  return (
-    <Focusable
-      noFocusRing
-      className={`kb-slider-tile${disabled ? " disabled" : ""}`}
-      onOKActionDescription={defaultValue !== undefined ? `${label} (Reset)` : label}
-      onOKButton={() => {
-        if (!disabled && defaultValue !== undefined) commit(defaultValue);
-      }}
-      onGamepadDirection={(evt: CustomEvent) => {
-        if (disabled) return false;
-        const dir = (evt as any)?.detail?.button;
-        if (dir === 11) {
-          commit(draft - step);
-          return true;
-        }
-        if (dir === 12) {
-          commit(draft + step);
-          return true;
-        }
-        return false;
-      }}
-      onGamepadFocus={(event) => {
-        (event.currentTarget as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
-      }}
-    >
+  const body = (
+    <>
       <div className="kb-slider-top">
         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
           {icon}
@@ -418,11 +471,12 @@ export function KbSliderTile({
         </div>
         <span
           className="kb-slider-val"
-          onClick={() => {
+          onClick={(e) => {
+            e.stopPropagation();
             if (!disabled && defaultValue !== undefined) commit(defaultValue);
           }}
         >
-          {draft}{unit}
+          {adjusting ? `◀ ${draft}${unit} ▶` : `${draft}${unit}`}
         </span>
       </div>
       <div className="kb-slider-ctrl">
@@ -480,6 +534,80 @@ export function KbSliderTile({
         </span>
       </div>
       {hint && <div className="kb-muted" style={{ fontSize: "9px", lineHeight: 1.35 }}>{hint}</div>}
+    </>
+  );
+
+  if (disabled) {
+    return (
+      <div className="kb-slider-tile disabled" aria-label={label} aria-disabled="true">
+        {body}
+      </div>
+    );
+  }
+
+  const exitAdjust = (evt?: Event) => {
+    evt?.stopPropagation?.();
+    evt?.preventDefault?.();
+    setAdjusting(false);
+  };
+
+  return (
+    <Focusable
+      noFocusRing
+      className={`kb-slider-tile${adjusting ? " adjusting" : ""}`}
+      onOKActionDescription={adjusting ? t("sliderDoneAdjust") : t("sliderEnterAdjust")}
+      onOKButton={(evt) => {
+        evt?.stopPropagation?.();
+        setAdjusting((prev) => !prev);
+      }}
+      onCancel={adjusting ? exitAdjust : undefined}
+      onCancelButton={adjusting ? exitAdjust : undefined}
+      onCancelActionDescription={adjusting ? t("commonBack") : undefined}
+      onSecondaryActionDescription={defaultValue !== undefined ? t("sliderResetDefault") : undefined}
+      onSecondaryButton={
+        defaultValue !== undefined
+          ? (evt) => {
+              evt?.stopPropagation?.();
+              commit(defaultValue);
+            }
+          : undefined
+      }
+      onButtonDown={(evt) => {
+        const btn = evt?.detail?.button;
+        if (btn === GamepadButton.BUMPER_LEFT) {
+          evt.stopPropagation();
+          commit(draft - step);
+        } else if (btn === GamepadButton.BUMPER_RIGHT) {
+          evt.stopPropagation();
+          commit(draft + step);
+        }
+      }}
+      onGamepadDirection={(evt: CustomEvent) => {
+        if (!adjusting) return false;
+        const dir = (evt as any)?.detail?.button;
+        if (dir === GamepadButton.DIR_LEFT) {
+          commit(draft - step);
+          return true;
+        }
+        if (dir === GamepadButton.DIR_RIGHT) {
+          commit(draft + step);
+          return true;
+        }
+        if (dir === GamepadButton.DIR_UP || dir === GamepadButton.DIR_DOWN) {
+          setAdjusting(false);
+          return false;
+        }
+        return false;
+      }}
+      onGamepadFocus={(event) => {
+        (event.currentTarget as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
+      }}
+      onGamepadBlur={() => {
+        setAdjusting(false);
+      }}
+      aria-label={label}
+    >
+      {body}
     </Focusable>
   );
 }

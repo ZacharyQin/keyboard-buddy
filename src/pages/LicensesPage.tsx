@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { getLicenses } from "../backend";
-import { ActionButton, Card, EmptyState } from "../components";
+import { ActionButton, Card, EmptyState, FocusGrid } from "../components";
 import { t } from "../i18n";
 import type { LicenseInfo } from "../types";
 
@@ -31,7 +31,7 @@ export function LicensesPage() {
     <>
       <Card title={t("licensesPlugin")}>
         {info?.pluginNotices?.length ? (
-          <div className="kb-studio-grid-2">
+          <FocusGrid className="kb-studio-grid-2" focusable={Boolean(info.pluginNotices.some((item) => Boolean(item.text)))}>
             {info.pluginNotices.map((item) => (
               <div className="kb-bento-tile" key={item.id}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -53,7 +53,7 @@ export function LicensesPage() {
                 )}
               </div>
             ))}
-          </div>
+          </FocusGrid>
         ) : (
           <EmptyState>{t("commonNone")}</EmptyState>
         )}
@@ -81,7 +81,7 @@ export function LicensesPage() {
 
       <Card title={t("licensesRuntime")}>
         {info?.runtimeFiles.length ? (
-          <div className="kb-studio-grid-2">
+          <FocusGrid className="kb-studio-grid-2">
             {info.runtimeFiles.map((item) => (
               <div className="kb-bento-tile" key={item.name}>
                 <div className="kb-list-title">{item.name}</div>
@@ -93,7 +93,7 @@ export function LicensesPage() {
                 </div>
               </div>
             ))}
-          </div>
+          </FocusGrid>
         ) : (
           <EmptyState>{t("licensesNotInstalled")}</EmptyState>
         )}

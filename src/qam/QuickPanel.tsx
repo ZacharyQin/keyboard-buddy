@@ -4,7 +4,7 @@ import { FaBook, FaCommentAlt, FaExpand, FaFileAlt, FaHandPointer, FaMicrochip, 
 import { notifyAppearancePatchLive } from "../appearance/OskAppearanceController";
 import { buildLayoutPresetPatch } from "../appearance/themes";
 import { clearSwipeTraces, setAppearanceConfig, setEnabled, setSwipeConfig, setSwipeTraceRecording } from "../backend";
-import { ActionButton, Card, confirmDestructive, ErrorBanner, MetricGrid, StatusPill, ToggleRow } from "../components";
+import { ActionButton, Card, confirmDestructive, ErrorBanner, FocusGrid, MetricGrid, StatusPill, ToggleRow } from "../components";
 import { t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
 import { openManager } from "../navigation";
@@ -31,7 +31,7 @@ export function QuickPanel() {
   const runtimeReady = Boolean(state?.runtime.installed);
 
   return (
-    <div className="kb-qam">
+    <Focusable className="kb-qam" flow-children="column">
       <KeyboardBuddyStyles />
       <div className="kb-header">
         <div style={{ minWidth: 0 }}>
@@ -141,7 +141,7 @@ export function QuickPanel() {
 
       {selected && <QamDetailSheet page={selected} state={state} onClose={() => setSelected(null)} />}
 
-      <Focusable className="kb-nav-pills" flow-children="row">
+      <FocusGrid className="kb-nav-pills">
         {tabs.map(({ id, key, icon: Icon, hint }) => (
           <ActionButton
             key={id}
@@ -153,7 +153,7 @@ export function QuickPanel() {
             <Icon aria-hidden="true" /> {t(key)}
           </ActionButton>
         ))}
-      </Focusable>
-    </div>
+      </FocusGrid>
+    </Focusable>
   );
 }

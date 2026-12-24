@@ -1697,6 +1697,67 @@ export const kbStyles = `
     padding: 12px 10px;
   }
 }
+.kb-fullpage .kb-screen-anchor-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 14px;
+  pointer-events: none;
+  z-index: 6;
+}
+.kb-fullpage .kb-screen-anchor-row.is-top {
+  top: 32px;
+}
+.kb-fullpage .kb-screen-anchor-row.is-bottom {
+  bottom: 8px;
+}
+.kb-fullpage .kb-screen-anchor-row .kb-screen-anchor-dot {
+  pointer-events: auto;
+}
+.kb-fullpage .kb-slider-tile.adjusting {
+  border-color: var(--kb-cyan) !important;
+  background: linear-gradient(180deg, rgba(98, 217, 245, 0.14), rgba(6, 9, 14, 0.48)) !important;
+  box-shadow: 0 0 0 2px rgba(98, 217, 245, 0.52), 0 6px 18px rgba(0, 0, 0, 0.34) !important;
+}
+.kb-fullpage .kb-slider-tile.adjusting .kb-slider-val {
+  color: #fff;
+  background: rgba(98, 217, 245, 0.24);
+  border-color: var(--kb-cyan);
+}
+.kb-fullpage .kb-slider-tile.adjusting .kb-slider-thumb {
+  transform: translate(-50%, -50%) scale(1.22);
+  border-color: var(--kb-mint);
+  box-shadow: 0 0 12px rgba(123, 220, 197, 0.88);
+}
+.kb-fullpage .kb-sim-hud-clear:is(:hover, .gpfocus, :focus-visible) {
+  color: #fff;
+  background: rgba(255, 107, 59, 0.28);
+  border-radius: 999px;
+  box-shadow: 0 0 0 1.5px var(--kb-coral);
+  outline: none;
+}
+.kb-fullpage .kb-sim-ime-cell:is(:hover, .gpfocus, :focus-visible) {
+  outline: none;
+}
+.kb-fullpage .kb-sim-ime-cell:is(:hover, .gpfocus, :focus-visible) .kb-sim-ime-pill {
+  border-color: var(--kb-cyan) !important;
+  box-shadow: 0 0 0 1.5px rgba(98, 217, 245, 0.55) !important;
+}
+.kb-fullpage .kb-wp-name:is(:hover, .gpfocus, :focus-visible) {
+  color: #fff;
+  background: rgba(123, 220, 197, 0.2);
+  border-radius: 999px;
+  box-shadow: 0 0 0 1.5px rgba(123, 220, 197, 0.78);
+  outline: none;
+}
+.kb-fullpage .kb-wp-del:is(:hover, .gpfocus, :focus-visible) {
+  color: #fff;
+  background: rgba(255, 107, 59, 0.28);
+  border-radius: 999px;
+  box-shadow: 0 0 0 1.5px var(--kb-coral);
+  outline: none;
+}
+
 `;
 
 export function KeyboardBuddyStyles() {

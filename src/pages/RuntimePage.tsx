@@ -2,7 +2,7 @@ import { openFilePicker, type FileSelectionType } from "@decky/api";
 import { Focusable } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { importLocalRuntime, installRuntime, removeRuntimeBundle, setCdnBaseUrl } from "../backend";
-import { ActionButton, Card, confirmDestructive, MetricGrid, StatusPill, TextInputField } from "../components";
+import { ActionButton, Card, confirmDestructive, FocusGrid, MetricGrid, StatusPill, TextInputField } from "../components";
 import { t } from "../i18n";
 import { formatBytes, isValidSha256, runtimeNeedsUpdate } from "../oskState";
 import type { PluginState } from "../types";
@@ -56,14 +56,14 @@ export function RuntimePage({
       <Card
         title={t("runtimeHealth")}
         right={
-          <Focusable style={{ display: "flex", gap: 6, alignItems: "center" }} flow-children="row">
+          <FocusGrid style={{ display: "flex", gap: 6, alignItems: "center" }} focusable={Boolean(runtime?.installed)}>
             <StatusPill ok={ready}>{ready ? t("qamReady") : t("qamNotReady")}</StatusPill>
             {runtime?.installed && (
               <ActionButton variant="danger" onClick={remove}>
                 {t("runtimeRemove")}
               </ActionButton>
             )}
-          </Focusable>
+          </FocusGrid>
         }
       >
         <MetricGrid
@@ -88,7 +88,7 @@ export function RuntimePage({
       </Card>
 
       <Card title={t("runtimeCdn")}>
-        <div className="kb-studio-grid-2" style={{ alignItems: "start" }}>
+        <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "start" }}>
           <div className="kb-bento-tile">
             <TextInputField
               label={t("runtimeCdnLabel")}
@@ -98,7 +98,7 @@ export function RuntimePage({
               placeholder={t("runtimeCdnHint")}
               onChange={setCdn}
             />
-            <Focusable style={{ display: "flex", gap: 7, flexWrap: "wrap", justifyContent: "flex-end" }} flow-children="row">
+            <FocusGrid style={{ display: "flex", gap: 7, flexWrap: "wrap", justifyContent: "flex-end" }} focusable={Boolean(cdn.trim())}>
               <ActionButton disabled={!cdn.trim()} onClick={() => void runAction(() => setCdnBaseUrl(cdn.trim()))}>
                 {t("runtimeSaveCdn")}
               </ActionButton>
@@ -115,7 +115,7 @@ export function RuntimePage({
               >
                 {runtime?.installed ? t("runtimeRedownload") : t("runtimeDownload")}
               </ActionButton>
-            </Focusable>
+            </FocusGrid>
           </div>
 
           <div className="kb-bento-tile">
@@ -132,7 +132,7 @@ export function RuntimePage({
                 </ActionButton>
               }
             />
-            <Focusable style={{ display: "flex", gap: 7, flexWrap: "wrap", justifyContent: "flex-end" }} flow-children="row">
+            <FocusGrid style={{ display: "flex", gap: 7, flexWrap: "wrap", justifyContent: "flex-end" }} focusable={Boolean(local.trim())}>
               <ActionButton
                 variant="primary"
                 disabled={!local.trim()}
@@ -140,12 +140,12 @@ export function RuntimePage({
               >
                 {t("runtimeImport")}
               </ActionButton>
-            </Focusable>
+            </FocusGrid>
           </div>
-        </div>
+        </FocusGrid>
 
         <div className="kb-bento-tile" style={{ marginTop: 8 }}>
-          <div className="kb-studio-grid-2">
+          <FocusGrid className="kb-studio-grid-2">
             <TextInputField
               label={t("runtimeDirect")}
               prefix="URL"
@@ -164,7 +164,7 @@ export function RuntimePage({
               placeholder="64-hex SHA-256"
               onChange={setSha}
             />
-          </div>
+          </FocusGrid>
           <div style={{ display: "flex", justifyContent: "flex-end" }}>
             <ActionButton
               variant="primary"

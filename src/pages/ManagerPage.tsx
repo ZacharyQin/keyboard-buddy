@@ -156,7 +156,7 @@ export function ManagerPage() {
           </div>
         </Focusable>
 
-        <div className="kb-page-main">
+        <Focusable className="kb-page-main" flow-children="column">
           {!isPinnedStudio && (
             <div className="kb-main-header">
               <div>
@@ -178,7 +178,7 @@ export function ManagerPage() {
             <ErrorBanner error={error} />
             {pageContent(page, state, runAction)}
           </main>
-        </div>
+        </Focusable>
       </Focusable>
     </DialogBody>
   );

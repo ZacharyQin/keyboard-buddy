@@ -1,4 +1,4 @@
-import { Focusable } from "@decky/ui";
+import { Focusable, NavEntryPositionPreferences } from "@decky/ui";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { getKeyboardWallpaperData, previewCandidates, previewSwipeDecode } from "../backend";
 import { getLocale, t } from "../i18n";
@@ -150,17 +150,24 @@ function buildFullRows(lang: "zh" | "en", pasteLabel: string): SimKeyDef[][] {
   ];
 }
 
-const ANCHOR_HOTSPOTS: Array<{
+const TOP_ANCHOR_HOTSPOTS: Array<{
   id: OskAnchorPreset;
   labelKey: Parameters<typeof t>[0];
   style: { left?: string; right?: string; top?: string; bottom?: string; transform?: string };
 }> = [
-  { id: "upper-left", labelKey: "appearanceAnchorUpperLeft", style: { left: "8px", top: "32px" } },
-  { id: "center-top", labelKey: "appearanceAnchorTop", style: { left: "50%", top: "32px", transform: "translateX(-50%)" } },
-  { id: "upper-right", labelKey: "appearanceAnchorUpperRight", style: { right: "8px", top: "32px" } },
-  { id: "lower-left", labelKey: "appearanceAnchorLowerLeft", style: { left: "8px", bottom: "8px" } },
-  { id: "center-bottom", labelKey: "appearanceAnchorBottom", style: { left: "50%", bottom: "8px", transform: "translateX(-50%)" } },
-  { id: "lower-right", labelKey: "appearanceAnchorLowerRight", style: { right: "8px", bottom: "8px" } },
+  { id: "upper-left", labelKey: "appearanceAnchorUpperLeft", style: { left: "8px", top: "0px" } },
+  { id: "center-top", labelKey: "appearanceAnchorTop", style: { left: "50%", top: "0px", transform: "translateX(-50%)" } },
+  { id: "upper-right", labelKey: "appearanceAnchorUpperRight", style: { right: "8px", top: "0px" } },
+];
+
+const BOTTOM_ANCHOR_HOTSPOTS: Array<{
+  id: OskAnchorPreset;
+  labelKey: Parameters<typeof t>[0];
+  style: { left?: string; right?: string; top?: string; bottom?: string; transform?: string };
+}> = [
+  { id: "lower-left", labelKey: "appearanceAnchorLowerLeft", style: { left: "8px", bottom: "0px" } },
+  { id: "center-bottom", labelKey: "appearanceAnchorBottom", style: { left: "50%", bottom: "0px", transform: "translateX(-50%)" } },
+  { id: "lower-right", labelKey: "appearanceAnchorLowerRight", style: { right: "8px", bottom: "0px" } },
 ];
 
 function SimKeyIcon({ kind, size, langBadge }: { kind: SimIconKind; size: number; langBadge?: string }) {
@@ -916,10 +923,24 @@ export function SimulatedOskPreview({
               )}
             </span>
             {hasContent && (
-              <span
+              <Focusable
+                noFocusRing
                 className="kb-sim-hud-clear"
                 role="button"
                 aria-label={t("commonClear")}
+                onOKActionDescription={t("commonClear")}
+                onActivate={() => {
+                  pinyinReqRef.current += 1;
+                  swipeReqRef.current += 1;
+                  setTypedText("");
+                  clearActiveIme();
+                }}
+                onOKButton={() => {
+                  pinyinReqRef.current += 1;
+                  swipeReqRef.current += 1;
+                  setTypedText("");
+                  clearActiveIme();
+                }}
                 onClick={() => {
                   pinyinReqRef.current += 1;
                   swipeReqRef.current += 1;
@@ -928,7 +949,7 @@ export function SimulatedOskPreview({
                 }}
               >
                 ×
-              </span>
+              </Focusable>
             )}
           </div>
         </div>
@@ -952,23 +973,30 @@ export function SimulatedOskPreview({
           </div>
         </div>
 
-        {/* 6 Interactive Snap Anchor Hotspots */}
-        {effFloating &&
-          ANCHOR_HOTSPOTS.map((spot) => (
-            <Focusable
-              key={spot.id}
-              noFocusRing
-              className={`kb-screen-anchor-dot${effCfg.anchor === spot.id ? " active" : ""}`}
-              style={spot.style}
-              onActivate={() => onLivePatch({ anchor: spot.id }, true)}
-              onOKButton={() => onLivePatch({ anchor: spot.id }, true)}
-              onOKActionDescription={t(spot.labelKey)}
-              onClick={() => onLivePatch({ anchor: spot.id }, true)}
-              aria-label={t(spot.labelKey)}
-            >
-              <span />
-            </Focusable>
-          ))}
+        {/* Upper 3 Snap Anchor Hotspots (2D X-Maintaining Row 1) */}
+        {effFloating && (
+          <Focusable
+            className="kb-screen-anchor-row is-top"
+            flow-children="row"
+            navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
+          >
+            {TOP_ANCHOR_HOTSPOTS.map((spot) => (
+              <Focusable
+                key={spot.id}
+                noFocusRing
+                className={`kb-screen-anchor-dot${effCfg.anchor === spot.id ? " active" : ""}`}
+                style={spot.style}
+                onActivate={() => onLivePatch({ anchor: spot.id }, true)}
+                onOKButton={() => onLivePatch({ anchor: spot.id }, true)}
+                onOKActionDescription={t(spot.labelKey)}
+                onClick={() => onLivePatch({ anchor: spot.id }, true)}
+                aria-label={t(spot.labelKey)}
+              >
+                <span />
+              </Focusable>
+            ))}
+          </Focusable>
+        )}
 
         {/* Live Simulated Keyboard Panel */}
         <div
@@ -1049,8 +1077,10 @@ export function SimulatedOskPreview({
 
           {/* Conditional Row_IME Candidate Bar: mounts UPWARD only during active composition/swipe (exact real OSK parity!) */}
           {hasActiveIme && (
-            <div
+            <Focusable
               className="kb-sim-ime-row"
+              flow-children="row"
+              navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
               style={{
                 height: `${simImeH + simGap}px`,
                 marginBottom: `${simImeBottomGap}px`,
@@ -1070,10 +1100,14 @@ export function SimulatedOskPreview({
                 </div>
               )}
               {simCands.map((cand, idx) => (
-                <div
+                <Focusable
                   key={idx}
+                  noFocusRing
                   className="kb-sim-ime-cell"
                   style={{ padding: `${simPad}px` }}
+                  onActivate={() => commitCandidate(cand)}
+                  onOKButton={() => commitCandidate(cand)}
+                  onOKActionDescription={cand}
                   onPointerDown={(ev) => {
                     ev.stopPropagation();
                   }}
@@ -1081,6 +1115,8 @@ export function SimulatedOskPreview({
                     ev.stopPropagation();
                     commitCandidate(cand);
                   }}
+                  role="button"
+                  aria-label={cand}
                 >
                   <div
                     className="kb-sim-ime-pill"
@@ -1095,9 +1131,9 @@ export function SimulatedOskPreview({
                   >
                     <span>{cand}</span>
                   </div>
-                </div>
+                </Focusable>
               ))}
-            </div>
+            </Focusable>
           )}
 
           {/* 5 Key Rows matching SteamOS DOM structure & column proportions 1:1 */}
@@ -1188,6 +1224,31 @@ export function SimulatedOskPreview({
             );
           })}
         </div>
+
+        {/* Lower 3 Snap Anchor Hotspots (2D X-Maintaining Row 2) */}
+        {effFloating && (
+          <Focusable
+            className="kb-screen-anchor-row is-bottom"
+            flow-children="row"
+            navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
+          >
+            {BOTTOM_ANCHOR_HOTSPOTS.map((spot) => (
+              <Focusable
+                key={spot.id}
+                noFocusRing
+                className={`kb-screen-anchor-dot${effCfg.anchor === spot.id ? " active" : ""}`}
+                style={spot.style}
+                onActivate={() => onLivePatch({ anchor: spot.id }, true)}
+                onOKButton={() => onLivePatch({ anchor: spot.id }, true)}
+                onOKActionDescription={t(spot.labelKey)}
+                onClick={() => onLivePatch({ anchor: spot.id }, true)}
+                aria-label={t(spot.labelKey)}
+              >
+                <span />
+              </Focusable>
+            ))}
+          </Focusable>
+        )}
       </div>
     </div>
   );

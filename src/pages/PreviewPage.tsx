@@ -1,7 +1,7 @@
 import { Focusable } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 import { previewCandidates } from "../backend";
-import { ActionButton, Card, EmptyState, SegmentedSwitch, StatusPill, TextInputField } from "../components";
+import { ActionButton, Card, EmptyState, FocusGrid, SegmentedSwitch, StatusPill, TextInputField } from "../components";
 import { t } from "../i18n";
 import { computeCandidateWindow } from "../oskState";
 import type { PluginState, PreviewResult } from "../types";
@@ -69,7 +69,7 @@ export function PreviewPage({ state }: { state: PluginState | null }) {
         </div>
       }
     >
-      <div className="kb-studio-grid-2" style={{ alignItems: "stretch" }}>
+      <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "stretch" }}>
         <TextInputField
           label={t("previewInput")}
           prefix="PY"
@@ -98,7 +98,7 @@ export function PreviewPage({ state }: { state: PluginState | null }) {
               </span>
             )}
           </div>
-          <Focusable style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }} flow-children="row">
+          <FocusGrid style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }} focusable={Boolean(!loading && state?.deployed)}>
             {SAMPLES.map((sample) => {
               const isCurrent = input.trim() === sample;
               return (
@@ -115,9 +115,9 @@ export function PreviewPage({ state }: { state: PluginState | null }) {
                 </ActionButton>
               );
             })}
-          </Focusable>
+          </FocusGrid>
         </div>
-      </div>
+      </FocusGrid>
 
       {error && (
         <div className="kb-list-desc" style={{ color: "var(--kb-coral)", marginTop: 8 }}>

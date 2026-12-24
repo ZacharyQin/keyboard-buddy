@@ -279,6 +279,9 @@ export const en = {
   appearancePickPicturesShort: "Pictures...",
   appearancePickScreenshotsShort: "Screenshots...",
   appearanceClearShort: "Clear",
+  sliderEnterAdjust: "Adjust Value",
+  sliderDoneAdjust: "Done",
+  sliderResetDefault: "Reset Default",
 } as const;
 
 export type MessageKey = keyof typeof en;

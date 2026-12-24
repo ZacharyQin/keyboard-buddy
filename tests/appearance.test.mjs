@@ -124,3 +124,40 @@ test("Zero-Hash & Blink O(1) RuleSet selector performance guard across src/ and 
     assert.equal(/>\s*(div|span|svg|img)\s*[,{]/.test(stripped), false, `${rel} must not pollute global tag buckets`);
   }
 });
+
+test("Pstack 2D geometric focus hierarchy & slider non-trap invariants across all UI pages", () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const read = (rel) => fs.readFileSync(path.join(rootDir, rel), "utf8");
+
+  const managerSrc = read("src/pages/ManagerPage.tsx");
+  assert.match(managerSrc, /<Focusable\s+className="kb-page-main"\s+flow-children="column">/);
+
+  const simSrc = read("src/appearance/SimulatedOskPreview.tsx");
+  assert.match(simSrc, /className="kb-screen-anchor-row is-top"[\s\S]*?flow-children="row"[\s\S]*?NavEntryPositionPreferences\.MAINTAIN_X/);
+  assert.match(simSrc, /className="kb-screen-anchor-row is-bottom"[\s\S]*?flow-children="row"[\s\S]*?NavEntryPositionPreferences\.MAINTAIN_X/);
+  assert.match(simSrc, /<Focusable[\s\S]*?className="kb-sim-hud-clear"/);
+  assert.match(simSrc, /<Focusable[\s\S]*?className="kb-sim-ime-cell"/);
+
+  const compSrc = read("src/components.tsx");
+  assert.match(compSrc, /flow-children="grid"[\s\S]*?NavEntryPositionPreferences\.MAINTAIN_X/);
+  assert.match(compSrc, /if\s*\(!adjusting\)\s*return\s*false;/);
+  assert.match(compSrc, /onCancel=\{adjusting\s*\?\s*exitAdjust\s*:\s*undefined\}/);
+
+  const appSrc = read("src/pages/AppearancePage.tsx");
+  assert.match(appSrc, /<Focusable\s+className="kb-wysiwyg-studio"\s+flow-children="column">/);
+  assert.match(appSrc, /<FocusGrid\s+className="kb-studio-dockbar">/);
+  assert.match(appSrc, /<Focusable[\s\S]*?className="kb-wp-name"/);
+  assert.match(appSrc, /<Focusable[\s\S]*?className="kb-wp-del"/);
+
+  for (const pageRel of [
+    "src/qam/QuickPanel.tsx",
+    "src/pages/RepositoriesPage.tsx",
+    "src/pages/SwipePage.tsx",
+    "src/pages/RuntimePage.tsx",
+    "src/pages/PhrasesPage.tsx",
+    "src/pages/PreviewPage.tsx",
+    "src/pages/LicensesPage.tsx",
+  ]) {
+    assert.match(read(pageRel), /<FocusGrid/, `${pageRel} must use 2D FocusGrid for multi-column/wrapped controls`);
+  }
+});
