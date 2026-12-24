@@ -474,11 +474,66 @@ export interface TrackpadDirectConfig {
   smoothing?: boolean;  // default true: CHI 2012 1-Euro adaptive jitter filter (burst-resilient)
 }
 
+export interface TrackpadVerticalAnchor {
+  panelTop: number;
+  panelHeight: number;
+  keysZoneTop: number;
+}
+
 export interface TrackpadDirectStepResult {
   outRawX: number;
   outRawY: number;
   normX: number;
   normY: number;
+}
+
+/**
+ * Anchors trackpad vertical coordinate space `[−1, +1]` strictly to the stationary 5-row key body
+ * `[keysZoneTop .. panelTop + panelHeight]` so mounting or unmounting `.Row_IME` (`imeOffset = keysZoneTop - panelTop`)
+ * shifts the cursor on `Row_0 .. Row_4` by **0.000 px**, while pushing the thumb into the upper trackpad headroom
+ * (`unclampedKeyNormY > +1.0`) smoothly glides upward across `.Row_IME` (`[panelTop .. keysZoneTop]`).
+ */
+export function computeImeInvariantTrackpadY(params: {
+  unclampedKeyNormY: number;
+  effectiveScaleY: number;
+  panelTop: number;
+  panelHeight: number;
+  keysZoneTop: number;
+  downstreamScale?: number;
+}): { screenY: number; outRawY: number; panelNormY: number } {
+  const { unclampedKeyNormY, effectiveScaleY, panelTop, panelHeight, keysZoneTop } = params;
+  const effDown =
+    Number.isFinite(params.downstreamScale) && (params.downstreamScale as number) > 0.2
+      ? (params.downstreamScale as number)
+      : 1.25;
+  const safePanelH = Math.max(1, panelHeight);
+  const imeOffset = clamp(keysZoneTop - panelTop, 0, Math.max(0, safePanelH - 40));
+  const keysZoneH = Math.max(40, safePanelH - imeOffset);
+
+  if (imeOffset <= 0.5) {
+    const clampedNorm = clamp(unclampedKeyNormY, -1, 1);
+    const screenY = panelTop + 0.5 * (1 - clampedNorm) * safePanelH;
+    return {
+      screenY,
+      panelNormY: clampedNorm,
+      outRawY: clamp(clampedNorm / effDown, -1, 1),
+    };
+  }
+
+  let screenY: number;
+  if (unclampedKeyNormY <= 1.0) {
+    const clampedKeyNorm = clamp(unclampedKeyNormY, -1, 1);
+    screenY = keysZoneTop + 0.5 * (1 - clampedKeyNorm) * keysZoneH;
+  } else {
+    const upperHeadroom = clamp(Math.max(1.0, effectiveScaleY) * 0.94 - 1.0, 0.16, 0.44);
+    const overFrac = clamp((unclampedKeyNormY - 1.0) / upperHeadroom, 0, 1);
+    screenY = keysZoneTop - overFrac * imeOffset;
+  }
+
+  const tyPanel = clamp((screenY - panelTop) / safePanelH, 0, 1);
+  const panelNormY = 1 - 2 * tyPanel;
+  const outRawY = clamp(panelNormY / effDown, -1, 1);
+  return { screenY, outRawY, panelNormY };
 }
 
 function lowPassAlpha(cutoffHz: number, dtSec: number): number {
@@ -572,15 +627,34 @@ export class TrackpadDirectMapper {
     nowMs: number,
     config: TrackpadDirectConfig,
     downstreamScale = 1.25,
+    verticalAnchor?: TrackpadVerticalAnchor,
   ): TrackpadDirectStepResult {
     const effDown = Number.isFinite(downstreamScale) && downstreamScale > 0.2 ? downstreamScale : 1.25;
     if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
       return { outRawX: 0, outRawY: 0, normX: 0, normY: 0 };
     }
+    const hasImeAnchor = Boolean(
+      verticalAnchor &&
+        verticalAnchor.panelHeight > 40 &&
+        verticalAnchor.keysZoneTop - verticalAnchor.panelTop > 0.5,
+    );
+
     if (!config.enabled) {
       this.reset(hand);
       const nx = clamp(rawX * effDown, -1, 1);
-      const ny = clamp(rawY * effDown, -1, 1);
+      const unclampedKeyNormY = rawY * effDown;
+      if (hasImeAnchor && verticalAnchor) {
+        const ya = computeImeInvariantTrackpadY({
+          unclampedKeyNormY,
+          effectiveScaleY: effDown,
+          panelTop: verticalAnchor.panelTop,
+          panelHeight: verticalAnchor.panelHeight,
+          keysZoneTop: verticalAnchor.keysZoneTop,
+          downstreamScale: effDown,
+        });
+        return { outRawX: rawX, outRawY: ya.outRawY, normX: nx, normY: ya.panelNormY };
+      }
+      const ny = clamp(unclampedKeyNormY, -1, 1);
       return { outRawX: rawX, outRawY: rawY, normX: nx, normY: ny };
     }
 
@@ -594,7 +668,25 @@ export class TrackpadDirectMapper {
     const centerShiftX = (hand === "right" ? 1 : -1) * rawBias * biasWeight;
 
     const targetNormX = clamp((rawX - centerShiftX) * sx, -1, 1);
-    const targetNormY = clamp(rawY * sy, -1, 1);
+    // Allow smooth upper headroom (> +1.0) when .Row_IME is active, clamping cleanly to [-1, 1] otherwise
+    const maxNormY = hasImeAnchor ? 1.55 : 1.0;
+    const targetNormY = clamp(rawY * sy, -1, maxNormY);
+
+    const resolveAnchoredY = (unclampedNy: number): { outRawY: number; normY: number } => {
+      if (hasImeAnchor && verticalAnchor) {
+        const ya = computeImeInvariantTrackpadY({
+          unclampedKeyNormY: unclampedNy,
+          effectiveScaleY: sy,
+          panelTop: verticalAnchor.panelTop,
+          panelHeight: verticalAnchor.panelHeight,
+          keysZoneTop: verticalAnchor.keysZoneTop,
+          downstreamScale: effDown,
+        });
+        return { outRawY: ya.outRawY, normY: ya.panelNormY };
+      }
+      const cNy = clamp(unclampedNy, -1, 1);
+      return { outRawY: clamp(cNy / effDown, -1, 1), normY: cNy };
+    };
 
     const st = this.hands[hand];
     const wallGap = nowMs - st.lastWallMs;
@@ -607,11 +699,12 @@ export class TrackpadDirectMapper {
       st.history.length = 0;
       const fx = st.filterX.filter(targetNormX, 0.008);
       const fy = st.filterY.filter(targetNormY, 0.008);
+      const ay = resolveAnchoredY(fy);
       const res: TrackpadDirectStepResult = {
         outRawX: clamp(fx / effDown, -1, 1),
-        outRawY: clamp(fy / effDown, -1, 1),
+        outRawY: ay.outRawY,
         normX: fx,
-        normY: fy,
+        normY: ay.normY,
       };
       st.history.push({ atMs: nowMs, ...res });
       return res;
@@ -631,13 +724,14 @@ export class TrackpadDirectMapper {
     const useFilter = config.smoothing !== false;
     const dtSec = effDtMs * 0.001;
     const normX = useFilter ? clamp(st.filterX.filter(targetNormX, dtSec), -1, 1) : targetNormX;
-    const normY = useFilter ? clamp(st.filterY.filter(targetNormY, dtSec), -1, 1) : targetNormY;
+    const filteredY = useFilter ? clamp(st.filterY.filter(targetNormY, dtSec), -1, maxNormY) : targetNormY;
+    const ay = resolveAnchoredY(filteredY);
 
     const res: TrackpadDirectStepResult = {
       outRawX: clamp(normX / effDown, -1, 1),
-      outRawY: clamp(normY / effDown, -1, 1),
+      outRawY: ay.outRawY,
       normX,
-      normY,
+      normY: ay.normY,
     };
 
     st.history.push({ atMs: st.synthTimeMs, ...res });

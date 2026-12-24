@@ -192,3 +192,18 @@ test("Apple iOS 2-tier Pinyin preedit lip, non-truncating horizontal scroll ribb
   assert.match(stylesSrc, /\.kb-fullpage \.kb-sim-ime-cell[\s\S]*?flex: 1 0 auto/);
   assert.match(stylesSrc, /\.kb-fullpage \.kb-sim-ime-pill > span[\s\S]*?overflow: visible/);
 });
+
+test("10-column compact mode enforces uniform 9.80% letter key width across QWERTY, ASDF, and ZXCV rows", () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const ctrlSrc = fs.readFileSync(path.join(rootDir, "src/appearance/OskAppearanceController.ts"), "utf8");
+  const simSrc = fs.readFileSync(path.join(rootDir, "src/appearance/SimulatedOskPreview.tsx"), "utf8");
+
+  // Row 1: 1% + 10 * 9.8% + 1% = 100%; Row 2: 1.8% + 9 * 9.8% + 10% = 100%; Row 3: 11.8% + 9 * 9.8% = 100%
+  assert.match(ctrlSrc, /\[data-kb-compact="1"\] \[data-kb-row="1"\][\s\S]*?padding: 0 1% !important/);
+  assert.match(ctrlSrc, /\[data-kb-compact="1"\] \[data-kb-row="2"\][\s\S]*?padding-left: 1\.8% !important/);
+  assert.match(ctrlSrc, /\[data-kb-compact="1"\] \[data-kb-compact-enter="1"\][\s\S]*?width: 10% !important/);
+  assert.match(ctrlSrc, /\[data-kb-compact="1"\] \[data-kb-compact-lshift="1"\][\s\S]*?width: 11\.8% !important/);
+
+  assert.match(simSrc, /id: "Enter", label: "Enter", meta: true, widthPct: "10%"/);
+  assert.match(simSrc, /id: "Shift", label: "Shift", meta: true, widthPct: "11\.8%"/);
+});

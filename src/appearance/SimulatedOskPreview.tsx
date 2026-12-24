@@ -84,10 +84,10 @@ function buildCompactRows(lang: "zh" | "en"): SimKeyDef[][] {
     [
       { id: "a", label: "a" }, { id: "s", label: "s" }, { id: "d", label: "d" }, { id: "f", label: "f" }, { id: "g", label: "g" },
       { id: "h", label: "h" }, { id: "j", label: "j" }, { id: "k", label: "k" }, { id: "l", label: "l" },
-      { id: "Enter", label: "Enter", meta: true, widthPct: "11.4%" },
+      { id: "Enter", label: "Enter", meta: true, widthPct: "10%" },
     ],
     [
-      { id: "Shift", label: "Shift", meta: true, widthPct: "12.2%" },
+      { id: "Shift", label: "Shift", meta: true, widthPct: "11.8%" },
       { id: "z", label: "z" }, { id: "x", label: "x" }, { id: "c", label: "c" }, { id: "v", label: "v" },
       { id: "b", label: "b" }, { id: "n", label: "n" }, { id: "m", label: "m" },
       isZh ? { id: ",", label: "，" } : { id: ",", label: ",", subLabel: "<" },
@@ -469,6 +469,7 @@ export function SimulatedOskPreview({
     }
   }, [simPreedit, simCands]);
 
+
   const stageTopHud = 28;
   const usableH = Math.max(160, stageSize.h - stageTopHud);
   const rawHorizScale = stageSize.w / 854;
@@ -505,6 +506,9 @@ export function SimulatedOskPreview({
       4 * (simKeyH + simGap),
   );
   const simActualPanelH = simKeysBodyH + (hasActiveIme ? simImeTotalH : 0);
+  useEffect(() => {
+    (oskRef.current as any)?.__kbSimTrackpad?.reprojectActivePads?.();
+  }, [hasActiveIme, simPreeditLipH, imeExpanded]);
 
   const activeAnchor: OskAnchorPreset = effCfg.anchor;
   const activeCustomX = effCfg.customX;
@@ -1164,9 +1168,14 @@ export function SimulatedOskPreview({
       }
     };
 
+    const lastRawIn: Record<PadHand, { x: number; y: number }> = {
+      left: { x: 0, y: 0 },
+      right: { x: 0, y: 0 },
+    };
     let cachedRects: {
       at: number;
       panel: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+      keysZoneTop: number;
       leftW: number;
       leftH: number;
       rightW: number;
@@ -1177,13 +1186,23 @@ export function SimulatedOskPreview({
 
     const getSimRects = (force = false) => {
       const now = performance.now();
-      if (!force && cachedRects && (pressed.left || pressed.right || now - cachedRects.at < 180)) {
+      if (!force && cachedRects && (pressed.left || pressed.right || now - cachedRects.at < 120)) {
         return cachedRects;
       }
       const livePanel = oskRef.current;
       if (!livePanel) return null;
       const pr = livePanel.getBoundingClientRect();
       if (pr.width <= 20 || pr.height <= 20) return null;
+      const row0 = livePanel.querySelector<HTMLElement>(".kb-sim-row");
+      let keysZoneTop = pr.top;
+      if (row0) {
+        const r0 = row0.getBoundingClientRect();
+        const padTop = parseFloat(livePanel.style.paddingTop || "3") || 3;
+        const imeOff = Math.max(0, r0.top - (pr.top + padTop));
+        if (imeOff > 1) {
+          keysZoneTop = pr.top + imeOff;
+        }
+      }
       const ll = leftPadLayerRef.current?.getBoundingClientRect();
       const rl = rightPadLayerRef.current?.getBoundingClientRect();
       const spanW = pr.width * latestSimBridgeRef.current.padSpanRatio;
@@ -1197,6 +1216,7 @@ export function SimulatedOskPreview({
           width: pr.width,
           height: pr.height,
         },
+        keysZoneTop,
         leftW: ll && ll.width > 10 ? ll.width : spanW,
         leftH: ll && ll.height > 10 ? ll.height : pr.height,
         rightW: rl && rl.width > 10 ? rl.width : spanW,
@@ -1360,6 +1380,8 @@ export function SimulatedOskPreview({
       if (disposed || !isHeroOnScreen() || isAnyRealVkmShowing()) return;
       const hand: PadHand | undefined = pad === 19 ? "left" : pad === 21 ? "right" : undefined;
       if (!hand) return;
+      lastRawIn[hand] = { x: rawInX, y: rawInY };
+      const rectsNow = getSimRects(!padActive[hand]);
       const br = latestSimBridgeRef.current;
       const step = simMapper.transform(
         hand,
@@ -1374,6 +1396,13 @@ export function SimulatedOskPreview({
           spanRatio: br.padSpanRatio,
         },
         1.25,
+        rectsNow
+          ? {
+              panelTop: rectsNow.panel.top,
+              panelHeight: rectsNow.panel.height,
+              keysZoneTop: rectsNow.keysZoneTop,
+            }
+          : undefined,
       );
       const rx = step.outRawX;
       const ry = step.outRawY;
@@ -1694,10 +1723,42 @@ export function SimulatedOskPreview({
       });
     }
 
+    const reprojectActivePads = () => {
+      cachedRects = null;
+      const fresh = getSimRects(true);
+      if (!fresh) return;
+      const br = latestSimBridgeRef.current;
+      for (const h of ["left", "right"] as const) {
+        if (!padActive[h]) continue;
+        const step = simMapper.transform(
+          h,
+          lastRawIn[h].x,
+          lastRawIn[h].y,
+          performance.now(),
+          {
+            enabled: br.directEnabledHere,
+            scaleX: br.directScaleX,
+            scaleY: br.directScaleY,
+            thumbBias: br.directThumbBias,
+            spanRatio: br.padSpanRatio,
+          },
+          1.25,
+          {
+            panelTop: fresh.panel.top,
+            panelHeight: fresh.panel.height,
+            keysZoneTop: fresh.keysZoneTop,
+          },
+        );
+        lastRaw[h] = { x: step.outRawX, y: step.outRawY };
+        updateCursorAndHover(h, step.outRawX, step.outRawY, true);
+      }
+    };
+
     (panelEl as any).__kbSimTrackpad = {
       onAnalog,
       onPadButton,
       syncActionset,
+      reprojectActivePads,
       hasNativeTpInput: Boolean(tpInput),
       hasSteamClientInput: Boolean(steamClientInput),
     };
@@ -2123,6 +2184,7 @@ export function SimulatedOskPreview({
           {/* 5 Key Rows matching SteamOS DOM structure & column proportions 1:1 */}
           {rows.map((row, rIdx) => {
             const rowOuterH = (rIdx === 0 ? simRow0H : simKeyH) + simGap;
+            const isCompactRow1 = effCompact && rIdx === 1;
             const isCompactRow2 = effCompact && rIdx === 2;
             return (
               <div
@@ -2130,7 +2192,8 @@ export function SimulatedOskPreview({
                 className="kb-sim-row"
                 style={{
                   height: `${rowOuterH}px`,
-                  paddingLeft: isCompactRow2 ? "2.6%" : "0px",
+                  paddingLeft: isCompactRow1 ? "1%" : isCompactRow2 ? "1.8%" : "0px",
+                  paddingRight: isCompactRow1 ? "1%" : "0px",
                 }}
               >
                 {row.map((k) => {

@@ -4,6 +4,7 @@ import { crossesKey, smoothPath } from "../src/swipe/feedback.ts";
 import {
   acquireLongPressDelayHook,
   computeCoordinateScales,
+  computeImeInvariantTrackpadY,
   computeTrackpadSpanRatio,
   DualPadSwipeCapture,
   ENGLISH_EXTENDED_LONG_PRESS_MS,
@@ -1309,4 +1310,47 @@ test("SoftTriggerArbitrator enables L2/R2 half-pull swipe trail drawing, suppres
   keyboard.m_rightTrackpad.active = false;
   arb.detach();
   capture.dispose();
+});
+
+test("computeImeInvariantTrackpadY & TrackpadDirectMapper keep 0.00px cursor jump across Row_IME mount/unmount while reaching Row_IME in upper headroom", () => {
+  const mapper = new TrackpadDirectMapper();
+  const closedAnchor = { panelTop: 336, panelHeight: 190, keysZoneTop: 336 };
+  const openAnchor = { panelTop: 284, panelHeight: 242, keysZoneTop: 336 }; // +52px Row_IME grown upward
+
+  // 1) Stock 1.25x Linear mode (trackpadDirectEnabled: false)
+  for (const rawY of [-0.72, -0.35, 0.0, 0.35, 0.72]) {
+    const stepClosed = mapper.transform("right", 0.1, rawY, 100, { enabled: false, scaleX: 1.65, scaleY: 1.55, thumbBias: 0.06 }, 1.25, closedAnchor);
+    const stepOpen = mapper.transform("right", 0.1, rawY, 120, { enabled: false, scaleX: 1.65, scaleY: 1.55, thumbBias: 0.06 }, 1.25, openAnchor);
+    const ptClosed = projectTrackpadAnalog("right", stepClosed.outRawX, stepClosed.outRawY, { x: 12, y: 336, width: 376, height: 190 }, 1.25, 1.0);
+    const ptOpen = projectTrackpadAnalog("right", stepOpen.outRawX, stepOpen.outRawY, { x: 12, y: 284, width: 376, height: 242 }, 1.25, 1.0);
+    assert.ok(Math.abs(ptOpen.y - ptClosed.y) < 1e-6, `Stock 1.25x Y jump must be 0.00px at rawY=${rawY}, got ${ptOpen.y} vs ${ptClosed.y}`);
+  }
+  const stockUpper = mapper.transform("right", 0.1, 0.90, 140, { enabled: false, scaleX: 1.65, scaleY: 1.55, thumbBias: 0.06 }, 1.25, openAnchor);
+  const ptStockUpper = projectTrackpadAnalog("right", stockUpper.outRawX, stockUpper.outRawY, { x: 12, y: 284, width: 376, height: 242 }, 1.25, 1.0);
+  assert.ok(ptStockUpper.y >= 284 && ptStockUpper.y < 320, `Stock 1.25x upper thumb rawY=0.90 must enter Row_IME [284..336], got ${ptStockUpper.y}`);
+
+  // 2) Direct Sweet-Spot mode (trackpadDirectEnabled: true, smoothing: false for exact algebraic check)
+  for (const rawY of [-0.55, -0.25, 0.0, 0.25, 0.55]) {
+    mapper.reset("right");
+    const stepClosed = mapper.transform("right", 0.1, rawY, 200, { enabled: true, scaleX: 1.65, scaleY: 1.55, thumbBias: 0.06, smoothing: false }, 1.25, closedAnchor);
+    mapper.reset("right");
+    const stepOpen = mapper.transform("right", 0.1, rawY, 220, { enabled: true, scaleX: 1.65, scaleY: 1.55, thumbBias: 0.06, smoothing: false }, 1.25, openAnchor);
+    const ptClosed = projectTrackpadAnalog("right", stepClosed.outRawX, stepClosed.outRawY, { x: 12, y: 336, width: 376, height: 190 }, 1.25, 1.0);
+    const ptOpen = projectTrackpadAnalog("right", stepOpen.outRawX, stepOpen.outRawY, { x: 12, y: 284, width: 376, height: 242 }, 1.25, 1.0);
+    assert.ok(Math.abs(ptOpen.y - ptClosed.y) < 1e-6, `Direct 1.55x Y jump must be 0.00px at rawY=${rawY}, got ${ptOpen.y} vs ${ptClosed.y}`);
+  }
+  mapper.reset("right");
+  const directUpper = mapper.transform("right", 0.1, 0.85, 240, { enabled: true, scaleX: 1.65, scaleY: 1.55, thumbBias: 0.06, smoothing: false }, 1.25, openAnchor);
+  const ptDirectUpper = projectTrackpadAnalog("right", directUpper.outRawX, directUpper.outRawY, { x: 12, y: 284, width: 376, height: 242 }, 1.25, 1.0);
+  assert.ok(ptDirectUpper.y >= 284 && ptDirectUpper.y < 318, `Direct 1.55x upper thumb rawY=0.85 must enter Row_IME [284..336], got ${ptDirectUpper.y}`);
+
+  const rawCheck = computeImeInvariantTrackpadY({
+    unclampedKeyNormY: 0,
+    effectiveScaleY: 1.55,
+    panelTop: 284,
+    panelHeight: 242,
+    keysZoneTop: 336,
+    downstreamScale: 1.25,
+  });
+  assert.equal(rawCheck.screenY, 336 + 95);
 });

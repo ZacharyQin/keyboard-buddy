@@ -119,6 +119,7 @@ interface PatchedKbNodeRecord {
   softTriggerArb?: SoftTriggerArbitrator;
   unsubSoftTrigger?: () => void;
   unsubTpTouchReset?: any;
+  invalidateAndReprojectPads?: () => void;
 }
 
 interface CachedQamHostInfo {
@@ -1526,6 +1527,10 @@ export class OskAppearanceController {
           stampKeyboardStructure(panel);
           const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
           if (imeRow) imeRow.scrollLeft = 0;
+          const liveKb = this.findKeyboardStateNode(kbRoot);
+          if (liveKb) {
+            this.patchedKbNodes.get(liveKb)?.invalidateAndReprojectPads?.();
+          }
         }
       });
       obs.observe(panel, {
@@ -1648,6 +1653,44 @@ export class OskAppearanceController {
       const padMapper = new TrackpadDirectMapper();
       let detectedNativeScale = 1.25;
       const lastSentOutRawX: [number, number] = [0, 0];
+      const lastRawInput: Record<"left" | "right", { ctrl: number; rawX: number; rawY: number; active: boolean }> = {
+        left: { ctrl: 0, rawX: 0, rawY: 0, active: false },
+        right: { ctrl: 0, rawX: 0, rawY: 0, active: false },
+      };
+      let cachedVertAnchor:
+        | { at: number; panelTop: number; panelHeight: number; keysZoneTop: number }
+        | undefined;
+
+      const getVerticalAnchor = (force = false) => {
+        const t = nowMs();
+        if (!force && cachedVertAnchor && t - cachedVertAnchor.at < 32) {
+          return cachedVertAnchor;
+        }
+        const livePanel = kbNode.m_keyboardDiv as HTMLElement | undefined;
+        if (!livePanel || !livePanel.isConnected) return undefined;
+        const pr = livePanel.getBoundingClientRect();
+        if (pr.height <= 40) return undefined;
+        const row0 =
+          livePanel.querySelector<HTMLElement>('[data-kb-row="0"]') ||
+          livePanel.querySelector<HTMLElement>(".Row_0");
+        let keysZoneTop = pr.top;
+        if (row0) {
+          const r0 = row0.getBoundingClientRect();
+          const padTop = kbRoot.getAttribute("data-kb-floating") === "1" ? 5 : 2;
+          const imeOff = Math.max(0, r0.top - (pr.top + padTop));
+          if (imeOff > 1) {
+            keysZoneTop = pr.top + imeOff;
+          }
+        }
+        cachedVertAnchor = {
+          at: t,
+          panelTop: pr.top,
+          panelHeight: pr.height,
+          keysZoneTop,
+        };
+        return cachedVertAnchor;
+      };
+
       const tpObj = asRec(kbNode.m_trackpadInput);
       const analogCbList = asRec(tpObj?.m_AnalogCallbacks);
       const pipelineOk = probeTrackpadPipelineContract(kbNode).ok && !this.safetyFuse.isTripped();
@@ -1657,8 +1700,50 @@ export class OskAppearanceController {
       let softTriggerArb: SoftTriggerArbitrator | undefined;
       let unsubSoftTrigger: (() => void) | undefined;
 
+      const computeMappedStep = (hand: "left" | "right", rawX: number, rawY: number, forceAnchor = false) => {
+        const rawSpanPct = parseFloat(kbRoot.style?.getPropertyValue?.("--kb-pad-span-pct") || "55") || 55;
+        return padMapper.transform(
+          hand,
+          rawX,
+          rawY,
+          nowMs(),
+          {
+            enabled: Boolean(this.cfg.trackpadDirectEnabled ?? true),
+            scaleX: this.cfg.trackpadScaleX ?? 1.65,
+            scaleY: this.cfg.trackpadScaleY ?? 1.55,
+            thumbBias: this.cfg.trackpadThumbBias ?? 0.06,
+            spanRatio: rawSpanPct / 100,
+          },
+          detectedNativeScale,
+          getVerticalAnchor(forceAnchor),
+        );
+      };
+
+      const invalidateAndReprojectPads = () => {
+        cachedVertAnchor = undefined;
+        if (this.disposed || this.safetyFuse.isTripped() || !this.cfg.enabled || !rawOrigAnalogRef || !analogCbList) {
+          return;
+        }
+        for (const hand of ["left", "right"] as const) {
+          const padObj = hand === "left" ? kbNode.m_leftTrackpad : kbNode.m_rightTrackpad;
+          const st = lastRawInput[hand];
+          if (!padObj?.active || !st.active) continue;
+          const padIdx = hand === "left" ? 1 : 2;
+          if (kbNode.BTrackpadLongPressing?.(padIdx)) continue;
+          const step = computeMappedStep(hand, st.rawX, st.rawY, true);
+          lastSentOutRawX[hand === "left" ? 0 : 1] = step.outRawX;
+          const padCode = hand === "left" ? PAD_BTN_LPAD_TOUCH : PAD_BTN_RPAD_TOUCH;
+          try {
+            rawOrigAnalogRef.call(analogCbList, padCode, st.ctrl, step.outRawX, step.outRawY);
+          } catch {
+            /* isolate stationary reproject */
+          }
+        }
+      };
+
       if (pipelineOk && tpObj && analogCbList) {
-        // Single-layer idempotent interceptor on m_AnalogCallbacks (cross-plugin safe, 0 nested stacking)
+        // Single-layer idempotent interceptor on m_AnalogCallbacks (cross-plugin safe, 0 nested stacking).
+        // Runs in BOTH Direct Sweet-Spot AND Stock 1.25x Linear so .Row_IME mount/unmount never shifts cursor Y!
         analogInterceptor = installSafeCallbackInterceptor(analogCbList, (origAnalogDispatch, args) => {
           rawOrigAnalogRef = origAnalogDispatch;
           const [pad, controllerIdx, rawX, rawY, ...rest] = args as [number, number, number, number, ...any[]];
@@ -1666,26 +1751,12 @@ export class OskAppearanceController {
             !this.disposed &&
             !this.safetyFuse.isTripped() &&
             this.cfg.enabled &&
-            (this.cfg.trackpadDirectEnabled ?? true) &&
             (pad === PAD_BTN_LPAD_TOUCH || pad === PAD_BTN_RPAD_TOUCH) &&
             !kbNode.BTrackpadLongPressing?.(pad === PAD_BTN_LPAD_TOUCH ? 1 : 2)
           ) {
             const hand = pad === PAD_BTN_LPAD_TOUCH ? "left" : "right";
-            const rawSpanPct = parseFloat(kbRoot.style?.getPropertyValue?.("--kb-pad-span-pct") || "55") || 55;
-            const step = padMapper.transform(
-              hand,
-              rawX,
-              rawY,
-              nowMs(),
-              {
-                enabled: true,
-                scaleX: this.cfg.trackpadScaleX ?? 1.65,
-                scaleY: this.cfg.trackpadScaleY ?? 1.55,
-                thumbBias: this.cfg.trackpadThumbBias ?? 0.06,
-                spanRatio: rawSpanPct / 100,
-              },
-              detectedNativeScale,
-            );
+            lastRawInput[hand] = { ctrl: controllerIdx ?? 0, rawX, rawY, active: true };
+            const step = computeMappedStep(hand, rawX, rawY, false);
             lastSentOutRawX[hand === "left" ? 0 : 1] = step.outRawX;
             return origAnalogDispatch.call(analogCbList, pad, controllerIdx, step.outRawX, step.outRawY, ...rest);
           }
@@ -1698,8 +1769,13 @@ export class OskAppearanceController {
           unsubTpTouchReset = tpObj.RegisterForGamepadButtonUp(
             (btnOrEv: PadButtonCallbackArg, src?: number, ctrl?: number) => {
               const norm = normalizePadButtonArgs(btnOrEv, src, ctrl, false);
-              if (norm?.button === PAD_BTN_LPAD_TOUCH) padMapper.reset("left");
-              else if (norm?.button === PAD_BTN_RPAD_TOUCH) padMapper.reset("right");
+              if (norm?.button === PAD_BTN_LPAD_TOUCH) {
+                lastRawInput.left.active = false;
+                padMapper.reset("left");
+              } else if (norm?.button === PAD_BTN_RPAD_TOUCH) {
+                lastRawInput.right.active = false;
+                padMapper.reset("right");
+              }
             },
           );
         }
@@ -1789,6 +1865,7 @@ export class OskAppearanceController {
         softTriggerArb,
         unsubSoftTrigger,
         unsubTpTouchReset,
+        invalidateAndReprojectPads,
       });
     }
   }
@@ -2304,17 +2381,21 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   flex-grow: 0 !important;
   width: 14.5% !important;
 }
+[data-kb-compact="1"] [data-kb-row="1"] {
+  padding: 0 1% !important;
+  box-sizing: border-box !important;
+}
 [data-kb-compact="1"] [data-kb-row="2"] {
-  padding-left: 2.6% !important;
+  padding-left: 1.8% !important;
   box-sizing: border-box !important;
 }
 [data-kb-compact="1"] [data-kb-compact-enter="1"] {
   flex-grow: 0 !important;
-  width: 11.4% !important;
+  width: 10% !important;
 }
 [data-kb-compact="1"] [data-kb-compact-lshift="1"] {
   flex-grow: 0 !important;
-  width: 12.2% !important;
+  width: 11.8% !important;
 }
 
 /* Underlay Stack: Wallpaper -> Dimming Scrim -> Reserved Voice Waveform Light-Guide */
@@ -3201,6 +3282,10 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
               if (this.disposed || !panel.isConnected || kbRoot.getAttribute("data-kb-dragging") === "1") return;
               const liveFloating = kbRoot.getAttribute("data-kb-floating") === "1";
               this.applyPanelFloatingGeometry(win, kbRoot, panel, liveFloating);
+              const liveKb = this.findKeyboardStateNode(kbRoot);
+              if (liveKb) {
+                this.patchedKbNodes.get(liveKb)?.invalidateAndReprojectPads?.();
+              }
               triggerKeyboardGeometryScan();
             });
             ro.observe(panel);
