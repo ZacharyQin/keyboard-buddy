@@ -148,7 +148,32 @@ export function ThemeSwatchGlyph({ dots }: { dots: [string, string, string] }) {
 }
 
 /** Compact dock tab & chip vector icons */
-export function StudioNavIcon({ kind }: { kind: "layout" | "geometry" | "theme" | "wallpaper" | "nofocus" | "compact" | "drag" | "engine" }): ReactNode {
+/** Reactive S-curve acceleration glyph for trackpad presets & sliders */
+export function AccelCurveGlyph({ kind = "magic" }: { kind?: "magic" | "agile" | "linear" }) {
+  return (
+    <svg width="26" height="18" viewBox="0 0 26 18" fill="none" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <rect x="0.75" y="0.75" width="24.5" height="16.5" rx="3" stroke="currentColor" strokeOpacity="0.28" strokeWidth="1.1" />
+      {kind === "linear" ? (
+        <line x1="4" y1="14" x2="22" y2="4" stroke="currentColor" strokeOpacity="0.78" strokeWidth="1.6" strokeLinecap="round" />
+      ) : kind === "agile" ? (
+        <path d="M4 14.2 C 9 14, 10.5 4.2, 22 3.6" stroke="var(--kb-mint)" strokeWidth="1.8" strokeLinecap="round" />
+      ) : (
+        <path d="M4 14.2 C 11 13.8, 13.5 4.6, 22 3.8" stroke="var(--kb-cyan)" strokeWidth="1.8" strokeLinecap="round" />
+      )}
+    </svg>
+  );
+}
+
+export function StudioNavIcon({ kind }: { kind: "layout" | "geometry" | "trackpad" | "theme" | "wallpaper" | "nofocus" | "compact" | "drag" | "engine" }): ReactNode {
+  if (kind === "trackpad") {
+    return (
+      <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <rect x="1.5" y="1.8" width="11" height="10.4" rx="2.2" stroke="currentColor" strokeWidth="1.3" />
+        <path d="M3.4 10 C 6.4 9.8, 7.6 4.2, 10.6 4" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+        <circle cx="10.6" cy="4" r="1.1" fill="currentColor" />
+      </svg>
+    );
+  }
   if (kind === "layout") {
     return (
       <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">

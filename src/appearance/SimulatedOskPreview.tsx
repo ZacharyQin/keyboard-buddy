@@ -7,6 +7,7 @@ import {
   computeTrackpadSpanRatio,
   normalizePadButtonArgs,
   projectTrackpadAnalog,
+  TrackpadBallisticAccelerator,
   type PadButtonCallbackArg,
 } from "../swipe/native-osk";
 import type { AppearanceConfig, OskAnchorPreset } from "../types";
@@ -931,15 +932,25 @@ export function SimulatedOskPreview({
       .catch(() => undefined);
   };
 
+  const accelEnabledHere = Boolean(cfg.enabled && (effCfg.trackpadAccelEnabled ?? true));
+  const accelMinGain = effCfg.trackpadMinGain ?? 0.85;
+  const accelMaxGain = effCfg.trackpadMaxGain ?? 2.45;
+  const accelKneeVel = effCfg.trackpadKneeVelocity ?? 55;
+
   const latestSimBridgeRef = useRef({
     simLang,
     stagedWord,
     tapPinyin,
     simCands,
+    typedText,
     padSpanRatio,
     simCursorSize,
     unitScale,
     trailEnabled,
+    accelEnabledHere,
+    accelMinGain,
+    accelMaxGain,
+    accelKneeVel,
     handleSingleKeyTap,
     commitCandidate,
     hitSimTargetAtPoint,
@@ -951,10 +962,15 @@ export function SimulatedOskPreview({
     stagedWord,
     tapPinyin,
     simCands,
+    typedText,
     padSpanRatio,
     simCursorSize,
     unitScale,
     trailEnabled,
+    accelEnabledHere,
+    accelMinGain,
+    accelMaxGain,
+    accelKneeVel,
     handleSingleKeyTap,
     commitCandidate,
     hitSimTargetAtPoint,
@@ -1045,6 +1061,19 @@ export function SimulatedOskPreview({
           seg: number;
         };
 
+    const simAccelerator = new TrackpadBallisticAccelerator();
+    let xBtnDelayTimer: ReturnType<typeof setTimeout> | undefined;
+    let xBtnRepeatTimer: ReturnType<typeof setInterval> | undefined;
+    const clearXBtnTimers = () => {
+      if (xBtnDelayTimer !== undefined) {
+        clearTimeout(xBtnDelayTimer);
+        xBtnDelayTimer = undefined;
+      }
+      if (xBtnRepeatTimer !== undefined) {
+        clearInterval(xBtnRepeatTimer);
+        xBtnRepeatTimer = undefined;
+      }
+    };
     const touching: Record<PadHand, boolean> = { left: false, right: false };
     const padActive: Record<PadHand, boolean> = { left: false, right: false };
     const lastRaw: Record<PadHand, { x: number; y: number }> = {
@@ -1161,6 +1190,7 @@ export function SimulatedOskPreview({
       }
       padActive[hand] = false;
       touching[hand] = false;
+      simAccelerator.reset(hand);
       dirtyVisualHands.delete(hand);
       const curSvg = hand === "left" ? leftPadCursorRef.current : rightPadCursorRef.current;
       if (curSvg) {
@@ -1304,10 +1334,26 @@ export function SimulatedOskPreview({
       }
     };
 
-    const onAnalog = (pad: number, _ctrl: number, rx: number, ry: number) => {
+    const onAnalog = (pad: number, _ctrl: number, rawInX: number, rawInY: number) => {
       if (disposed || !isHeroOnScreen() || isAnyRealVkmShowing()) return;
       const hand: PadHand | undefined = pad === 19 ? "left" : pad === 21 ? "right" : undefined;
       if (!hand) return;
+      const br = latestSimBridgeRef.current;
+      const step = simAccelerator.transform(
+        hand,
+        rawInX,
+        rawInY,
+        performance.now(),
+        {
+          enabled: br.accelEnabledHere,
+          minGain: br.accelMinGain,
+          maxGain: br.accelMaxGain,
+          kneeVelocityMmPerSec: br.accelKneeVel,
+        },
+        1.25,
+      );
+      const rx = step.outRawX;
+      const ry = step.outRawY;
       lastRaw[hand] = { x: rx, y: ry };
       const pt = updateCursorAndHover(hand, rx, ry);
       if (!pt) return;
@@ -1385,6 +1431,33 @@ export function SimulatedOskPreview({
       }
 
       if (!isHeroOnScreen() || isAnyRealVkmShowing()) return;
+
+      if (btn === 3) {
+        // X button -> Backspace in Hero preview unless a KbSliderTile currently holds focus (where X resets slider!)
+        const activeEl = doc.activeElement as HTMLElement | null;
+        const onSliderTile = Boolean(activeEl?.closest?.(".kb-slider-tile"));
+        if (isDown) {
+          const curBr = latestSimBridgeRef.current;
+          const hasHeroText = Boolean(curBr.typedText || curBr.stagedWord || curBr.tapPinyin);
+          if (!onSliderTile && (hasHeroText || padActive.left || padActive.right)) {
+            curBr.handleSingleKeyTap("Backspace");
+            clearXBtnTimers();
+            xBtnDelayTimer = setTimeout(() => {
+              xBtnDelayTimer = undefined;
+              xBtnRepeatTimer = setInterval(() => {
+                if (disposed) {
+                  clearXBtnTimers();
+                  return;
+                }
+                latestSimBridgeRef.current.handleSingleKeyTap("Backspace");
+              }, 75);
+            }, 420);
+          }
+        } else {
+          clearXBtnTimers();
+        }
+        return;
+      }
 
       let pHand: PadHand | undefined;
       if (btn === 20) pHand = "left";
@@ -1594,6 +1667,7 @@ export function SimulatedOskPreview({
       scroller?.removeEventListener("scroll", syncActionset);
       doc.removeEventListener("visibilitychange", syncActionset);
       clearHandoff();
+      clearXBtnTimers();
       clearBackspaceTimers("left");
       clearBackspaceTimers("right");
       hidePadCursor("left");

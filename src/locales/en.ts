@@ -282,6 +282,13 @@ export const en = {
   sliderEnterAdjust: "Adjust Value",
   sliderDoneAdjust: "Done",
   sliderResetDefault: "Reset Default",
+  appearanceDockTrackpad: "Trackpad",
+  trackpadPresetBalanced: "Magic Balanced",
+  trackpadPresetAgile: "Compact Agile",
+  trackpadPresetLinear: "Stock Linear",
+  trackpadMinGainLabel: "Slow Aim Gain",
+  trackpadMaxGainLabel: "Fast Flick Gain",
+  trackpadKneeVelLabel: "Knee Speed",
 } as const;
 
 export type MessageKey = keyof typeof en;

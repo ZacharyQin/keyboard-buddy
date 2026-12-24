@@ -129,4 +129,11 @@ export const zhCn: Record<MessageKey, string> = {
   sliderEnterAdjust: "调整数值",
   sliderDoneAdjust: "完成调整",
   sliderResetDefault: "重置默认",
+  appearanceDockTrackpad: "触控曲线",
+  trackpadPresetBalanced: "Magic 均衡加速",
+  trackpadPresetAgile: "窄键单板敏捷",
+  trackpadPresetLinear: "原厂等比线性",
+  trackpadMinGainLabel: "低速精瞄增益",
+  trackpadMaxGainLabel: "高速滑行增益",
+  trackpadKneeVelLabel: "加速拐点速度",
 };

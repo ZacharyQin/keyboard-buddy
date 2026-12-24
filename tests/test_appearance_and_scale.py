@@ -225,3 +225,17 @@ class TestAppearanceAndScaleInvariance(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+    def test_trackpad_acceleration_config_persistence_and_clamping(self) -> None:
+        from keyboard_buddy.appearance import normalize_appearance_config
+        cfg = normalize_appearance_config({
+            "trackpadAccelEnabled": True,
+            "trackpadMinGain": 0.1,
+            "trackpadMaxGain": 9.9,
+            "trackpadKneeVelocity": 5,
+        })
+        self.assertTrue(cfg["trackpadAccelEnabled"])
+        self.assertEqual(cfg["trackpadMinGain"], 0.50)
+        self.assertEqual(cfg["trackpadMaxGain"], 3.60)
+        self.assertEqual(cfg["trackpadKneeVelocity"], 25)

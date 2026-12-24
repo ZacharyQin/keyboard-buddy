@@ -3,6 +3,7 @@ import {
   computeTrackpadSpanRatio,
   normalizePadButtonArgs,
   projectTrackpadAnalog,
+  TrackpadBallisticAccelerator,
   triggerKeyboardGeometryScan,
   type PadButtonCallbackArg,
 } from "../swipe/native-osk";
@@ -62,9 +63,15 @@ const KB_ROOT_VAR_NAMES = [
   "--kb-pad-span-pct",
 ] as const;
 
-const PAD_BTN_TRIGGER_LEFT = 7;
-const PAD_BTN_TRIGGER_RIGHT = 8;
+const PAD_BTN_SECONDARY = 3; // X button -> Backspace + hold-to-repeat
+const PAD_BTN_OPTIONS = 4; // Y button -> Space
+const PAD_BTN_BUMPER_LEFT = 5; // L1 -> IME_LUT_Up (prev candidate page)
+const PAD_BTN_BUMPER_RIGHT = 6; // R1 -> IME_LUT_Down (next candidate page)
+const PAD_BTN_TRIGGER_LEFT = 7; // L2 -> Left pad click (when pad active) or Shift hold
+const PAD_BTN_TRIGGER_RIGHT = 8; // R2 -> Right pad click (when pad active) or Enter
+const PAD_BTN_LPAD_TOUCH = 19;
 const PAD_BTN_LPAD_CLICK = 20;
+const PAD_BTN_RPAD_TOUCH = 21;
 const PAD_BTN_RPAD_CLICK = 22;
 
 function unregisterTrackpadSub(sub: any): void {
@@ -91,6 +98,9 @@ interface PatchedNavTreeRecord {
 interface PatchedKbNodeRecord {
   origHover?: (...args: any[]) => any;
   origAnalog?: (...args: any[]) => any;
+  analogCbList?: Record<string, any>;
+  origAnalogDispatch?: (...args: any[]) => any;
+  unsubTpTouchReset?: any;
 }
 
 interface CachedQamHostInfo {
@@ -510,6 +520,10 @@ export class OskAppearanceController {
       wallpaperBlurPx: next.wallpaperBlurPx,
       wallpaperFit: next.wallpaperFit,
       wallpaperPosY: next.wallpaperPosY,
+      trackpadAccelEnabled: next.trackpadAccelEnabled ?? true,
+      trackpadMinGain: next.trackpadMinGain ?? 0.85,
+      trackpadMaxGain: next.trackpadMaxGain ?? 2.45,
+      trackpadKneeVelocity: next.trackpadKneeVelocity ?? 55,
     };
     if (next.wallpaperId && (next.wallpaperId !== prevWp || !this.wallpaperBytesCache.has(next.wallpaperId))) {
       void this.ensureWallpaperLoaded(next.wallpaperId);
@@ -1075,11 +1089,47 @@ export class OskAppearanceController {
       let subAnalog: any;
       let subDown: any;
       let subUp: any;
+      let xBackspaceHeld = false;
+      let ySpaceHeld = false;
+      let l2ShiftHeld = false;
+      let r2EnterHeld = false;
       const pressedKeyBySlot = new Map<number, { el: HTMLElement; rawKey: string }>();
       const lastRawAnalog: Record<5 | 6, { x: number; y: number }> = {
         5: { x: 0, y: 0 },
         6: { x: 0, y: 0 },
       };
+
+      const isKeyboardCurrentlyShowing = (): boolean => {
+        if (this.disposed || !panel.isConnected || kbRoot.getAttribute("data-kb-no-focus") !== "1") return false;
+        const liveVkm = asRec(inst?.VirtualKeyboardManager ?? liveKbNode?.props?.VirtualKeyboardManager);
+        const showing =
+          Boolean(liveVkm?.m_bIsVirtualKeyboardShowing?.Value) ||
+          Boolean(liveVkm?.IsShowingVirtualKeyboard?.());
+        return showing && this.isPanelActuallyVisible(doc, panel);
+      };
+
+      const hasActiveImeCandidates = (): boolean =>
+        Boolean(panel.querySelector('[data-key^="IME_LUT_Select_"]'));
+
+      // Prevent dedicated OSK shortcut buttons (X=Backspace, Y=Space, L1/R1=IME page when candidates exist)
+      // from leaking into the background Steam Search / Library NavTree while the floating keyboard is visible!
+      const onDocVgpCapture = (ev: Event) => {
+        if (!isKeyboardCurrentlyShowing()) return;
+        const target = ev.target as Node | null;
+        if (target && panel.contains(target)) return;
+        const detail = asRec((ev as CustomEvent).detail);
+        const b = Number(detail?.button);
+        if (
+          b === PAD_BTN_SECONDARY ||
+          b === PAD_BTN_OPTIONS ||
+          ((b === PAD_BTN_BUMPER_LEFT || b === PAD_BTN_BUMPER_RIGHT) && hasActiveImeCandidates())
+        ) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+        }
+      };
+      doc.addEventListener("vgp_onbuttondown", onDocVgpCapture, true);
+      doc.addEventListener("vgp_onbuttonup", onDocVgpCapture, true);
 
       if (
         liveKbNode &&
@@ -1092,8 +1142,8 @@ export class OskAppearanceController {
 
         if (typeof trackpadInput.RegisterForAnalog === "function") {
           subAnalog = trackpadInput.RegisterForAnalog((pad: number, _ctrl: number, rx: number, ry: number) => {
-            if (pad === 19) lastRawAnalog[5] = { x: rx, y: ry };
-            else if (pad === 21) lastRawAnalog[6] = { x: rx, y: ry };
+            if (pad === PAD_BTN_LPAD_TOUCH) lastRawAnalog[5] = { x: rx, y: ry };
+            else if (pad === PAD_BTN_RPAD_TOUCH) lastRawAnalog[6] = { x: rx, y: ry };
           });
         }
 
@@ -1113,6 +1163,57 @@ export class OskAppearanceController {
           if (!norm) return;
           const btn = norm.button;
           const isRepeat = norm.bRepeat;
+
+          // 1. Dedicated OSK Gamepad Shortcut Buttons while keyboard is visibly open in Passive Touch-First mode:
+          //    - X (SECONDARY=3): Backspace + native StartBackspaceTimer() hold-to-repeat!
+          //    - Y (OPTIONS=4): Space!
+          //    - L1/R1 (5/6): Candidate Page Up / Down when .Row_IME has candidates!
+          if (!curNav?.BIsEnabled?.()) {
+            if (btn === PAD_BTN_SECONDARY) {
+              if (isDown) {
+                if (!isRepeat && isKeyboardCurrentlyShowing()) {
+                  xBackspaceHeld = true;
+                  const bsEl = panel.querySelector<HTMLElement>('[data-key="Backspace"]');
+                  if (bsEl && typeof liveKbNode.TypeKey === "function") {
+                    liveKbNode.TypeKey(bsEl);
+                  } else {
+                    liveKbNode.TypeKeyInternal?.({ strKey: "Backspace" });
+                  }
+                  liveKbNode.StartBackspaceTimer?.();
+                }
+              } else if (xBackspaceHeld) {
+                xBackspaceHeld = false;
+                liveKbNode.CancelBackpaceTimer?.();
+                liveKbNode.DismissBackpaceTimer?.();
+              }
+              return;
+            }
+            if (btn === PAD_BTN_OPTIONS) {
+              if (isDown) {
+                if (!isRepeat && isKeyboardCurrentlyShowing()) {
+                  ySpaceHeld = true;
+                  const spEl = panel.querySelector<HTMLElement>('[data-key=" "]');
+                  if (spEl && typeof liveKbNode.TypeKey === "function") {
+                    liveKbNode.TypeKey(spEl);
+                  } else {
+                    liveKbNode.TypeKeyInternal?.({ strKey: " " });
+                  }
+                }
+              } else if (ySpaceHeld) {
+                ySpaceHeld = false;
+              }
+              return;
+            }
+            if ((btn === PAD_BTN_BUMPER_LEFT || btn === PAD_BTN_BUMPER_RIGHT) && isDown && !isRepeat) {
+              if (isKeyboardCurrentlyShowing() && hasActiveImeCandidates()) {
+                liveKbNode.TypeKeyInternal?.({
+                  strKey: btn === PAD_BTN_BUMPER_LEFT ? "IME_LUT_Up" : "IME_LUT_Down",
+                });
+              }
+              return;
+            }
+          }
+
           if (isRepeat) {
             if (!isDown) return;
             const padState =
@@ -1130,28 +1231,50 @@ export class OskAppearanceController {
             sourceSlot = 5;
           } else if (btn === PAD_BTN_RPAD_CLICK) {
             sourceSlot = 6;
-          } else if (
-            btn === PAD_BTN_TRIGGER_LEFT &&
-            (isDown
+          } else if (btn === PAD_BTN_TRIGGER_LEFT) {
+            const padActive = isDown
               ? Boolean(liveKbNode.m_leftTrackpad?.active)
               : Boolean(
                   pressedKeyBySlot.has(5) ||
                     liveKbNode.state?.bLeftTrackpadDown ||
                     liveKbNode.m_leftTrackpad?.active,
-                ))
-          ) {
-            sourceSlot = 5;
-          } else if (
-            btn === PAD_BTN_TRIGGER_RIGHT &&
-            (isDown
+                );
+            if (padActive) {
+              sourceSlot = 5;
+            } else if (!curNav?.BIsEnabled?.()) {
+              if (isDown && !isRepeat && isKeyboardCurrentlyShowing()) {
+                l2ShiftHeld = true;
+                liveKbNode.setState?.((s: any) => ({ ...s, toggleStates: { ...s?.toggleStates, Shift: 2 } }));
+              } else if (!isDown && l2ShiftHeld) {
+                l2ShiftHeld = false;
+                liveKbNode.setState?.((s: any) => ({ ...s, toggleStates: { ...s?.toggleStates, Shift: 0 } }));
+              }
+              return;
+            }
+          } else if (btn === PAD_BTN_TRIGGER_RIGHT) {
+            const padActive = isDown
               ? Boolean(liveKbNode.m_rightTrackpad?.active)
               : Boolean(
                   pressedKeyBySlot.has(6) ||
                     liveKbNode.state?.bRightTrackpadDown ||
                     liveKbNode.m_rightTrackpad?.active,
-                ))
-          ) {
-            sourceSlot = 6;
+                );
+            if (padActive) {
+              sourceSlot = 6;
+            } else if (!curNav?.BIsEnabled?.()) {
+              if (isDown && !isRepeat && isKeyboardCurrentlyShowing()) {
+                r2EnterHeld = true;
+                const enterEl = panel.querySelector<HTMLElement>('[data-key="Enter"]');
+                if (enterEl && typeof liveKbNode.TypeKey === "function") {
+                  liveKbNode.TypeKey(enterEl);
+                } else {
+                  liveKbNode.TypeKeyInternal?.({ strKey: "Enter" });
+                }
+              } else if (!isDown && r2EnterHeld) {
+                r2EnterHeld = false;
+              }
+              return;
+            }
           }
           if (!sourceSlot) return;
 
@@ -1218,10 +1341,20 @@ export class OskAppearanceController {
 
       this.focusGuardCleanups.set(panel, () => {
         panel.removeEventListener("mousedown", onMouseDownPreventFocus, true);
-        if (pressedKeyBySlot.get(5)?.rawKey === "Backspace" || pressedKeyBySlot.get(6)?.rawKey === "Backspace") {
+        doc.removeEventListener("vgp_onbuttondown", onDocVgpCapture, true);
+        doc.removeEventListener("vgp_onbuttonup", onDocVgpCapture, true);
+        if (
+          xBackspaceHeld ||
+          pressedKeyBySlot.get(5)?.rawKey === "Backspace" ||
+          pressedKeyBySlot.get(6)?.rawKey === "Backspace"
+        ) {
           liveKbNode?.CancelBackpaceTimer?.();
           liveKbNode?.DismissBackpaceTimer?.();
         }
+        xBackspaceHeld = false;
+        ySpaceHeld = false;
+        l2ShiftHeld = false;
+        r2EnterHeld = false;
         pressedKeyBySlot.clear();
         unregisterTrackpadSub(subAnalog);
         unregisterTrackpadSub(subDown);
@@ -1358,11 +1491,87 @@ export class OskAppearanceController {
               }
             }
           }
+          if (active && livePanel && Math.abs(lastSentOutRawX[padIdx === 0 ? 0 : 1]) > 0.16 && Math.abs(lastSentOutRawX[padIdx === 0 ? 0 : 1]) < 0.44) {
+            const pr = livePanel.getBoundingClientRect();
+            const rawPct = kbRoot.style?.getPropertyValue?.("--kb-pad-span-pct") || "";
+            const span = (parseFloat(rawPct) || 55) / 100;
+            const lw = pr.width * span;
+            const ll = padIdx === 0 ? pr.left : pr.left + pr.width * (1 - span);
+            if (lw > 40) {
+              const tx = (x - ll) / lw;
+              const unclamped = 2 * tx - 1;
+              if (Math.abs(unclamped) < 0.94) {
+                const est = unclamped / lastSentOutRawX[padIdx === 0 ? 0 : 1];
+                const snapped = Math.round(est * 4) / 4;
+                if (snapped >= 1.0 && snapped <= 2.0 && Math.abs(est - snapped) < 0.06) {
+                  detectedNativeScale = snapped;
+                }
+              }
+            }
+          }
           return res;
         };
       }
 
-      this.patchedKbNodes.set(kbNode, { origHover, origAnalog });
+      const padAccelerator = new TrackpadBallisticAccelerator();
+      let detectedNativeScale = 1.25;
+      const lastSentOutRawX: [number, number] = [0, 0];
+      const tpObj = asRec(kbNode.m_trackpadInput);
+      const analogCbList = asRec(tpObj?.m_AnalogCallbacks);
+      const origAnalogDispatch =
+        typeof analogCbList?.Dispatch === "function" ? analogCbList.Dispatch : undefined;
+      let unsubTpTouchReset: any;
+
+      if (analogCbList && origAnalogDispatch) {
+        // Hook CUtlCallbackList.Dispatch(pad, controllerIdx, rawX, rawY) directly (avoiding @bind prototype getters on dc!)
+        analogCbList.Dispatch = (pad: number, controllerIdx: number, rawX: number, rawY: number, ...rest: any[]) => {
+          if (
+            !this.disposed &&
+            this.cfg.enabled &&
+            (this.cfg.trackpadAccelEnabled ?? true) &&
+            (pad === PAD_BTN_LPAD_TOUCH || pad === PAD_BTN_RPAD_TOUCH) &&
+            !kbNode.BTrackpadLongPressing?.(pad === PAD_BTN_LPAD_TOUCH ? 1 : 2)
+          ) {
+            const hand = pad === PAD_BTN_LPAD_TOUCH ? "left" : "right";
+            const step = padAccelerator.transform(
+              hand,
+              rawX,
+              rawY,
+              nowMs(),
+              {
+                enabled: true,
+                minGain: this.cfg.trackpadMinGain ?? 0.85,
+                maxGain: this.cfg.trackpadMaxGain ?? 2.45,
+                kneeVelocityMmPerSec: this.cfg.trackpadKneeVelocity ?? 55,
+              },
+              detectedNativeScale,
+            );
+            lastSentOutRawX[hand === "left" ? 0 : 1] = step.outRawX;
+            return origAnalogDispatch.call(analogCbList, pad, controllerIdx, step.outRawX, step.outRawY, ...rest);
+          }
+          if (pad === PAD_BTN_LPAD_TOUCH) lastSentOutRawX[0] = rawX;
+          else if (pad === PAD_BTN_RPAD_TOUCH) lastSentOutRawX[1] = rawX;
+          return origAnalogDispatch.call(analogCbList, pad, controllerIdx, rawX, rawY, ...rest);
+        };
+
+        if (typeof tpObj?.RegisterForGamepadButtonUp === "function") {
+          unsubTpTouchReset = tpObj.RegisterForGamepadButtonUp(
+            (btnOrEv: PadButtonCallbackArg, src?: number, ctrl?: number) => {
+              const norm = normalizePadButtonArgs(btnOrEv, src, ctrl, false);
+              if (norm?.button === PAD_BTN_LPAD_TOUCH) padAccelerator.reset("left");
+              else if (norm?.button === PAD_BTN_RPAD_TOUCH) padAccelerator.reset("right");
+            },
+          );
+        }
+      }
+
+      this.patchedKbNodes.set(kbNode, {
+        origHover,
+        origAnalog,
+        analogCbList,
+        origAnalogDispatch,
+        unsubTpTouchReset,
+      });
     }
   }
 
@@ -2288,6 +2497,8 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
         if (rec) {
           if (rec.origHover) kbNode.OnTrackpadHover = rec.origHover;
           if (rec.origAnalog) kbNode.OnTrackpadAnalogInternal = rec.origAnalog;
+          if (rec.analogCbList && rec.origAnalogDispatch) rec.analogCbList.Dispatch = rec.origAnalogDispatch;
+          unregisterTrackpadSub(rec.unsubTpTouchReset);
           this.patchedKbNodes.delete(kbNode);
         }
       }

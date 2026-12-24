@@ -458,6 +458,175 @@ export function refreshSwipeGeometryIfMoved(
  * - Narrow/phone-compact (`widthRatio <= 0.60`, e.g. `54%`): `1.00` per pad (`100%` full-keyboard overlap),
  *   so either single trackpad alone covers `0%..100%` (`q` -> `p` / `Backspace`) for one-pad swiping identical to finger touch.
  */
+
+/** Steam Deck physical capacitive trackpad dimensions: 32.5 mm × 32.5 mm square (`raw ∈ [-1, 1]` => `16.25 mm` half-span). */
+export const STEAM_DECK_PAD_SIZE_MM = 32.5;
+export const STEAM_DECK_PAD_HALF_MM = 16.25;
+
+/** Apple Magic Trackpad reference dimensions (`160.0 mm × 114.9 mm`, `123.4 Hz` report rate, `IOHIDPointerAccelerator`). */
+export const APPLE_MAGIC_TRACKPAD_WIDTH_MM = 160.0;
+export const APPLE_MAGIC_TRACKPAD_HEIGHT_MM = 114.9;
+
+export interface TrackpadAccelConfig {
+  enabled: boolean;
+  minGain: number;
+  maxGain: number;
+  kneeVelocityMmPerSec: number;
+  exponent?: number;
+  landingScale?: number;
+  yExcessRatio?: number;
+}
+
+export interface TrackpadAccelStepResult {
+  outRawX: number;
+  outRawY: number;
+  normX: number;
+  normY: number;
+  velocityMmPerSec: number;
+  gain: number;
+}
+
+/**
+ * Evaluates the macOS Magic Trackpad-inspired S-curve ballistic gain `G(v)` mapped onto Steam Deck's 32.5 mm pad:
+ * - Precision creep (`v << v0`): approaches `minGain` (`0.85x`, finer than stock `1.25x` linear scaling)
+ * - Convex mid-band (`(v / v0)^p` with `p = 1.65`, inflection midpoint at `v = v0`, default `55 mm/s`)
+ * - High-speed ballistic flick (`v >> v0`): asymptotes smoothly to `maxGain` (`2.45x`, crossing 100% keyboard in ~14 mm)
+ */
+export function evaluateMagicTrackpadGain(velocityMmPerSec: number, config: TrackpadAccelConfig): number {
+  const minG = clamp(Number.isFinite(config.minGain) ? config.minGain : 0.85, 0.4, 2.0);
+  const maxG = Math.max(minG, clamp(Number.isFinite(config.maxGain) ? config.maxGain : 2.45, 1.0, 4.0));
+  if (!config.enabled || !Number.isFinite(velocityMmPerSec) || velocityMmPerSec <= 0) {
+    return config.enabled ? minG : 1.25;
+  }
+  const knee = clamp(Number.isFinite(config.kneeVelocityMmPerSec) ? config.kneeVelocityMmPerSec : 55, 15, 200);
+  const p = Number.isFinite(config.exponent) && config.exponent! > 0.5 ? config.exponent! : 1.65;
+  const ratioP = Math.pow(velocityMmPerSec / knee, p);
+  const sCurve = ratioP / (1 + ratioP);
+  return minG + (maxG - minG) * sCurve;
+}
+
+interface HandAccelState {
+  active: boolean;
+  lastRawX: number;
+  lastRawY: number;
+  lastAtMs: number;
+  emaVelMmPerSec: number;
+  normX: number;
+  normY: number;
+}
+
+/**
+ * Stateful per-hand (`left` / `right`) anchored ballistic trackpad accelerator for Virtual Keyboard cursor & swipe.
+ * - Preserves touch-down spatial intuition (`norm0 = clamp(raw0 * 1.20, -1, 1)`) with zero landing jump (macOS stroke-start rule).
+ * - Applies velocity-dependent Magic Trackpad S-curve gain on incremental deltas with anisotropic Y damping (`0.62`)
+ *   to prevent row overshoot during fast horizontal sweeps, plus smooth outer-rim catch-up (`|raw| > 0.78`) so slow creeps
+ *   never run out of physical pad before reaching outer keys (`q`, `p`, `Backspace`).
+ */
+export class TrackpadBallisticAccelerator {
+  private readonly hands: Record<"left" | "right", HandAccelState> = {
+    left: { active: false, lastRawX: 0, lastRawY: 0, lastAtMs: 0, emaVelMmPerSec: 0, normX: 0, normY: 0 },
+    right: { active: false, lastRawX: 0, lastRawY: 0, lastAtMs: 0, emaVelMmPerSec: 0, normX: 0, normY: 0 },
+  };
+
+  reset(hand?: "left" | "right"): void {
+    const targets: Array<"left" | "right"> = hand ? [hand] : ["left", "right"];
+    for (const h of targets) {
+      this.hands[h].active = false;
+      this.hands[h].emaVelMmPerSec = 0;
+      this.hands[h].lastAtMs = 0;
+    }
+  }
+
+  transform(
+    hand: "left" | "right",
+    rawX: number,
+    rawY: number,
+    nowMs: number,
+    config: TrackpadAccelConfig,
+    downstreamScale = 1.25,
+  ): TrackpadAccelStepResult {
+    const effDownScale = Number.isFinite(downstreamScale) && downstreamScale > 0.2 ? downstreamScale : 1.25;
+    if (!config.enabled || !Number.isFinite(rawX) || !Number.isFinite(rawY)) {
+      this.hands[hand].active = false;
+      const nx = clamp(rawX * effDownScale, -1, 1);
+      const ny = clamp(rawY * effDownScale, -1, 1);
+      return {
+        outRawX: rawX,
+        outRawY: rawY,
+        normX: nx,
+        normY: ny,
+        velocityMmPerSec: 0,
+        gain: effDownScale,
+      };
+    }
+
+    const st = this.hands[hand];
+    const dtMs = nowMs - st.lastAtMs;
+    if (!st.active || !Number.isFinite(dtMs) || dtMs < 0 || dtMs > 95) {
+      const landS = config.landingScale ?? 1.2;
+      const nx = clamp(rawX * landS, -1, 1);
+      const ny = clamp(rawY * landS, -1, 1);
+      st.active = true;
+      st.lastRawX = rawX;
+      st.lastRawY = rawY;
+      st.lastAtMs = nowMs;
+      st.emaVelMmPerSec = 0;
+      st.normX = nx;
+      st.normY = ny;
+      return {
+        outRawX: clamp(nx / effDownScale, -1, 1),
+        outRawY: clamp(ny / effDownScale, -1, 1),
+        normX: nx,
+        normY: ny,
+        velocityMmPerSec: 0,
+        gain: clamp(config.minGain, 0.4, 2.0),
+      };
+    }
+
+    const dxRaw = rawX - st.lastRawX;
+    const dyRaw = rawY - st.lastRawY;
+    st.lastRawX = rawX;
+    st.lastRawY = rawY;
+    st.lastAtMs = nowMs;
+
+    // Guard against batched IPC packets (<2.5ms) artificially inflating convex velocity gain
+    const effDtSec = Math.max(0.0025, dtMs * 0.001);
+    const stepMm = STEAM_DECK_PAD_HALF_MM * Math.hypot(dxRaw, dyRaw);
+    const instVel = stepMm / effDtSec;
+    st.emaVelMmPerSec = st.emaVelMmPerSec <= 0 ? instVel * 0.55 : st.emaVelMmPerSec * 0.58 + instVel * 0.42;
+
+    let gainX = evaluateMagicTrackpadGain(st.emaVelMmPerSec, config);
+    const yRatio = config.yExcessRatio ?? 0.62;
+    let gainY = gainX > 1.0 ? 1.0 + (gainX - 1.0) * yRatio : gainX;
+
+    // Smooth outer-rim catch-up (`|raw| > 0.78` moving outward) so slow creeps never run out of physical pad
+    if (Math.abs(rawX) > 0.78 && rawX * dxRaw > 0) {
+      const targetEdge = rawX > 0 ? 1 : -1;
+      const remNorm = Math.abs(targetEdge - st.normX);
+      const remRaw = Math.max(0.05, 0.96 - Math.abs(rawX));
+      gainX = Math.max(gainX, Math.min(3.4, remNorm / remRaw));
+    }
+    if (Math.abs(rawY) > 0.78 && rawY * dyRaw > 0) {
+      const targetEdge = rawY > 0 ? 1 : -1;
+      const remNorm = Math.abs(targetEdge - st.normY);
+      const remRaw = Math.max(0.05, 0.96 - Math.abs(rawY));
+      gainY = Math.max(gainY, Math.min(3.0, remNorm / remRaw));
+    }
+
+    st.normX = clamp(st.normX + dxRaw * gainX, -1, 1);
+    st.normY = clamp(st.normY + dyRaw * gainY, -1, 1);
+
+    return {
+      outRawX: clamp(st.normX / effDownScale, -1, 1),
+      outRawY: clamp(st.normY / effDownScale, -1, 1),
+      normX: st.normX,
+      normY: st.normY,
+      velocityMmPerSec: Number(st.emaVelMmPerSec.toFixed(2)),
+      gain: Number(gainX.toFixed(3)),
+    };
+  }
+}
+
 export function computeTrackpadSpanRatio(kbWidth: number, viewportWidth = 854): number {
   if (!Number.isFinite(kbWidth) || kbWidth <= 0 || !Number.isFinite(viewportWidth) || viewportWidth <= 0) {
     return TRACKPAD_HALF_SPAN_RATIO;

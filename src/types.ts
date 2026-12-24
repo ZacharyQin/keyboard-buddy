@@ -156,7 +156,13 @@ export interface AppearanceConfig {
   wallpaperBlurPx: number;
   wallpaperFit: WallpaperFitMode;
   wallpaperPosY: number;
+  trackpadAccelEnabled: boolean;
+  trackpadMinGain: number;
+  trackpadMaxGain: number;
+  trackpadKneeVelocity: number;
 }
+
+export type TrackpadCurvePresetId = "magic-balanced" | "magic-agile" | "stock-linear";
 
 export interface AppearanceState extends AppearanceConfig {
   wallpapers: WallpaperItem[];

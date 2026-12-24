@@ -7,7 +7,9 @@ import {
   computeTrackpadSpanRatio,
   DualPadSwipeCapture,
   ENGLISH_EXTENDED_LONG_PRESS_MS,
+  evaluateMagicTrackpadGain,
   EXTENDED_LONG_PRESS_MS,
+  TrackpadBallisticAccelerator,
   isPinyinKeyboardLayout,
   isSensitiveInputContext,
   NativeTouchCapture,
@@ -1024,4 +1026,54 @@ test("Passive Touch-First positional SteamUI m_trackpadInput callbacks (button: 
   capture.dispose();
   assert.equal(root.getAttribute("data-kb-pad-swipe-active"), null);
   assert.equal(panelEl.getAttribute("data-kb-pad-swipe-active"), null);
+});
+
+
+test("Magic Trackpad S-curve accelerator gives sub-1.0x slow precision, >2.0x 13mm cross-keyboard flicks, rim catch-up, and zero edge windup", () => {
+  const cfg = { enabled: true, minGain: 0.85, maxGain: 2.45, kneeVelocityMmPerSec: 55 };
+
+  // Gain curve monotonicity & physical speed regimes
+  const gSlow = evaluateMagicTrackpadGain(8, cfg);
+  const gMid = evaluateMagicTrackpadGain(55, cfg);
+  const gFast = evaluateMagicTrackpadGain(145, cfg);
+  assert.ok(gSlow < 0.95, `expected slow precision gain < 0.95, got ${gSlow}`);
+  assert.ok(Math.abs(gMid - 1.65) < 0.02, `expected midpoint gain ~1.65 at knee 55mm/s, got ${gMid}`);
+  assert.ok(gFast > 2.1 && gFast <= 2.45, `expected fast flick gain > 2.1, got ${gFast}`);
+
+  // Compare Stock Linear 1.25x vs Magic Trackpad S-curve on a natural 13mm thumb drag (rawX: -0.55 -> +0.25 in 130ms)
+  const accLinear = new TrackpadBallisticAccelerator();
+  const accMagic = new TrackpadBallisticAccelerator();
+  let t = 1000;
+  let linRes = accLinear.transform("right", -0.55, 0, t, { ...cfg, enabled: false }, 1.25);
+  let magRes = accMagic.transform("right", -0.55, 0, t, cfg, 1.25);
+  assert.equal(magRes.velocityMmPerSec, 0, "stroke-start landing must have zero velocity spike");
+
+  const steps = 16;
+  for (let i = 1; i <= steps; i++) {
+    t += 8; // 125Hz
+    const rx = -0.55 + (0.80 * i) / steps; // 0.80 * 16.25mm = 13.0mm total travel (~101 mm/s)
+    linRes = accLinear.transform("right", rx, 0, t, { ...cfg, enabled: false }, 1.25);
+    magRes = accMagic.transform("right", rx, 0, t, cfg, 1.25);
+  }
+  // Stock linear stops around +0.3125 (~65.6% across keyboard, missing right-hand keys o/p/l)
+  assert.ok(Math.abs(linRes.normX - 0.3125) < 0.01);
+  // Magic Trackpad acceleration reaches right-edge keys (normX >= 0.84 => >92% across keyboard!) in the same 13mm drag
+  assert.ok(magRes.normX >= 0.84, `expected 13mm flick to reach right keys (>=0.84), got ${magRes.normX}`);
+
+  // Zero off-screen windup: after clamping at +1.0, reversing 0.05 left immediately decreases normX < 1.0
+  t += 8;
+  accMagic.transform("right", 0.55, 0, t, cfg, 1.25); // clamp at +1.0
+  t += 8;
+  const rev = accMagic.transform("right", 0.50, 0, t, cfg, 1.25);
+  assert.ok(rev.normX < 1.0, "reversing direction from clamped edge must respond immediately with zero dead-zone");
+
+  // Outer-rim catch-up: even an ultra-slow 5mm/s creep from center 0 to physical rim +0.95 reaches >= 0.96
+  accMagic.reset("left");
+  let ts = 5000;
+  let creep = accMagic.transform("left", 0, 0, ts, cfg, 1.25);
+  for (let i = 1; i <= 60; i++) {
+    ts += 50; // slow 3s creep (20Hz steps)
+    creep = accMagic.transform("left", (0.95 * i) / 60, 0, ts, cfg, 1.25);
+  }
+  assert.ok(creep.normX >= 0.96, `expected slow creep to physical rim to reach outer key (>=0.96), got ${creep.normX}`);
 });

@@ -7,6 +7,7 @@ import {
 } from "../appearance/OskAppearanceController";
 import { SimulatedOskPreview } from "../appearance/SimulatedOskPreview";
 import {
+  AccelCurveGlyph,
   BlurGlyph,
   FocalYGlyph,
   FormFactorGlyph,
@@ -21,6 +22,7 @@ import {
 } from "../appearance/StudioIcons";
 import {
   buildLayoutPresetPatch,
+  buildTrackpadPresetPatch,
   DEFAULT_APPEARANCE_CONFIG,
 } from "../appearance/themes";
 import {
@@ -37,11 +39,12 @@ import type {
   AppearanceThemeId,
   OskLayoutPresetId,
   PluginState,
+  TrackpadCurvePresetId,
 } from "../types";
 
 const FILE_SELECTION_FILE = 0 as FileSelectionType;
 
-type StudioDockId = "layout" | "geometry" | "theme" | "wallpaper";
+type StudioDockId = "layout" | "geometry" | "trackpad" | "theme" | "wallpaper";
 
 const CURATED_ORIGINAL_TRIADS: Array<{
   id: string;
@@ -151,8 +154,32 @@ export function AppearancePage({
   const docks: Array<{ id: StudioDockId; labelKey: Parameters<typeof t>[0]; icon: ReactNode }> = [
     { id: "layout", labelKey: "appearanceDockLayout", icon: <StudioNavIcon kind="layout" /> },
     { id: "geometry", labelKey: "appearanceDockGeometry", icon: <StudioNavIcon kind="geometry" /> },
+    { id: "trackpad", labelKey: "appearanceDockTrackpad", icon: <StudioNavIcon kind="trackpad" /> },
     { id: "theme", labelKey: "appearanceDockTheme", icon: <StudioNavIcon kind="theme" /> },
     { id: "wallpaper", labelKey: "appearanceDockWallpaper", icon: <StudioNavIcon kind="wallpaper" /> },
+  ];
+
+  const activeTrackpadPreset: TrackpadCurvePresetId | "custom" = !(draftCfg.trackpadAccelEnabled ?? true)
+    ? "stock-linear"
+    : Math.abs((draftCfg.trackpadMinGain ?? 0.85) - 0.85) < 0.02 &&
+        Math.abs((draftCfg.trackpadMaxGain ?? 2.45) - 2.45) < 0.02 &&
+        (draftCfg.trackpadKneeVelocity ?? 55) === 55
+      ? "magic-balanced"
+      : Math.abs((draftCfg.trackpadMinGain ?? 0.85) - 0.9) < 0.02 &&
+          Math.abs((draftCfg.trackpadMaxGain ?? 2.45) - 2.95) < 0.02 &&
+          (draftCfg.trackpadKneeVelocity ?? 55) === 45
+        ? "magic-agile"
+        : "custom";
+
+  const trackpadPresets: Array<{
+    id: TrackpadCurvePresetId;
+    kind: "magic" | "agile" | "linear";
+    titleKey: Parameters<typeof t>[0];
+    badge: string;
+  }> = [
+    { id: "magic-balanced", kind: "magic", titleKey: "trackpadPresetBalanced", badge: "0.85x→2.45x · 55mm/s" },
+    { id: "magic-agile", kind: "agile", titleKey: "trackpadPresetAgile", badge: "0.90x→2.95x · 45mm/s" },
+    { id: "stock-linear", kind: "linear", titleKey: "trackpadPresetLinear", badge: "1.25x Linear" },
   ];
 
   const quickChips: Array<{
@@ -414,6 +441,75 @@ export function AppearancePage({
               onChange={(val) => patchLive({ pointerOpacity: Number((val / 100).toFixed(2)) })}
             />
           </FocusGrid>
+        )}
+
+        {dock === "trackpad" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+            <FocusGrid className="kb-studio-grid-3">
+              {trackpadPresets.map((p) => {
+                const isAct = activeTrackpadPreset === p.id;
+                return (
+                  <Focusable
+                    key={p.id}
+                    noFocusRing
+                    className={`kb-iconic-card${isAct ? " active" : ""}`}
+                    onActivate={() => patchLive(buildTrackpadPresetPatch(p.id), true)}
+                    onOKButton={() => patchLive(buildTrackpadPresetPatch(p.id), true)}
+                    onOKActionDescription={t(p.titleKey)}
+                    onClick={() => patchLive(buildTrackpadPresetPatch(p.id), true)}
+                  >
+                    <AccelCurveGlyph kind={p.kind} />
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="kb-list-title" style={{ fontSize: "11px" }}>{t(p.titleKey)}</div>
+                      <span className="kb-preset-badge" style={{ marginTop: 2, display: "inline-block" }}>{p.badge}</span>
+                    </div>
+                  </Focusable>
+                );
+              })}
+            </FocusGrid>
+
+            <FocusGrid
+              className="kb-studio-grid-3"
+              focusable={Boolean(state && draftCfg.enabled && (draftCfg.trackpadAccelEnabled ?? true))}
+            >
+              <KbSliderTile
+                icon={<AccelCurveGlyph kind="magic" />}
+                label={t("trackpadMinGainLabel")}
+                value={Math.round((draftCfg.trackpadMinGain ?? 0.85) * 100)}
+                min={50}
+                max={150}
+                step={5}
+                unit="%"
+                defaultValue={85}
+                disabled={!state || !draftCfg.enabled || !(draftCfg.trackpadAccelEnabled ?? true)}
+                onChange={(val) => patchLive({ trackpadMinGain: Number((val / 100).toFixed(2)) })}
+              />
+              <KbSliderTile
+                icon={<AccelCurveGlyph kind="agile" />}
+                label={t("trackpadMaxGainLabel")}
+                value={Math.round((draftCfg.trackpadMaxGain ?? 2.45) * 100)}
+                min={125}
+                max={360}
+                step={5}
+                unit="%"
+                defaultValue={245}
+                disabled={!state || !draftCfg.enabled || !(draftCfg.trackpadAccelEnabled ?? true)}
+                onChange={(val) => patchLive({ trackpadMaxGain: Number((val / 100).toFixed(2)) })}
+              />
+              <KbSliderTile
+                icon={<PointerGlyph alpha={0.95} />}
+                label={t("trackpadKneeVelLabel")}
+                value={draftCfg.trackpadKneeVelocity ?? 55}
+                min={25}
+                max={120}
+                step={5}
+                unit=" mm/s"
+                defaultValue={55}
+                disabled={!state || !draftCfg.enabled || !(draftCfg.trackpadAccelEnabled ?? true)}
+                onChange={(val) => patchLive({ trackpadKneeVelocity: val })}
+              />
+            </FocusGrid>
+          </div>
         )}
 
         {dock === "theme" && (

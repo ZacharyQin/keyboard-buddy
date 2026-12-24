@@ -1,4 +1,4 @@
-import type { AppearanceConfig, AppearanceThemeId, OskAnchorPreset, OskLayoutPresetId } from "../types";
+import type { AppearanceConfig, AppearanceThemeId, OskAnchorPreset, OskLayoutPresetId, TrackpadCurvePresetId } from "../types";
 
 export interface ResolvedOskTheme {
   id: AppearanceThemeId;
@@ -43,7 +43,33 @@ export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
   wallpaperBlurPx: 2,
   wallpaperFit: "cover",
   wallpaperPosY: 50,
+  trackpadAccelEnabled: true,
+  trackpadMinGain: 0.85,
+  trackpadMaxGain: 2.45,
+  trackpadKneeVelocity: 55,
 };
+
+export function buildTrackpadPresetPatch(preset: TrackpadCurvePresetId): Partial<AppearanceConfig> {
+  if (preset === "magic-agile") {
+    return {
+      trackpadAccelEnabled: true,
+      trackpadMinGain: 0.9,
+      trackpadMaxGain: 2.95,
+      trackpadKneeVelocity: 45,
+    };
+  }
+  if (preset === "stock-linear") {
+    return {
+      trackpadAccelEnabled: false,
+    };
+  }
+  return {
+    trackpadAccelEnabled: true,
+    trackpadMinGain: 0.85,
+    trackpadMaxGain: 2.45,
+    trackpadKneeVelocity: 55,
+  };
+}
 
 /**
  * True when appearance engine is disabled OR matches unmodified Stock SteamOS docked DefaultTheme.
