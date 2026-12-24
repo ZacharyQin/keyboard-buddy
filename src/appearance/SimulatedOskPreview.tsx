@@ -3,6 +3,12 @@ import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointer
 import { getKeyboardWallpaperData, previewCandidates, previewSwipeDecode } from "../backend";
 import { getLocale, t } from "../i18n";
 import { KeyboardFeedback, type FeedbackKey } from "../swipe/feedback";
+import {
+  computeTrackpadSpanRatio,
+  normalizePadButtonArgs,
+  projectTrackpadAnalog,
+  type PadButtonCallbackArg,
+} from "../swipe/native-osk";
 import type { AppearanceConfig, OskAnchorPreset } from "../types";
 import {
   computeFloatingPlacement,
@@ -256,6 +262,10 @@ export function SimulatedOskPreview({
 }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const oskRef = useRef<HTMLDivElement | null>(null);
+  const leftPadLayerRef = useRef<HTMLDivElement | null>(null);
+  const rightPadLayerRef = useRef<HTMLDivElement | null>(null);
+  const leftPadCursorRef = useRef<SVGSVGElement | null>(null);
+  const rightPadCursorRef = useRef<SVGSVGElement | null>(null);
   const [stageSize, setStageSize] = useState({ w: 780, h: 252 });
   const [wpDataUrl, setWpDataUrl] = useState<string>("");
 
@@ -604,25 +614,30 @@ export function SimulatedOskPreview({
     setIsDraggingBar(false);
   };
 
-  const hitKeyNodeAtPoint = (clientX: number, clientY: number): HTMLElement | null => {
+  const hitSimTargetAtPoint = (clientX: number, clientY: number): HTMLElement | null => {
     const panelEl = oskRef.current;
     if (!panelEl) return null;
     const doc = panelEl.ownerDocument || document;
     if (typeof doc.elementsFromPoint === "function") {
       for (const el of doc.elementsFromPoint(clientX, clientY)) {
-        const keyNode = (el as HTMLElement)?.closest?.("[data-sim-key]") as HTMLElement | null;
-        if (keyNode && panelEl.contains(keyNode)) {
-          return keyNode;
+        const targetNode = (el as HTMLElement)?.closest?.("[data-sim-cand-idx], [data-sim-key]") as HTMLElement | null;
+        if (targetNode && panelEl.contains(targetNode)) {
+          return targetNode;
         }
       }
     }
-    for (const node of Array.from(panelEl.querySelectorAll<HTMLElement>("[data-sim-key]"))) {
+    for (const node of Array.from(panelEl.querySelectorAll<HTMLElement>("[data-sim-cand-idx], [data-sim-key]"))) {
       const r = node.getBoundingClientRect();
       if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
         return node;
       }
     }
     return null;
+  };
+
+  const hitKeyNodeAtPoint = (clientX: number, clientY: number): HTMLElement | null => {
+    const target = hitSimTargetAtPoint(clientX, clientY);
+    return target?.hasAttribute("data-sim-key") ? target : null;
   };
 
   const collectAlphaFeedbackKeys = (panelEl: HTMLElement): FeedbackKey[] => {
@@ -854,45 +869,642 @@ export function SimulatedOskPreview({
     }
 
     if (panelEl && sess.clientPts.length >= 3) {
-      const fbKeys = collectAlphaFeedbackKeys(panelEl);
-      if (fbKeys.length === 26) {
-        const keyBoxes = fbKeys.map((fk) => ({
-          key: fk.element.getAttribute("data-sim-key") || "",
-          x: fk.rect.x,
-          y: fk.rect.y,
-          width: fk.rect.width,
-          height: fk.rect.height,
-        }));
-        const decodeLang = simLang === "en" ? "en" : "pinyin";
-        const reqId = ++swipeReqRef.current;
-        void previewSwipeDecode(
-          decodeLang,
-          {
-            mode: "touch",
-            sensitive: true,
-            points: { touch: sess.clientPts, left: [], right: [] },
-          },
-          keyBoxes,
-        )
-          .then((res) => {
-            if (swipeReqRef.current !== reqId) return;
-            if (res?.ok && res.candidates?.length) {
-              const topWord = res.candidates[0] || res.word || "";
-              const prevPending = stagedWord || (simLang === "zh" && tapPinyin ? simCands[0] || tapPinyin : "");
-              pinyinReqRef.current += 1;
-              if (prevPending) {
-                setTypedText((prev) => appendCommittedWord(prev, prevPending));
-              }
-              setTapPinyin("");
-              setStagedWord(topWord);
-              setSimCands(res.candidates.slice(0, 5));
-              setSimPreedit(decodeLang === "pinyin" ? (res.pinyin || "").replace(/'/g, " ") : "");
-            }
-          })
-          .catch(() => undefined);
-      }
+      runSimSwipeDecode("touch", { touch: sess.clientPts, left: [], right: [] });
     }
   };
+
+  const padSpanRatio = computeTrackpadSpanRatio(effFloating ? effWidthPct : 100, 100);
+  const padSpanPctCss = `${Number((padSpanRatio * 100).toFixed(2))}%`;
+  const simCursorSize = Math.max(14, Math.round(30 * unitScale));
+  const simPointerAlpha = pureStock ? 0.85 : effCfg.pointerOpacity;
+  const simPointerFill = pureStock
+    ? "rgba(98, 217, 245, 0.85)"
+    : rgbaString(theme.accentRgb, simPointerAlpha);
+  const simPointerStroke = rgbaString([0, 0, 0], Number((simPointerAlpha * 0.72).toFixed(3)));
+
+  type SimSwipePt = { x: number; y: number; t: number; seg: number };
+
+  const runSimSwipeDecode = (
+    mode: "touch" | "pads",
+    points: { touch: SimSwipePt[]; left: SimSwipePt[]; right: SimSwipePt[] },
+  ) => {
+    const panelEl = oskRef.current;
+    if (!panelEl) return;
+    const fbKeys = collectAlphaFeedbackKeys(panelEl);
+    if (fbKeys.length !== 26) return;
+    const keyBoxes = fbKeys.map((fk) => ({
+      key: fk.element.getAttribute("data-sim-key") || "",
+      x: fk.rect.x,
+      y: fk.rect.y,
+      width: fk.rect.width,
+      height: fk.rect.height,
+    }));
+    const live = latestSimBridgeRef.current;
+    const decodeLang = live.simLang === "en" ? "en" : "pinyin";
+    const reqId = ++swipeReqRef.current;
+    void previewSwipeDecode(
+      decodeLang,
+      {
+        mode,
+        sensitive: true,
+        points,
+      },
+      keyBoxes,
+    )
+      .then((res) => {
+        if (swipeReqRef.current !== reqId) return;
+        if (res?.ok && res.candidates?.length) {
+          const cur = latestSimBridgeRef.current;
+          const topWord = res.candidates[0] || res.word || "";
+          const prevPending =
+            cur.stagedWord || (cur.simLang === "zh" && cur.tapPinyin ? cur.simCands[0] || cur.tapPinyin : "");
+          pinyinReqRef.current += 1;
+          if (prevPending) {
+            setTypedText((prev) => appendCommittedWord(prev, prevPending));
+          }
+          setTapPinyin("");
+          setStagedWord(topWord);
+          setSimCands(res.candidates.slice(0, 5));
+          setSimPreedit(decodeLang === "pinyin" ? (res.pinyin || "").replace(/'/g, " ") : "");
+        }
+      })
+      .catch(() => undefined);
+  };
+
+  const latestSimBridgeRef = useRef({
+    simLang,
+    stagedWord,
+    tapPinyin,
+    simCands,
+    padSpanRatio,
+    simCursorSize,
+    unitScale,
+    trailEnabled,
+    handleSingleKeyTap,
+    commitCandidate,
+    hitSimTargetAtPoint,
+    collectAlphaFeedbackKeys,
+    runSimSwipeDecode,
+  });
+  latestSimBridgeRef.current = {
+    simLang,
+    stagedWord,
+    tapPinyin,
+    simCands,
+    padSpanRatio,
+    simCursorSize,
+    unitScale,
+    trailEnabled,
+    handleSingleKeyTap,
+    commitCandidate,
+    hitSimTargetAtPoint,
+    collectAlphaFeedbackKeys,
+    runSimSwipeDecode,
+  };
+
+  // 1:1 Dual-Trackpad Hardware & Cursor Engine inside Hero Section (LPAD_TOUCH=19, LPAD_CLICK=20, RPAD_TOUCH=21, RPAD_CLICK=22, L2=7, R2=8)
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    const panelEl = oskRef.current;
+    if (!stageEl || !panelEl) return;
+
+    const doc = panelEl.ownerDocument || document;
+    const win = (doc.defaultView || (typeof window !== "undefined" ? window : undefined)) as any;
+    const candidateWins = [win, win?.opener, typeof window !== "undefined" ? (window as any) : undefined].filter(Boolean);
+    let steamUiStore: any;
+    let steamClientInput: any;
+    for (const w of candidateWins) {
+      if (!steamUiStore && w?.SteamUIStore) steamUiStore = w.SteamUIStore;
+      if (!steamClientInput && w?.SteamClient?.Input) steamClientInput = w.SteamClient.Input;
+    }
+    if (!steamClientInput) {
+      for (const uiWin of steamUiStore?.m_WindowStore?.SteamUIWindows || []) {
+        if (uiWin?.BrowserWindow?.SteamClient?.Input) {
+          steamClientInput = uiWin.BrowserWindow.SteamClient.Input;
+          break;
+        }
+      }
+    }
+
+    const isAnyRealVkmShowing = (): boolean => {
+      try {
+        for (const uiWin of steamUiStore?.m_WindowStore?.SteamUIWindows || []) {
+          const vkm = uiWin?.VirtualKeyboardManager;
+          if (vkm?.m_bIsVirtualKeyboardShowing?.Value || vkm?.IsShowingVirtualKeyboard?.()) {
+            return true;
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+      return false;
+    };
+
+    const isHeroOnScreen = (): boolean => {
+      if (!stageEl.isConnected || doc.visibilityState === "hidden") return false;
+      const r = stageEl.getBoundingClientRect();
+      const vh = win?.innerHeight || 534;
+      return r.width > 40 && r.height > 40 && r.bottom > 44 && r.top < vh - 24;
+    };
+
+    let tpInput: any;
+    try {
+      const sources: any[] = steamUiStore?.m_GamepadNavigationManager?.m_rgGamepadInputSources || [];
+      const protoSrc = sources.find(
+        (s) => s && typeof s.EnableAnalogInputMessages === "function" && typeof s.RegisterForAnalog === "function",
+      );
+      if (protoSrc?.constructor) {
+        tpInput = new protoSrc.constructor();
+      }
+    } catch {
+      tpInput = undefined;
+    }
+
+    type PadHand = "left" | "right";
+    type ActivePadPress =
+      | { kind: "cand" }
+      | { kind: "meta"; keyId: string }
+      | {
+          kind: "alpha";
+          keyId: string;
+          keyRect: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+          startX: number;
+          startY: number;
+          maxDist: number;
+          seg: number;
+        };
+
+    const touching: Record<PadHand, boolean> = { left: false, right: false };
+    const padActive: Record<PadHand, boolean> = { left: false, right: false };
+    const lastRaw: Record<PadHand, { x: number; y: number }> = {
+      left: { x: 0, y: 0 },
+      right: { x: 0, y: 0 },
+    };
+    const lastClient: Record<PadHand, { x: number; y: number } | undefined> = {
+      left: undefined,
+      right: undefined,
+    };
+    const hoveredEl: Record<PadHand, HTMLElement | null> = { left: null, right: null };
+    const pressed: Record<PadHand, ActivePadPress | undefined> = { left: undefined, right: undefined };
+    const hideTimers: Record<PadHand, ReturnType<typeof setTimeout> | undefined> = {
+      left: undefined,
+      right: undefined,
+    };
+    const bsDelayTimers: Record<PadHand, ReturnType<typeof setTimeout> | undefined> = {
+      left: undefined,
+      right: undefined,
+    };
+    const bsRepeatTimers: Record<PadHand, ReturnType<typeof setInterval> | undefined> = {
+      left: undefined,
+      right: undefined,
+    };
+
+    let padSwipeSess: {
+      claimed: boolean;
+      segIds: Record<PadHand, number>;
+      points: Record<PadHand, SimSwipePt[]>;
+      feedback?: KeyboardFeedback;
+    } | null = null;
+    let handoffTimer: ReturnType<typeof setTimeout> | undefined;
+    let actionsetOwned = false;
+    let disposed = false;
+
+    const clampNum = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
+
+    const clearHandoff = () => {
+      if (handoffTimer !== undefined) {
+        clearTimeout(handoffTimer);
+        handoffTimer = undefined;
+      }
+    };
+
+    const clearBackspaceTimers = (hand: PadHand) => {
+      if (bsDelayTimers[hand] !== undefined) {
+        clearTimeout(bsDelayTimers[hand]);
+        bsDelayTimers[hand] = undefined;
+      }
+      if (bsRepeatTimers[hand] !== undefined) {
+        clearInterval(bsRepeatTimers[hand]);
+        bsRepeatTimers[hand] = undefined;
+      }
+    };
+
+    const setHoveredNode = (hand: PadHand, nextEl: HTMLElement | null) => {
+      const prevEl = hoveredEl[hand];
+      if (prevEl === nextEl) return;
+      hoveredEl[hand] = nextEl;
+      const other: PadHand = hand === "left" ? "right" : "left";
+      if (prevEl && hoveredEl[other] !== prevEl) {
+        prevEl.removeAttribute("data-sim-pad-hover");
+      }
+      if (nextEl) {
+        nextEl.setAttribute("data-sim-pad-hover", "1");
+      }
+    };
+
+    const hidePadCursor = (hand: PadHand) => {
+      if (hideTimers[hand] !== undefined) {
+        clearTimeout(hideTimers[hand]);
+        hideTimers[hand] = undefined;
+      }
+      padActive[hand] = false;
+      const curSvg = hand === "left" ? leftPadCursorRef.current : rightPadCursorRef.current;
+      if (curSvg) {
+        curSvg.style.opacity = "0";
+      }
+      setHoveredNode(hand, null);
+    };
+
+    const updateCursorAndHover = (hand: PadHand, rx: number, ry: number): { x: number; y: number } | undefined => {
+      const livePanel = oskRef.current;
+      if (!livePanel) return undefined;
+      const panelRect = livePanel.getBoundingClientRect();
+      if (panelRect.width <= 20 || panelRect.height <= 20) return undefined;
+
+      const br = latestSimBridgeRef.current;
+      const pt = projectTrackpadAnalog(
+        hand,
+        rx,
+        ry,
+        { x: panelRect.left, y: panelRect.top, width: panelRect.width, height: panelRect.height },
+        1.25,
+        br.padSpanRatio,
+      );
+      if (!pt) return undefined;
+      const cxClient = clampNum(pt.x, panelRect.left + 1, panelRect.right - 1);
+      const cyClient = clampNum(pt.y, panelRect.top + 1, panelRect.bottom - 1);
+      lastClient[hand] = { x: cxClient, y: cyClient };
+      padActive[hand] = true;
+
+      const layerEl = hand === "left" ? leftPadLayerRef.current : rightPadLayerRef.current;
+      const curSvg = hand === "left" ? leftPadCursorRef.current : rightPadCursorRef.current;
+      if (layerEl && curSvg) {
+        const lr = layerEl.getBoundingClientRect();
+        const sz = br.simCursorSize;
+        const nx = 0.5 * (1 + clampNum(rx * 1.25, -1, 1));
+        const ny = 0.5 * (1 - clampNum(ry * 1.25, -1, 1));
+        const lx = clampNum(nx * lr.width - 0.5 * sz, 0, Math.max(0, lr.width - sz));
+        const ly = clampNum(ny * lr.height - 0.5 * sz, 0, Math.max(0, lr.height - sz));
+        const scale = pressed[hand] ? 0.84 : 1;
+        curSvg.style.opacity = "1";
+        curSvg.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0) scale(${scale})`;
+      }
+
+      if (hideTimers[hand] !== undefined) clearTimeout(hideTimers[hand]);
+      hideTimers[hand] = setTimeout(() => {
+        hideTimers[hand] = undefined;
+        if (!pressed[hand]) hidePadCursor(hand);
+      }, 100);
+
+      const hitNode = br.hitSimTargetAtPoint(cxClient, cyClient);
+      setHoveredNode(hand, hitNode);
+      return { x: cxClient, y: cyClient };
+    };
+
+    const claimPadSwipe = () => {
+      if (!padSwipeSess) return;
+      if (!padSwipeSess.claimed) {
+        padSwipeSess.claimed = true;
+        setPressedTapKey("");
+      }
+      const br = latestSimBridgeRef.current;
+      const livePanel = oskRef.current;
+      if (!padSwipeSess.feedback && br.trailEnabled && livePanel) {
+        activeFeedbackRef.current?.dispose();
+        const fbKeys = br.collectAlphaFeedbackKeys(livePanel);
+        if (fbKeys.length === 26) {
+          try {
+            const fb = new KeyboardFeedback(livePanel, fbKeys, () => livePanel.isConnected, 1, br.unitScale);
+            padSwipeSess.feedback = fb;
+            activeFeedbackRef.current = fb;
+            for (const p of padSwipeSess.points.left) {
+              fb.point("left", { x: p.x, y: p.y, time: p.t, seg: p.seg });
+            }
+            for (const p of padSwipeSess.points.right) {
+              fb.point("right", { x: p.x, y: p.y, time: p.t, seg: p.seg });
+            }
+          } catch {
+            /* ignore transient DOM teardown */
+          }
+        }
+      }
+    };
+
+    const commitPadSwipeNow = () => {
+      clearHandoff();
+      const sess = padSwipeSess;
+      padSwipeSess = null;
+      if (!sess) return;
+      sess.feedback?.finish("completed");
+      const totalPts = sess.points.left.length + sess.points.right.length;
+      if (sess.claimed && totalPts >= 3) {
+        latestSimBridgeRef.current.runSimSwipeDecode("pads", {
+          touch: [],
+          left: sess.points.left,
+          right: sess.points.right,
+        });
+      }
+    };
+
+    const onAnalog = (pad: number, _ctrl: number, rx: number, ry: number) => {
+      if (disposed || !isHeroOnScreen() || isAnyRealVkmShowing()) return;
+      const hand: PadHand | undefined = pad === 19 ? "left" : pad === 21 ? "right" : undefined;
+      if (!hand) return;
+      lastRaw[hand] = { x: rx, y: ry };
+      const pt = updateCursorAndHover(hand, rx, ry);
+      if (!pt) return;
+
+      const curPress = pressed[hand];
+      if (curPress?.kind === "alpha" && padSwipeSess) {
+        const dist0 = Math.hypot(pt.x - curPress.startX, pt.y - curPress.startY);
+        if (dist0 > curPress.maxDist) curPress.maxDist = dist0;
+
+        const pts = padSwipeSess.points[hand];
+        const lastP = pts[pts.length - 1];
+        const now = Math.round(performance.now());
+        if (lastP && Math.hypot(pt.x - lastP.x, pt.y - lastP.y) < 1.2 && now - lastP.t < 10) return;
+
+        const nextPt: SimSwipePt = {
+          x: Number(pt.x.toFixed(2)),
+          y: Number(pt.y.toFixed(2)),
+          t: now,
+          seg: curPress.seg,
+        };
+        pts.push(nextPt);
+
+        if (!padSwipeSess.claimed) {
+          const sr = curPress.keyRect;
+          const hitNode = latestSimBridgeRef.current.hitSimTargetAtPoint(pt.x, pt.y);
+          const hitKey = hitNode?.getAttribute("data-sim-key") || "";
+          const outsideMargin =
+            pt.x < sr.left - sr.width * 0.1 ||
+            pt.x > sr.right + sr.width * 0.1 ||
+            pt.y < sr.top - sr.height * 0.1 ||
+            pt.y > sr.bottom + sr.height * 0.1;
+          const exitedStart = (hitKey !== "" && hitKey !== curPress.keyId) || outsideMargin;
+          if (exitedStart && dist0 >= sr.width * 0.52) {
+            claimPadSwipe();
+            return;
+          }
+        }
+
+        if (padSwipeSess.claimed) {
+          padSwipeSess.feedback?.point(hand, { x: nextPt.x, y: nextPt.y, time: nextPt.t, seg: nextPt.seg });
+        }
+      }
+    };
+
+    const onPadButton = (
+      isDown: boolean,
+      btnOrEv: PadButtonCallbackArg | undefined,
+      sourceType?: number,
+      controllerIndex?: number,
+      bRepeat?: boolean,
+    ) => {
+      if (disposed) return;
+      const norm = normalizePadButtonArgs(btnOrEv, sourceType, controllerIndex, bRepeat);
+      if (!norm || norm.bRepeat) return;
+      const btn = norm.button;
+
+      const touchHand: PadHand | undefined = btn === 19 ? "left" : btn === 21 ? "right" : undefined;
+      if (touchHand) {
+        touching[touchHand] = isDown;
+        if (!isDown) {
+          if (!pressed[touchHand]) hidePadCursor(touchHand);
+          if (
+            padSwipeSess?.claimed &&
+            handoffTimer !== undefined &&
+            !pressed.left &&
+            !pressed.right &&
+            !touching.left &&
+            !touching.right &&
+            latestSimBridgeRef.current.padSpanRatio >= 0.99
+          ) {
+            commitPadSwipeNow();
+          }
+        }
+        return;
+      }
+
+      if (!isHeroOnScreen() || isAnyRealVkmShowing()) return;
+
+      let pHand: PadHand | undefined;
+      if (btn === 20) pHand = "left";
+      else if (btn === 22) pHand = "right";
+      else if (btn === 7 && (touching.left || padActive.left || Boolean(pressed.left))) pHand = "left";
+      else if (btn === 8 && (touching.right || padActive.right || Boolean(pressed.right))) pHand = "right";
+      if (!pHand) return;
+
+      const br = latestSimBridgeRef.current;
+
+      if (isDown) {
+        if (pressed[pHand]) return;
+        const pt =
+          lastClient[pHand] ??
+          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y);
+        if (!pt) return;
+
+        const targetNode = hoveredEl[pHand] ?? br.hitSimTargetAtPoint(pt.x, pt.y);
+        const candIdxAttr = targetNode?.getAttribute("data-sim-cand-idx");
+        if (candIdxAttr !== null && candIdxAttr !== undefined) {
+          if (padSwipeSess?.claimed && handoffTimer !== undefined) commitPadSwipeNow();
+          const cand = br.simCands[Number(candIdxAttr)];
+          pressed[pHand] = { kind: "cand" };
+          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y);
+          if (cand) br.commitCandidate(cand);
+          return;
+        }
+
+        const keyId = targetNode?.getAttribute("data-sim-key") || "";
+        if (!keyId) {
+          if (padSwipeSess?.claimed && handoffTimer !== undefined) commitPadSwipeNow();
+          return;
+        }
+
+        if (!/^[a-z]$/.test(keyId)) {
+          if (padSwipeSess?.claimed && handoffTimer !== undefined) commitPadSwipeNow();
+          pressed[pHand] = { kind: "meta", keyId };
+          setPressedTapKey(keyId);
+          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y);
+          br.handleSingleKeyTap(keyId);
+          if (keyId === "Backspace") {
+            clearBackspaceTimers(pHand);
+            const repeatHand = pHand;
+            bsDelayTimers[repeatHand] = setTimeout(() => {
+              bsDelayTimers[repeatHand] = undefined;
+              if (disposed || pressed[repeatHand]?.kind !== "meta") return;
+              bsRepeatTimers[repeatHand] = setInterval(() => {
+                if (disposed || pressed[repeatHand]?.kind !== "meta") {
+                  clearBackspaceTimers(repeatHand);
+                  return;
+                }
+                latestSimBridgeRef.current.handleSingleKeyTap("Backspace");
+              }, 75);
+            }, 420);
+          }
+          return;
+        }
+
+        // Alphabet [a-z] press: single-key tap (< drag threshold) or single-pad / bimanual dual-pad swipe!
+        clearHandoff();
+        if (!padSwipeSess) {
+          padSwipeSess = {
+            claimed: false,
+            segIds: { left: -1, right: -1 },
+            points: { left: [], right: [] },
+          };
+        }
+        padSwipeSess.segIds[pHand] += 1;
+        const seg = Math.max(0, padSwipeSess.segIds[pHand]);
+        const kr = targetNode!.getBoundingClientRect();
+        const now = Math.round(performance.now());
+        pressed[pHand] = {
+          kind: "alpha",
+          keyId,
+          keyRect: {
+            left: kr.left,
+            top: kr.top,
+            right: kr.right,
+            bottom: kr.bottom,
+            width: kr.width,
+            height: kr.height,
+          },
+          startX: pt.x,
+          startY: pt.y,
+          maxDist: 0,
+          seg,
+        };
+        const firstPt: SimSwipePt = {
+          x: Number(pt.x.toFixed(2)),
+          y: Number(pt.y.toFixed(2)),
+          t: now,
+          seg,
+        };
+        padSwipeSess.points[pHand].push(firstPt);
+        updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y);
+
+        const otherHand: PadHand = pHand === "left" ? "right" : "left";
+        if (padSwipeSess.claimed || pressed[otherHand]?.kind === "alpha") {
+          claimPadSwipe();
+          padSwipeSess.feedback?.point(pHand, { x: firstPt.x, y: firstPt.y, time: firstPt.t, seg });
+        } else {
+          setPressedTapKey(keyId);
+        }
+      } else {
+        const curPress = pressed[pHand];
+        clearBackspaceTimers(pHand);
+        delete pressed[pHand];
+        setPressedTapKey("");
+        if (padActive[pHand]) {
+          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y);
+        }
+        if (!curPress) return;
+
+        if (curPress.kind === "alpha" && padSwipeSess) {
+          padSwipeSess.feedback?.release(pHand);
+          if (!padSwipeSess.claimed) {
+            padSwipeSess.feedback?.finish("canceled");
+            padSwipeSess = null;
+            br.handleSingleKeyTap(curPress.keyId);
+            return;
+          }
+          if (!pressed.left && !pressed.right) {
+            const otherHand: PadHand = pHand === "left" ? "right" : "left";
+            const singlePadFull = br.padSpanRatio >= 0.99 && !touching[otherHand];
+            if (singlePadFull) {
+              commitPadSwipeNow();
+            } else {
+              clearHandoff();
+              handoffTimer = setTimeout(() => {
+                handoffTimer = undefined;
+                if (!disposed && !pressed.left && !pressed.right) {
+                  commitPadSwipeNow();
+                }
+              }, 210);
+            }
+          }
+        }
+      }
+    };
+
+    const syncActionset = () => {
+      if (disposed) return;
+      const shouldOwn = isHeroOnScreen() && !isAnyRealVkmShowing();
+      try {
+        if (shouldOwn) {
+          tpInput?.EnableAnalogInputMessages?.(true);
+          steamClientInput?.SetKeyboardActionset?.(true, false);
+          actionsetOwned = true;
+        } else if (actionsetOwned) {
+          actionsetOwned = false;
+          hidePadCursor("left");
+          hidePadCursor("right");
+          if (!isAnyRealVkmShowing()) {
+            tpInput?.EnableAnalogInputMessages?.(false);
+            steamClientInput?.SetKeyboardActionset?.(false, false);
+          }
+        }
+      } catch {
+        /* resilient across SteamUI builds */
+      }
+    };
+
+    let subAnalog: any;
+    let subDown: any;
+    let subUp: any;
+    if (tpInput) {
+      subAnalog = tpInput.RegisterForAnalog(onAnalog);
+      subDown = tpInput.RegisterForGamepadButtonDown(
+        (btnOrEv: PadButtonCallbackArg, src?: number, ctrl?: number, rep?: boolean) =>
+          onPadButton(true, btnOrEv, src, ctrl, rep),
+      );
+      subUp = tpInput.RegisterForGamepadButtonUp(
+        (btnOrEv: PadButtonCallbackArg, src?: number, ctrl?: number) =>
+          onPadButton(false, btnOrEv, src, ctrl, false),
+      );
+    }
+
+    (panelEl as any).__kbSimTrackpad = { onAnalog, onPadButton, syncActionset };
+    syncActionset();
+    const watchdog = setInterval(syncActionset, 1000);
+    const scroller = stageEl.closest(".kb-wysiwyg-studio") || stageEl.parentElement;
+    scroller?.addEventListener("scroll", syncActionset, { passive: true });
+    doc.addEventListener("visibilitychange", syncActionset);
+
+    const unreg = (h: any) => {
+      try {
+        if (typeof h?.Unregister === "function") h.Unregister();
+        else if (typeof h?.unregister === "function") h.unregister();
+      } catch {
+        /* ignore */
+      }
+    };
+
+    return () => {
+      disposed = true;
+      clearInterval(watchdog);
+      scroller?.removeEventListener("scroll", syncActionset);
+      doc.removeEventListener("visibilitychange", syncActionset);
+      clearHandoff();
+      clearBackspaceTimers("left");
+      clearBackspaceTimers("right");
+      hidePadCursor("left");
+      hidePadCursor("right");
+      delete (panelEl as any).__kbSimTrackpad;
+      unreg(subAnalog);
+      unreg(subDown);
+      unreg(subUp);
+      try {
+        if (!isAnyRealVkmShowing()) {
+          tpInput?.EnableAnalogInputMessages?.(false);
+          steamClientInput?.SetKeyboardActionset?.(false, false);
+        }
+        tpInput?.Destroy?.();
+      } catch {
+        /* ignore */
+      }
+    };
+  }, []);
 
   const activeComposingText = stagedWord || (tapPinyin ? simPreedit || tapPinyin : "");
   const hasContent = Boolean(typedText || activeComposingText);
@@ -1002,6 +1614,7 @@ export function SimulatedOskPreview({
         <div
           ref={oskRef}
           className={`kb-sim-osk${effFloating ? " floating" : " docked"}`}
+          data-sim-stock-hover={pureStock || theme.respectNativeColors ? "1" : "0"}
           style={{
             ...(effFloating
               ? {
@@ -1031,6 +1644,7 @@ export function SimulatedOskPreview({
               cfg.enabled && !pureStock && effCfg.backdropBlurPx > 0
                 ? `blur(${Math.round(effCfg.backdropBlurPx * 0.75)}px)`
                 : "none",
+            ["--sim-accent" as any]: theme.accentHex,
             ["--kb-trail-touch" as any]: theme.trailTouchHex,
             ["--kb-trail-left" as any]: theme.trailLeftHex,
             ["--kb-trail-right" as any]: theme.trailRightHex,
@@ -1103,6 +1717,7 @@ export function SimulatedOskPreview({
                 <Focusable
                   key={idx}
                   noFocusRing
+                  data-sim-cand-idx={idx}
                   className="kb-sim-ime-cell"
                   style={{ padding: `${simPad}px` }}
                   onActivate={() => commitCandidate(cand)}
@@ -1223,6 +1838,42 @@ export function SimulatedOskPreview({
               </div>
             );
           })}
+
+          {/* 1:1 Left & Right Trackpad Coverage Layers + Native SVG Cursor Reticles */}
+          <div
+            ref={leftPadLayerRef}
+            className="kb-sim-pad-layer is-left"
+            style={{ width: padSpanPctCss }}
+            aria-hidden="true"
+          >
+            <svg
+              ref={leftPadCursorRef}
+              className="kb-sim-pad-cursor"
+              viewBox="0 0 30 30"
+              width={simCursorSize}
+              height={simCursorSize}
+              style={{ opacity: 0 }}
+            >
+              <circle cx="15" cy="15" r="10" fill={simPointerFill} stroke={simPointerStroke} strokeWidth="3" />
+            </svg>
+          </div>
+          <div
+            ref={rightPadLayerRef}
+            className="kb-sim-pad-layer is-right"
+            style={{ width: padSpanPctCss }}
+            aria-hidden="true"
+          >
+            <svg
+              ref={rightPadCursorRef}
+              className="kb-sim-pad-cursor"
+              viewBox="0 0 30 30"
+              width={simCursorSize}
+              height={simCursorSize}
+              style={{ opacity: 0 }}
+            >
+              <circle cx="15" cy="15" r="10" fill={simPointerFill} stroke={simPointerStroke} strokeWidth="3" />
+            </svg>
+          </div>
         </div>
 
         {/* Lower 3 Snap Anchor Hotspots (2D X-Maintaining Row 2) */}

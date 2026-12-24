@@ -11,6 +11,7 @@ import {
   isPinyinKeyboardLayout,
   isSensitiveInputContext,
   NativeTouchCapture,
+  normalizePadButtonArgs,
   projectTrackpadAnalog,
   refreshSwipeGeometryIfMoved,
   TRACKPAD_POPUP_BREAKOUT_RAW_Y,
@@ -866,4 +867,161 @@ test("Width-adaptive single-pad span (55% -> 100%) projects floating m_keyboardD
   assert.ok(completed[1].points.left.length >= 2 && completed[1].points.right.length >= 2);
 
   capture.dispose();
+});
+
+
+test("Passive Touch-First positional SteamUI m_trackpadInput callbacks (button: number, sourceType, ctrl, bRepeat) handle tap, non-alpha passthrough, and swipe without vgp DOM events", () => {
+  // 1. normalizePadButtonArgs accepts both real SteamUI positional numbers and mock objects
+  assert.deepEqual(normalizePadButtonArgs(20, 1, 0, false), {
+    button: 20,
+    sourceType: 1,
+    controllerIndex: 0,
+    bRepeat: false,
+  });
+  assert.deepEqual(normalizePadButtonArgs(22, 1, 1, true), {
+    button: 22,
+    sourceType: 1,
+    controllerIndex: 1,
+    bRepeat: true,
+  });
+  assert.deepEqual(normalizePadButtonArgs({ button: 19, controllerIndex: 0, repeat: true }), {
+    button: 19,
+    controllerIndex: 0,
+    bRepeat: true,
+  });
+  assert.equal(normalizePadButtonArgs(undefined), undefined);
+
+  // 2. Setup narrow floating keyboard (54% of 854 -> 461px, spanRatio = 1.0) with NavTree disabled (ZERO vgp_onbuttondown!)
+  const panelRect = { x: 197, y: 290, width: 461, height: 228 };
+  const rows = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
+  const keys = [];
+  const keyW = 42;
+  const keyH = 38;
+  rows.forEach((row, rIdx) =>
+    [...row].forEach((ch, cIdx) =>
+      keys.push({
+        key: ch,
+        x: panelRect.x + 12 + cIdx * 44 + rIdx * 8,
+        y: panelRect.y + 44 + rIdx * 44,
+        width: keyW,
+        height: keyH,
+      }),
+    ),
+  );
+  const geom = { keys, medianWidth: keyW, touchScale: 1, rectToViewportScale: 1 };
+
+  let rawAnalog;
+  let rawDown;
+  let rawUp;
+  const attrs = new Map();
+  const panelAttrs = new Map();
+  const typedKeys = [];
+
+  const root = {
+    getBoundingClientRect: () => ({ x: 0, y: 0, width: 854, height: 534 }),
+    addEventListener() {},
+    removeEventListener() {},
+    setAttribute(k, v) { attrs.set(k, v); },
+    removeAttribute(k) { attrs.delete(k); },
+    getAttribute(k) { return attrs.get(k) ?? null; },
+  };
+  const panelEl = {
+    isConnected: true,
+    getBoundingClientRect: () => panelRect,
+    setAttribute(k, v) { panelAttrs.set(k, v); },
+    removeAttribute(k) { panelAttrs.delete(k); },
+    getAttribute(k) { return panelAttrs.get(k) ?? null; },
+  };
+  const keyboard = {
+    m_keyboardDiv: panelEl,
+    m_leftTrackpad: { x: 0, y: 0, active: false, lastElement: undefined },
+    m_rightTrackpad: { x: 0, y: 0, active: false, lastElement: undefined },
+    state: { bLeftTrackpadDown: false, bRightTrackpadDown: false },
+    TypeKey(el) {
+      typedKeys.push(el?.getAttribute?.("data-key") || "?");
+    },
+    m_trackpadInput: {
+      RegisterForAnalog(cb) { rawAnalog = cb; return { Unregister() {} }; },
+      RegisterForGamepadButtonDown(cb) { rawDown = cb; return { Unregister() {} }; },
+      RegisterForGamepadButtonUp(cb) { rawUp = cb; return { Unregister() {} }; },
+    },
+  };
+  const binding = {
+    id: 99,
+    root,
+    keyboard,
+    manager: {
+      HandleVirtualKeyDown(txt) { typedKeys.push(txt); },
+    },
+    padButtons: { left: 19, right: 21 },
+  };
+  const makeEl = (dk) => ({
+    getAttribute: (n) => (n === "data-key" ? dk : null),
+    hasAttribute: () => false,
+    closest: (sel) => (sel === "[data-key]" ? makeEl(dk) : null),
+  });
+
+  const completed = [];
+  const capture = new DualPadSwipeCapture(binding, geom, {
+    onComplete: (tr) => completed.push(tr),
+  });
+
+  // Stamps data-kb-pad-swipe-active="1" on mount
+  assert.equal(root.getAttribute("data-kb-pad-swipe-active"), "1");
+  assert.equal(panelEl.getAttribute("data-kb-pad-swipe-active"), "1");
+
+  // 3. Single-key [a-z] tap via positional (19=LPAD_TOUCH) + (20=LPAD_CLICK) WITHOUT any vgp_onbuttondown event!
+  const fPt = centerOf(geom, "f");
+  const rawXF = (((fPt.x - panelRect.x) / panelRect.width) * 2 - 1) / 1.25;
+  const rawYF = ((panelRect.y + panelRect.height * 0.5 - fPt.y) / (panelRect.height * 0.5)) / 1.25;
+  rawDown(19, 1, 0, false);
+  keyboard.m_leftTrackpad.active = true;
+  keyboard.m_leftTrackpad.x = fPt.x;
+  keyboard.m_leftTrackpad.y = fPt.y;
+  keyboard.m_leftTrackpad.lastElement = makeEl("f");
+  rawAnalog(19, 0, rawXF, rawYF);
+  rawDown(20, 1, 0, false);
+  rawUp(20, 1, 0);
+  rawUp(19, 1, 0);
+  assert.deepEqual(typedKeys, ["f"], "positional LPAD_CLICK=20 must type single [a-z] key in passive mode");
+
+  // 4. Non-alphabet key (e.g. "5" or "IME_LUT_Select_0") hovered via lastElement must NOT be hijacked as an [a-z] key
+  rawDown(21, 1, 0, false);
+  keyboard.m_rightTrackpad.active = true;
+  keyboard.m_rightTrackpad.x = fPt.x; // even if coordinates overlap near row border
+  keyboard.m_rightTrackpad.y = panelRect.y + 18;
+  keyboard.m_rightTrackpad.lastElement = makeEl("IME_LUT_Select_0");
+  rawAnalog(21, 0, 0.1, 0.72);
+  rawDown(22, 1, 0, false);
+  rawUp(22, 1, 0);
+  rawUp(21, 1, 0);
+  assert.deepEqual(typedKeys, ["f"], "DualPadSwipeCapture must defer non-[a-z] targets to OskAppearanceController");
+
+  // 5. Continuous single-pad swipe across n -> i -> h -> a -> o using positional (21=RPAD_TOUCH, 22=RPAD_CLICK)
+  rawDown(21, 1, 0, false);
+  const pathLetters = ["n", "b", "h", "j", "i", "u", "y", "t", "r", "e", "w", "a", "s", "d", "f", "g", "h", "j", "k", "o"];
+  const nPt = centerOf(geom, "n");
+  keyboard.m_rightTrackpad.active = true;
+  keyboard.m_rightTrackpad.x = nPt.x;
+  keyboard.m_rightTrackpad.y = nPt.y;
+  keyboard.m_rightTrackpad.lastElement = makeEl("n");
+  rawAnalog(21, 0, (((nPt.x - panelRect.x) / panelRect.width) * 2 - 1) / 1.25, ((panelRect.y + panelRect.height * 0.5 - nPt.y) / (panelRect.height * 0.5)) / 1.25);
+  rawDown(22, 1, 0, false);
+  for (const ch of pathLetters) {
+    const pt = centerOf(geom, ch);
+    keyboard.m_rightTrackpad.x = pt.x;
+    keyboard.m_rightTrackpad.y = pt.y;
+    keyboard.m_rightTrackpad.lastElement = makeEl(ch);
+    const rx = (((pt.x - panelRect.x) / panelRect.width) * 2 - 1) / 1.25;
+    const ry = ((panelRect.y + panelRect.height * 0.5 - pt.y) / (panelRect.height * 0.5)) / 1.25;
+    rawAnalog(21, 0, rx, ry);
+  }
+  rawUp(22, 1, 0);
+  assert.equal(completed.length, 1, "positional RPAD_CLICK=22 swipe must complete & commit in 0ms on narrow keyboard");
+  assert.equal(completed[0].points.right.length >= 6, true);
+  rawUp(21, 1, 0);
+
+  capture.dispose();
+  assert.equal(root.getAttribute("data-kb-pad-swipe-active"), null);
+  assert.equal(panelEl.getAttribute("data-kb-pad-swipe-active"), null);
 });

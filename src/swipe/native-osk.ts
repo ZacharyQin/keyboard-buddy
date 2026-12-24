@@ -59,10 +59,65 @@ export interface PadButtonEvent {
   repeat?: boolean;
 }
 
+export type PadButtonCallbackArg = number | PadButtonEvent;
+
+export interface NormalizedPadButtonEvent {
+  button: number;
+  sourceType?: number;
+  controllerIndex?: number;
+  bRepeat: boolean;
+}
+
+/**
+ * Normalizes SteamUI's positional `m_ButtonDownCallbacks.Dispatch(button, sourceType, controllerIndex, bRepeat)`
+ * (where arg 0 is a primitive `number` such as `19=LPAD_TOUCH`, `20=LPAD_CLICK`, `21=RPAD_TOUCH`, `22=RPAD_CLICK`)
+ * as well as structured `{ button, controllerIndex, bRepeat }` event objects.
+ */
+export function normalizePadButtonArgs(
+  buttonOrEvent: PadButtonCallbackArg | undefined,
+  sourceType?: number,
+  controllerIndex?: number,
+  bRepeat?: boolean,
+): NormalizedPadButtonEvent | undefined {
+  if (typeof buttonOrEvent === "number" && Number.isFinite(buttonOrEvent)) {
+    return {
+      button: buttonOrEvent,
+      sourceType: typeof sourceType === "number" ? sourceType : undefined,
+      controllerIndex: typeof controllerIndex === "number" ? controllerIndex : undefined,
+      bRepeat: Boolean(bRepeat),
+    };
+  }
+  if (buttonOrEvent && typeof buttonOrEvent === "object") {
+    const btn = Number(buttonOrEvent.button);
+    if (Number.isFinite(btn)) {
+      return {
+        button: btn,
+        controllerIndex:
+          typeof buttonOrEvent.controllerIndex === "number" ? buttonOrEvent.controllerIndex : undefined,
+        bRepeat: Boolean(buttonOrEvent.bRepeat ?? buttonOrEvent.repeat),
+      };
+    }
+  }
+  return undefined;
+}
+
 export interface TrackpadInput {
   RegisterForAnalog(callback: (pad: number, controller: number, x: number, y: number) => void): Subscription;
-  RegisterForGamepadButtonDown(callback: (event: PadButtonEvent) => void): Subscription;
-  RegisterForGamepadButtonUp(callback: (event: PadButtonEvent) => void): Subscription;
+  RegisterForGamepadButtonDown(
+    callback: (
+      buttonOrEvent: PadButtonCallbackArg,
+      sourceType?: number,
+      controllerIndex?: number,
+      bRepeat?: boolean,
+    ) => void,
+  ): Subscription;
+  RegisterForGamepadButtonUp(
+    callback: (
+      buttonOrEvent: PadButtonCallbackArg,
+      sourceType?: number,
+      controllerIndex?: number,
+    ) => void,
+  ): Subscription;
 }
 
 export interface NativeKeyboard {
@@ -1196,6 +1251,13 @@ export class DualPadSwipeCapture {
       () => this.options.longPressDelayMs ?? EXTENDED_LONG_PRESS_MS,
     );
 
+    try {
+      binding.root.setAttribute?.("data-kb-pad-swipe-active", "1");
+      binding.keyboard.m_keyboardDiv?.setAttribute?.("data-kb-pad-swipe-active", "1");
+    } catch {
+      /* mock DOM without setAttribute */
+    }
+
     if (typeof binding.root.addEventListener === "function") {
       binding.root.addEventListener("vgp_onbuttondown", this.onVgpButtonDown as EventListener, { capture: true });
       binding.root.addEventListener("vgp_onbuttonup", this.onVgpButtonUp as EventListener, { capture: true });
@@ -1205,8 +1267,8 @@ export class DualPadSwipeCapture {
     if (!input) return;
     this.handles.push(
       input.RegisterForAnalog((pad, controller, x, y) => this.onAnalog(pad, controller, x, y)),
-      input.RegisterForGamepadButtonDown(event => this.onButton(event, true)),
-      input.RegisterForGamepadButtonUp(event => this.onButton(event, false)),
+      input.RegisterForGamepadButtonDown((btnOrEv, src, ctrl, rep) => this.onButton(btnOrEv, true, src, ctrl, rep)),
+      input.RegisterForGamepadButtonUp((btnOrEv, src, ctrl) => this.onButton(btnOrEv, false, src, ctrl, false)),
     );
   }
 
@@ -1530,10 +1592,17 @@ export class DualPadSwipeCapture {
     this.releaseHandPress(hand, (event.target as HTMLElement | null) ?? undefined);
   };
 
-  private onButton(event: PadButtonEvent, down: boolean): void {
-    if (this.disposed || event.bRepeat || event.repeat) return;
+  private onButton(
+    buttonOrEvent: PadButtonCallbackArg,
+    down: boolean,
+    sourceType?: number,
+    controllerIndex?: number,
+    bRepeat?: boolean,
+  ): void {
+    const normalized = normalizePadButtonArgs(buttonOrEvent, sourceType, controllerIndex, bRepeat);
+    if (this.disposed || !normalized || normalized.bRepeat) return;
 
-    const tHand = this.touchHand(event.button);
+    const tHand = this.touchHand(normalized.button);
     if (tHand) {
       this.touching[tHand] = down;
       if (!down) {
@@ -1555,25 +1624,71 @@ export class DualPadSwipeCapture {
       return;
     }
 
-    const pHand = this.pressHand(event.button);
+    const pHand = this.pressHand(normalized.button);
     if (pHand) {
       if (down) {
         if (!this.handPressed[pHand]) {
+          const padState = pHand === "left" ? this.binding.keyboard.m_leftTrackpad : this.binding.keyboard.m_rightTrackpad;
+          const lastEl = padState?.lastElement;
+          if (lastEl && findExtendedPopupElement(lastEl)) {
+            return;
+          }
+          const lastKeyEl =
+            lastEl && typeof lastEl.closest === "function"
+              ? (lastEl.closest("[data-key]") as HTMLElement | null)
+              : lastEl ?? null;
+          const lastRawKey = lastKeyEl?.getAttribute?.("data-key") || "";
+          // If Valve's live trackpad hover explicitly targets a non-[a-z] key (number row, Backspace, Space, Row_IME),
+          // flush any pending swipe handoff and defer to native/passive non-alpha click dispatch.
+          if (lastRawKey && !/^[a-z]$/i.test(lastRawKey)) {
+            if (this.swipeClaimed && this.handoffTimer !== undefined) {
+              this.clearHandoffTimer();
+              this.completeIfValid();
+            }
+            return;
+          }
+
           if (!this.handPressed.left && !this.handPressed.right) {
-            const synced = this.options.syncGeometry?.() ?? refreshSwipeGeometryIfMoved(this.binding.root, this.geometry)?.geometry;
+            const synced =
+              this.options.syncGeometry?.() ??
+              refreshSwipeGeometryIfMoved(this.binding.root, this.geometry)?.geometry;
             if (synced) this.geometry = synced;
           }
-          const hover = this.currentHoverCoords(pHand);
-          const hit = hover ? hitKeyAt(this.geometry, hover.x, hover.y) : undefined;
+
+          let hover = this.currentHoverCoords(pHand);
+          if (!hover) {
+            const raw = this.lastRawAnalog[pHand];
+            const { kbRect, spanRatio } = measureKeyboardPanelAndSpan(this.binding);
+            if (kbRect && (raw.x !== 0 || raw.y !== 0)) {
+              const projected = projectTrackpadAnalog(pHand, raw.x, raw.y, kbRect, this.inputScale, spanRatio);
+              if (projected) {
+                const scale = this.geometry.rectToViewportScale || 1;
+                hover = { x: projected.x / scale, y: projected.y / scale };
+                this.lastHoverCoords[pHand] = hover;
+              }
+            }
+          }
+
+          const hit =
+            (/^[a-z]$/i.test(lastRawKey)
+              ? this.geometry.keys.find(item => item.key === lastRawKey.toLowerCase())
+              : undefined) ?? (hover ? hitKeyAt(this.geometry, hover.x, hover.y) : undefined);
+
           if (hit) {
-            this.beginHandPress(pHand, hit, undefined, pHand === "left" ? VZ_LPAD : VZ_RPAD);
+            this.beginHandPress(
+              pHand,
+              hit,
+              /^[a-z]$/i.test(lastRawKey) ? (lastKeyEl ?? undefined) : undefined,
+              pHand === "left" ? VZ_LPAD : VZ_RPAD,
+            );
           } else if (this.swipeClaimed && this.handoffTimer !== undefined) {
             this.clearHandoffTimer();
             this.completeIfValid();
           }
         }
       } else if (this.handPressed[pHand]) {
-        this.releaseHandPress(pHand);
+        const padState = pHand === "left" ? this.binding.keyboard.m_leftTrackpad : this.binding.keyboard.m_rightTrackpad;
+        this.releaseHandPress(pHand, padState?.lastElement);
       }
       return;
     }
@@ -1751,6 +1866,12 @@ export class DualPadSwipeCapture {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    try {
+      this.binding.root.removeAttribute?.("data-kb-pad-swipe-active");
+      this.binding.keyboard.m_keyboardDiv?.removeAttribute?.("data-kb-pad-swipe-active");
+    } catch {
+      /* mock DOM without removeAttribute */
+    }
     this.releaseHook();
     this.finish("canceled", "capture disposed");
     this.handPressed = {};

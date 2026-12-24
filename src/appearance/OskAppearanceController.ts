@@ -1,5 +1,11 @@
 import { getKeyboardWallpaperData, getState, setAppearanceConfig } from "../backend";
-import { computeTrackpadSpanRatio, triggerKeyboardGeometryScan } from "../swipe/native-osk";
+import {
+  computeTrackpadSpanRatio,
+  normalizePadButtonArgs,
+  projectTrackpadAnalog,
+  triggerKeyboardGeometryScan,
+  type PadButtonCallbackArg,
+} from "../swipe/native-osk";
 import type { AppearanceConfig, OskAnchorPreset, PluginState } from "../types";
 import {
   computeFloatingPlacement,
@@ -415,6 +421,7 @@ export class OskAppearanceController {
   private panelResizers = new Map<HTMLElement, ResizeObserver>();
   private dragCleanups = new Map<HTMLElement, () => void>();
   private focusGuardCleanups = new Map<HTMLElement, () => void>();
+  private focusGuardTrackpadInputs = new WeakMap<HTMLElement, object>();
   private wallpaperBytesCache = new Map<string, { mime: string; bytes: Uint8Array }>();
   private wallpaperInflight = new Map<string, Promise<void>>();
   private windowObjectUrls = new Map<Document, WindowWallpaperSlot>();
@@ -1042,6 +1049,16 @@ export class OskAppearanceController {
       if (btn.getAttribute("tabindex") !== "-1") btn.setAttribute("tabindex", "-1");
     }
 
+    const currentTrackpadInput = asRec(kbNode?.m_trackpadInput);
+    if (
+      this.focusGuardCleanups.has(panel) &&
+      currentTrackpadInput &&
+      this.focusGuardTrackpadInputs.get(panel) !== currentTrackpadInput
+    ) {
+      this.focusGuardCleanups.get(panel)?.();
+      this.focusGuardCleanups.delete(panel);
+    }
+
     if (!this.focusGuardCleanups.has(panel)) {
       const onMouseDownPreventFocus = (ev: MouseEvent) => {
         const target = ev.target as HTMLElement | null;
@@ -1050,12 +1067,20 @@ export class OskAppearanceController {
       };
       panel.addEventListener("mousedown", onMouseDownPreventFocus, true);
 
-      // 1. Bridge raw trackpad clicks (`LPAD_CLICK=20`, `RPAD_CLICK=22`, active-pad `L2=7` / `R2=8`) directly
-      //    to `kbNode.HandleTrackpadClick` while `navTree` is deactivated in Passive Touch-First mode.
+      // Bridge raw trackpad clicks (`LPAD_CLICK=20`, `RPAD_CLICK=22`, active-pad `L2=7` / `R2=8`) directly
+      // while `navTree` is deactivated in Passive Touch-First mode.
+      // Note: SteamUI's `dc.DispatchButtonDown(e, t, n, r)` dispatches positional `(button: number, sourceType, ctrl, bRepeat)`!
       const liveKbNode = kbNode;
-      const trackpadInput = asRec(liveKbNode?.m_trackpadInput);
+      const trackpadInput = currentTrackpadInput;
+      let subAnalog: any;
       let subDown: any;
       let subUp: any;
+      const pressedKeyBySlot = new Map<number, { el: HTMLElement; rawKey: string }>();
+      const lastRawAnalog: Record<5 | 6, { x: number; y: number }> = {
+        5: { x: 0, y: 0 },
+        6: { x: 0, y: 0 },
+      };
+
       if (
         liveKbNode &&
         typeof liveKbNode.HandleTrackpadClick === "function" &&
@@ -1063,13 +1088,31 @@ export class OskAppearanceController {
         typeof trackpadInput.RegisterForGamepadButtonDown === "function" &&
         typeof trackpadInput.RegisterForGamepadButtonUp === "function"
       ) {
-        const forwardPadClick = (ev: any, isDown: boolean) => {
+        this.focusGuardTrackpadInputs.set(panel, trackpadInput);
+
+        if (typeof trackpadInput.RegisterForAnalog === "function") {
+          subAnalog = trackpadInput.RegisterForAnalog((pad: number, _ctrl: number, rx: number, ry: number) => {
+            if (pad === 19) lastRawAnalog[5] = { x: rx, y: ry };
+            else if (pad === 21) lastRawAnalog[6] = { x: rx, y: ry };
+          });
+        }
+
+        const forwardPadClick = (
+          btnOrEv: PadButtonCallbackArg | undefined,
+          isDown: boolean,
+          sourceType?: number,
+          controllerIndex?: number,
+          bRepeat?: boolean,
+        ) => {
           if (this.disposed || !panel.isConnected) return;
           if (kbRoot.getAttribute("data-kb-no-focus") !== "1") return;
           const curNav = asRec(liveKbNode?.m_keyboardNavRef?.current?.NavTree?.());
           if (curNav?.BIsActive?.()) return;
-          const btn = Number(ev?.button);
-          const isRepeat = Boolean(ev?.bRepeat || ev?.repeat);
+
+          const norm = normalizePadButtonArgs(btnOrEv, sourceType, controllerIndex, bRepeat);
+          if (!norm) return;
+          const btn = norm.button;
+          const isRepeat = norm.bRepeat;
           if (isRepeat) {
             if (!isDown) return;
             const padState =
@@ -1081,7 +1124,8 @@ export class OskAppearanceController {
             const hovKey = String(padState?.lastElement?.getAttribute?.("data-key") || "");
             if (!REPEATABLE_PAD_KEYS.has(hovKey)) return;
           }
-          let sourceSlot = 0;
+
+          let sourceSlot: 0 | 5 | 6 = 0;
           if (btn === PAD_BTN_LPAD_CLICK) {
             sourceSlot = 5;
           } else if (btn === PAD_BTN_RPAD_CLICK) {
@@ -1090,51 +1134,96 @@ export class OskAppearanceController {
             btn === PAD_BTN_TRIGGER_LEFT &&
             (isDown
               ? Boolean(liveKbNode.m_leftTrackpad?.active)
-              : Boolean(liveKbNode.state?.bLeftTrackpadDown || liveKbNode.m_leftTrackpad?.active))
+              : Boolean(
+                  pressedKeyBySlot.has(5) ||
+                    liveKbNode.state?.bLeftTrackpadDown ||
+                    liveKbNode.m_leftTrackpad?.active,
+                ))
           ) {
             sourceSlot = 5;
           } else if (
             btn === PAD_BTN_TRIGGER_RIGHT &&
             (isDown
               ? Boolean(liveKbNode.m_rightTrackpad?.active)
-              : Boolean(liveKbNode.state?.bRightTrackpadDown || liveKbNode.m_rightTrackpad?.active))
+              : Boolean(
+                  pressedKeyBySlot.has(6) ||
+                    liveKbNode.state?.bRightTrackpadDown ||
+                    liveKbNode.m_rightTrackpad?.active,
+                ))
           ) {
             sourceSlot = 6;
           }
           if (!sourceSlot) return;
 
+          // Seed frame-0 projected coordinates if LeftTrackpad/RightTrackpad cursor component hasn't mounted yet
+          const padObj = sourceSlot === 5 ? liveKbNode.m_leftTrackpad : liveKbNode.m_rightTrackpad;
+          if (padObj && !padObj.active) {
+            const raw = lastRawAnalog[sourceSlot];
+            const rect = panel.getBoundingClientRect();
+            const vw = doc.defaultView?.innerWidth || 854;
+            if (rect.width > 40 && rect.height > 40 && (raw.x !== 0 || raw.y !== 0)) {
+              const span = computeTrackpadSpanRatio(rect.width, vw);
+              const pt = projectTrackpadAnalog(
+                sourceSlot === 5 ? "left" : "right",
+                raw.x,
+                raw.y,
+                { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+                1.25,
+                span,
+              );
+              if (pt) {
+                padObj.x = pt.x;
+                padObj.y = pt.y;
+              }
+            }
+          }
+
+          // Updates bLeftTrackpadDown/bRightTrackpadDown, OnTrackpadHover, and dispatches DOM vgp_onbuttondown/up
+          // directly onto the hovered `[data-key]` element — natively invoking `OnGamepadButtonDown/Up -> KeyDown/KeyUp`
+          // for non-`[a-z]` keys (or all keys when `DualPadSwipeCapture` is inactive) and `DualPadSwipeCapture` for `[a-z]`.
           liveKbNode.HandleTrackpadClick(btn, isDown);
 
-          // When `navTree` is disabled in Passive Touch-First mode, SteamUI's top-level navigation dispatcher
-          // suppresses `vgp_onbuttondown/up` before DOM dispatch. `DualPadSwipeCapture` handles `[a-z]` keys
-          // directly via `m_trackpadInput`; invoke `KeyDown`/`KeyUp` directly for all non-`[a-z]` targets
-          // (`Backspace`, `Space`, `Enter`, `0-9`, symbols, modifiers, and `.Row_IME` candidates `IME_LUT_Select_*`).
-          if (!curNav?.BIsEnabled?.()) {
-            const padObj = sourceSlot === 5 ? liveKbNode.m_leftTrackpad : liveKbNode.m_rightTrackpad;
-            const rawHit =
-              (typeof liveKbNode.getElementFromPointWorkaround === "function"
-                ? liveKbNode.getElementFromPointWorkaround(padObj?.x ?? 0, padObj?.y ?? 0, sourceSlot)
-                : undefined) ?? padObj?.lastElement;
-            const keyEl = rawHit?.closest?.("[data-key]") ?? rawHit;
-            const rawKey = String(keyEl?.getAttribute?.("data-key") || "");
-            if (keyEl && rawKey && !/^[a-z]$/i.test(rawKey) && !keyEl.closest?.("[parent-row]")) {
-              const synthEv = {
-                target: keyEl,
-                detail: { button: 1, source: sourceSlot, is_repeat: isRepeat },
-                stopPropagation() {},
-                preventDefault() {},
-              };
-              if (isDown) liveKbNode.KeyDown?.(synthEv);
-              else liveKbNode.KeyUp?.(synthEv);
+          // Wire Valve's native Backspace hold-to-repeat timer on trackpad press/release (`dc` only repeats D-pad 9..12).
+          const rawHit = padObj?.lastElement;
+          const hitKeyEl = (rawHit?.closest?.("[data-key]") ?? rawHit) as HTMLElement | undefined;
+          if (isDown) {
+            const rawKey = String(hitKeyEl?.getAttribute?.("data-key") || "");
+            if (hitKeyEl && rawKey) {
+              pressedKeyBySlot.set(sourceSlot, { el: hitKeyEl, rawKey });
+              if (rawKey === "Backspace" && !isRepeat) {
+                liveKbNode.StartBackspaceTimer?.();
+              }
+            }
+          } else {
+            const pressedRec = pressedKeyBySlot.get(sourceSlot);
+            if (pressedRec) {
+              pressedKeyBySlot.delete(sourceSlot);
+              if (pressedRec.rawKey === "Backspace") {
+                liveKbNode.CancelBackpaceTimer?.();
+                liveKbNode.DismissBackpaceTimer?.();
+              }
             }
           }
         };
-        subDown = trackpadInput.RegisterForGamepadButtonDown((ev: any) => forwardPadClick(ev, true));
-        subUp = trackpadInput.RegisterForGamepadButtonUp((ev: any) => forwardPadClick(ev, false));
+
+        subDown = trackpadInput.RegisterForGamepadButtonDown(
+          (btnOrEv: PadButtonCallbackArg, src?: number, ctrl?: number, rep?: boolean) =>
+            forwardPadClick(btnOrEv, true, src, ctrl, rep),
+        );
+        subUp = trackpadInput.RegisterForGamepadButtonUp(
+          (btnOrEv: PadButtonCallbackArg, src?: number, ctrl?: number) =>
+            forwardPadClick(btnOrEv, false, src, ctrl, false),
+        );
       }
 
       this.focusGuardCleanups.set(panel, () => {
         panel.removeEventListener("mousedown", onMouseDownPreventFocus, true);
+        if (pressedKeyBySlot.get(5)?.rawKey === "Backspace" || pressedKeyBySlot.get(6)?.rawKey === "Backspace") {
+          liveKbNode?.CancelBackpaceTimer?.();
+          liveKbNode?.DismissBackpaceTimer?.();
+        }
+        pressedKeyBySlot.clear();
+        unregisterTrackpadSub(subAnalog);
         unregisterTrackpadSub(subDown);
         unregisterTrackpadSub(subUp);
       });
@@ -1563,6 +1652,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   align-items: center !important;
 }
 [data-kb-styled="1"] [data-kb-ime-aux-text="1"] {
+  pointer-events: none !important;
   font-size: var(--kb-ime-preedit-size, 10px) !important;
   line-height: 1.15 !important;
   font-weight: 700 !important;
@@ -1600,6 +1690,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   border-color: var(--kb-ime-primary-border, rgba(123, 220, 197, 0.48)) !important;
 }
 [data-kb-styled="1"] [data-kb-ime-text="1"] {
+  pointer-events: none !important;
   font-size: var(--kb-ime-font-size, 11.8px) !important;
   line-height: 1.2 !important;
   font-weight: 650 !important;

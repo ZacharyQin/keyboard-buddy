@@ -1477,6 +1477,41 @@ export const kbStyles = `
   pointer-events: none;
   z-index: 8;
 }
+.kb-fullpage .kb-sim-pad-layer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  pointer-events: none;
+  overflow: visible;
+  z-index: 12;
+}
+.kb-fullpage .kb-sim-pad-layer.is-left {
+  left: 0;
+}
+.kb-fullpage .kb-sim-pad-layer.is-right {
+  right: 0;
+}
+.kb-fullpage .kb-sim-pad-cursor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.36));
+  transition: opacity 70ms ease;
+}
+.kb-fullpage .kb-sim-osk[data-sim-stock-hover="1"] [data-sim-pad-hover="1"] > .kb-sim-keycap,
+.kb-fullpage .kb-sim-osk[data-sim-stock-hover="1"] [data-sim-pad-hover="1"] > .kb-sim-ime-pill {
+  background: #ffffff !important;
+  border-color: #ffffff !important;
+  color: #0e141b !important;
+}
+.kb-fullpage .kb-sim-osk[data-sim-stock-hover="0"] [data-sim-pad-hover="1"] > .kb-sim-keycap,
+.kb-fullpage .kb-sim-osk[data-sim-stock-hover="0"] [data-sim-pad-hover="1"] > .kb-sim-ime-pill {
+  background-color: color-mix(in srgb, var(--sim-accent, #62d9f5) 38%, rgba(34, 42, 56, 0.92)) !important;
+  border-color: color-mix(in srgb, var(--sim-accent, #62d9f5) 78%, rgba(255, 255, 255, 0.38)) !important;
+  color: #ffffff !important;
+}
 
 
 /* Collapsible Left Navigation Rail */
