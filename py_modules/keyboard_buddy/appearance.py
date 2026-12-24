@@ -72,10 +72,10 @@ DEFAULT_APPEARANCE: dict[str, Any] = {
     "wallpaperBlurPx": 2,
     "wallpaperFit": "cover",
     "wallpaperPosY": 50,
-    "trackpadAccelEnabled": True,
-    "trackpadMinGain": 0.85,
-    "trackpadMaxGain": 2.45,
-    "trackpadKneeVelocity": 55,
+    "trackpadDirectEnabled": True,
+    "trackpadScaleX": 1.65,
+    "trackpadScaleY": 1.55,
+    "trackpadThumbBias": 0.06,
 }
 
 
@@ -249,10 +249,10 @@ def normalize_appearance_config(
         "wallpaperBlurPx": _clamp_int(src.get("wallpaperBlurPx"), 0, 20, DEFAULT_APPEARANCE["wallpaperBlurPx"]),
         "wallpaperFit": wp_fit,
         "wallpaperPosY": _clamp_int(src.get("wallpaperPosY"), 0, 100, DEFAULT_APPEARANCE["wallpaperPosY"]),
-        "trackpadAccelEnabled": bool(src.get("trackpadAccelEnabled", DEFAULT_APPEARANCE["trackpadAccelEnabled"])),
-        "trackpadMinGain": _clamp_float(src.get("trackpadMinGain"), 0.50, 1.50, DEFAULT_APPEARANCE["trackpadMinGain"], 2),
-        "trackpadMaxGain": _clamp_float(src.get("trackpadMaxGain"), 1.25, 3.60, DEFAULT_APPEARANCE["trackpadMaxGain"], 2),
-        "trackpadKneeVelocity": _clamp_int(src.get("trackpadKneeVelocity"), 25, 120, DEFAULT_APPEARANCE["trackpadKneeVelocity"]),
+        "trackpadDirectEnabled": bool(src.get("trackpadDirectEnabled", DEFAULT_APPEARANCE["trackpadDirectEnabled"])),
+        "trackpadScaleX": _clamp_float(src.get("trackpadScaleX"), 1.00, 2.40, DEFAULT_APPEARANCE["trackpadScaleX"], 2),
+        "trackpadScaleY": _clamp_float(src.get("trackpadScaleY"), 1.00, 2.20, DEFAULT_APPEARANCE["trackpadScaleY"], 2),
+        "trackpadThumbBias": _clamp_float(src.get("trackpadThumbBias"), -0.18, 0.18, DEFAULT_APPEARANCE["trackpadThumbBias"], 2),
     }
 
 

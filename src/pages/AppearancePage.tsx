@@ -159,16 +159,16 @@ export function AppearancePage({
     { id: "wallpaper", labelKey: "appearanceDockWallpaper", icon: <StudioNavIcon kind="wallpaper" /> },
   ];
 
-  const activeTrackpadPreset: TrackpadCurvePresetId | "custom" = !(draftCfg.trackpadAccelEnabled ?? true)
+  const activeTrackpadPreset: TrackpadCurvePresetId | "custom" = !(draftCfg.trackpadDirectEnabled ?? true)
     ? "stock-linear"
-    : Math.abs((draftCfg.trackpadMinGain ?? 0.85) - 0.85) < 0.02 &&
-        Math.abs((draftCfg.trackpadMaxGain ?? 2.45) - 2.45) < 0.02 &&
-        (draftCfg.trackpadKneeVelocity ?? 55) === 55
-      ? "magic-balanced"
-      : Math.abs((draftCfg.trackpadMinGain ?? 0.85) - 0.9) < 0.02 &&
-          Math.abs((draftCfg.trackpadMaxGain ?? 2.45) - 2.95) < 0.02 &&
-          (draftCfg.trackpadKneeVelocity ?? 55) === 45
-        ? "magic-agile"
+    : Math.abs((draftCfg.trackpadScaleX ?? 1.65) - 1.65) < 0.02 &&
+        Math.abs((draftCfg.trackpadScaleY ?? 1.55) - 1.55) < 0.02 &&
+        Math.abs((draftCfg.trackpadThumbBias ?? 0.06) - 0.06) < 0.02
+      ? "direct-sweetspot"
+      : Math.abs((draftCfg.trackpadScaleX ?? 1.65) - 1.95) < 0.02 &&
+          Math.abs((draftCfg.trackpadScaleY ?? 1.55) - 1.75) < 0.02 &&
+          Math.abs((draftCfg.trackpadThumbBias ?? 0.06) - 0.08) < 0.02
+        ? "direct-compact"
         : "custom";
 
   const trackpadPresets: Array<{
@@ -177,9 +177,9 @@ export function AppearancePage({
     titleKey: Parameters<typeof t>[0];
     badge: string;
   }> = [
-    { id: "magic-balanced", kind: "magic", titleKey: "trackpadPresetBalanced", badge: "0.85x→2.45x · 55mm/s" },
-    { id: "magic-agile", kind: "agile", titleKey: "trackpadPresetAgile", badge: "0.90x→2.95x · 45mm/s" },
-    { id: "stock-linear", kind: "linear", titleKey: "trackpadPresetLinear", badge: "1.25x Linear" },
+    { id: "direct-sweetspot", kind: "magic", titleKey: "trackpadPresetBalanced", badge: "1.65x · +6% · 1€" },
+    { id: "direct-compact", kind: "agile", titleKey: "trackpadPresetAgile", badge: "1.95x · +8% · 1€" },
+    { id: "stock-linear", kind: "linear", titleKey: "trackpadPresetLinear", badge: "1.25x · 26mm" },
   ];
 
   const quickChips: Array<{
@@ -470,43 +470,43 @@ export function AppearancePage({
 
             <FocusGrid
               className="kb-studio-grid-3"
-              focusable={Boolean(state && draftCfg.enabled && (draftCfg.trackpadAccelEnabled ?? true))}
+              focusable={Boolean(state && draftCfg.enabled)}
             >
               <KbSliderTile
-                icon={<AccelCurveGlyph kind="magic" />}
-                label={t("trackpadMinGainLabel")}
-                value={Math.round((draftCfg.trackpadMinGain ?? 0.85) * 100)}
-                min={50}
-                max={150}
+                icon={<WidthGlyph widthPct={Math.min(100, Math.round(44 + ((draftCfg.trackpadScaleX ?? 1.65) - 1.0) * 40))} />}
+                label={t("trackpadScaleXLabel")}
+                value={Math.round((draftCfg.trackpadScaleX ?? 1.65) * 100)}
+                min={100}
+                max={240}
                 step={5}
                 unit="%"
-                defaultValue={85}
-                disabled={!state || !draftCfg.enabled || !(draftCfg.trackpadAccelEnabled ?? true)}
-                onChange={(val) => patchLive({ trackpadMinGain: Number((val / 100).toFixed(2)) })}
+                defaultValue={165}
+                disabled={!state || !draftCfg.enabled}
+                onChange={(val) => patchLive({ trackpadDirectEnabled: true, trackpadScaleX: Number((val / 100).toFixed(2)) })}
               />
               <KbSliderTile
-                icon={<AccelCurveGlyph kind="agile" />}
-                label={t("trackpadMaxGainLabel")}
-                value={Math.round((draftCfg.trackpadMaxGain ?? 2.45) * 100)}
-                min={125}
-                max={360}
+                icon={<HeightGlyph heightPx={Math.min(54, Math.round(30 + ((draftCfg.trackpadScaleY ?? 1.55) - 1.0) * 20))} />}
+                label={t("trackpadScaleYLabel")}
+                value={Math.round((draftCfg.trackpadScaleY ?? 1.55) * 100)}
+                min={100}
+                max={220}
                 step={5}
                 unit="%"
-                defaultValue={245}
-                disabled={!state || !draftCfg.enabled || !(draftCfg.trackpadAccelEnabled ?? true)}
-                onChange={(val) => patchLive({ trackpadMaxGain: Number((val / 100).toFixed(2)) })}
+                defaultValue={155}
+                disabled={!state || !draftCfg.enabled}
+                onChange={(val) => patchLive({ trackpadDirectEnabled: true, trackpadScaleY: Number((val / 100).toFixed(2)) })}
               />
               <KbSliderTile
                 icon={<PointerGlyph alpha={0.95} />}
-                label={t("trackpadKneeVelLabel")}
-                value={draftCfg.trackpadKneeVelocity ?? 55}
-                min={25}
-                max={120}
-                step={5}
-                unit=" mm/s"
-                defaultValue={55}
-                disabled={!state || !draftCfg.enabled || !(draftCfg.trackpadAccelEnabled ?? true)}
-                onChange={(val) => patchLive({ trackpadKneeVelocity: val })}
+                label={t("trackpadBiasLabel")}
+                value={Math.round((draftCfg.trackpadThumbBias ?? 0.06) * 100)}
+                min={-18}
+                max={18}
+                step={1}
+                unit="%"
+                defaultValue={6}
+                disabled={!state || !draftCfg.enabled}
+                onChange={(val) => patchLive({ trackpadDirectEnabled: true, trackpadThumbBias: Number((val / 100).toFixed(2)) })}
               />
             </FocusGrid>
           </div>

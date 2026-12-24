@@ -7,9 +7,8 @@ import {
   computeTrackpadSpanRatio,
   DualPadSwipeCapture,
   ENGLISH_EXTENDED_LONG_PRESS_MS,
-  evaluateMagicTrackpadGain,
   EXTENDED_LONG_PRESS_MS,
-  TrackpadBallisticAccelerator,
+  TrackpadDirectMapper,
   isPinyinKeyboardLayout,
   isSensitiveInputContext,
   NativeTouchCapture,
@@ -1029,51 +1028,146 @@ test("Passive Touch-First positional SteamUI m_trackpadInput callbacks (button: 
 });
 
 
-test("Magic Trackpad S-curve accelerator gives sub-1.0x slow precision, >2.0x 13mm cross-keyboard flicks, rim catch-up, and zero edge windup", () => {
-  const cfg = { enabled: true, minGain: 0.85, maxGain: 2.45, kneeVelocityMmPerSec: 55 };
+test("TrackpadDirectMapper guarantees 0-drift bijection, +6% thumb grip bias, 0ms IPC burst 1-Euro stability, and pre-click anti-slip", () => {
+  const cfg = { enabled: true, scaleX: 1.65, scaleY: 1.55, thumbBias: 0.06, spanRatio: 1.0 };
+  const mapper = new TrackpadDirectMapper();
 
-  // Gain curve monotonicity & physical speed regimes
-  const gSlow = evaluateMagicTrackpadGain(8, cfg);
-  const gMid = evaluateMagicTrackpadGain(55, cfg);
-  const gFast = evaluateMagicTrackpadGain(145, cfg);
-  assert.ok(gSlow < 0.95, `expected slow precision gain < 0.95, got ${gSlow}`);
-  assert.ok(Math.abs(gMid - 1.65) < 0.02, `expected midpoint gain ~1.65 at knee 55mm/s, got ${gMid}`);
-  assert.ok(gFast > 2.1 && gFast <= 2.45, `expected fast flick gain > 2.1, got ${gFast}`);
+  // 1. Comfortable ~19.5mm sweet-spot reach with +6% right-thumb anatomical center shift:
+  //    rawX = -0.51 reaches left-most column ('q', normX <= -0.92), rawX = +0.62 reaches right-most ('p', normX >= +0.92)
+  const leftEdge = mapper.transform("right", -0.51, 0.25, 1000, { ...cfg, smoothing: false }, 1.25);
+  mapper.reset("right");
+  const rightEdge = mapper.transform("right", 0.62, 0.25, 1100, { ...cfg, smoothing: false }, 1.25);
+  assert.ok(leftEdge.normX <= -0.92, `expected comfortable left thumb reach to hit 'q' (<=-0.92), got ${leftEdge.normX}`);
+  assert.ok(rightEdge.normX >= 0.92, `expected comfortable right thumb reach to hit 'p' (>=0.92), got ${rightEdge.normX}`);
 
-  // Compare Stock Linear 1.25x vs Magic Trackpad S-curve on a natural 13mm thumb drag (rawX: -0.55 -> +0.25 in 130ms)
-  const accLinear = new TrackpadBallisticAccelerator();
-  const accMagic = new TrackpadBallisticAccelerator();
-  let t = 1000;
-  let linRes = accLinear.transform("right", -0.55, 0, t, { ...cfg, enabled: false }, 1.25);
-  let magRes = accMagic.transform("right", -0.55, 0, t, cfg, 1.25);
-  assert.equal(magRes.velocityMmPerSec, 0, "stroke-start landing must have zero velocity spike");
+  // Left hand mirrors bias outward to -6% (-0.06)
+  const leftHandCenter = mapper.transform("left", -0.06, 0, 1200, { ...cfg, smoothing: false }, 1.25);
+  assert.ok(Math.abs(leftHandCenter.normX) < 1e-6, `expected left thumb neutral at rawX=-0.06, got ${leftHandCenter.normX}`);
 
-  const steps = 16;
-  for (let i = 1; i <= steps; i++) {
-    t += 8; // 125Hz
-    const rx = -0.55 + (0.80 * i) / steps; // 0.80 * 16.25mm = 13.0mm total travel (~101 mm/s)
-    linRes = accLinear.transform("right", rx, 0, t, { ...cfg, enabled: false }, 1.25);
-    magRes = accMagic.transform("right", rx, 0, t, cfg, 1.25);
+  // 2. Strict 0-drift positional bijection under asymmetric fast-flick right + slow-creep left + Steam 15ms IPC 0ms bursts!
+  mapper.reset("right");
+  let t = 2000;
+  const startSpot = -0.18;
+  const anchor = mapper.transform("right", startSpot, 0.10, t, cfg, 1.25);
+
+  // Fast flick right delivered in 6-packet 0ms IPC bursts every 15ms
+  for (let burst = 1; burst <= 4; burst++) {
+    t += 15;
+    for (let pkt = 1; pkt <= 6; pkt++) {
+      const p = ((burst - 1) * 6 + pkt) / 24;
+      const rx = startSpot + p * (0.58 - startSpot);
+      const step = mapper.transform("right", rx, 0.10, t, cfg, 1.25);
+      assert.ok(Number.isFinite(step.normX) && step.normX >= anchor.normX - 0.01);
+    }
   }
-  // Stock linear stops around +0.3125 (~65.6% across keyboard, missing right-hand keys o/p/l)
-  assert.ok(Math.abs(linRes.normX - 0.3125) < 0.01);
-  // Magic Trackpad acceleration reaches right-edge keys (normX >= 0.84 => >92% across keyboard!) in the same 13mm drag
-  assert.ok(magRes.normX >= 0.84, `expected 13mm flick to reach right keys (>=0.84), got ${magRes.normX}`);
-
-  // Zero off-screen windup: after clamping at +1.0, reversing 0.05 left immediately decreases normX < 1.0
-  t += 8;
-  accMagic.transform("right", 0.55, 0, t, cfg, 1.25); // clamp at +1.0
-  t += 8;
-  const rev = accMagic.transform("right", 0.50, 0, t, cfg, 1.25);
-  assert.ok(rev.normX < 1.0, "reversing direction from clamped edge must respond immediately with zero dead-zone");
-
-  // Outer-rim catch-up: even an ultra-slow 5mm/s creep from center 0 to physical rim +0.95 reaches >= 0.96
-  accMagic.reset("left");
-  let ts = 5000;
-  let creep = accMagic.transform("left", 0, 0, ts, cfg, 1.25);
-  for (let i = 1; i <= 60; i++) {
-    ts += 50; // slow 3s creep (20Hz steps)
-    creep = accMagic.transform("left", (0.95 * i) / 60, 0, ts, cfg, 1.25);
+  // Ultra-slow creep back to the EXACT same physical spot `startSpot`
+  for (let i = 1; i <= 40; i++) {
+    t += 16;
+    const p = i / 40;
+    const rx = 0.58 + p * (startSpot - 0.58);
+    mapper.transform("right", rx, 0.10, t, cfg, 1.25);
   }
-  assert.ok(creep.normX >= 0.96, `expected slow creep to physical rim to reach outer key (>=0.96), got ${creep.normX}`);
+  // Settle 2 frames at `startSpot`: ZERO origin drift!
+  const ret1 = mapper.transform("right", startSpot, 0.10, t + 16, cfg, 1.25);
+  const ret2 = mapper.transform("right", startSpot, 0.10, t + 32, cfg, 1.25);
+  assert.ok(
+    Math.abs(ret2.normX - anchor.normX) < 0.004,
+    `expected zero origin drift returning to physical spot (${anchor.normX}), got ${ret2.normX} (ret1=${ret1.normX})`,
+  );
+
+  // 3. Pre-click anti-slip lookback cancels 15ms thumb-press roll onto neighboring narrow keycap
+  mapper.reset("right");
+  let tc = 5000;
+  for (let i = 0; i < 6; i++) {
+    tc += 8;
+    mapper.transform("right", 0.14, 0.05, tc, cfg, 1.25); // steady hover over target key
+  }
+  // Final 12ms right before mechanical click actuation: thumb pad rolls +0.045 rawX (~0.074 normX)
+  mapper.transform("right", 0.165, 0.05, tc + 6, cfg, 1.25);
+  const rolled = mapper.transform("right", 0.185, 0.05, tc + 12, cfg, 1.25);
+  const stabilized = mapper.getStablePressSample("right");
+  assert.ok(stabilized, "expected stabilized press sample");
+  const targetNormX = (0.14 - 0.06) * 1.65;
+  assert.ok(
+    Math.abs(stabilized.normX - targetNormX) < Math.abs(rolled.normX - targetNormX) * 0.35,
+    `expected pre-click anti-slip to lock closer to steady hover ${targetNormX}, stabilized=${stabilized.normX}, rolled=${rolled.normX}`,
+  );
+});
+
+test("DualPadSwipeCapture eliminates 16ms rAF vs 250Hz sub-frame coordinate ping-pong reversals", () => {
+  const geom = makeGeometry();
+  const panelRect = { x: 0, y: 0, width: 640, height: 180 };
+  let analogCb;
+  let btnDownCb;
+  let btnUpCb;
+  const completed = [];
+  const makeEl = (key) => ({
+    getAttribute: (attr) => (attr === "data-key" ? key : null),
+    hasAttribute: (attr) => attr === "data-key",
+    closest: (sel) => (sel === "[data-key]" ? makeEl(key) : null),
+  });
+  const panelEl = {
+    isConnected: true,
+    getBoundingClientRect: () => panelRect,
+    setAttribute() {},
+    removeAttribute() {},
+    style: { getPropertyValue: (k) => (k === "--kb-pad-span-pct" ? "100%" : "") },
+  };
+  const root = {
+    ownerDocument: { defaultView: { innerWidth: 1280 } },
+    style: { getPropertyValue: (k) => (k === "--kb-pad-span-pct" ? "100%" : "") },
+    getBoundingClientRect: () => panelRect,
+    querySelector: () => panelEl,
+    setAttribute() {},
+    removeAttribute() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const keyboard = {
+    m_keyboardDiv: panelEl,
+    m_leftTrackpad: { active: false, x: 0, y: 0, lastElement: undefined },
+    m_rightTrackpad: { active: true, x: 120, y: 80, lastElement: makeEl("s") },
+    m_trackpadInput: {
+      RegisterForAnalog(cb) { analogCb = cb; return { Unregister() {} }; },
+      RegisterForGamepadButtonDown(cb) { btnDownCb = cb; return { Unregister() {} }; },
+      RegisterForGamepadButtonUp(cb) { btnUpCb = cb; return { Unregister() {} }; },
+    },
+    TypeKey() {},
+  };
+  const binding = {
+    id: 99,
+    root,
+    keyboard,
+    manager: { HandleVirtualKeyDown() {} },
+    padButtons: { left: 19, right: 21 },
+  };
+  const capture = new DualPadSwipeCapture(binding, geom, {
+    onComplete: (tr) => completed.push(tr),
+  });
+
+  // Simulate 250Hz monotonic rightward hardware sweep where Valve's 60Hz `m_rightTrackpad.x` lags behind by 3 samples every rAF tick!
+  btnDownCb(21, 1, 0, false);
+  analogCb(21, 0, -0.50, 0.05);
+  analogCb(21, 0, -0.46, 0.05);
+  btnDownCb(22, 1, 0, false);
+
+  let laggedContainerX = 100;
+  for (let i = 1; i <= 24; i++) {
+    const rx = -0.46 + (i / 24) * 0.92;
+    if (i % 4 === 0) {
+      // Simulate 60Hz rAF container snapping to an older position behind current rawX!
+      laggedContainerX = 320 + ((i - 3) / 24) * 290;
+      keyboard.m_rightTrackpad.x = laggedContainerX;
+    }
+    analogCb(21, 0, rx, 0.05);
+  }
+  btnUpCb(22, 1, 0);
+  btnUpCb(21, 1, 0);
+
+  assert.equal(completed.length, 1);
+  const xs = completed[0].points.right.map((p) => p.x);
+  for (let i = 1; i < xs.length; i++) {
+    assert.ok(xs[i] >= xs[i - 1] - 1e-6, `detected backward rAF ping-pong at idx ${i}: ${xs[i - 1]} -> ${xs[i]}`);
+  }
+  capture.dispose();
 });

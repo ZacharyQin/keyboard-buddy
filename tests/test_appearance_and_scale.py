@@ -223,19 +223,28 @@ class TestAppearanceAndScaleInvariance(unittest.TestCase):
             self.assertFalse(paths.swipe_traces_file.exists())
 
 
+    def test_trackpad_direct_config_persistence_and_clamping(self) -> None:
+        from keyboard_buddy.appearance import normalize_appearance_config
+
+        cfg_default = normalize_appearance_config({})
+        self.assertTrue(cfg_default["trackpadDirectEnabled"])
+        self.assertAlmostEqual(cfg_default["trackpadScaleX"], 1.65, places=2)
+        self.assertAlmostEqual(cfg_default["trackpadScaleY"], 1.55, places=2)
+        self.assertAlmostEqual(cfg_default["trackpadThumbBias"], 0.06, places=2)
+
+        cfg_clamped = normalize_appearance_config(
+            {
+                "trackpadDirectEnabled": True,
+                "trackpadScaleX": 9.9,
+                "trackpadScaleY": 0.2,
+                "trackpadThumbBias": -0.9,
+            }
+        )
+        self.assertTrue(cfg_clamped["trackpadDirectEnabled"])
+        self.assertAlmostEqual(cfg_clamped["trackpadScaleX"], 2.40, places=2)
+        self.assertAlmostEqual(cfg_clamped["trackpadScaleY"], 1.00, places=2)
+        self.assertAlmostEqual(cfg_clamped["trackpadThumbBias"], -0.18, places=2)
+
+
 if __name__ == "__main__":
     unittest.main()
-
-
-    def test_trackpad_acceleration_config_persistence_and_clamping(self) -> None:
-        from keyboard_buddy.appearance import normalize_appearance_config
-        cfg = normalize_appearance_config({
-            "trackpadAccelEnabled": True,
-            "trackpadMinGain": 0.1,
-            "trackpadMaxGain": 9.9,
-            "trackpadKneeVelocity": 5,
-        })
-        self.assertTrue(cfg["trackpadAccelEnabled"])
-        self.assertEqual(cfg["trackpadMinGain"], 0.50)
-        self.assertEqual(cfg["trackpadMaxGain"], 3.60)
-        self.assertEqual(cfg["trackpadKneeVelocity"], 25)

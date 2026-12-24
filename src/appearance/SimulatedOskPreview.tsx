@@ -7,7 +7,7 @@ import {
   computeTrackpadSpanRatio,
   normalizePadButtonArgs,
   projectTrackpadAnalog,
-  TrackpadBallisticAccelerator,
+  TrackpadDirectMapper,
   type PadButtonCallbackArg,
 } from "../swipe/native-osk";
 import type { AppearanceConfig, OskAnchorPreset } from "../types";
@@ -932,10 +932,10 @@ export function SimulatedOskPreview({
       .catch(() => undefined);
   };
 
-  const accelEnabledHere = Boolean(cfg.enabled && (effCfg.trackpadAccelEnabled ?? true));
-  const accelMinGain = effCfg.trackpadMinGain ?? 0.85;
-  const accelMaxGain = effCfg.trackpadMaxGain ?? 2.45;
-  const accelKneeVel = effCfg.trackpadKneeVelocity ?? 55;
+  const directEnabledHere = Boolean(cfg.enabled && (effCfg.trackpadDirectEnabled ?? true));
+  const directScaleX = effCfg.trackpadScaleX ?? 1.65;
+  const directScaleY = effCfg.trackpadScaleY ?? 1.55;
+  const directThumbBias = effCfg.trackpadThumbBias ?? 0.06;
 
   const latestSimBridgeRef = useRef({
     simLang,
@@ -947,10 +947,10 @@ export function SimulatedOskPreview({
     simCursorSize,
     unitScale,
     trailEnabled,
-    accelEnabledHere,
-    accelMinGain,
-    accelMaxGain,
-    accelKneeVel,
+    directEnabledHere,
+    directScaleX,
+    directScaleY,
+    directThumbBias,
     handleSingleKeyTap,
     commitCandidate,
     hitSimTargetAtPoint,
@@ -967,10 +967,10 @@ export function SimulatedOskPreview({
     simCursorSize,
     unitScale,
     trailEnabled,
-    accelEnabledHere,
-    accelMinGain,
-    accelMaxGain,
-    accelKneeVel,
+    directEnabledHere,
+    directScaleX,
+    directScaleY,
+    directThumbBias,
     handleSingleKeyTap,
     commitCandidate,
     hitSimTargetAtPoint,
@@ -1061,7 +1061,7 @@ export function SimulatedOskPreview({
           seg: number;
         };
 
-    const simAccelerator = new TrackpadBallisticAccelerator();
+    const simMapper = new TrackpadDirectMapper();
     let xBtnDelayTimer: ReturnType<typeof setTimeout> | undefined;
     let xBtnRepeatTimer: ReturnType<typeof setInterval> | undefined;
     const clearXBtnTimers = () => {
@@ -1190,7 +1190,7 @@ export function SimulatedOskPreview({
       }
       padActive[hand] = false;
       touching[hand] = false;
-      simAccelerator.reset(hand);
+      simMapper.reset(hand);
       dirtyVisualHands.delete(hand);
       const curSvg = hand === "left" ? leftPadCursorRef.current : rightPadCursorRef.current;
       if (curSvg) {
@@ -1339,16 +1339,17 @@ export function SimulatedOskPreview({
       const hand: PadHand | undefined = pad === 19 ? "left" : pad === 21 ? "right" : undefined;
       if (!hand) return;
       const br = latestSimBridgeRef.current;
-      const step = simAccelerator.transform(
+      const step = simMapper.transform(
         hand,
         rawInX,
         rawInY,
         performance.now(),
         {
-          enabled: br.accelEnabledHere,
-          minGain: br.accelMinGain,
-          maxGain: br.accelMaxGain,
-          kneeVelocityMmPerSec: br.accelKneeVel,
+          enabled: br.directEnabledHere,
+          scaleX: br.directScaleX,
+          scaleY: br.directScaleY,
+          thumbBias: br.directThumbBias,
+          spanRatio: br.padSpanRatio,
         },
         1.25,
       );
@@ -1470,9 +1471,13 @@ export function SimulatedOskPreview({
 
       if (isDown) {
         if (pressed[pHand]) return;
+        const stable = simMapper.getStablePressSample(pHand);
+        if (stable) {
+          lastRaw[pHand] = { x: stable.outRawX, y: stable.outRawY };
+        }
         const pt =
-          lastClient[pHand] ??
-          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y, true);
+          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y, true) ??
+          lastClient[pHand];
         if (!pt) return;
 
         const targetNode = hoveredEl[pHand] ?? br.hitSimTargetAtPoint(pt.x, pt.y);

@@ -3,7 +3,7 @@ import {
   computeTrackpadSpanRatio,
   normalizePadButtonArgs,
   projectTrackpadAnalog,
-  TrackpadBallisticAccelerator,
+  TrackpadDirectMapper,
   triggerKeyboardGeometryScan,
   type PadButtonCallbackArg,
 } from "../swipe/native-osk";
@@ -100,6 +100,8 @@ interface PatchedKbNodeRecord {
   origAnalog?: (...args: any[]) => any;
   analogCbList?: Record<string, any>;
   origAnalogDispatch?: (...args: any[]) => any;
+  btnDownCbList?: Record<string, any>;
+  origBtnDownDispatch?: (...args: any[]) => any;
   unsubTpTouchReset?: any;
 }
 
@@ -520,10 +522,10 @@ export class OskAppearanceController {
       wallpaperBlurPx: next.wallpaperBlurPx,
       wallpaperFit: next.wallpaperFit,
       wallpaperPosY: next.wallpaperPosY,
-      trackpadAccelEnabled: next.trackpadAccelEnabled ?? true,
-      trackpadMinGain: next.trackpadMinGain ?? 0.85,
-      trackpadMaxGain: next.trackpadMaxGain ?? 2.45,
-      trackpadKneeVelocity: next.trackpadKneeVelocity ?? 55,
+      trackpadDirectEnabled: next.trackpadDirectEnabled ?? true,
+      trackpadScaleX: next.trackpadScaleX ?? 1.65,
+      trackpadScaleY: next.trackpadScaleY ?? 1.55,
+      trackpadThumbBias: next.trackpadThumbBias ?? 0.06,
     };
     if (next.wallpaperId && (next.wallpaperId !== prevWp || !this.wallpaperBytesCache.has(next.wallpaperId))) {
       void this.ensureWallpaperLoaded(next.wallpaperId);
@@ -1513,36 +1515,41 @@ export class OskAppearanceController {
         };
       }
 
-      const padAccelerator = new TrackpadBallisticAccelerator();
+      const padMapper = new TrackpadDirectMapper();
       let detectedNativeScale = 1.25;
       const lastSentOutRawX: [number, number] = [0, 0];
       const tpObj = asRec(kbNode.m_trackpadInput);
       const analogCbList = asRec(tpObj?.m_AnalogCallbacks);
       const origAnalogDispatch =
         typeof analogCbList?.Dispatch === "function" ? analogCbList.Dispatch : undefined;
+      const btnDownCbList = asRec(tpObj?.m_ButtonDownCallbacks);
+      const origBtnDownDispatch =
+        typeof btnDownCbList?.Dispatch === "function" ? btnDownCbList.Dispatch : undefined;
       let unsubTpTouchReset: any;
 
       if (analogCbList && origAnalogDispatch) {
-        // Hook CUtlCallbackList.Dispatch(pad, controllerIdx, rawX, rawY) directly (avoiding @bind prototype getters on dc!)
+        // Hook CUtlCallbackList.Dispatch(pad, controllerIdx, rawX, rawY) directly for 100% drift-free Direct Sweet-Spot + 1-Euro stabilization!
         analogCbList.Dispatch = (pad: number, controllerIdx: number, rawX: number, rawY: number, ...rest: any[]) => {
           if (
             !this.disposed &&
             this.cfg.enabled &&
-            (this.cfg.trackpadAccelEnabled ?? true) &&
+            (this.cfg.trackpadDirectEnabled ?? true) &&
             (pad === PAD_BTN_LPAD_TOUCH || pad === PAD_BTN_RPAD_TOUCH) &&
             !kbNode.BTrackpadLongPressing?.(pad === PAD_BTN_LPAD_TOUCH ? 1 : 2)
           ) {
             const hand = pad === PAD_BTN_LPAD_TOUCH ? "left" : "right";
-            const step = padAccelerator.transform(
+            const rawSpanPct = parseFloat(kbRoot.style?.getPropertyValue?.("--kb-pad-span-pct") || "55") || 55;
+            const step = padMapper.transform(
               hand,
               rawX,
               rawY,
               nowMs(),
               {
                 enabled: true,
-                minGain: this.cfg.trackpadMinGain ?? 0.85,
-                maxGain: this.cfg.trackpadMaxGain ?? 2.45,
-                kneeVelocityMmPerSec: this.cfg.trackpadKneeVelocity ?? 55,
+                scaleX: this.cfg.trackpadScaleX ?? 1.65,
+                scaleY: this.cfg.trackpadScaleY ?? 1.55,
+                thumbBias: this.cfg.trackpadThumbBias ?? 0.06,
+                spanRatio: rawSpanPct / 100,
               },
               detectedNativeScale,
             );
@@ -1554,12 +1561,58 @@ export class OskAppearanceController {
           return origAnalogDispatch.call(analogCbList, pad, controllerIdx, rawX, rawY, ...rest);
         };
 
+        if (btnDownCbList && origBtnDownDispatch) {
+          btnDownCbList.Dispatch = (btn: number, src?: number, ctrl?: number, rep?: boolean, ...rest: any[]) => {
+            if (
+              !this.disposed &&
+              !rep &&
+              this.cfg.enabled &&
+              (this.cfg.trackpadDirectEnabled ?? true) &&
+              (btn === PAD_BTN_LPAD_CLICK || btn === PAD_BTN_RPAD_CLICK) &&
+              !kbNode.BTrackpadLongPressing?.(btn === PAD_BTN_LPAD_CLICK ? 1 : 2)
+            ) {
+              const hand = btn === PAD_BTN_LPAD_CLICK ? "left" : "right";
+              const stable = padMapper.getStablePressSample(hand);
+              const livePanel = kbNode.m_keyboardDiv as HTMLElement | undefined;
+              if (stable && livePanel?.isConnected) {
+                lastSentOutRawX[hand === "left" ? 0 : 1] = stable.outRawX;
+                const touchPadCode = hand === "left" ? PAD_BTN_LPAD_TOUCH : PAD_BTN_RPAD_TOUCH;
+                origAnalogDispatch.call(analogCbList, touchPadCode, ctrl ?? 0, stable.outRawX, stable.outRawY);
+                const padObj = hand === "left" ? kbNode.m_leftTrackpad : kbNode.m_rightTrackpad;
+                const pr = livePanel.getBoundingClientRect();
+                const rawSpanPct = parseFloat(kbRoot.style?.getPropertyValue?.("--kb-pad-span-pct") || "55") || 55;
+                if (padObj?.active && pr.width > 40 && pr.height > 40) {
+                  const pt = projectTrackpadAnalog(
+                    hand,
+                    stable.outRawX,
+                    stable.outRawY,
+                    { x: pr.left, y: pr.top, width: pr.width, height: pr.height },
+                    detectedNativeScale,
+                    rawSpanPct / 100,
+                  );
+                  if (pt) {
+                    padObj.x = pt.x;
+                    padObj.y = pt.y;
+                    const hitEl = livePanel.ownerDocument?.elementFromPoint?.(pt.x, pt.y) as HTMLElement | null;
+                    if (hitEl && livePanel.contains(hitEl) && hitEl !== padObj.lastElement) {
+                      const prevEl = padObj.lastElement;
+                      padObj.lastElement = hitEl;
+                      kbNode.OnTrackpadHover?.(prevEl, hitEl);
+                    }
+                  }
+                }
+              }
+            }
+            return origBtnDownDispatch.call(btnDownCbList, btn, src, ctrl, rep, ...rest);
+          };
+        }
+
         if (typeof tpObj?.RegisterForGamepadButtonUp === "function") {
           unsubTpTouchReset = tpObj.RegisterForGamepadButtonUp(
             (btnOrEv: PadButtonCallbackArg, src?: number, ctrl?: number) => {
               const norm = normalizePadButtonArgs(btnOrEv, src, ctrl, false);
-              if (norm?.button === PAD_BTN_LPAD_TOUCH) padAccelerator.reset("left");
-              else if (norm?.button === PAD_BTN_RPAD_TOUCH) padAccelerator.reset("right");
+              if (norm?.button === PAD_BTN_LPAD_TOUCH) padMapper.reset("left");
+              else if (norm?.button === PAD_BTN_RPAD_TOUCH) padMapper.reset("right");
             },
           );
         }
@@ -1570,6 +1623,8 @@ export class OskAppearanceController {
         origAnalog,
         analogCbList,
         origAnalogDispatch,
+        btnDownCbList,
+        origBtnDownDispatch,
         unsubTpTouchReset,
       });
     }
@@ -2498,6 +2553,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
           if (rec.origHover) kbNode.OnTrackpadHover = rec.origHover;
           if (rec.origAnalog) kbNode.OnTrackpadAnalogInternal = rec.origAnalog;
           if (rec.analogCbList && rec.origAnalogDispatch) rec.analogCbList.Dispatch = rec.origAnalogDispatch;
+          if (rec.btnDownCbList && rec.origBtnDownDispatch) rec.btnDownCbList.Dispatch = rec.origBtnDownDispatch;
           unregisterTrackpadSub(rec.unsubTpTouchReset);
           this.patchedKbNodes.delete(kbNode);
         }

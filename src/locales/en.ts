@@ -283,12 +283,12 @@ export const en = {
   sliderDoneAdjust: "Done",
   sliderResetDefault: "Reset Default",
   appearanceDockTrackpad: "Trackpad",
-  trackpadPresetBalanced: "Magic Balanced",
-  trackpadPresetAgile: "Compact Agile",
-  trackpadPresetLinear: "Stock Linear",
-  trackpadMinGainLabel: "Slow Aim Gain",
-  trackpadMaxGainLabel: "Fast Flick Gain",
-  trackpadKneeVelLabel: "Knee Speed",
+  trackpadPresetBalanced: "Direct Sweet-Spot",
+  trackpadPresetAgile: "Compact High-Reach",
+  trackpadPresetLinear: "Stock 1.25x Full",
+  trackpadScaleXLabel: "Horizontal Reach",
+  trackpadScaleYLabel: "Vertical Reach",
+  trackpadBiasLabel: "Grip Center Bias",
 } as const;
 
 export type MessageKey = keyof typeof en;

@@ -43,31 +43,34 @@ export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
   wallpaperBlurPx: 2,
   wallpaperFit: "cover",
   wallpaperPosY: 50,
-  trackpadAccelEnabled: true,
-  trackpadMinGain: 0.85,
-  trackpadMaxGain: 2.45,
-  trackpadKneeVelocity: 55,
+  trackpadDirectEnabled: true,
+  trackpadScaleX: 1.65,
+  trackpadScaleY: 1.55,
+  trackpadThumbBias: 0.06,
 };
 
 export function buildTrackpadPresetPatch(preset: TrackpadCurvePresetId): Partial<AppearanceConfig> {
-  if (preset === "magic-agile") {
+  if (preset === "direct-compact") {
     return {
-      trackpadAccelEnabled: true,
-      trackpadMinGain: 0.9,
-      trackpadMaxGain: 2.95,
-      trackpadKneeVelocity: 45,
+      trackpadDirectEnabled: true,
+      trackpadScaleX: 1.95,
+      trackpadScaleY: 1.75,
+      trackpadThumbBias: 0.08,
     };
   }
   if (preset === "stock-linear") {
     return {
-      trackpadAccelEnabled: false,
+      trackpadDirectEnabled: false,
+      trackpadScaleX: 1.25,
+      trackpadScaleY: 1.25,
+      trackpadThumbBias: 0,
     };
   }
   return {
-    trackpadAccelEnabled: true,
-    trackpadMinGain: 0.85,
-    trackpadMaxGain: 2.45,
-    trackpadKneeVelocity: 55,
+    trackpadDirectEnabled: true,
+    trackpadScaleX: 1.65,
+    trackpadScaleY: 1.55,
+    trackpadThumbBias: 0.06,
   };
 }
 

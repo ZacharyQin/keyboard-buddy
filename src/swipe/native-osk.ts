@@ -463,77 +463,103 @@ export function refreshSwipeGeometryIfMoved(
 export const STEAM_DECK_PAD_SIZE_MM = 32.5;
 export const STEAM_DECK_PAD_HALF_MM = 16.25;
 
-/** Apple Magic Trackpad reference dimensions (`160.0 mm × 114.9 mm`, `123.4 Hz` report rate, `IOHIDPointerAccelerator`). */
-export const APPLE_MAGIC_TRACKPAD_WIDTH_MM = 160.0;
-export const APPLE_MAGIC_TRACKPAD_HEIGHT_MM = 114.9;
-
-export interface TrackpadAccelConfig {
+export interface TrackpadDirectConfig {
   enabled: boolean;
-  minGain: number;
-  maxGain: number;
-  kneeVelocityMmPerSec: number;
-  exponent?: number;
-  landingScale?: number;
-  yExcessRatio?: number;
+  scaleX: number;       // default 1.65 (1.00 .. 2.40): central ~19.7 mm covers 100% keyboard width
+  scaleY: number;       // default 1.55 (1.00 .. 2.20): balanced vertical row reach (~21.0 mm) matching horizontal feel
+  thumbBias: number;    // default 0.06 (-0.18 .. +0.18): outward anatomical thumb-grip neutral center shift
+  spanRatio?: number;   // 0.55 .. 1.00: scales outward bias smoothly for single-pad full-coverage mode
+  smoothing?: boolean;  // default true: CHI 2012 1-Euro adaptive jitter filter (burst-resilient)
 }
 
-export interface TrackpadAccelStepResult {
+export interface TrackpadDirectStepResult {
   outRawX: number;
   outRawY: number;
   normX: number;
   normY: number;
-  velocityMmPerSec: number;
-  gain: number;
 }
 
-/**
- * Evaluates the macOS Magic Trackpad-inspired S-curve ballistic gain `G(v)` mapped onto Steam Deck's 32.5 mm pad:
- * - Precision creep (`v << v0`): approaches `minGain` (`0.85x`, finer than stock `1.25x` linear scaling)
- * - Convex mid-band (`(v / v0)^p` with `p = 1.65`, inflection midpoint at `v = v0`, default `55 mm/s`)
- * - High-speed ballistic flick (`v >> v0`): asymptotes smoothly to `maxGain` (`2.45x`, crossing 100% keyboard in ~14 mm)
- */
-export function evaluateMagicTrackpadGain(velocityMmPerSec: number, config: TrackpadAccelConfig): number {
-  const minG = clamp(Number.isFinite(config.minGain) ? config.minGain : 0.85, 0.4, 2.0);
-  const maxG = Math.max(minG, clamp(Number.isFinite(config.maxGain) ? config.maxGain : 2.45, 1.0, 4.0));
-  if (!config.enabled || !Number.isFinite(velocityMmPerSec) || velocityMmPerSec <= 0) {
-    return config.enabled ? minG : 1.25;
+function lowPassAlpha(cutoffHz: number, dtSec: number): number {
+  const tau = 1.0 / (2.0 * Math.PI * Math.max(0.1, cutoffHz));
+  return 1.0 / (1.0 + tau / Math.max(0.0005, dtSec));
+}
+
+class OneEuroAxis {
+  private initialized = false;
+  private xHat = 0;
+  private dxHat = 0;
+
+  reset(): void {
+    this.initialized = false;
+    this.xHat = 0;
+    this.dxHat = 0;
   }
-  const knee = clamp(Number.isFinite(config.kneeVelocityMmPerSec) ? config.kneeVelocityMmPerSec : 55, 15, 200);
-  const p = Number.isFinite(config.exponent) && config.exponent! > 0.5 ? config.exponent! : 1.65;
-  const ratioP = Math.pow(velocityMmPerSec / knee, p);
-  const sCurve = ratioP / (1 + ratioP);
-  return minG + (maxG - minG) * sCurve;
+
+  filter(x: number, dtSec: number, minCutoffHz = 5.2, beta = 11.0, dCutoffHz = 2.4): number {
+    if (!this.initialized) {
+      this.initialized = true;
+      this.xHat = x;
+      this.dxHat = 0;
+      return x;
+    }
+    const dx = (x - this.xHat) / dtSec;
+    const aD = lowPassAlpha(dCutoffHz, dtSec);
+    this.dxHat = aD * dx + (1 - aD) * this.dxHat;
+    const cutoff = minCutoffHz + beta * Math.abs(this.dxHat);
+    const aX = lowPassAlpha(cutoff, dtSec);
+    this.xHat = aX * x + (1 - aX) * this.xHat;
+    return this.xHat;
+  }
 }
 
-interface HandAccelState {
+interface DirectHandState {
   active: boolean;
-  lastRawX: number;
-  lastRawY: number;
-  lastAtMs: number;
-  emaVelMmPerSec: number;
-  normX: number;
-  normY: number;
+  lastWallMs: number;
+  synthTimeMs: number;
+  filterX: OneEuroAxis;
+  filterY: OneEuroAxis;
+  history: Array<{ atMs: number; outRawX: number; outRawY: number; normX: number; normY: number }>;
 }
 
 /**
- * Stateful per-hand (`left` / `right`) anchored ballistic trackpad accelerator for Virtual Keyboard cursor & swipe.
- * - Preserves touch-down spatial intuition (`norm0 = clamp(raw0 * 1.20, -1, 1)`) with zero landing jump (macOS stroke-start rule).
- * - Applies velocity-dependent Magic Trackpad S-curve gain on incremental deltas with anisotropic Y damping (`0.62`)
- *   to prevent row overshoot during fast horizontal sweeps, plus smooth outer-rim catch-up (`|raw| > 0.78`) so slow creeps
- *   never run out of physical pad before reaching outer keys (`q`, `p`, `Backspace`).
+ * 100% Drift-Free Absolute Sweet-Spot Mapper + IPC-Burst-Safe 1-Euro Filter ("指哪打哪 / 直来直打"):
+ * - Strict positional bijection: every physical spot `(rawX, rawY)` on the 32.5 mm pad ALWAYS maps to the exact same key
+ *   with ZERO velocity-integrated origin drift across long multi-syllable swipes and ZERO sudden velocity-knee lurches.
+ * - Reconstructs monotonic sub-frame sample intervals (`3 ms`) when Steam's C++ IPC delivers 5-6 hardware samples in a
+ *   single `0 ms` burst every `15 ms`.
+ * - Provides a `35 ms` pre-click anti-slip lookback anchor so physical trackpad click pressure never rolls the cursor
+ *   onto an adjacent narrow keycap.
  */
-export class TrackpadBallisticAccelerator {
-  private readonly hands: Record<"left" | "right", HandAccelState> = {
-    left: { active: false, lastRawX: 0, lastRawY: 0, lastAtMs: 0, emaVelMmPerSec: 0, normX: 0, normY: 0 },
-    right: { active: false, lastRawX: 0, lastRawY: 0, lastAtMs: 0, emaVelMmPerSec: 0, normX: 0, normY: 0 },
+export class TrackpadDirectMapper {
+  private readonly hands: Record<"left" | "right", DirectHandState> = {
+    left: {
+      active: false,
+      lastWallMs: 0,
+      synthTimeMs: 0,
+      filterX: new OneEuroAxis(),
+      filterY: new OneEuroAxis(),
+      history: [],
+    },
+    right: {
+      active: false,
+      lastWallMs: 0,
+      synthTimeMs: 0,
+      filterX: new OneEuroAxis(),
+      filterY: new OneEuroAxis(),
+      history: [],
+    },
   };
 
   reset(hand?: "left" | "right"): void {
     const targets: Array<"left" | "right"> = hand ? [hand] : ["left", "right"];
     for (const h of targets) {
-      this.hands[h].active = false;
-      this.hands[h].emaVelMmPerSec = 0;
-      this.hands[h].lastAtMs = 0;
+      const st = this.hands[h];
+      st.active = false;
+      st.lastWallMs = 0;
+      st.synthTimeMs = 0;
+      st.filterX.reset();
+      st.filterY.reset();
+      st.history.length = 0;
     }
   }
 
@@ -542,88 +568,103 @@ export class TrackpadBallisticAccelerator {
     rawX: number,
     rawY: number,
     nowMs: number,
-    config: TrackpadAccelConfig,
+    config: TrackpadDirectConfig,
     downstreamScale = 1.25,
-  ): TrackpadAccelStepResult {
-    const effDownScale = Number.isFinite(downstreamScale) && downstreamScale > 0.2 ? downstreamScale : 1.25;
-    if (!config.enabled || !Number.isFinite(rawX) || !Number.isFinite(rawY)) {
-      this.hands[hand].active = false;
-      const nx = clamp(rawX * effDownScale, -1, 1);
-      const ny = clamp(rawY * effDownScale, -1, 1);
-      return {
-        outRawX: rawX,
-        outRawY: rawY,
-        normX: nx,
-        normY: ny,
-        velocityMmPerSec: 0,
-        gain: effDownScale,
-      };
+  ): TrackpadDirectStepResult {
+    const effDown = Number.isFinite(downstreamScale) && downstreamScale > 0.2 ? downstreamScale : 1.25;
+    if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
+      return { outRawX: 0, outRawY: 0, normX: 0, normY: 0 };
     }
+    if (!config.enabled) {
+      this.reset(hand);
+      const nx = clamp(rawX * effDown, -1, 1);
+      const ny = clamp(rawY * effDown, -1, 1);
+      return { outRawX: rawX, outRawY: rawY, normX: nx, normY: ny };
+    }
+
+    const sx = clamp(Number.isFinite(config.scaleX) ? config.scaleX : 1.65, 1.0, 2.5);
+    const sy = clamp(Number.isFinite(config.scaleY) ? config.scaleY : 1.55, 1.0, 2.4);
+    const rawBias = clamp(Number.isFinite(config.thumbBias) ? config.thumbBias : 0.06, -0.22, 0.22);
+    const span = clamp(Number.isFinite(config.spanRatio) ? config.spanRatio! : 1.0, 0.55, 1.0);
+    // Outward grip center bias applies at full strength in single-pad narrow mode (`span >= 0.82`),
+    // tapering smoothly to 0 in stock full-width split-half mode (`span == 0.55`).
+    const biasWeight = clamp((span - 0.55) / 0.27, 0, 1);
+    const centerShiftX = (hand === "right" ? 1 : -1) * rawBias * biasWeight;
+
+    const targetNormX = clamp((rawX - centerShiftX) * sx, -1, 1);
+    const targetNormY = clamp(rawY * sy, -1, 1);
 
     const st = this.hands[hand];
-    const dtMs = nowMs - st.lastAtMs;
-    if (!st.active || !Number.isFinite(dtMs) || dtMs < 0 || dtMs > 95) {
-      const landS = config.landingScale ?? 1.2;
-      const nx = clamp(rawX * landS, -1, 1);
-      const ny = clamp(rawY * landS, -1, 1);
+    const wallGap = nowMs - st.lastWallMs;
+    if (!st.active || !Number.isFinite(wallGap) || wallGap < 0 || wallGap > 95) {
       st.active = true;
-      st.lastRawX = rawX;
-      st.lastRawY = rawY;
-      st.lastAtMs = nowMs;
-      st.emaVelMmPerSec = 0;
-      st.normX = nx;
-      st.normY = ny;
-      return {
-        outRawX: clamp(nx / effDownScale, -1, 1),
-        outRawY: clamp(ny / effDownScale, -1, 1),
-        normX: nx,
-        normY: ny,
-        velocityMmPerSec: 0,
-        gain: clamp(config.minGain, 0.4, 2.0),
+      st.lastWallMs = nowMs;
+      st.synthTimeMs = nowMs;
+      st.filterX.reset();
+      st.filterY.reset();
+      st.history.length = 0;
+      const fx = st.filterX.filter(targetNormX, 0.008);
+      const fy = st.filterY.filter(targetNormY, 0.008);
+      const res: TrackpadDirectStepResult = {
+        outRawX: clamp(fx / effDown, -1, 1),
+        outRawY: clamp(fy / effDown, -1, 1),
+        normX: fx,
+        normY: fy,
       };
+      st.history.push({ atMs: nowMs, ...res });
+      return res;
     }
 
-    const dxRaw = rawX - st.lastRawX;
-    const dyRaw = rawY - st.lastRawY;
-    st.lastRawX = rawX;
-    st.lastRawY = rawY;
-    st.lastAtMs = nowMs;
-
-    // Guard against batched IPC packets (<2.5ms) artificially inflating convex velocity gain
-    const effDtSec = Math.max(0.0025, dtMs * 0.001);
-    const stepMm = STEAM_DECK_PAD_HALF_MM * Math.hypot(dxRaw, dyRaw);
-    const instVel = stepMm / effDtSec;
-    st.emaVelMmPerSec = st.emaVelMmPerSec <= 0 ? instVel * 0.55 : st.emaVelMmPerSec * 0.58 + instVel * 0.42;
-
-    let gainX = evaluateMagicTrackpadGain(st.emaVelMmPerSec, config);
-    const yRatio = config.yExcessRatio ?? 0.62;
-    let gainY = gainX > 1.0 ? 1.0 + (gainX - 1.0) * yRatio : gainX;
-
-    // Smooth outer-rim catch-up (`|raw| > 0.78` moving outward) so slow creeps never run out of physical pad
-    if (Math.abs(rawX) > 0.78 && rawX * dxRaw > 0) {
-      const targetEdge = rawX > 0 ? 1 : -1;
-      const remNorm = Math.abs(targetEdge - st.normX);
-      const remRaw = Math.max(0.05, 0.96 - Math.abs(rawX));
-      gainX = Math.max(gainX, Math.min(3.4, remNorm / remRaw));
+    // Reconstruct uniform ~3ms hardware cadence across batched 0ms IPC bursts!
+    let effDtMs: number;
+    if (wallGap < 2.5) {
+      effDtMs = 3.0;
+      st.synthTimeMs += 3.0;
+    } else {
+      effDtMs = Math.min(28.0, Math.max(3.0, nowMs - st.synthTimeMs));
+      st.synthTimeMs = nowMs;
     }
-    if (Math.abs(rawY) > 0.78 && rawY * dyRaw > 0) {
-      const targetEdge = rawY > 0 ? 1 : -1;
-      const remNorm = Math.abs(targetEdge - st.normY);
-      const remRaw = Math.max(0.05, 0.96 - Math.abs(rawY));
-      gainY = Math.max(gainY, Math.min(3.0, remNorm / remRaw));
-    }
+    st.lastWallMs = nowMs;
 
-    st.normX = clamp(st.normX + dxRaw * gainX, -1, 1);
-    st.normY = clamp(st.normY + dyRaw * gainY, -1, 1);
+    const useFilter = config.smoothing !== false;
+    const dtSec = effDtMs * 0.001;
+    const normX = useFilter ? clamp(st.filterX.filter(targetNormX, dtSec), -1, 1) : targetNormX;
+    const normY = useFilter ? clamp(st.filterY.filter(targetNormY, dtSec), -1, 1) : targetNormY;
 
-    return {
-      outRawX: clamp(st.normX / effDownScale, -1, 1),
-      outRawY: clamp(st.normY / effDownScale, -1, 1),
-      normX: st.normX,
-      normY: st.normY,
-      velocityMmPerSec: Number(st.emaVelMmPerSec.toFixed(2)),
-      gain: Number(gainX.toFixed(3)),
+    const res: TrackpadDirectStepResult = {
+      outRawX: clamp(normX / effDown, -1, 1),
+      outRawY: clamp(normY / effDown, -1, 1),
+      normX,
+      normY,
     };
+
+    st.history.push({ atMs: st.synthTimeMs, ...res });
+    if (st.history.length > 10) {
+      st.history.splice(0, st.history.length - 10);
+    }
+    return res;
+  }
+
+  /**
+   * Returns a click-stabilized coordinate (`~25-35ms` pre-press lookback) when the thumb was aiming steadily
+   * right before physical pad click pressure rolled the contact point.
+   */
+  getStablePressSample(hand: "left" | "right"): TrackpadDirectStepResult | undefined {
+    const hist = this.hands[hand].history;
+    if (!hist.length) return undefined;
+    const latest = hist[hist.length - 1];
+    let candidate = latest;
+    for (let i = hist.length - 2; i >= 0; i--) {
+      const item = hist[i];
+      const age = latest.atMs - item.atMs;
+      if (age >= 18 && age <= 45) {
+        candidate = item;
+        break;
+      }
+    }
+    // Only snap back if the thumb was genuinely aiming (slip < 0.14 norm units ~ 0.7 key width), never during a fast swipe!
+    const slip = Math.hypot(latest.normX - candidate.normX, latest.normY - candidate.normY);
+    return slip > 0.004 && slip <= 0.14 ? candidate : latest;
   }
 }
 
@@ -1620,6 +1661,9 @@ export class DualPadSwipeCapture {
   }
 
   private currentHoverCoords(hand: "left" | "right"): { x: number; y: number } | undefined {
+    if (this.lastSeenPadPos[hand] && this.lastHoverCoords[hand]) {
+      return this.lastHoverCoords[hand];
+    }
     const pos = hand === "left" ? this.binding.keyboard.m_leftTrackpad : this.binding.keyboard.m_rightTrackpad;
     if (pos?.active && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
       return { x: pos.x, y: pos.y };
@@ -1975,31 +2019,20 @@ export class DualPadSwipeCapture {
     }
 
     if (position?.active && Number.isFinite(position.x) && Number.isFinite(position.y)) {
-      const prevPos = this.lastSeenPadPos[hand];
       const prevRaw = this.lastSeenRawForSubframe[hand];
-      const posChanged = !prevPos || Math.abs(position.x - prevPos.x) > 0.05 || Math.abs(position.y - prevPos.y) > 0.05;
       const rawChanged =
-        Boolean(prevRaw) && (Math.abs(rawX - prevRaw!.x) > 0.002 || Math.abs(rawY - prevRaw!.y) > 0.002);
-      this.lastSeenPadPos[hand] = { x: position.x, y: position.y };
+        Boolean(prevRaw) && (Math.abs(rawX - prevRaw!.x) > 0.0005 || Math.abs(rawY - prevRaw!.y) > 0.0005);
+      if (rawChanged) {
+        // Real hardware stream where `(rawX, rawY)` updates continuously: stick to ONE consistent projection
+        // source for the entire touch stroke so 60Hz delayed `position.x` NEVER snaps coordinates backward!
+        this.lastSeenPadPos[hand] = { x: 1, y: 1 };
+      }
       this.lastSeenRawForSubframe[hand] = { x: rawX, y: rawY };
 
-      // Between 60Hz rAF cursor updates, Valve's `position.x/y` stands still while 250Hz `(rawX, rawY)` advances:
-      // project directly via cached `kbRect` (0 DOM reflows!) for sub-frame smooth trajectories.
-      if (!posChanged && rawChanged && !clampedToPopup && kbRect && kbRect.width > 0 && (rawX !== 0 || rawY !== 0)) {
-        return projectTrackpadAnalog(hand, rawX, rawY, kbRect, this.inputScale, spanRatio);
-      }
-
-      if (posChanged && !clampedToPopup && kbRect && kbRect.width > 0 && Math.abs(rawX) > 0.2) {
-        const spanW = kbRect.width * spanRatio;
-        const left = hand === "left" ? kbRect.x : kbRect.x + kbRect.width * (1 - spanRatio);
-        const tx = (position.x - left) / spanW;
-        const unclamped = 2 * tx - 1;
-        if (Math.abs(unclamped) < 0.96) {
-          const est = unclamped / rawX;
-          if (Number.isFinite(est) && est >= 1.0 && est <= 1.6) {
-            this.inputScale = est;
-          }
-        }
+      const liveHardwareStream = Boolean(this.lastSeenPadPos[hand]);
+      if (liveHardwareStream && !clampedToPopup && kbRect && kbRect.width > 0) {
+        const projected = projectTrackpadAnalog(hand, rawX, rawY, kbRect, this.inputScale, spanRatio);
+        if (projected) return projected;
       }
       return { x: position.x, y: position.y };
     }
