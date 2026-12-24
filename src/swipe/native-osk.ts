@@ -1,3 +1,5 @@
+// @ts-expect-error Node test runner resolves explicit TypeScript modules.
+import { installSafeCallbackInterceptor, type SafeInterceptorHandle } from "./safety-contract.ts";
 import type { CaptureFeedback, FeedbackKey, Hand, TracePoint } from "./feedback.ts";
 
 export interface KeyGeometry {
@@ -673,26 +675,23 @@ export type SoftTriggerSide = "left" | "right";
 export interface SoftTriggerArbitratorOptions {
   isEnabled: () => boolean;
   isPadTouched?: (side: SoftTriggerSide) => boolean;
+  onBeforePhysicalButtonDown?: (btn: number, src?: number, ctrl?: number, rep?: boolean) => void;
   onSyntheticTriggerEdge?: (btnCode: number, isDown: boolean, side: SoftTriggerSide) => void;
   preTouchWindowMs?: number;
 }
 
 /**
- * Arbitrates half-pull analog L2/R2 trigger edges (`kb_soft_trigger` from Neptune 0x09 HID report)
- * with Steam Input's native full-pull (`edge -> Full_Press`) `TRIGGER_LEFT=7` / `TRIGGER_RIGHT=8`:
- * - Engages swipe/tap press immediately on half-pull while the matching trackpad is touched (or within
- *   a 280ms simultaneous pull-then-touch window right after the first analog hover coordinate lands).
- * - Suppresses duplicate `ButtonDown` if the user continues pulling past 95% full-pull mid-swipe.
- * - Suppresses premature native `ButtonUp` if the user eases from 95% back to 60% while still holding half-pull.
- * - Releases immediately at hardware `off_units` (`<= threshold - 12%`) and absorbs any late 15ms-batched native `ButtonUp`.
+ * Single-layer idempotent L2/R2 half-pull & physical-click arbitrator (uses `installSafeCallbackInterceptor`
+ * so `m_ButtonDownCallbacks` and `m_ButtonUpCallbacks` never exceed wrapper depth 1 and never clobber 3P plugins).
  */
 export class SoftTriggerArbitrator {
-  private readonly tpInput: Record<string, any>;
   private readonly opts: SoftTriggerArbitratorOptions;
   private readonly btnDownList?: Record<string, any>;
   private readonly btnUpList?: Record<string, any>;
-  private readonly origBtnDownDispatch?: (...args: any[]) => any;
-  private readonly origBtnUpDispatch?: (...args: any[]) => any;
+  private downInterceptor?: SafeInterceptorHandle;
+  private upInterceptor?: SafeInterceptorHandle;
+  private origDownRef?: (...args: any[]) => any;
+  private origUpRef?: (...args: any[]) => any;
   private analogSub?: Subscription;
   private readonly touching: Record<SoftTriggerSide, boolean> = { left: false, right: false };
   private readonly touchTimers: { left?: ReturnType<typeof setTimeout>; right?: ReturnType<typeof setTimeout> } = {};
@@ -705,39 +704,41 @@ export class SoftTriggerArbitrator {
   private detached = false;
 
   constructor(tpInput: Record<string, any>, opts: SoftTriggerArbitratorOptions) {
-    this.tpInput = tpInput;
     this.opts = opts;
     const downList = asRecord(tpInput?.m_ButtonDownCallbacks);
     const upList = asRecord(tpInput?.m_ButtonUpCallbacks);
     this.btnDownList = downList;
     this.btnUpList = upList;
-    this.origBtnDownDispatch = typeof downList?.Dispatch === "function" ? downList.Dispatch : undefined;
-    this.origBtnUpDispatch = typeof upList?.Dispatch === "function" ? upList.Dispatch : undefined;
 
-    if (downList && this.origBtnDownDispatch) {
-      const origDown = this.origBtnDownDispatch;
-      downList.Dispatch = (btn: number, src?: number, ctrl?: number, rep?: boolean, ...rest: any[]) => {
+    if (downList && typeof downList.Dispatch === "function") {
+      this.downInterceptor = installSafeCallbackInterceptor(downList, (origDown, args) => {
+        this.origDownRef = origDown;
+        const [btn, src, ctrl, rep] = args as [number, number | undefined, number | undefined, boolean | undefined];
         if (typeof ctrl === "number" && ctrl >= 0) this.lastCtrlIdx = ctrl;
         if (btn === DEFAULT_LPAD_TOUCH) this.touching.left = true;
         else if (btn === DEFAULT_RPAD_TOUCH) this.touching.right = true;
 
-        if (!this.inSyntheticDispatch && (btn === BUTTON_TRIGGER_LEFT || btn === BUTTON_TRIGGER_RIGHT)) {
-          const side: SoftTriggerSide = btn === BUTTON_TRIGGER_LEFT ? "left" : "right";
-          if (!rep) {
-            this.nativeDown[side] = true;
-            if (this.logicalDown[side]) {
-              return;
+        if (!this.inSyntheticDispatch) {
+          this.opts.onBeforePhysicalButtonDown?.(btn, src, ctrl, rep);
+          if (btn === BUTTON_TRIGGER_LEFT || btn === BUTTON_TRIGGER_RIGHT) {
+            const side: SoftTriggerSide = btn === BUTTON_TRIGGER_LEFT ? "left" : "right";
+            if (!rep) {
+              this.nativeDown[side] = true;
+              if (this.logicalDown[side]) {
+                return;
+              }
+              this.logicalDown[side] = true;
             }
-            this.logicalDown[side] = true;
           }
         }
-        return origDown.call(downList, btn, src, ctrl, rep, ...rest);
-      };
+        return origDown.apply(downList, args);
+      });
     }
 
-    if (upList && this.origBtnUpDispatch) {
-      const origUp = this.origBtnUpDispatch;
-      upList.Dispatch = (btn: number, src?: number, ctrl?: number, ...rest: any[]) => {
+    if (upList && typeof upList.Dispatch === "function") {
+      this.upInterceptor = installSafeCallbackInterceptor(upList, (origUp, args) => {
+        this.origUpRef = origUp;
+        const [btn, , ctrl] = args as [number, number | undefined, number | undefined];
         if (typeof ctrl === "number" && ctrl >= 0) this.lastCtrlIdx = ctrl;
         if (btn === DEFAULT_LPAD_TOUCH) {
           this.touching.left = false;
@@ -758,8 +759,8 @@ export class SoftTriggerArbitrator {
           }
           this.logicalDown[side] = false;
         }
-        return origUp.call(upList, btn, src, ctrl, ...rest);
-      };
+        return origUp.apply(upList, args);
+      });
     }
 
     if (typeof tpInput?.RegisterForAnalog === "function") {
@@ -810,10 +811,11 @@ export class SoftTriggerArbitrator {
     if (this.detached || this.logicalDown[side]) return;
     this.logicalDown[side] = true;
     const btnCode = side === "left" ? BUTTON_TRIGGER_LEFT : BUTTON_TRIGGER_RIGHT;
-    if (this.btnDownList && this.origBtnDownDispatch) {
+    if (this.btnDownList && typeof this.btnDownList.Dispatch === "function") {
       this.inSyntheticDispatch = true;
       try {
-        this.origBtnDownDispatch.call(this.btnDownList, btnCode, 1, this.lastCtrlIdx, false);
+        const fn = this.origDownRef ?? this.btnDownList.Dispatch;
+        fn.call(this.btnDownList, btnCode, 1, this.lastCtrlIdx, false);
       } finally {
         this.inSyntheticDispatch = false;
       }
@@ -825,10 +827,11 @@ export class SoftTriggerArbitrator {
     if (this.detached || !this.logicalDown[side]) return;
     this.logicalDown[side] = false;
     const btnCode = side === "left" ? BUTTON_TRIGGER_LEFT : BUTTON_TRIGGER_RIGHT;
-    if (this.btnUpList && this.origBtnUpDispatch) {
+    if (this.btnUpList && typeof this.btnUpList.Dispatch === "function") {
       this.inSyntheticDispatch = true;
       try {
-        this.origBtnUpDispatch.call(this.btnUpList, btnCode, 1, this.lastCtrlIdx);
+        const fn = this.origUpRef ?? this.btnUpList.Dispatch;
+        fn.call(this.btnUpList, btnCode, 1, this.lastCtrlIdx);
       } finally {
         this.inSyntheticDispatch = false;
       }
@@ -846,7 +849,16 @@ export class SoftTriggerArbitrator {
       }
     } else {
       this.softDown[side] = false;
-      // Hardware trigger is provably <= off_units (below soft-pull release hysteresis), so full-pull cannot still hold.
+      this.nativeDown[side] = false;
+      if (this.logicalDown[side]) {
+        this.releaseSoftUp(side);
+      }
+    }
+  }
+
+  releaseAllHeld(): void {
+    for (const side of ["left", "right"] as const) {
+      this.softDown[side] = false;
       this.nativeDown[side] = false;
       if (this.logicalDown[side]) {
         this.releaseSoftUp(side);
@@ -856,6 +868,7 @@ export class SoftTriggerArbitrator {
 
   detach(): void {
     if (this.detached) return;
+    this.releaseAllHeld();
     this.detached = true;
     this.clearTouchTimer("left");
     this.clearTouchTimer("right");
@@ -866,12 +879,10 @@ export class SoftTriggerArbitrator {
       /* ignore */
     }
     this.analogSub = undefined;
-    if (this.btnDownList && this.origBtnDownDispatch) {
-      this.btnDownList.Dispatch = this.origBtnDownDispatch;
-    }
-    if (this.btnUpList && this.origBtnUpDispatch) {
-      this.btnUpList.Dispatch = this.origBtnUpDispatch;
-    }
+    this.downInterceptor?.uninstall();
+    this.upInterceptor?.uninstall();
+    this.downInterceptor = undefined;
+    this.upInterceptor = undefined;
   }
 }
 

@@ -26,3 +26,12 @@ can be run with `python3 -m unittest discover -s tests -p 'test_*.py' -v`.
   hard release red line.
 
 Keep generated archives in `dist/` and do not commit them.
+
+## Backward-compatibility & host non-bricking gates (Mandatory for every feature)
+
+Every new feature touching SteamUI, virtual keyboard focus/input, or controller hardware MUST pass `tests/safety_compat.test.mjs` and satisfy the 5 TLC-verified invariants in `tests/formal/OskSafetyHardened.tla`:
+
+1. **`KeyboardAlwaysOperable`**: Never disable stock SteamOS `NavTree` unless `probePassiveFocusContract` verifies every required bridge method exists and `OskSafetyFuse` has not tripped; wrap runtime bridge calls in `safetyFuse.guard(...)` so unexpected future SteamUI errors synchronously restore stock `NavTree`.
+2. **`CrossPluginChainIntact` & `SingleLayerIdempotence`**: Never assign `.Dispatch =` directly; always use `installSafeCallbackInterceptor` (`src/swipe/safety-contract.ts`, depth `<= 1`) so out-of-order reloads never clobber third-party Decky plugins.
+3. **`TriggerNeverStuck` & `CleanStockRestoreWhenClosed`**: Release held synthetic inputs and close `/dev/hidraw*` handles immediately when the keyboard closes, a feature is disabled, or the plugin unloads.
+4. **Zero host mutation**: Keep `plugin.json` `flags: []` (non-root), never write to Steam client files (`basicui_neptune.vdf`, `steamui/*`) or OS paths, and never open `/dev/hidraw*` with write flags or send HID feature reports.

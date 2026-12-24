@@ -11,6 +11,7 @@ import {
   TrackpadDirectMapper,
   type PadButtonCallbackArg,
 } from "../swipe/native-osk";
+import { isSteamVkmShowing } from "../swipe/safety-contract";
 import { setSoftTriggerLease, subscribeSoftTrigger } from "./softTriggerBridge";
 import type { AppearanceConfig, OskAnchorPreset } from "../types";
 import {
@@ -1022,7 +1023,7 @@ export function SimulatedOskPreview({
       try {
         for (const uiWin of steamUiStore?.m_WindowStore?.SteamUIWindows || []) {
           const vkm = uiWin?.VirtualKeyboardManager;
-          if (vkm?.m_bIsVirtualKeyboardShowing?.Value || vkm?.IsShowingVirtualKeyboard?.()) {
+          if (isSteamVkmShowing(vkm)) {
             return true;
           }
         }
