@@ -151,7 +151,7 @@ export class KeyboardFeedback implements CaptureFeedback {
 
     this.style = document.createElement("style");
     this.style.textContent =
-      `[data-kb-swipe-key="${this.id}"] > div,[data-kb-swipe-key="${this.id}"]:not(:has(> div)){` +
+      `[data-kb-swipe-key="${this.id}"]{` +
       `background-color:rgba(${tr},${tg},${tb},.72)!important;` +
       `box-shadow:inset 0 0 0 2px rgba(255,255,255,.78),inset 0 -3px 0 rgba(0,0,0,.24)!important;` +
       `filter:brightness(1.18)!important;` +
@@ -248,9 +248,14 @@ export class KeyboardFeedback implements CaptureFeedback {
         ? crossesKey(prev, curr, key.rect)
         : curr.x >= key.rect.x && curr.x <= key.rect.x + key.rect.width && curr.y >= key.rect.y && curr.y <= key.rect.y + key.rect.height;
       if (!hit) continue;
-      key.element.setAttribute("data-kb-swipe-key", this.id);
-      this.hits.set(key.element, now + KEY_MS);
-      this.painted.add(key.element);
+      const firstChild = key.element.firstElementChild as HTMLElement | null;
+      const face =
+        firstChild && firstChild.tagName === "DIV" && !firstChild.hasAttribute("parent-row")
+          ? firstChild
+          : key.element;
+      face.setAttribute("data-kb-swipe-key", this.id);
+      this.hits.set(face, now + KEY_MS);
+      this.painted.add(face);
     }
   }
 

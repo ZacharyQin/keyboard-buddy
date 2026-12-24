@@ -82,3 +82,45 @@ test("native-docked preset and disabled engine align strictly with Stock SteamOS
   assert.equal(isPureNativeStockConfig(phone), false);
   assert.equal(isPureNativeStockConfig({ ...phone, enabled: false }), true);
 });
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+test("Zero-Hash & Blink O(1) RuleSet selector performance guard across src/ and py_modules/", () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const hashTokenRe = /(?<![A-Za-z0-9_-])[A-Za-z0-9_][A-Za-z0-9_-]{9,12}-(?![A-Za-z0-9_-])/g;
+
+  const walk = (dir) => {
+    const out = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name !== "__pycache__") out.push(...walk(full));
+      } else if (/\.(ts|tsx|css|py)$/.test(ent.name)) {
+        out.push(full);
+      }
+    }
+    return out;
+  };
+
+  const hashedFindings = [];
+  for (const folder of ["src", "py_modules"]) {
+    for (const file of walk(path.join(rootDir, folder))) {
+      const content = fs.readFileSync(file, "utf8");
+      const matches = (content.match(hashTokenRe) || []).filter((m) => /[A-Z0-9]/.test(m));
+      if (matches.length > 0) {
+        hashedFindings.push(`${path.relative(rootDir, file)}: ${matches.join(", ")}`);
+      }
+    }
+  }
+  assert.deepEqual(hashedFindings, [], "Entire codebase must have 0 hardcoded hashed SteamUI CSS classes");
+
+  for (const rel of ["src/appearance/OskAppearanceController.ts", "src/swipe/feedback.ts"]) {
+    const src = fs.readFileSync(path.join(rootDir, rel), "utf8");
+    const stripped = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    assert.equal(stripped.includes(":has("), false, `${rel} must not use relational :has() selectors`);
+    assert.equal(stripped.includes("[class*="), false, `${rel} must not use [class*=...] substring scans`);
+    assert.equal(/>\s*(div|span|svg|img)\s*[,{]/.test(stripped), false, `${rel} must not pollute global tag buckets`);
+  }
+});

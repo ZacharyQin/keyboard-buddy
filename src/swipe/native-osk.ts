@@ -397,10 +397,67 @@ export function refreshSwipeGeometryIfMoved(
 }
 
 /**
- * Mirrors Valve's `Pe` TouchpadPointerContainer 55%/55% keyboard projection:
- * - LeftTrackpad:  left = kb.x,               width = 0.55 * kb.width (0% ~ 55%)
- * - RightTrackpad: left = kb.x + 0.45 * kb.w, width = 0.55 * kb.width (45% ~ 100%)
- * Used to recover Frame-1 coordinates when Valve's `Pe` is still unmounted (`!a?.active`).
+ * Width-adaptive single-trackpad coverage ratio (`0.55 .. 1.0`):
+ * - Full-width keyboard (`widthRatio = 1.00`): `0.55` per pad (`10%` center overlap, exact stock SteamOS).
+ * - Intermediate floating (`widthRatio = 0.76`): `~0.7632` per pad (`~52.6%` overlap, preserving constant physical thumb reach).
+ * - Narrow/phone-compact (`widthRatio <= 0.60`, e.g. `54%`): `1.00` per pad (`100%` full-keyboard overlap),
+ *   so either single trackpad alone covers `0%..100%` (`q` -> `p` / `Backspace`) for one-pad swiping identical to finger touch.
+ */
+export function computeTrackpadSpanRatio(kbWidth: number, viewportWidth = 854): number {
+  if (!Number.isFinite(kbWidth) || kbWidth <= 0 || !Number.isFinite(viewportWidth) || viewportWidth <= 0) {
+    return TRACKPAD_HALF_SPAN_RATIO;
+  }
+  const widthRatio = clamp(kbWidth / viewportWidth, 0.25, 1);
+  const screenReachRatio = TRACKPAD_HALF_SPAN_RATIO + 0.05 * clamp((1 - widthRatio) / 0.4, 0, 1);
+  return Number(clamp(screenReachRatio / widthRatio, TRACKPAD_HALF_SPAN_RATIO, 1).toFixed(4));
+}
+
+function resolveKeyboardPanelElement(binding: KeyboardBinding): HTMLElement {
+  const kbDiv = binding.keyboard?.m_keyboardDiv;
+  if (kbDiv && kbDiv !== binding.root && typeof kbDiv.getBoundingClientRect === "function" && kbDiv.isConnected !== false) {
+    return kbDiv;
+  }
+  if (typeof binding.root?.querySelector === "function") {
+    const panel = binding.root.querySelector<HTMLElement>('[data-kb-osk-panel="1"]');
+    if (panel && typeof panel.getBoundingClientRect === "function") {
+      return panel;
+    }
+  }
+  return binding.root;
+}
+
+function measureKeyboardPanelAndSpan(binding: KeyboardBinding): {
+  kbRect?: { x: number; y: number; width: number; height: number };
+  spanRatio: number;
+} {
+  const panelEl = resolveKeyboardPanelElement(binding);
+  const kbRect = typeof panelEl?.getBoundingClientRect === "function" ? panelEl.getBoundingClientRect() : undefined;
+  const rawCssPct =
+    binding.root?.style?.getPropertyValue?.("--kb-pad-span-pct") ||
+    panelEl?.style?.getPropertyValue?.("--kb-pad-span-pct") ||
+    "";
+  const parsedPct = parseFloat(rawCssPct);
+  if (Number.isFinite(parsedPct) && parsedPct >= 50 && parsedPct <= 100) {
+    return { kbRect, spanRatio: clamp(parsedPct / 100, TRACKPAD_HALF_SPAN_RATIO, 1) };
+  }
+  const rootRect =
+    panelEl !== binding.root && typeof binding.root?.getBoundingClientRect === "function"
+      ? binding.root.getBoundingClientRect()
+      : undefined;
+  const viewWidth =
+    binding.root?.ownerDocument?.defaultView?.innerWidth ||
+    (rootRect && rootRect.width > 0 ? rootRect.width : 0) ||
+    (kbRect && kbRect.width > 0 ? kbRect.width : 854);
+  const spanRatio =
+    kbRect && kbRect.width > 0 ? computeTrackpadSpanRatio(kbRect.width, viewWidth) : TRACKPAD_HALF_SPAN_RATIO;
+  return { kbRect, spanRatio };
+}
+
+/**
+ * Mirrors Valve's TouchpadPointerContainer keyboard projection with dynamic `spanRatio` (`0.55 .. 1.0`):
+ * - LeftTrackpad:  left = kb.x,                        width = spanRatio * kb.width (`0% ~ spanRatio`)
+ * - RightTrackpad: left = kb.x + (1 - spanRatio)*kb.w, width = spanRatio * kb.width (`1-spanRatio ~ 100%`)
+ * Used to recover Frame-1 coordinates when Valve's container is still unmounted (`!a?.active`).
  */
 export function projectTrackpadAnalog(
   hand: "left" | "right",
@@ -408,10 +465,12 @@ export function projectTrackpadAnalog(
   rawY: number,
   kbRect: { x: number; y: number; width: number; height: number },
   inputScale = 1.25,
+  spanRatio = TRACKPAD_HALF_SPAN_RATIO,
 ): { x: number; y: number } | undefined {
   if (!Number.isFinite(rawX) || !Number.isFinite(rawY) || kbRect.width <= 0 || kbRect.height <= 0) return undefined;
-  const spanWidth = kbRect.width * TRACKPAD_HALF_SPAN_RATIO;
-  const left = hand === "left" ? kbRect.x : kbRect.x + kbRect.width * (1 - TRACKPAD_HALF_SPAN_RATIO);
+  const effSpan = clamp(Number.isFinite(spanRatio) ? spanRatio : TRACKPAD_HALF_SPAN_RATIO, TRACKPAD_HALF_SPAN_RATIO, 1);
+  const spanWidth = kbRect.width * effSpan;
+  const left = hand === "left" ? kbRect.x : kbRect.x + kbRect.width * (1 - effSpan);
   const tx = 0.5 * (1 + clamp(rawX * inputScale, -1, 1));
   const ty = 0.5 * (1 - clamp(rawY * inputScale, -1, 1));
   return {
@@ -1369,7 +1428,11 @@ export class DualPadSwipeCapture {
     purgeLongPressSlots(this.binding, [VZ_TOUCH, press.source]);
 
     if (!this.handPressed.left && !this.handPressed.right && this.trace) {
-      const grace = this.options.handoffGraceMs ?? BIMANUAL_HANDOFF_MS;
+      const otherHand = hand === "left" ? "right" : "left";
+      const { spanRatio } = measureKeyboardPanelAndSpan(this.binding);
+      const singlePadFullCoverage =
+        this.options.handoffGraceMs === undefined && spanRatio >= 0.99 && !this.touching[otherHand];
+      const grace = singlePadFullCoverage ? 0 : (this.options.handoffGraceMs ?? BIMANUAL_HANDOFF_MS);
       if (grace <= 0) {
         this.completeIfValid();
       } else {
@@ -1475,6 +1538,19 @@ export class DualPadSwipeCapture {
       this.touching[tHand] = down;
       if (!down) {
         this.lastHoverCoords[tHand] = undefined;
+        if (
+          this.swipeClaimed &&
+          this.handoffTimer !== undefined &&
+          !this.handPressed.left &&
+          !this.handPressed.right &&
+          !this.touching.left &&
+          !this.touching.right &&
+          this.options.handoffGraceMs === undefined &&
+          measureKeyboardPanelAndSpan(this.binding).spanRatio >= 0.99
+        ) {
+          this.clearHandoffTimer();
+          this.completeIfValid();
+        }
       }
       return;
     }
@@ -1509,22 +1585,19 @@ export class DualPadSwipeCapture {
     rawY: number,
   ): { x: number; y: number } | undefined {
     const position = hand === "left" ? this.binding.keyboard.m_leftTrackpad : this.binding.keyboard.m_rightTrackpad;
-    const kbRect =
-      typeof this.binding.root.getBoundingClientRect === "function"
-        ? this.binding.root.getBoundingClientRect()
-        : undefined;
+    const { kbRect, spanRatio } = measureKeyboardPanelAndSpan(this.binding);
 
     const clampedToPopup =
       Boolean(this.handPressed[hand]?.extendedMenuOpened) || isPadClampedToExtendedPopup(this.binding, hand);
 
     if (clampedToPopup && this.swipeClaimed && kbRect && (rawX !== 0 || rawY !== 0)) {
-      return projectTrackpadAnalog(hand, rawX, rawY, kbRect, this.inputScale);
+      return projectTrackpadAnalog(hand, rawX, rawY, kbRect, this.inputScale, spanRatio);
     }
 
     if (position?.active && Number.isFinite(position.x) && Number.isFinite(position.y)) {
       if (!clampedToPopup && kbRect && kbRect.width > 0 && Math.abs(rawX) > 0.15) {
-        const spanW = kbRect.width * TRACKPAD_HALF_SPAN_RATIO;
-        const left = hand === "left" ? kbRect.x : kbRect.x + kbRect.width * (1 - TRACKPAD_HALF_SPAN_RATIO);
+        const spanW = kbRect.width * spanRatio;
+        const left = hand === "left" ? kbRect.x : kbRect.x + kbRect.width * (1 - spanRatio);
         const tx = (position.x - left) / spanW;
         const unclamped = 2 * tx - 1;
         if (Math.abs(unclamped) < 0.96) {
@@ -1538,7 +1611,7 @@ export class DualPadSwipeCapture {
     }
 
     if (kbRect && (rawX !== 0 || rawY !== 0)) {
-      return projectTrackpadAnalog(hand, rawX, rawY, kbRect, this.inputScale);
+      return projectTrackpadAnalog(hand, rawX, rawY, kbRect, this.inputScale, spanRatio);
     }
     return undefined;
   }
@@ -1577,12 +1650,9 @@ export class DualPadSwipeCapture {
         return;
       }
 
-      const kbRect =
-        typeof this.binding.root.getBoundingClientRect === "function"
-          ? this.binding.root.getBoundingClientRect()
-          : undefined;
+      const { kbRect, spanRatio } = measureKeyboardPanelAndSpan(this.binding);
       if (brokeOutByRawY && kbRect && (rawX !== 0 || rawY !== 0)) {
-        const projected = projectTrackpadAnalog(hand, rawX, rawY, kbRect, this.inputScale);
+        const projected = projectTrackpadAnalog(hand, rawX, rawY, kbRect, this.inputScale, spanRatio);
         if (projected) {
           coords.x = projected.x;
           coords.y = projected.y;

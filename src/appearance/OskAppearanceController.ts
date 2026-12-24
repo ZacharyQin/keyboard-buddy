@@ -1,5 +1,5 @@
 import { getKeyboardWallpaperData, getState, setAppearanceConfig } from "../backend";
-import { triggerKeyboardGeometryScan } from "../swipe/native-osk";
+import { computeTrackpadSpanRatio, triggerKeyboardGeometryScan } from "../swipe/native-osk";
 import type { AppearanceConfig, OskAnchorPreset, PluginState } from "../types";
 import {
   computeFloatingPlacement,
@@ -53,7 +53,22 @@ const KB_ROOT_VAR_NAMES = [
   "--kb-trail-left",
   "--kb-trail-right",
   "--kb-voice-wave-color",
+  "--kb-pad-span-pct",
 ] as const;
+
+const PAD_BTN_TRIGGER_LEFT = 7;
+const PAD_BTN_TRIGGER_RIGHT = 8;
+const PAD_BTN_LPAD_CLICK = 20;
+const PAD_BTN_RPAD_CLICK = 22;
+
+function unregisterTrackpadSub(sub: any): void {
+  try {
+    if (typeof sub?.Unregister === "function") sub.Unregister();
+    else if (typeof sub?.unregister === "function") sub.unregister();
+  } catch {
+    /* ignore */
+  }
+}
 
 interface PatchedVkmRecord {
   origShow: (...args: any[]) => any;
@@ -65,6 +80,271 @@ interface PatchedVkmRecord {
 interface PatchedNavTreeRecord {
   origActivate?: (...args: any[]) => any;
   origTakeFocus?: (...args: any[]) => any;
+}
+
+interface PatchedKbNodeRecord {
+  origHover?: (...args: any[]) => any;
+  origAnalog?: (...args: any[]) => any;
+}
+
+interface CachedQamHostInfo {
+  host?: HTMLElement;
+  qamBrowser?: Record<string, any>;
+  qamWin?: Window;
+  embedded?: boolean;
+}
+
+const COMPACT_HIDDEN_KEYS = new Set([
+  "·",
+  "`",
+  "~",
+  "-",
+  "_",
+  "—",
+  "=",
+  "+",
+  "Tab",
+  "[",
+  "{",
+  "【",
+  "]",
+  "}",
+  "】",
+  "\\",
+  "|",
+  "、",
+  "CapsLock",
+  ";",
+  ":",
+  "；",
+  "：",
+  "'",
+  "\"",
+  "‘",
+  "’",
+  "“",
+  "”",
+  "/",
+  "?",
+  "？",
+  "VKPaste",
+]);
+
+const META_EXACT_KEYS = new Set([
+  "Shift",
+  "Backspace",
+  "Enter",
+  "Tab",
+  "CapsLock",
+  "ArrowLeft",
+  "ArrowRight",
+]);
+
+const MOD_LABEL_EXACT_KEYS = new Set([
+  "Backspace",
+  "Enter",
+  "Shift",
+  "Tab",
+  "CapsLock",
+]);
+
+const REPEATABLE_PAD_KEYS = new Set(["Backspace", "ArrowLeft", "ArrowRight"]);
+
+const KB_STAMP_ATTRS = [
+  "data-kb-std-layout",
+  "data-kb-pad-active",
+  "data-kb-pad-layer",
+  "data-kb-pad-hover",
+  "data-kb-subpanel",
+  "data-kb-row",
+  "data-kb-key",
+  "data-kb-row0-key",
+  "data-kb-compact-hide",
+  "data-kb-compact-bs",
+  "data-kb-compact-enter",
+  "data-kb-compact-lshift",
+  "data-kb-keycap",
+  "data-kb-meta-keycap",
+  "data-kb-key-svg",
+  "data-kb-key-img",
+  "data-kb-key-label",
+  "data-kb-key-sub",
+  "data-kb-close-sub",
+  "data-kb-mod-label",
+  "data-kb-num-main",
+  "data-kb-arrow-span",
+  "data-kb-arrow-empty",
+  "data-kb-ime-row",
+  "data-kb-ime-slot",
+  "data-kb-ime-aux",
+  "data-kb-ime-aux-text",
+  "data-kb-ime-cell",
+  "data-kb-ime-pill",
+  "data-kb-ime-primary",
+  "data-kb-ime-text",
+] as const;
+
+function toggleAttr(el: Element, attr: string, on: boolean, val = "1"): void {
+  if (on) {
+    if (el.getAttribute(attr) !== val) el.setAttribute(attr, val);
+  } else if (el.hasAttribute(attr)) {
+    el.removeAttribute(attr);
+  }
+}
+
+function stampKeyButton(btn: HTMLElement, rowIdxHint = -1): void {
+  if (btn.hasAttribute("parent-row")) return;
+  const dk = btn.getAttribute("data-key") || "";
+  const col = btn.getAttribute("data-key-col") || "";
+  const rowAttr = btn.getAttribute("data-key-row");
+  const isRow0 = rowIdxHint === 0 || rowAttr === "0";
+
+  toggleAttr(btn, "data-kb-key", true);
+  toggleAttr(btn, "data-kb-row0-key", isRow0);
+  toggleAttr(btn, "data-kb-compact-hide", COMPACT_HIDDEN_KEYS.has(dk) || (dk === "Shift" && col !== "0"));
+  toggleAttr(btn, "data-kb-compact-bs", dk === "Backspace" && isRow0);
+  toggleAttr(btn, "data-kb-compact-enter", dk === "Enter");
+  toggleAttr(btn, "data-kb-compact-lshift", dk === "Shift" && col === "0");
+
+  const face = btn.firstElementChild as HTMLElement | null;
+  if (!face || face.tagName !== "DIV" || face.hasAttribute("parent-row")) return;
+
+  const isMeta = META_EXACT_KEYS.has(dk) || dk.startsWith("VK") || dk.startsWith("SwitchKeys");
+  const isModText = MOD_LABEL_EXACT_KEYS.has(dk) || dk.startsWith("SwitchKeys");
+  const isArrow = dk === "ArrowLeft" || dk === "ArrowRight";
+  const isClose = dk === "VKClose";
+
+  toggleAttr(face, "data-kb-keycap", true);
+  toggleAttr(face, "data-kb-meta-keycap", isMeta);
+
+  for (const svg of Array.from(face.querySelectorAll("svg"))) {
+    toggleAttr(svg, "data-kb-key-svg", true);
+  }
+  for (const img of Array.from(face.querySelectorAll("img"))) {
+    toggleAttr(img, "data-kb-key-img", true);
+  }
+
+  const spans: HTMLElement[] = [];
+  for (const ch of Array.from(face.children)) {
+    if (ch.tagName === "SPAN") spans.push(ch as HTMLElement);
+  }
+
+  if (isArrow) {
+    for (const sp of spans) {
+      const empty = !sp.textContent && sp.childElementCount === 0;
+      toggleAttr(sp, "data-kb-arrow-empty", empty);
+      toggleAttr(sp, "data-kb-arrow-span", !empty);
+      toggleAttr(sp, "data-kb-key-label", false);
+      toggleAttr(sp, "data-kb-key-sub", false);
+    }
+    return;
+  }
+
+  if (spans.length >= 2) {
+    const first = spans[0];
+    const last = spans[spans.length - 1];
+    toggleAttr(first, "data-kb-close-sub", isClose);
+    toggleAttr(first, "data-kb-key-sub", !isClose);
+    toggleAttr(first, "data-kb-key-label", false);
+
+    toggleAttr(last, "data-kb-key-label", true);
+    toggleAttr(last, "data-kb-mod-label", isModText);
+    toggleAttr(last, "data-kb-num-main", isRow0 && !isMeta);
+    toggleAttr(last, "data-kb-key-sub", false);
+    toggleAttr(last, "data-kb-close-sub", false);
+  } else if (spans.length === 1) {
+    const only = spans[0];
+    const hideCloseLabel = isClose && Boolean(face.querySelector("svg"));
+    toggleAttr(only, "data-kb-close-sub", hideCloseLabel);
+    toggleAttr(only, "data-kb-key-label", !hideCloseLabel);
+    toggleAttr(only, "data-kb-mod-label", !hideCloseLabel && isModText);
+    toggleAttr(only, "data-kb-num-main", false);
+    toggleAttr(only, "data-kb-key-sub", false);
+  }
+}
+
+function stampImeRow(imeRow: HTMLElement): void {
+  toggleAttr(imeRow, "data-kb-ime-row", true);
+  const kids = Array.from(imeRow.children) as HTMLElement[];
+  for (let i = 0; i < kids.length; i++) {
+    const slot = kids[i];
+    toggleAttr(slot, "data-kb-ime-slot", true);
+    const dk = slot.getAttribute("data-key") || "";
+    const isCol = dk.startsWith("IME_LUT_") || slot.hasAttribute("data-key-col");
+    if (!isCol && i === 0) {
+      toggleAttr(slot, "data-kb-ime-aux", true);
+      const sp = slot.querySelector("span");
+      if (sp) toggleAttr(sp, "data-kb-ime-aux-text", true);
+    } else if (isCol) {
+      toggleAttr(slot, "data-kb-ime-cell", true);
+      const pill = slot.firstElementChild as HTMLElement | null;
+      if (pill && pill.tagName === "DIV") {
+        toggleAttr(pill, "data-kb-ime-pill", true);
+        toggleAttr(pill, "data-kb-ime-primary", slot.getAttribute("data-key-col") === "0" || slot.classList.contains("Col_0"));
+      }
+      const sp = slot.querySelector("span");
+      if (sp) toggleAttr(sp, "data-kb-ime-text", true);
+    }
+  }
+}
+
+function stampKeyboardStructure(panel: HTMLElement): void {
+  let hasStandardRows = false;
+  for (const raw of Array.from(panel.children)) {
+    if (raw.nodeType !== 1) continue;
+    const child = raw as HTMLElement;
+    if (child.hasAttribute("data-kb-injected")) continue;
+
+    if (child.classList.contains("Row_IME")) {
+      stampImeRow(child);
+      continue;
+    }
+
+    let matchedRow = -1;
+    for (let r = 0; r <= 4; r++) {
+      if (child.classList.contains(`Row_${r}`)) {
+        matchedRow = r;
+        break;
+      }
+    }
+    if (matchedRow >= 0) {
+      if (matchedRow === 1) hasStandardRows = true;
+      toggleAttr(child, "data-kb-row", true, String(matchedRow));
+      for (const btn of Array.from(child.querySelectorAll<HTMLElement>('[role="button"][data-key]'))) {
+        stampKeyButton(btn, matchedRow);
+      }
+      continue;
+    }
+
+    if (
+      child.tagName === "DIV" &&
+      child.childElementCount === 1 &&
+      child.firstElementChild?.tagName?.toLowerCase() === "svg"
+    ) {
+      toggleAttr(child, "data-kb-pad-layer", true);
+      continue;
+    }
+
+    if (child.classList.contains("Panel")) {
+      toggleAttr(child, "data-kb-subpanel", true);
+      for (const btn of Array.from(child.querySelectorAll<HTMLElement>('[role="button"][data-key]'))) {
+        stampKeyButton(btn, -1);
+      }
+    }
+  }
+  toggleAttr(panel, "data-kb-std-layout", hasStandardRows);
+}
+
+function unstampKeyboardStructure(panel: HTMLElement): void {
+  for (const attr of KB_STAMP_ATTRS) {
+    panel.removeAttribute(attr);
+  }
+  const selector = KB_STAMP_ATTRS.map((a) => `[${a}]`).join(",");
+  for (const el of Array.from(panel.querySelectorAll<HTMLElement>(selector))) {
+    for (const attr of KB_STAMP_ATTRS) {
+      el.removeAttribute(attr);
+    }
+  }
 }
 
 interface WindowWallpaperSlot {
@@ -126,8 +406,12 @@ export class OskAppearanceController {
   private scanTimer: ReturnType<typeof setInterval> | undefined;
   private patchedVkms = new WeakMap<object, PatchedVkmRecord>();
   private patchedNavTrees = new WeakMap<object, PatchedNavTreeRecord>();
+  private patchedKbNodes = new WeakMap<object, PatchedKbNodeRecord>();
+  private qamHostCache = new WeakMap<Document, CachedQamHostInfo>();
+  private taggedQamHosts = new Set<HTMLElement>();
   private menuStoreCleanups = new Map<object, () => void>();
   private observedDocs = new Map<Document, MutationObserver>();
+  private panelObservers = new Map<HTMLElement, MutationObserver>();
   private panelResizers = new Map<HTMLElement, ResizeObserver>();
   private dragCleanups = new Map<HTMLElement, () => void>();
   private focusGuardCleanups = new Map<HTMLElement, () => void>();
@@ -358,35 +642,83 @@ export class OskAppearanceController {
     }
   }
 
-  private resolveQamHostInfo(doc: Document): {
-    host?: HTMLElement;
-    qamBrowser?: Record<string, any>;
-    qamWin?: Window;
-  } {
-    const host = doc.querySelector<HTMLElement>(".vAH3wKorak0-") || undefined;
-    if (!host) return {};
-    const fk = Object.getOwnPropertyNames(host).find((k) => k.startsWith("__reactFiber$"));
-    let cur = fk ? asRec((host as any)[fk]) : undefined;
-    let qamBrowser: Record<string, any> | undefined;
-    let qamWin: Window | undefined;
-    let steps = 0;
-    while (cur && steps < 14) {
-      steps++;
-      const props = asRec(cur.memoizedProps);
-      if (!qamBrowser && props?.browser && typeof props.browser.SetBounds === "function") {
-        qamBrowser = props.browser;
-        const sibProps = asRec(cur.sibling?.memoizedProps);
-        if (sibProps?.ownerWindow?.document) {
-          qamWin = sibProps.ownerWindow as Window;
-        }
-      }
-      if (!qamWin && props?.ownerWindow?.document) {
-        qamWin = props.ownerWindow as Window;
-      }
-      if (qamBrowser && qamWin) break;
-      cur = asRec(cur.return);
+  private syncQamHostTags(doc: Document, info: CachedQamHostInfo, active = true): void {
+    const host = info.host;
+    if (!host) return;
+    if (!active) {
+      host.removeAttribute("data-kb-qam-host");
+      host.removeAttribute("data-kb-qam-embedded");
+      host.removeAttribute("data-kb-qam-ingame");
+      host.firstElementChild?.removeAttribute("data-kb-qam-embedded-inner");
+      this.taggedQamHosts.delete(host);
+      return;
     }
-    return { host, qamBrowser, qamWin };
+    this.taggedQamHosts.add(host);
+    if (info.embedded) {
+      toggleAttr(host, "data-kb-qam-embedded", true);
+      if (host.firstElementChild) toggleAttr(host.firstElementChild, "data-kb-qam-embedded-inner", true);
+      const win = doc.defaultView as any;
+      const store =
+        win?.SteamUIStore ??
+        win?.opener?.SteamUIStore ??
+        (typeof window !== "undefined" ? (window as any).SteamUIStore : undefined);
+      const inGame = Boolean(store?.GamepadUI?.AppRunning?.());
+      toggleAttr(host, "data-kb-qam-ingame", inGame);
+    } else {
+      toggleAttr(host, "data-kb-qam-host", true);
+    }
+  }
+
+  private resolveQamHostInfo(doc: Document, active = true): CachedQamHostInfo {
+    const cached = this.qamHostCache.get(doc);
+    if (cached?.host?.isConnected) {
+      this.syncQamHostTags(doc, cached, active);
+      return cached;
+    }
+
+    const body = doc.body;
+    if (!body) return {};
+
+    let embeddedCandidate: HTMLElement | undefined;
+    for (const el of Array.from(body.querySelectorAll<HTMLElement>("div"))) {
+      const fk = Object.getOwnPropertyNames(el).find((k) => k.startsWith("__reactFiber$"));
+      if (!fk) continue;
+      let cur = asRec((el as any)[fk]);
+      let steps = 0;
+      while (cur && steps < 6) {
+        steps++;
+        const props = asRec(cur.memoizedProps);
+        if (props?.browser && typeof props.browser.SetBounds === "function") {
+          const sibProps = asRec(cur.sibling?.memoizedProps);
+          const ow = (sibProps?.ownerWindow ?? props.ownerWindow) as Window | undefined;
+          const title = String(ow?.document?.title || "");
+          if (title.startsWith("QuickAccess")) {
+            const found: CachedQamHostInfo = {
+              host: el,
+              qamBrowser: props.browser,
+              qamWin: ow,
+              embedded: false,
+            };
+            this.qamHostCache.set(doc, found);
+            this.syncQamHostTags(doc, found, active);
+            return found;
+          }
+          break;
+        }
+        if (!embeddedCandidate && String(props?.navID || "") === "QuickAccessMenuEmbedded") {
+          embeddedCandidate = el;
+        }
+        cur = asRec(cur.return);
+      }
+    }
+
+    if (embeddedCandidate) {
+      const found: CachedQamHostInfo = { host: embeddedCandidate, embedded: true };
+      this.qamHostCache.set(doc, found);
+      this.syncQamHostTags(doc, found, active);
+      return found;
+    }
+    return {};
   }
 
   private resolveActiveVkmElement(vkm: Record<string, any> | undefined): HTMLElement | undefined {
@@ -526,7 +858,7 @@ export class OskAppearanceController {
         else doc.body.removeAttribute("data-kb-floating-mode");
       }
 
-      const { host, qamBrowser, qamWin } = this.resolveQamHostInfo(doc);
+      const { host, qamBrowser, qamWin } = this.resolveQamHostInfo(doc, floatingHere);
       const qamDoc = qamWin?.document;
       if (!floatingHere) {
         if (qamDoc) this.ensureQamDocLiftStyle(qamDoc, false);
@@ -569,7 +901,7 @@ export class OskAppearanceController {
       if (kbOwnedByQam && kbRect) {
         const hr = host?.getBoundingClientRect();
         const isExpanded =
-          Boolean(host?.classList?.contains("Zvt57afU2Ro-")) || Boolean(hr && hr.width > 500 && hr.left < 50);
+          Boolean(hr && hr.width > 500 && hr.left < 120) || Boolean(qamDoc?.querySelector(".QAMFriendExpanded"));
         const qamLeft = isExpanded ? 0 : 506;
         const qamRight = hr && hr.right > qamLeft ? hr.right : 854;
         const qamTop = hr && hr.height > 100 ? hr.top : 40;
@@ -622,6 +954,23 @@ export class OskAppearanceController {
   ): void {
     const kbNode = this.findKeyboardStateNode(kbRoot);
     const navTree = asRec(kbNode?.m_keyboardNavRef?.current?.NavTree?.());
+    const vkm = asRec(inst?.VirtualKeyboardManager);
+    const vkmShowing =
+      Boolean(vkm?.m_bIsVirtualKeyboardShowing?.Value) ||
+      Boolean(vkm?.IsShowingVirtualKeyboard?.());
+    const kbVisible = vkmShowing && this.isPanelActuallyVisible(doc, panel);
+
+    // Keep Steam Input's OSK Trackpad Actionset & analog stream alive whenever the keyboard is visible!
+    if (kbVisible && kbNode) {
+      try {
+        kbNode.m_trackpadInput?.EnableAnalogInputMessages?.(true);
+        if (!kbNode.m_nWatchdogTimer && typeof kbNode.StartControllerInputWatchdogTimer === "function") {
+          kbNode.StartControllerInputWatchdogTimer();
+        }
+      } catch {
+        /* ignore */
+      }
+    }
 
     if (!passiveActive) {
       kbRoot.removeAttribute("data-kb-no-focus");
@@ -644,14 +993,6 @@ export class OskAppearanceController {
     }
 
     kbRoot.setAttribute("data-kb-no-focus", "1");
-
-    try {
-      kbNode?.ClearControllerInputWatchdogTimer?.();
-      const win = doc.defaultView as any;
-      win?.SteamClient?.Input?.SetKeyboardActionset?.(false, false);
-    } catch {
-      /* ignore */
-    }
 
     if (navTree) {
       if (!this.patchedNavTrees.has(navTree)) {
@@ -708,9 +1049,199 @@ export class OskAppearanceController {
         ev.preventDefault();
       };
       panel.addEventListener("mousedown", onMouseDownPreventFocus, true);
+
+      // 1. Bridge raw trackpad clicks (`LPAD_CLICK=20`, `RPAD_CLICK=22`, active-pad `L2=7` / `R2=8`) directly
+      //    to `kbNode.HandleTrackpadClick` while `navTree` is deactivated in Passive Touch-First mode.
+      const liveKbNode = kbNode;
+      const trackpadInput = asRec(liveKbNode?.m_trackpadInput);
+      let subDown: any;
+      let subUp: any;
+      if (
+        liveKbNode &&
+        typeof liveKbNode.HandleTrackpadClick === "function" &&
+        trackpadInput &&
+        typeof trackpadInput.RegisterForGamepadButtonDown === "function" &&
+        typeof trackpadInput.RegisterForGamepadButtonUp === "function"
+      ) {
+        const forwardPadClick = (ev: any, isDown: boolean) => {
+          if (this.disposed || !panel.isConnected) return;
+          if (kbRoot.getAttribute("data-kb-no-focus") !== "1") return;
+          const curNav = asRec(liveKbNode?.m_keyboardNavRef?.current?.NavTree?.());
+          if (curNav?.BIsActive?.()) return;
+          const btn = Number(ev?.button);
+          const isRepeat = Boolean(ev?.bRepeat || ev?.repeat);
+          if (isRepeat) {
+            if (!isDown) return;
+            const padState =
+              btn === PAD_BTN_LPAD_CLICK || btn === PAD_BTN_TRIGGER_LEFT
+                ? liveKbNode.m_leftTrackpad
+                : btn === PAD_BTN_RPAD_CLICK || btn === PAD_BTN_TRIGGER_RIGHT
+                  ? liveKbNode.m_rightTrackpad
+                  : undefined;
+            const hovKey = String(padState?.lastElement?.getAttribute?.("data-key") || "");
+            if (!REPEATABLE_PAD_KEYS.has(hovKey)) return;
+          }
+          let sourceSlot = 0;
+          if (btn === PAD_BTN_LPAD_CLICK) {
+            sourceSlot = 5;
+          } else if (btn === PAD_BTN_RPAD_CLICK) {
+            sourceSlot = 6;
+          } else if (
+            btn === PAD_BTN_TRIGGER_LEFT &&
+            (isDown
+              ? Boolean(liveKbNode.m_leftTrackpad?.active)
+              : Boolean(liveKbNode.state?.bLeftTrackpadDown || liveKbNode.m_leftTrackpad?.active))
+          ) {
+            sourceSlot = 5;
+          } else if (
+            btn === PAD_BTN_TRIGGER_RIGHT &&
+            (isDown
+              ? Boolean(liveKbNode.m_rightTrackpad?.active)
+              : Boolean(liveKbNode.state?.bRightTrackpadDown || liveKbNode.m_rightTrackpad?.active))
+          ) {
+            sourceSlot = 6;
+          }
+          if (!sourceSlot) return;
+
+          liveKbNode.HandleTrackpadClick(btn, isDown);
+
+          // When `navTree` is disabled in Passive Touch-First mode, SteamUI's top-level navigation dispatcher
+          // suppresses `vgp_onbuttondown/up` before DOM dispatch. `DualPadSwipeCapture` handles `[a-z]` keys
+          // directly via `m_trackpadInput`; invoke `KeyDown`/`KeyUp` directly for all non-`[a-z]` targets
+          // (`Backspace`, `Space`, `Enter`, `0-9`, symbols, modifiers, and `.Row_IME` candidates `IME_LUT_Select_*`).
+          if (!curNav?.BIsEnabled?.()) {
+            const padObj = sourceSlot === 5 ? liveKbNode.m_leftTrackpad : liveKbNode.m_rightTrackpad;
+            const rawHit =
+              (typeof liveKbNode.getElementFromPointWorkaround === "function"
+                ? liveKbNode.getElementFromPointWorkaround(padObj?.x ?? 0, padObj?.y ?? 0, sourceSlot)
+                : undefined) ?? padObj?.lastElement;
+            const keyEl = rawHit?.closest?.("[data-key]") ?? rawHit;
+            const rawKey = String(keyEl?.getAttribute?.("data-key") || "");
+            if (keyEl && rawKey && !/^[a-z]$/i.test(rawKey) && !keyEl.closest?.("[parent-row]")) {
+              const synthEv = {
+                target: keyEl,
+                detail: { button: 1, source: sourceSlot, is_repeat: isRepeat },
+                stopPropagation() {},
+                preventDefault() {},
+              };
+              if (isDown) liveKbNode.KeyDown?.(synthEv);
+              else liveKbNode.KeyUp?.(synthEv);
+            }
+          }
+        };
+        subDown = trackpadInput.RegisterForGamepadButtonDown((ev: any) => forwardPadClick(ev, true));
+        subUp = trackpadInput.RegisterForGamepadButtonUp((ev: any) => forwardPadClick(ev, false));
+      }
+
       this.focusGuardCleanups.set(panel, () => {
         panel.removeEventListener("mousedown", onMouseDownPreventFocus, true);
+        unregisterTrackpadSub(subDown);
+        unregisterTrackpadSub(subUp);
       });
+    }
+  }
+
+  private reconcileKeyboardStructureAndHooks(kbRoot: HTMLElement, panel: HTMLElement): void {
+    stampKeyboardStructure(panel);
+
+    if (!this.panelObservers.has(panel) && typeof MutationObserver !== "undefined") {
+      const obs = new MutationObserver((mutations) => {
+        if (this.disposed || !panel.isConnected || !panel.hasAttribute("data-kb-osk-panel")) return;
+        let needFullPanelPass = false;
+        for (const m of mutations) {
+          if (m.type === "attributes") {
+            const target = m.target as HTMLElement;
+            if (target?.nodeType === 1 && target.hasAttribute("data-key")) {
+              stampKeyButton(target);
+            }
+          } else if (m.type === "childList" && (m.addedNodes.length > 0 || m.removedNodes.length > 0)) {
+            needFullPanelPass = true;
+          }
+        }
+        if (needFullPanelPass) {
+          stampKeyboardStructure(panel);
+        }
+      });
+      obs.observe(panel, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["data-key"],
+      });
+      this.panelObservers.set(panel, obs);
+    }
+
+    const kbNode = this.findKeyboardStateNode(kbRoot);
+    if (!kbNode) return;
+
+    const anyPadActive = Boolean(
+      kbNode.m_leftTrackpad?.active ||
+      kbNode.m_rightTrackpad?.active ||
+      kbNode.state?.bLeftTrackpadActive ||
+      kbNode.state?.bRightTrackpadActive,
+    );
+    toggleAttr(panel, "data-kb-pad-active", anyPadActive);
+
+    if (!this.patchedKbNodes.has(kbNode)) {
+      const origHover = typeof kbNode.OnTrackpadHover === "function" ? kbNode.OnTrackpadHover : undefined;
+      const origAnalog =
+        typeof kbNode.OnTrackpadAnalogInternal === "function" ? kbNode.OnTrackpadAnalogInternal : undefined;
+
+      if (origHover) {
+        kbNode.OnTrackpadHover = (prevEl: HTMLElement | undefined, nextEl: HTMLElement | undefined) => {
+          const res = origHover.call(kbNode, prevEl, nextEl);
+          if (prevEl !== nextEl) {
+            prevEl?.removeAttribute?.("data-kb-pad-hover");
+            if (!this.disposed && nextEl && kbNode.m_keyboardDiv?.hasAttribute?.("data-kb-osk-panel")) {
+              nextEl.setAttribute("data-kb-pad-hover", "1");
+            }
+          }
+          return res;
+        };
+      }
+
+      if (origAnalog) {
+        kbNode.OnTrackpadAnalogInternal = (
+          padState: any,
+          padIdx: number,
+          active: boolean,
+          x: number,
+          y: number,
+          controller: number,
+        ) => {
+          const livePanel = kbNode.m_keyboardDiv as HTMLElement | undefined;
+          if (!this.disposed && active && livePanel?.hasAttribute?.("data-kb-osk-panel")) {
+            for (const raw of Array.from(livePanel.children)) {
+              const ch = raw as HTMLElement;
+              if (
+                ch.nodeType === 1 &&
+                ch.tagName === "DIV" &&
+                !ch.hasAttribute("data-kb-pad-layer") &&
+                !ch.hasAttribute("data-kb-row") &&
+                !ch.hasAttribute("data-kb-ime-row") &&
+                !ch.hasAttribute("data-kb-injected") &&
+                ch.childElementCount === 1 &&
+                ch.firstElementChild?.tagName?.toLowerCase() === "svg"
+              ) {
+                ch.setAttribute("data-kb-pad-layer", "1");
+              }
+            }
+          }
+          const res = origAnalog.call(kbNode, padState, padIdx, active, x, y, controller);
+          if (!this.disposed && livePanel?.hasAttribute?.("data-kb-osk-panel")) {
+            const nowActive = Boolean(kbNode.m_leftTrackpad?.active || kbNode.m_rightTrackpad?.active);
+            toggleAttr(livePanel, "data-kb-pad-active", nowActive);
+            if (!nowActive) {
+              for (const h of Array.from(livePanel.querySelectorAll<HTMLElement>("[data-kb-pad-hover]"))) {
+                h.removeAttribute("data-kb-pad-hover");
+              }
+            }
+          }
+          return res;
+        };
+      }
+
+      this.patchedKbNodes.set(kbNode, { origHover, origAnalog });
     }
   }
 
@@ -826,22 +1357,26 @@ export class OskAppearanceController {
 
   private buildStyleSheetText(): string {
     return `
-/* Prevent SteamOS from unconditionally chopping QAM BrowserView height when floating OSK opens */
-body[data-kb-floating-mode="1"] .vAH3wKorak0-.-eJ3d4HHysw- {
+/* Zero-Hash & O(1) Blink RuleSet-Bucketed Stylesheet */
+body[data-kb-floating-mode="1"] [data-kb-qam-host="1"] {
   height: auto !important;
 }
-body[data-kb-floating-mode="1"] .zubxFHIEp78-:not(.nCn4C6x8X-Y-).-eJ3d4HHysw- {
+body[data-kb-floating-mode="1"] [data-kb-qam-embedded="1"]:not([data-kb-qam-ingame="1"]) {
   height: calc(100% - 80px) !important;
 }
-body[data-kb-floating-mode="1"] .zubxFHIEp78-.nCn4C6x8X-Y-.-eJ3d4HHysw- {
+body[data-kb-floating-mode="1"] [data-kb-qam-embedded="1"][data-kb-qam-ingame="1"] {
   height: 100% !important;
 }
-body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
+body[data-kb-floating-mode="1"] [data-kb-qam-embedded-inner="1"] {
   transform: translateY(var(--kb-qam-lift, 0px));
   transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
+body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
+  pointer-events: none !important;
+}
+
 /* Crucial: -valve-app-region: pass-through lets touch-drag & scroll pass straight through SP into Store/Workshop BrowserView */
-[id="virtual keyboard"][data-kb-floating="1"] {
+[data-kb-floating="1"] {
   position: fixed !important;
   inset: 0 !important;
   width: 100vw !important;
@@ -851,7 +1386,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   background: transparent !important;
   -valve-app-region: pass-through !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] {
+[data-kb-styled="1"] [data-kb-osk-panel="1"] {
   position: relative;
   isolation: isolate;
   background: transparent !important;
@@ -859,7 +1394,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   backdrop-filter: blur(var(--kb-backdrop-blur, 0px));
   -webkit-backdrop-filter: blur(var(--kb-backdrop-blur, 0px));
 }
-[id="virtual keyboard"][data-kb-floating="1"] [data-kb-osk-panel="1"] {
+[data-kb-floating="1"] [data-kb-osk-panel="1"] {
   position: fixed !important;
   right: auto !important;
   bottom: auto !important;
@@ -873,49 +1408,61 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   overflow: visible !important;
   contain: layout style;
 }
-[id="virtual keyboard"][data-kb-floating="1"]:not([data-kb-dragging="1"]) [data-kb-osk-panel="1"] {
+[data-kb-floating="1"]:not([data-kb-dragging="1"]) [data-kb-osk-panel="1"] {
   transform: none !important;
 }
+
 /* 60fps GPU-composited drag mode: zero backdrop-blur framebuffer re-sampling & zero CSS transition lag */
-[id="virtual keyboard"][data-kb-dragging="1"] [data-kb-osk-panel="1"],
-[id="virtual keyboard"][data-kb-dragging="1"] [role="button"][data-key] > div {
+[data-kb-dragging="1"] [data-kb-osk-panel="1"],
+[data-kb-dragging="1"] [data-kb-keycap="1"] {
   transition: none !important;
 }
-[id="virtual keyboard"][data-kb-dragging="1"] [data-kb-osk-panel="1"] {
+[data-kb-dragging="1"] [data-kb-osk-panel="1"] {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
   will-change: transform !important;
 }
 
-/* Suppress white key focus ring in Passive Touch-First mode */
-[id="virtual keyboard"][data-kb-no-focus="1"] [data-kb-osk-panel="1"] {
+/* Width-Adaptive Single-Pad Coverage Span (Frame-0 .Panel fallback + stamped [data-kb-pad-layer="1"]) */
+[data-kb-styled="1"] [data-kb-pad-layer="1"],
+[data-kb-styled="1"] [data-kb-std-layout="1"] > .Panel:not(.Row_0):not(.Row_1):not(.Row_2):not(.Row_3):not(.Row_4):not(.Row_IME) {
+  width: var(--kb-pad-span-pct, 55%) !important;
+}
+
+/* Suppress white key focus ring at rest in Passive Touch-First mode, while keeping active trackpad hover crisp */
+[data-kb-no-focus="1"] [data-kb-osk-panel="1"]:not([data-kb-pad-active="1"]) {
   --key-focused-background-color: var(--key-background-color) !important;
   --key-focused-color: var(--key-color) !important;
   --key-focused-shift-label-color: var(--key-shift-label-color) !important;
 }
-[id="virtual keyboard"][data-kb-no-focus="1"] [role="button"][data-key] > div img {
+[data-kb-no-focus="1"] [data-kb-osk-panel="1"]:not([data-kb-pad-active="1"]) [data-kb-key-img="1"] {
   filter: none !important;
 }
 
 /* Fluid Row & Symmetric Horizontal/Vertical Key Spacing */
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"] {
+[data-kb-styled="1"] [data-kb-row] {
+  background: transparent !important;
+  background-color: transparent !important;
+  margin: 0 !important;
+}
+[data-kb-styled="1"] [data-kb-subpanel="1"] {
   background: transparent !important;
   background-color: transparent !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) {
-  margin: 0 !important;
-}
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] {
+[data-kb-styled="1"] [data-kb-key="1"] {
   padding: var(--kb-key-pad, 1.5px) !important;
   margin: 0 !important;
   box-sizing: border-box !important;
 }
-[id="virtual keyboard"][data-kb-floating="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] {
+[data-kb-floating="1"] [data-kb-row] [data-kb-key="1"] {
   height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
   min-height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
   max-height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div {
+[data-kb-styled="1"] [data-kb-key="1"]:active {
+  z-index: 999 !important;
+}
+[data-kb-styled="1"] [data-kb-keycap="1"] {
   position: relative !important;
   display: flex !important;
   flex-direction: row !important;
@@ -927,6 +1474,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   max-height: none !important;
   margin: 0 !important;
   box-sizing: border-box !important;
+  pointer-events: none !important;
   border-radius: var(--kb-key-radius, 0px) !important;
   border: 1px solid var(--kb-key-border, transparent) !important;
   box-shadow: var(--kb-key-shadow, none) !important;
@@ -934,7 +1482,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
 }
 
 /* Proportional Keycap Typography, Top-Right Secondary Symbols & VKClose Cleanup */
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div > span:last-of-type {
+[data-kb-styled="1"] [data-kb-key-label="1"] {
   font-size: var(--kb-key-font-size, 14.5px) !important;
   line-height: 1.08 !important;
   margin: 0 !important;
@@ -942,12 +1490,11 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   text-align: center !important;
   pointer-events: none !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key] > div > span:first-of-type:not(:last-of-type) + span {
+[data-kb-styled="1"] [data-kb-num-main="1"] {
   font-size: var(--kb-key-num-font-size, 13.4px) !important;
   transform: translateY(2px) !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="ArrowLeft"] > div > span,
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="ArrowRight"] > div > span {
+[data-kb-styled="1"] [data-kb-arrow-span="1"] {
   position: static !important;
   margin: 0 !important;
   transform: none !important;
@@ -956,12 +1503,11 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   align-items: center !important;
   justify-content: center !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="ArrowLeft"] > div > span:empty,
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="ArrowRight"] > div > span:empty {
+[data-kb-styled="1"] [data-kb-arrow-empty="1"],
+[data-kb-styled="1"] [data-kb-close-sub="1"] {
   display: none !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key]:not([data-key="VKClose"]):not([data-key="ArrowLeft"]):not([data-key="ArrowRight"]) > div > .GNi-OsGvbYw-,
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key]:not([data-key="VKClose"]):not([data-key="ArrowLeft"]):not([data-key="ArrowRight"]) > div > span:first-of-type:not(:last-of-type) {
+[data-kb-styled="1"] [data-kb-key-sub="1"] {
   position: absolute !important;
   top: 2px !important;
   right: 3px !important;
@@ -972,33 +1518,23 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   opacity: 0.62 !important;
   pointer-events: none !important;
 }
-/* Hide redundant modal "移动" label on VKClose so only the dismiss-keyboard SVG icon shows */
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="VKClose"] > div > .GNi-OsGvbYw-,
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="VKClose"] > div > span:first-of-type:not(:last-of-type) {
-  display: none !important;
-}
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div svg {
+[data-kb-styled="1"] [data-kb-key-svg="1"] {
   width: var(--kb-key-icon-size, 17px) !important;
   height: var(--kb-key-icon-size, 17px) !important;
   margin: auto !important;
   flex-shrink: 0 !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div img {
+[data-kb-styled="1"] [data-kb-key-img="1"] {
   max-width: var(--kb-key-icon-size, 16px) !important;
   max-height: var(--kb-key-icon-size, 16px) !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="Backspace"] > div > span:last-of-type,
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="Enter"] > div > span:last-of-type,
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="Shift"] > div > span:last-of-type,
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="Tab"] > div > span:last-of-type,
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key="CapsLock"] > div > span:last-of-type,
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] [role="button"][data-key^="SwitchKeys"] > div > span:last-of-type {
+[data-kb-styled="1"] [data-kb-mod-label="1"] {
   font-size: var(--kb-key-mod-font-size, 11px) !important;
   letter-spacing: -0.02em !important;
 }
 
 /* Row_IME Translucent Candidate Pills + Right/Bottom Guard Clear of Backspace */
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME {
+[data-kb-styled="1"] [data-kb-ime-row="1"] {
   min-height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px)) !important;
   max-height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px)) !important;
   margin: 0 0 var(--kb-ime-bottom-gap, 5px) 0 !important;
@@ -1008,7 +1544,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   background: transparent !important;
   background-color: transparent !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div {
+[data-kb-styled="1"] [data-kb-ime-slot="1"] {
   background: transparent !important;
   background-color: transparent !important;
   height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px)) !important;
@@ -1018,7 +1554,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   margin: 0 !important;
   box-sizing: border-box !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div:first-child:not([class*="Col_"]) {
+[data-kb-styled="1"] [data-kb-ime-aux="1"] {
   flex: 0 1 auto !important;
   width: auto !important;
   max-width: 19% !important;
@@ -1026,7 +1562,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   display: flex !important;
   align-items: center !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div:first-child:not([class*="Col_"]) span {
+[data-kb-styled="1"] [data-kb-ime-aux-text="1"] {
   font-size: var(--kb-ime-preedit-size, 10px) !important;
   line-height: 1.15 !important;
   font-weight: 700 !important;
@@ -1037,12 +1573,13 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   text-overflow: ellipsis !important;
   white-space: nowrap !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div[class*="Col_"] {
+[data-kb-styled="1"] [data-kb-ime-cell="1"] {
   flex: 1 1 auto !important;
   width: auto !important;
   min-width: 26px !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div > div {
+[data-kb-styled="1"] [data-kb-ime-pill="1"] {
+  pointer-events: none !important;
   width: 100% !important;
   height: 100% !important;
   min-height: 0 !important;
@@ -1059,10 +1596,10 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   border: 1px solid var(--kb-key-border, rgba(255, 255, 255, 0.13)) !important;
   box-shadow: var(--kb-key-shadow, none) !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div.Col_0 > div {
+[data-kb-styled="1"] [data-kb-ime-primary="1"] {
   border-color: var(--kb-ime-primary-border, rgba(123, 220, 197, 0.48)) !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] .Row_IME > div[class*="Col_"] span {
+[data-kb-styled="1"] [data-kb-ime-text="1"] {
   font-size: var(--kb-ime-font-size, 11.8px) !important;
   line-height: 1.2 !important;
   font-weight: 650 !important;
@@ -1074,52 +1611,35 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   text-overflow: ellipsis !important;
 }
 
-/* iPhone Portrait 10-Column Compact Ergonomic Mode */
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] [role="button"][data-key] img {
+/* iPhone Portrait 10-Column Compact Ergonomic Mode (single O(1) rules) */
+[data-kb-compact="1"] [data-kb-key-img="1"],
+[data-kb-compact="1"] [data-kb-compact-hide="1"] {
   display: none !important;
 }
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="·"],
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="\`"],
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="-"],
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="="],
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_1 [role="button"][data-key="Tab"],
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_1 [role="button"][data-key="["],
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_1 [role="button"][data-key="]"],
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_1 [role="button"][data-key="\\\\"],
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_2 [role="button"][data-key="CapsLock"],
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_2 [role="button"][data-key=";"],
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_2 [role="button"][data-key="'"],
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_3 [role="button"][data-key="/"],
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_4 [role="button"][data-key="VKPaste"] {
-  display: none !important;
-}
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_3 [role="button"][data-key="Shift"]:not([data-key-col="0"]) {
-  display: none !important;
-}
-[id="virtual keyboard"][data-kb-floating="1"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key][data-key-row="0"] {
+[data-kb-floating="1"][data-kb-compact="1"] [data-kb-row0-key="1"] {
   height: calc(var(--kb-key-height, 42px) * 0.96 + var(--kb-key-gap, 4px)) !important;
   min-height: calc(var(--kb-key-height, 42px) * 0.96 + var(--kb-key-gap, 4px)) !important;
   max-height: calc(var(--kb-key-height, 42px) * 0.96 + var(--kb-key-gap, 4px)) !important;
 }
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_0 [role="button"][data-key="Backspace"] {
+[data-kb-compact="1"] [data-kb-compact-bs="1"] {
   flex-grow: 0 !important;
   width: 14.5% !important;
 }
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_2 {
+[data-kb-compact="1"] [data-kb-row="2"] {
   padding-left: 2.6% !important;
   box-sizing: border-box !important;
 }
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_2 [role="button"][data-key="Enter"] {
+[data-kb-compact="1"] [data-kb-compact-enter="1"] {
   flex-grow: 0 !important;
   width: 11.4% !important;
 }
-[id="virtual keyboard"][data-kb-compact="1"] [data-kb-osk-panel="1"] .Row_3 [role="button"][data-key="Shift"][data-key-col="0"] {
+[data-kb-compact="1"] [data-kb-compact-lshift="1"] {
   flex-grow: 0 !important;
   width: 12.2% !important;
 }
 
 /* Underlay Stack: Wallpaper -> Dimming Scrim -> Reserved Voice Waveform Light-Guide */
-[id="virtual keyboard"][data-kb-styled="1"] .kb-osk-underlay-stack {
+[data-kb-styled="1"] .kb-osk-underlay-stack {
   position: absolute;
   inset: 0;
   z-index: -1;
@@ -1127,7 +1647,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   overflow: hidden;
   pointer-events: none;
 }
-[id="virtual keyboard"][data-kb-styled="1"] .kb-osk-layer-wallpaper {
+[data-kb-styled="1"] .kb-osk-layer-wallpaper {
   position: absolute;
   inset: 0;
   background-image: var(--kb-wallpaper-url, none);
@@ -1138,12 +1658,12 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   transform: scale(var(--kb-wallpaper-overscan, 1));
   transform-origin: center;
 }
-[id="virtual keyboard"][data-kb-styled="1"] .kb-osk-layer-scrim {
+[data-kb-styled="1"] .kb-osk-layer-scrim {
   position: absolute;
   inset: 0;
   background: var(--kb-scrim-fill, rgba(35, 38, 46, 1));
 }
-[id="virtual keyboard"][data-kb-styled="1"] .kb-osk-layer-voice {
+[data-kb-styled="1"] .kb-osk-layer-voice {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -1151,38 +1671,30 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   opacity: 0;
   transition: opacity 160ms ease;
 }
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-voice-active="1"] .kb-osk-layer-voice {
+[data-kb-styled="1"][data-kb-voice-active="1"] .kb-osk-layer-voice {
   opacity: 1;
 }
-[id="virtual keyboard"][data-kb-styled="1"] [data-kb-osk-panel="1"] > .Panel {
-  background: transparent !important;
-  background-color: transparent !important;
-}
-[id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key][class*="Touched"],
-[id="virtual keyboard"][data-kb-styled="1"] [role="button"][data-key]:active {
-  z-index: 999 !important;
-}
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div {
+
+/* Theme Key Colors & O(1) Trackpad Hover Highlight */
+[data-kb-custom-colors="1"] [data-kb-keycap="1"] {
   background-color: var(--kb-key-bg) !important;
   color: var(--kb-key-fg) !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key="Shift"] > div,
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key="Backspace"] > div,
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key="Enter"] > div,
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key="Tab"] > div,
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key="CapsLock"] > div,
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key="ArrowLeft"] > div,
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key="ArrowRight"] > div,
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key^="VK"] > div,
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="1"] [data-kb-osk-panel="1"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key^="SwitchKeys"] > div {
+[data-kb-custom-colors="1"] [data-kb-meta-keycap="1"] {
   background-color: var(--kb-meta-key-bg) !important;
 }
-[id="virtual keyboard"][data-kb-styled="1"][data-kb-custom-colors="0"] [class*="Row_"]:not(.Row_IME) [role="button"][data-key] > div {
+[data-kb-custom-colors="1"] [data-kb-osk-panel="1"][data-kb-pad-active="1"] [data-kb-pad-hover="1"] > [data-kb-keycap="1"],
+[data-kb-custom-colors="1"] [data-kb-osk-panel="1"][data-kb-pad-active="1"] [data-kb-pad-hover="1"] > [data-kb-ime-pill="1"] {
+  background-color: color-mix(in srgb, var(--kb-accent-color, #62d9f5) 36%, var(--kb-key-bg, rgba(46, 55, 70, 0.92))) !important;
+  border-color: color-mix(in srgb, var(--kb-accent-color, #62d9f5) 76%, rgba(255, 255, 255, 0.36)) !important;
+  color: #ffffff !important;
+}
+[data-kb-custom-colors="0"] [data-kb-keycap="1"] {
   opacity: var(--kb-native-key-opacity, 1);
 }
 
 /* Non-Intrusive Auto-Dimming Top Drag Handle */
-[id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar {
+[data-kb-floating="1"] .kb-osk-dragbar {
   position: absolute;
   top: -16px;
   left: 50%;
@@ -1204,7 +1716,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   z-index: 20;
   transition: background 170ms ease, border-color 170ms ease, box-shadow 170ms ease, transform 170ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-[id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar::after {
+[data-kb-floating="1"] .kb-osk-dragbar::after {
   content: "";
   width: 34px;
   height: 3px;
@@ -1213,24 +1725,24 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
   transition: width 170ms cubic-bezier(0.22, 1, 0.36, 1), height 170ms ease, background 170ms ease, box-shadow 170ms ease, opacity 170ms ease;
 }
-[id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar:hover:not(.is-dragging):not(:active) {
+[data-kb-floating="1"] .kb-osk-dragbar:hover:not(.is-dragging):not(:active) {
   background: rgba(15, 20, 29, 0.36);
   border-color: rgba(255, 255, 255, 0.11);
 }
-[id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar:hover:not(.is-dragging):not(:active)::after {
+[data-kb-floating="1"] .kb-osk-dragbar:hover:not(.is-dragging):not(:active)::after {
   width: 40px;
   background: rgba(235, 243, 252, 0.58);
 }
-[id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar.is-dragging,
-[id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar:active {
+[data-kb-floating="1"] .kb-osk-dragbar.is-dragging,
+[data-kb-floating="1"] .kb-osk-dragbar:active {
   cursor: grabbing;
   background: rgba(14, 19, 28, 0.94);
   border-color: rgba(255, 255, 255, 0.24);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.54);
   transform: translateX(-50%) scale(1.04);
 }
-[id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar.is-dragging::after,
-[id="virtual keyboard"][data-kb-floating="1"] .kb-osk-dragbar:active::after {
+[data-kb-floating="1"] .kb-osk-dragbar.is-dragging::after,
+[data-kb-floating="1"] .kb-osk-dragbar:active::after {
   width: 46px;
   height: 4px;
   background: var(--kb-accent-color, #62d9f5);
@@ -1401,7 +1913,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
       const qamActive = Boolean(qamOpen && this.isKeyboardOwnedByQam(vkm, doc, qamDoc, false));
       const hr = qamActive ? host?.getBoundingClientRect() : undefined;
       const isExpanded =
-        Boolean(host?.classList?.contains("Zvt57afU2Ro-")) || Boolean(hr && hr.width > 500 && hr.left < 50);
+        Boolean(hr && hr.width > 500 && hr.left < 120) || Boolean(qamDoc?.querySelector(".QAMFriendExpanded"));
       const qamLeft = isExpanded ? 0 : 506;
       const qamRight = hr && hr.right > qamLeft ? hr.right : 854;
       const qamTop = hr && hr.height > 100 ? hr.top : 40;
@@ -1574,6 +2086,7 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
       panel.style.removeProperty("left");
       panel.style.removeProperty("top");
       panel.style.removeProperty("transform");
+      kbRoot.style.setProperty("--kb-pad-span-pct", "55%");
       return;
     }
     const vw = win.innerWidth || 854;
@@ -1589,6 +2102,8 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
       customY: this.cfg.customY,
     });
     panel.style.setProperty("width", `${prelim.targetWidth}px`, "important");
+    const spanRatio = computeTrackpadSpanRatio(prelim.targetWidth, vw);
+    kbRoot.style.setProperty("--kb-pad-span-pct", `${Number((spanRatio * 100).toFixed(2))}%`);
     const actualHeight = panel.offsetHeight || 214;
     const imeExtraH = this.measureImeExtraHeight(panel);
     const keysBodyHeight = Math.max(120, actualHeight - imeExtraH);
@@ -1627,8 +2142,20 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
       this.dragCleanups.delete(panel);
       this.focusGuardCleanups.get(panel)?.();
       this.focusGuardCleanups.delete(panel);
+      this.panelObservers.get(panel)?.disconnect();
+      this.panelObservers.delete(panel);
       this.panelResizers.get(panel)?.disconnect();
       this.panelResizers.delete(panel);
+      const kbNode = this.findKeyboardStateNode(kbRoot);
+      if (kbNode) {
+        const rec = this.patchedKbNodes.get(kbNode);
+        if (rec) {
+          if (rec.origHover) kbNode.OnTrackpadHover = rec.origHover;
+          if (rec.origAnalog) kbNode.OnTrackpadAnalogInternal = rec.origAnalog;
+          this.patchedKbNodes.delete(kbNode);
+        }
+      }
+      unstampKeyboardStructure(panel);
       panel.removeAttribute("data-kb-osk-panel");
       panel.style.removeProperty("width");
       panel.style.removeProperty("left");
@@ -1756,8 +2283,11 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
         kbRoot.style.setProperty("--kb-trail-left", theme.trailLeftHex);
         kbRoot.style.setProperty("--kb-trail-right", theme.trailRightHex);
         kbRoot.style.setProperty("--kb-voice-wave-color", theme.waveformHex);
+        const initSpanRatio = floatingHere ? computeTrackpadSpanRatio(effWidthPct, 100) : 0.55;
+        kbRoot.style.setProperty("--kb-pad-span-pct", `${Number((initSpanRatio * 100).toFixed(2))}%`);
         panel.style.setProperty("--key-pointer-background-color", rgbaString(theme.accentRgb, this.cfg.pointerOpacity));
 
+        this.reconcileKeyboardStructureAndHooks(kbRoot, panel);
         this.ensureUnderlayStack(doc, panel);
         this.ensureDragBar(instance, doc, kbRoot, panel, floatingHere && this.cfg.dragBarEnabled);
         this.reconcilePassiveTouchFocus(instance, doc, kbRoot, panel, passiveFocusHere);
@@ -1779,6 +2309,30 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
       }
       this.reconcileAdaptiveQamLift(instance, doc, activePanel, floatingHere);
     }
+    for (const [p, cleanup] of Array.from(this.focusGuardCleanups.entries())) {
+      if (!p.isConnected) {
+        cleanup();
+        this.focusGuardCleanups.delete(p);
+      }
+    }
+    for (const [p, cleanup] of Array.from(this.dragCleanups.entries())) {
+      if (!p.isConnected) {
+        cleanup();
+        this.dragCleanups.delete(p);
+      }
+    }
+    for (const [p, obs] of Array.from(this.panelObservers.entries())) {
+      if (!p.isConnected) {
+        obs.disconnect();
+        this.panelObservers.delete(p);
+      }
+    }
+    for (const [p, ro] of Array.from(this.panelResizers.entries())) {
+      if (!p.isConnected) {
+        ro.disconnect();
+        this.panelResizers.delete(p);
+      }
+    }
     triggerKeyboardGeometryScan();
   }
 
@@ -1794,8 +2348,19 @@ body[data-kb-floating-mode="1"] .zubxFHIEp78- > * {
     for (const obs of this.observedDocs.values()) obs.disconnect();
     this.observedDocs.clear();
 
+    for (const obs of this.panelObservers.values()) obs.disconnect();
+    this.panelObservers.clear();
+
     for (const ro of this.panelResizers.values()) ro.disconnect();
     this.panelResizers.clear();
+
+    for (const host of Array.from(this.taggedQamHosts)) {
+      host.removeAttribute("data-kb-qam-host");
+      host.removeAttribute("data-kb-qam-embedded");
+      host.removeAttribute("data-kb-qam-ingame");
+      host.firstElementChild?.removeAttribute("data-kb-qam-embedded-inner");
+    }
+    this.taggedQamHosts.clear();
 
     for (const fn of this.dragCleanups.values()) fn();
     this.dragCleanups.clear();

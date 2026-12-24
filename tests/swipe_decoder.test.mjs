@@ -4,6 +4,7 @@ import { crossesKey, smoothPath } from "../src/swipe/feedback.ts";
 import {
   acquireLongPressDelayHook,
   computeCoordinateScales,
+  computeTrackpadSpanRatio,
   DualPadSwipeCapture,
   ENGLISH_EXTENDED_LONG_PRESS_MS,
   EXTENDED_LONG_PRESS_MS,
@@ -761,6 +762,108 @@ test("Live -200px SteamOS keyboard float syncs geometry on touchstart without Re
   assert.equal(completed.length, 1);
   assert.equal(currentGeom.keys.find(k => k.key === "q").y, 345);
   assert.equal(completed[0].points.touch.length, 4, "5 micro-jitter frames must be deduplicated");
+
+  capture.dispose();
+});
+
+test("Width-adaptive single-pad span (55% -> 100%) projects floating m_keyboardDiv 0..100% and commits single-pad swipes in 0ms", async () => {
+  // 1. Verify monotonic width-adaptive span curve
+  assert.equal(computeTrackpadSpanRatio(854, 854), 0.55);
+  assert.equal(computeTrackpadSpanRatio(100, 100), 0.55);
+  const midSpan = computeTrackpadSpanRatio(649, 854); // 76% balanced-float
+  assert.ok(midSpan > 0.74 && midSpan < 0.79, `expected ~0.763 at 76%, got ${midSpan}`);
+  assert.equal(computeTrackpadSpanRatio(512, 854), 1.0); // 60%
+  assert.equal(computeTrackpadSpanRatio(461, 854), 1.0); // 54% phone-compact
+
+  // 2. Build a 54% phone-compact floating panel (461x228 at x=197, y=298) inside 854x534 fullscreen root
+  const panelRect = { x: 197, y: 298, width: 461, height: 228 };
+  const rows = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
+  const keys = [];
+  const keyW = 42;
+  const keyH = 40;
+  rows.forEach((row, rIdx) =>
+    [...row].forEach((ch, cIdx) =>
+      keys.push({
+        key: ch,
+        x: panelRect.x + 6 + cIdx * 45 + rIdx * 10,
+        y: panelRect.y + 44 + rIdx * 44,
+        width: keyW,
+        height: keyH,
+      }),
+    ),
+  );
+  const floatingGeom = { keys, medianWidth: keyW, touchScale: 1, rectToViewportScale: 1 };
+
+  // Both left AND right trackpad span full [197 .. 658] when spanRatio === 1.0
+  const leftFarLeft = projectTrackpadAnalog("left", -1, 0, panelRect, 1.25, 1.0);
+  const leftFarRight = projectTrackpadAnalog("left", 1, 0, panelRect, 1.25, 1.0);
+  const rightFarLeft = projectTrackpadAnalog("right", -1, 0, panelRect, 1.25, 1.0);
+  const rightFarRight = projectTrackpadAnalog("right", 1, 0, panelRect, 1.25, 1.0);
+  assert.equal(leftFarLeft.x, panelRect.x);
+  assert.equal(leftFarRight.x, panelRect.x + panelRect.width);
+  assert.equal(rightFarLeft.x, panelRect.x);
+  assert.equal(rightFarRight.x, panelRect.x + panelRect.width);
+
+  const env = makeFakePadEnvironment(floatingGeom);
+  // Override binding.root to 854x534 fullscreen container and m_keyboardDiv to 461x228 floating panel!
+  env.binding.root.getBoundingClientRect = () => ({ x: 0, y: 0, width: 854, height: 534 });
+  const floatingPanelEl = {
+    isConnected: true,
+    getBoundingClientRect: () => panelRect,
+  };
+  env.keyboard.m_keyboardDiv = floatingPanelEl;
+
+  const completed = [];
+  const capture = new DualPadSwipeCapture(env.binding, floatingGeom, {
+    onComplete: tr => completed.push(tr),
+  });
+
+  // 3. Single-pad full-keyboard swipe using ONLY Right trackpad from far-left q -> e -> i -> far-right p
+  // (Left pad is completely untouched -> must commit synchronously in 0ms on release!)
+  env.touchDown("right");
+  // Frame-1 before Valve Pe mounts (`active === false`): rawX=-0.78 must project into floating panel q (NOT 854px root!)
+  env.keyboard.m_rightTrackpad.active = false;
+  const qCenter = centerOf(floatingGeom, "q");
+  const rawYForRow1 = ((panelRect.y + panelRect.height * 0.5 - qCenter.y) / (panelRect.height * 0.5)) / 1.25;
+  const rawXForQ = (((qCenter.x - panelRect.x) / panelRect.width) * 2 - 1) / 1.25;
+  // Trigger raw analog while Pe unmounted, then click down via raw button 22 (RPAD_CLICK)
+  env.hoverMove("right", qCenter, 0, rawXForQ, rawYForRow1);
+  env.keyboard.m_rightTrackpad.active = false;
+  const qDown = env.pressDown("right", "q", { extended: true });
+  assert.equal(qDown.prevented, true);
+
+  for (const ch of ["w", "e", "r", "u", "i", "o", "p"]) {
+    const pt = centerOf(floatingGeom, ch);
+    const rx = (((pt.x - panelRect.x) / panelRect.width) * 2 - 1) / 1.25;
+    env.hoverMove("right", pt, 0, rx, rawYForRow1);
+  }
+
+  env.pressUp("right", qDown.el);
+  // Must commit IMMEDIATELY (0ms, zero setTimeout wait!) because spanRatio === 1.0 and left pad is untouched
+  assert.equal(completed.length, 1, "single-pad full-coverage swipe must commit in 0ms on release");
+  assert.equal(completed[0].points.right.length >= 4, true);
+  assert.equal(completed[0].points.left.length, 0);
+  env.touchUp("right");
+
+  // 4. When BOTH pads are touched on the narrow keyboard, cooperative 210ms handoff is preserved!
+  env.touchDown("left");
+  env.touchDown("right");
+  env.hoverMove("left", centerOf(floatingGeom, "q"), 0, -0.7, rawYForRow1);
+  const bDown1 = env.pressDown("left", "q", { extended: true });
+  env.hoverMove("left", centerOf(floatingGeom, "e"), 0, -0.35, rawYForRow1);
+  env.pressUp("left", bDown1.el);
+  // Must NOT commit at 0ms while right thumb is actively touching & about to take over
+  assert.equal(completed.length, 1, "cooperative bimanual handoff must wait when opposite pad is touched");
+
+  env.hoverMove("right", centerOf(floatingGeom, "i"), 0, 0.42, rawYForRow1);
+  const bDown2 = env.pressDown("right", "i", { extended: true });
+  env.hoverMove("right", centerOf(floatingGeom, "p"), 0, 0.75, rawYForRow1);
+  env.pressUp("right", bDown2.el);
+  env.touchUp("left");
+  env.touchUp("right");
+  // Now both hands released and untouched -> commits immediately!
+  assert.equal(completed.length, 2);
+  assert.ok(completed[1].points.left.length >= 2 && completed[1].points.right.length >= 2);
 
   capture.dispose();
 });
