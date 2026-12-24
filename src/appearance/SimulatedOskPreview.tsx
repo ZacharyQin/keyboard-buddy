@@ -1,5 +1,5 @@
-import { Focusable, NavEntryPositionPreferences } from "@decky/ui";
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { Focusable, NavEntryPositionPreferences, TextField } from "@decky/ui";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { getKeyboardWallpaperData, previewCandidates, previewSwipeDecode } from "../backend";
 import { getLocale, t } from "../i18n";
 import { KeyboardFeedback, type FeedbackKey } from "../swipe/feedback";
@@ -266,6 +266,9 @@ export function SimulatedOskPreview({
 }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const oskRef = useRef<HTMLDivElement | null>(null);
+  const hudInputWrapRef = useRef<HTMLDivElement | null>(null);
+  const fallbackVkRef = useRef<any>(null);
+  const [realOskOpen, setRealOskOpen] = useState(false);
   const leftPadLayerRef = useRef<HTMLDivElement | null>(null);
   const rightPadLayerRef = useRef<HTMLDivElement | null>(null);
   const leftPadCursorRef = useRef<SVGSVGElement | null>(null);
@@ -1762,11 +1765,41 @@ export function SimulatedOskPreview({
       hasNativeTpInput: Boolean(tpInput),
       hasSteamClientInput: Boolean(steamClientInput),
     };
-    syncActionset();
-    const watchdog = setInterval(syncActionset, 1000);
+    const syncAll = () => {
+      if (disposed) return;
+      setRealOskOpen(isAnyRealVkmShowing());
+      syncActionset();
+    };
+    const vkmUnsubs: Array<() => void> = [];
+    let reopenTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      for (const uiWin of steamUiStore?.m_WindowStore?.SteamUIWindows || []) {
+        const subObj = uiWin?.VirtualKeyboardManager?.m_bIsVirtualKeyboardShowing;
+        if (subObj && typeof subObj.Subscribe === "function") {
+          const sub = subObj.Subscribe(() => {
+            syncAll();
+            if (reopenTimer !== undefined) clearTimeout(reopenTimer);
+            reopenTimer = setTimeout(syncAll, 70);
+          });
+          vkmUnsubs.push(() => {
+            try {
+              sub?.Unsubscribe?.();
+              sub?.unsubscribe?.();
+              if (typeof sub === "function") sub();
+            } catch {
+              /* ignore */
+            }
+          });
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    syncAll();
+    const watchdog = setInterval(syncAll, 1000);
     const scroller = stageEl.closest(".kb-wysiwyg-studio") || stageEl.parentElement;
     scroller?.addEventListener("scroll", syncActionset, { passive: true });
-    doc.addEventListener("visibilitychange", syncActionset);
+    doc.addEventListener("visibilitychange", syncAll);
 
     const unreg = (h: any) => {
       try {
@@ -1784,8 +1817,10 @@ export function SimulatedOskPreview({
         cursorRafId = undefined;
       }
       clearInterval(watchdog);
+      if (reopenTimer !== undefined) clearTimeout(reopenTimer);
+      for (const fn of vkmUnsubs) fn();
       scroller?.removeEventListener("scroll", syncActionset);
-      doc.removeEventListener("visibilitychange", syncActionset);
+      doc.removeEventListener("visibilitychange", syncAll);
       clearHandoff();
       clearXBtnTimers();
       clearBackspaceTimers("left");
@@ -1813,32 +1848,122 @@ export function SimulatedOskPreview({
 
   const activeComposingText = stagedWord || (tapPinyin ? simPreedit || tapPinyin : "");
   const hasContent = Boolean(typedText || activeComposingText);
-  const needComposingSpace =
-    Boolean(typedText && activeComposingText) &&
-    /[A-Za-z0-9]$/.test(typedText) &&
-    /^[A-Za-z0-9]/.test(activeComposingText);
+
+  const resolvePrimaryVkm = (): any => {
+    const doc = stageRef.current?.ownerDocument || document;
+    const win = (doc.defaultView || (typeof window !== "undefined" ? window : undefined)) as any;
+    const sharedWin = typeof window !== "undefined" ? (window as any) : undefined;
+    for (const w of [sharedWin, sharedWin?.opener, win?.opener, win].filter(Boolean)) {
+      const windows = w?.SteamUIStore?.m_WindowStore?.SteamUIWindows;
+      if (Array.isArray(windows) && windows.length > 0) {
+        for (const uw of windows) {
+          if (uw?.VirtualKeyboardManager && !uw?.IsStandaloneKeyboardWindow?.() && !uw?.IsDesktopOverlayWindow?.()) {
+            return uw.VirtualKeyboardManager;
+          }
+        }
+        if (windows[0]?.VirtualKeyboardManager) return windows[0].VirtualKeyboardManager;
+      }
+    }
+    return undefined;
+  };
+
+  const clearAllHudText = () => {
+    pinyinReqRef.current += 1;
+    swipeReqRef.current += 1;
+    setTypedText("");
+    clearActiveIme();
+  };
+
+  const toggleRealOsk = () => {
+    const vkm = resolvePrimaryVkm();
+    const inputEl = hudInputWrapRef.current?.querySelector<HTMLInputElement>("input") || null;
+    if (isSteamVkmShowing(vkm)) {
+      try {
+        vkm?.SetVirtualKeyboardHidden?.();
+        inputEl?.blur?.();
+      } catch {
+        /* ignore */
+      }
+      setRealOskOpen(false);
+      return;
+    }
+
+    const pending = stagedWord || (simLang === "zh" && tapPinyin ? simCands[0] || tapPinyin : "");
+    if (pending) {
+      setTypedText((prev) => appendCommittedWord(prev, pending));
+    }
+    clearActiveIme();
+
+    try {
+      inputEl?.focus?.();
+      inputEl?.click?.();
+    } catch {
+      /* ignore */
+    }
+
+    setTimeout(() => {
+      const liveVkm = resolvePrimaryVkm();
+      if (!liveVkm) return;
+      if (!isSteamVkmShowing(liveVkm)) {
+        try {
+          if (!fallbackVkRef.current && typeof liveVkm.CreateVirtualKeyboardRef === "function") {
+            fallbackVkRef.current = liveVkm.CreateVirtualKeyboardRef({
+              onEnterKeyPress: () => liveVkm.SetVirtualKeyboardHidden?.(),
+              BIsElementValidForInput: () => Boolean(hudInputWrapRef.current?.isConnected),
+            });
+          }
+          inputEl?.focus?.();
+          if (fallbackVkRef.current?.ShowModalKeyboard && effFloating) {
+            fallbackVkRef.current.ShowModalKeyboard();
+          } else if (fallbackVkRef.current?.ShowVirtualKeyboard) {
+            fallbackVkRef.current.ShowVirtualKeyboard();
+          } else {
+            liveVkm.SetVirtualKeyboardVisible?.();
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      setRealOskOpen(isSteamVkmShowing(liveVkm));
+    }, 24);
+  };
+
+  const scaleBadgePct = Math.round(unitScale * 100);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       <div ref={stageRef} className="kb-sim-stage" aria-label={t("appearancePreviewStage")}>
-        {/* Minimalist Top-Centered Typed Output Display */}
-        <div className="kb-sim-hud">
-          <div className={`kb-sim-hud-output${hasContent ? " has-text" : ""}`}>
-            <span className={`kb-sim-hud-typed${hasContent ? "" : " is-placeholder"}`}>
-              {hasContent ? (
-                <>
-                  {typedText}
-                  {activeComposingText && (
-                    <span className="kb-sim-hud-composing">
-                      {needComposingSpace ? " " : ""}
-                      {activeComposingText}
-                    </span>
-                  )}
-                </>
-              ) : (
-                t("simPreviewPlaceholder")
-              )}
-            </span>
+        {/* Top Interactive HUD: Live Scale Ratio + Click-to-Summon Real 1:1 OSK Input + Direct 1:1 Toggle Button */}
+        <Focusable
+          className="kb-sim-hud"
+          flow-children="row"
+          navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
+        >
+          <span className="kb-sim-hud-scale" aria-hidden="true">
+            {t("simHudScaleBadge", { pct: scaleBadgePct })}
+          </span>
+
+          <div
+            ref={hudInputWrapRef}
+            className={`kb-sim-hud-output${hasContent ? " has-text" : ""}${realOskOpen ? " is-live-osk" : ""}`}
+            onClick={() => {
+              if (!realOskOpen) {
+                const pending = stagedWord || (simLang === "zh" && tapPinyin ? simCands[0] || tapPinyin : "");
+                if (pending) setTypedText((prev) => appendCommittedWord(prev, pending));
+                clearActiveIme();
+              }
+            }}
+          >
+            <div className="kb-field-core kb-sim-hud-input-core">
+              <TextField
+                value={typedText}
+                {...({ placeholder: t("simPreviewPlaceholder") } as Record<string, unknown>)}
+                onChange={(ev: ChangeEvent<HTMLInputElement>) => setTypedText(ev.target.value)}
+              />
+            </div>
+            {!realOskOpen && activeComposingText && (
+              <span className="kb-sim-hud-composing">{activeComposingText}</span>
+            )}
             {hasContent && (
               <Focusable
                 noFocusRing
@@ -1846,30 +1971,33 @@ export function SimulatedOskPreview({
                 role="button"
                 aria-label={t("commonClear")}
                 onOKActionDescription={t("commonClear")}
-                onActivate={() => {
-                  pinyinReqRef.current += 1;
-                  swipeReqRef.current += 1;
-                  setTypedText("");
-                  clearActiveIme();
-                }}
-                onOKButton={() => {
-                  pinyinReqRef.current += 1;
-                  swipeReqRef.current += 1;
-                  setTypedText("");
-                  clearActiveIme();
-                }}
-                onClick={() => {
-                  pinyinReqRef.current += 1;
-                  swipeReqRef.current += 1;
-                  setTypedText("");
-                  clearActiveIme();
+                onActivate={clearAllHudText}
+                onOKButton={clearAllHudText}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  clearAllHudText();
                 }}
               >
                 ×
               </Focusable>
             )}
           </div>
-        </div>
+
+          <Focusable
+            noFocusRing
+            className={`kb-sim-hud-realbtn${realOskOpen ? " active" : ""}`}
+            role="button"
+            aria-pressed={realOskOpen}
+            aria-label={t(realOskOpen ? "simHideRealOsk" : "simOpenRealOsk")}
+            onOKActionDescription={t(realOskOpen ? "simHideRealOsk" : "simOpenRealOsk")}
+            onActivate={toggleRealOsk}
+            onOKButton={toggleRealOsk}
+            onClick={toggleRealOsk}
+          >
+            <SimKeyIcon kind="dismiss" size={11} />
+            <span>{t(realOskOpen ? "simHideRealOsk" : "simOpenRealOsk")}</span>
+          </Focusable>
+        </Focusable>
 
         {/* Colorful Mock Steam Workshop Backdrop */}
         <div className="kb-sim-backdrop" aria-hidden="true">
@@ -1918,7 +2046,7 @@ export function SimulatedOskPreview({
         {/* Live Simulated Keyboard Panel */}
         <div
           ref={oskRef}
-          className={`kb-sim-osk${effFloating ? " floating" : " docked"}`}
+          className={`kb-sim-osk${effFloating ? " floating" : " docked"}${realOskOpen ? " is-yielded" : ""}`}
           data-sim-stock-hover={pureStock || theme.respectNativeColors ? "1" : "0"}
           style={{
             ...(effFloating

@@ -1233,62 +1233,129 @@ export const kbStyles = `
 }
 .kb-fullpage .kb-sim-hud {
   position: relative;
-  z-index: 2;
+  z-index: 14;
   height: 28px;
-  padding: 0 12px;
-  background: rgba(6, 10, 16, 0.62);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  padding: 0 8px;
+  gap: 6px;
+  background: rgba(6, 10, 16, 0.68);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.075);
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: space-between;
+}
+.kb-fullpage .kb-sim-hud-scale {
+  flex-shrink: 0;
+  font-family: var(--kb-mono);
+  font-size: 9px;
+  font-weight: 750;
+  color: var(--kb-muted);
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  padding: 1px 7px;
+  line-height: 15px;
+  user-select: none;
 }
 .kb-fullpage .kb-sim-hud-output {
   position: relative;
+  flex: 1 1 0;
+  min-width: 140px;
+  max-width: 460px;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-width: 160px;
-  max-width: 76%;
-  height: 20px;
-  padding: 0 12px;
+  gap: 5px;
+  height: 21px;
+  padding: 0 9px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.045);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  transition: border-color 140ms ease, background 140ms ease;
+  background: rgba(255, 255, 255, 0.048);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
 }
 .kb-fullpage .kb-sim-hud-output.has-text {
-  background: rgba(12, 18, 28, 0.72);
-  border-color: rgba(123, 220, 197, 0.34);
+  background: rgba(12, 18, 28, 0.78);
+  border-color: rgba(123, 220, 197, 0.36);
 }
-.kb-fullpage .kb-sim-hud-typed {
-  font-size: 11px;
+.kb-fullpage .kb-sim-hud-output:is(:focus-within, .gpfocus, .gpfocuswithin),
+.kb-fullpage .kb-sim-hud-output.is-live-osk {
+  background: rgba(10, 17, 27, 0.92);
+  border-color: rgba(98, 217, 245, 0.85);
+  box-shadow: 0 0 0 1.5px rgba(98, 217, 245, 0.38);
+}
+.kb-fullpage .kb-sim-hud-input-core {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 19px;
+}
+.kb-fullpage .kb-sim-hud-input-core input,
+.kb-fullpage .kb-sim-hud-input-core input.DialogInput {
+  height: 19px !important;
+  min-height: 19px !important;
+  font-size: 10.5px !important;
+  font-weight: 650 !important;
+  line-height: 19px !important;
+  text-align: center !important;
+  color: #f3f8ff !important;
+  padding: 0 2px !important;
+}
+.kb-fullpage .kb-sim-hud-input-core input::placeholder {
+  font-size: 9.6px !important;
+  font-weight: 500 !important;
+  color: rgba(188, 202, 219, 0.54) !important;
+}
+.kb-fullpage .kb-sim-hud-composing {
+  flex-shrink: 0;
+  font-size: 10px;
   font-weight: 700;
-  color: #f3f8ff;
-  text-align: center;
+  color: var(--kb-cyan);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  max-width: 110px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.kb-fullpage .kb-sim-hud-typed.is-placeholder {
-  font-size: 9.8px;
-  font-weight: 500;
-  color: rgba(188, 202, 219, 0.48);
-}
-.kb-fullpage .kb-sim-hud-composing {
-  color: var(--kb-cyan);
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
 .kb-fullpage .kb-sim-hud-clear {
-  font-size: 11px;
+  flex-shrink: 0;
+  font-size: 11.5px;
   line-height: 1;
   color: var(--kb-muted);
   cursor: pointer;
-  padding: 0 2px;
+  padding: 1px 3px;
 }
 .kb-fullpage .kb-sim-hud-clear:hover {
   color: var(--kb-coral);
+}
+.kb-fullpage .kb-sim-hud-realbtn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 21px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 9.6px;
+  font-weight: 750;
+  color: #e6f2ff;
+  background: rgba(98, 217, 245, 0.13);
+  border: 1px solid rgba(98, 217, 245, 0.36);
+  cursor: pointer;
+  user-select: none;
+  transition: all 130ms ease;
+}
+.kb-fullpage .kb-sim-hud-realbtn.active {
+  color: #09131c;
+  background: linear-gradient(90deg, var(--kb-mint), var(--kb-cyan));
+  border-color: transparent;
+  box-shadow: 0 0 10px rgba(98, 217, 245, 0.45);
+}
+.kb-fullpage .kb-sim-hud-realbtn:is(:hover, .gpfocus, :focus-visible) {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 1.5px rgba(123, 220, 197, 0.72);
+  outline: none;
+}
+.kb-fullpage .kb-sim-osk.is-yielded {
+  opacity: 0.28;
+  pointer-events: none;
 }
 .kb-fullpage .kb-sim-backdrop {
   position: absolute;

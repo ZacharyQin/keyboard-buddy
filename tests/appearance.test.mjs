@@ -207,3 +207,13 @@ test("10-column compact mode enforces uniform 9.80% letter key width across QWER
   assert.match(simSrc, /id: "Enter", label: "Enter", meta: true, widthPct: "10%"/);
   assert.match(simSrc, /id: "Shift", label: "Shift", meta: true, widthPct: "11\.8%"/);
 });
+
+test("Appearance Studio HUD exposes live scale ratio badge, interactive TextField, and in-place 1:1 Real OSK toggle", () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const simSrc = fs.readFileSync(path.join(rootDir, "src/appearance/SimulatedOskPreview.tsx"), "utf8");
+
+  assert.match(simSrc, /className="kb-sim-hud"[\s\S]*?flow-children="row"/);
+  assert.match(simSrc, /className="kb-sim-hud-scale"/);
+  assert.match(simSrc, /<TextField[\s\S]*?value=\{typedText\}/);
+  assert.match(simSrc, /className=\{`kb-sim-hud-realbtn/);
+});
