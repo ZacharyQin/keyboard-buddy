@@ -1,11 +1,14 @@
 """Manage user-space IBus component deployment and ibus-gamescope systemd drop-in."""
 from __future__ import annotations
 
-from pathlib import Path
-import shutil
-from typing import Any, Sequence
+import os
 
-from .paths import KBPaths, ensure_owned_by_target_user, load_state, run_as_target_user
+from pathlib import Path
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Sequence
+
+from .paths import KBPaths, async_run_as_target_user, ensure_owned_by_target_user, load_state, run_as_target_user
 from .version import __version__
 
 
@@ -97,10 +100,34 @@ def render_dropin_content(component_dir: Path) -> str:
 def _copy_file_track_change(src: Path, dst: Path) -> bool:
     if src.resolve() == dst.resolve():
         return False
-    src_bytes = src.read_bytes()
-    old_bytes = dst.read_bytes() if dst.is_file() else None
-    shutil.copy2(src, dst)
-    return old_bytes != src_bytes
+    src_size = src.stat().st_size
+    if dst.is_file() and not dst.is_symlink() and dst.stat().st_size == src_size:
+        same = True
+        with src.open("rb") as f1, dst.open("rb") as f2:
+            while True:
+                b1 = f1.read(32768)
+                b2 = f2.read(32768)
+                if b1 != b2:
+                    same = False
+                    break
+                if not b1:
+                    break
+        if same:
+            return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst.parent / f".{dst.name}.tmp.{os.getpid()}"
+    try:
+        with src.open("rb") as fsrc, tmp_dst.open("wb") as fdst:
+            while True:
+                chunk = fsrc.read(32768)
+                if not chunk:
+                    break
+                fdst.write(chunk)
+        os.replace(tmp_dst, dst)
+    finally:
+        if tmp_dst.exists():
+            tmp_dst.unlink()
+    return True
 
 
 def _sync_ibus_assets_with_diff(
@@ -257,5 +284,101 @@ def query_ibus_status(paths: KBPaths) -> dict[str, Any]:
     return {
         "dropinInstalled": dropin,
         "serviceActive": res.stdout.strip() == "active",
+        "launcherReady": paths.ibus_core_binary.is_file() or paths.ibus_launcher.is_file(),
+    }
+
+
+async def async_reload_and_maybe_restart(paths: KBPaths, restart_service: bool = True) -> dict[str, Any]:
+    prev_engine = ""
+    if restart_service and paths.systemd_dropin_file.is_file():
+        rc_cur, out_cur, _ = await async_run_as_target_user(["ibus", "engine"], paths.user, timeout=2.5)
+        if rc_cur == 0:
+            cand = out_cur.strip()
+            if cand in desired_ibus_engines(paths):
+                prev_engine = cand
+
+    rc_dr, _, _ = await async_run_as_target_user(["systemctl", "--user", "daemon-reload"], paths.user, timeout=15.0)
+    restarted = False
+    err = ""
+    if restart_service:
+        rc_rs, out_rs, err_rs = await async_run_as_target_user(
+            ["systemctl", "--user", "restart", IBUS_UNIT],
+            paths.user,
+            timeout=20.0,
+        )
+        restarted = rc_rs == 0
+        if rc_rs != 0:
+            err = (err_rs or out_rs).strip()
+        elif prev_engine:
+            await async_run_as_target_user(["ibus", "engine", prev_engine], paths.user, timeout=3.0)
+    return {
+        "daemonReloaded": rc_dr == 0,
+        "serviceRestarted": restarted,
+        "dropinInstalled": paths.systemd_dropin_file.is_file(),
+        "error": err,
+    }
+
+
+async def async_reconcile_ibus_deployment(
+    plugin_dir: Path,
+    paths: KBPaths,
+    force_restart: bool = False,
+) -> dict[str, Any]:
+    engines = desired_ibus_engines(paths)
+    _new_xml, assets_changed = _sync_ibus_assets_with_diff(plugin_dir, paths, engine_names=engines)
+    dropin_present = paths.systemd_dropin_file.is_file()
+
+    if engines:
+        expected_dropin = render_dropin_content(paths.ibus_component_dir)
+        old_dropin = paths.systemd_dropin_file.read_text(encoding="utf-8") if dropin_present else ""
+        dropin_changed = old_dropin != expected_dropin
+        if dropin_changed:
+            paths.systemd_dropin_dir.mkdir(parents=True, exist_ok=True)
+            paths.systemd_dropin_file.write_text(expected_dropin, encoding="utf-8")
+            ensure_owned_by_target_user(paths.systemd_dropin_dir, paths.user)
+            if paths.ibus_registry_cache.exists():
+                try:
+                    paths.ibus_registry_cache.unlink()
+                except OSError:
+                    pass
+        should_restart = force_restart or assets_changed or dropin_changed or (not dropin_present)
+        if not should_restart:
+            return {
+                "daemonReloaded": True,
+                "serviceRestarted": False,
+                "dropinInstalled": True,
+                "error": "",
+            }
+        return await async_reload_and_maybe_restart(paths, restart_service=True)
+
+    if dropin_present:
+        paths.systemd_dropin_file.unlink()
+        if paths.systemd_dropin_dir.is_dir() and not any(paths.systemd_dropin_dir.iterdir()):
+            paths.systemd_dropin_dir.rmdir()
+        if paths.ibus_registry_cache.exists():
+            try:
+                paths.ibus_registry_cache.unlink()
+            except OSError:
+                pass
+        return await async_reload_and_maybe_restart(paths, restart_service=True)
+
+    return {
+        "daemonReloaded": True,
+        "serviceRestarted": False,
+        "dropinInstalled": False,
+        "error": "",
+    }
+
+
+async def async_query_ibus_status(paths: KBPaths) -> dict[str, Any]:
+    dropin = paths.systemd_dropin_file.is_file()
+    rc, out, _ = await async_run_as_target_user(
+        ["systemctl", "--user", "is-active", IBUS_UNIT],
+        paths.user,
+        timeout=5.0,
+    )
+    return {
+        "dropinInstalled": dropin,
+        "serviceActive": rc == 0 and out.strip() == "active",
         "launcherReady": paths.ibus_core_binary.is_file() or paths.ibus_launcher.is_file(),
     }

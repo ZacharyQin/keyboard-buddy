@@ -6,10 +6,9 @@ import json
 import os
 from pathlib import Path
 import pwd
-import ssl
-import subprocess
-import tempfile
-from typing import Any
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 
 DEFAULT_STATE: dict[str, Any] = {
@@ -229,9 +228,15 @@ def ensure_owned_by_target_user(path: Path, user: UserIdentity) -> None:
                     os.chown(fp, user.uid, user.gid)
 
 
+_ATOMIC_SEQ = 0
+
+
 def atomic_write_json(path: Path, payload: dict[str, Any], user: UserIdentity | None = None) -> None:
+    global _ATOMIC_SEQ
+    _ATOMIC_SEQ += 1
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_name = str(path.parent / f".{path.name}.{os.getpid()}.{_ATOMIC_SEQ}.tmp")
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, ensure_ascii=False)
@@ -240,7 +245,10 @@ def atomic_write_json(path: Path, payload: dict[str, Any], user: UserIdentity | 
         os.replace(tmp_name, path)
     finally:
         if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
     if user is not None:
         ensure_owned_by_target_user(path.parent, user)
 
@@ -265,12 +273,11 @@ def save_state(paths: KBPaths, updates: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
-def run_as_target_user(
+def _prepare_target_user_cmd(
     cmd: list[str],
     user: UserIdentity,
     extra_env: dict[str, str] | None = None,
-    timeout: float = 120.0,
-) -> subprocess.CompletedProcess[str]:
+) -> tuple[list[str], dict[str, str]]:
     runtime_dir = f"/run/user/{user.uid}"
     user_env = {
         "HOME": str(user.home),
@@ -282,13 +289,55 @@ def run_as_target_user(
     if extra_env:
         user_env.update(extra_env)
     env = clean_subprocess_env(user_env)
-
     if os.geteuid() == 0 and user.uid != 0:
         env_args = [f"{k}={v}" for k, v in user_env.items()]
         full_cmd = ["runuser", "-u", user.username, "--", "env", *env_args, *cmd]
     else:
         full_cmd = cmd
+    return full_cmd, env
 
+
+async def async_run_as_target_user(
+    cmd: list[str],
+    user: UserIdentity,
+    extra_env: dict[str, str] | None = None,
+    timeout: float = 20.0,
+) -> tuple[int, str, str]:
+    import asyncio
+
+    full_cmd, env = _prepare_target_user_cmd(cmd, user, extra_env)
+    proc = await asyncio.create_subprocess_exec(
+        *full_cmd,
+        env=env,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        await proc.wait()
+        return -1, "", "Command timed out"
+    return (
+        int(proc.returncode or 0),
+        out_b.decode("utf-8", errors="replace"),
+        err_b.decode("utf-8", errors="replace"),
+    )
+
+
+def run_as_target_user(
+    cmd: list[str],
+    user: UserIdentity,
+    extra_env: dict[str, str] | None = None,
+    timeout: float = 120.0,
+) -> Any:
+    import subprocess
+
+    full_cmd, env = _prepare_target_user_cmd(cmd, user, extra_env)
     return subprocess.run(
         full_cmd,
         env=env,
@@ -299,8 +348,9 @@ def run_as_target_user(
     )
 
 
-def create_ssl_context() -> ssl.SSLContext:
+def create_ssl_context() -> Any:
     """Load SteamOS / Linux system CA bundle explicitly inside PyInstaller PluginLoader."""
+    import ssl
     for cafile in (
         os.environ.get("SSL_CERT_FILE"),
         "/etc/ssl/certs/ca-certificates.crt",

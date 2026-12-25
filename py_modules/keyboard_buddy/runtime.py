@@ -1,23 +1,20 @@
 """CDN runtime download, SHA-256 verification, local archive import, and status checks."""
 from __future__ import annotations
 
-import hashlib
 import json
+import os
 from pathlib import Path
-import platform
 import re
-import shutil
-import tarfile
-import tempfile
 import time
-from typing import Any, Callable
-import urllib.request
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Callable
 
 from .paths import KBPaths, atomic_write_json, create_ssl_context, ensure_owned_by_target_user, load_state, save_state
 
 
 def current_arch_key() -> str:
-    machine = platform.machine().lower()
+    machine = os.uname().machine.lower()
     if machine in ("x86_64", "amd64"):
         return "linux-x86_64"
     return f"linux-{machine}"
@@ -29,6 +26,8 @@ def load_runtime_manifest(plugin_dir: Path) -> dict[str, Any]:
 
 
 def sha256_file(path: Path) -> str:
+    import hashlib
+
     h = hashlib.sha256()
     with path.open("rb") as f:
         while True:
@@ -87,7 +86,8 @@ def get_runtime_status(plugin_dir: Path, paths: KBPaths) -> dict[str, Any]:
     }
 
 
-def _safe_extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
+def _safe_extract_tar(tf: Any, dest: Path) -> None:
+    import tarfile
     if hasattr(tarfile, "data_filter"):
         tf.extractall(dest, filter="data")
         return
@@ -112,6 +112,9 @@ def install_runtime_archive(
     expected_sha256: str = "",
     version: str = "",
 ) -> dict[str, Any]:
+    import shutil
+    import tarfile
+    import tempfile
     if not archive_path.is_file():
         raise FileNotFoundError(f"Runtime archive not found: {archive_path}")
 
@@ -168,6 +171,8 @@ def download_and_install_runtime(
     on_progress: Callable[[int, int], None] | None = None,
     custom_sha256: str | None = None,
 ) -> dict[str, Any]:
+    import tempfile
+    import urllib.request
     requested_custom_url = bool((custom_url or "").strip())
     manifest = load_runtime_manifest(plugin_dir)
     arch = current_arch_key()
@@ -223,5 +228,6 @@ def download_and_install_runtime(
 
 
 def remove_runtime(paths: KBPaths) -> None:
+    import shutil
     if paths.runtime_dir.exists():
         shutil.rmtree(paths.runtime_dir)

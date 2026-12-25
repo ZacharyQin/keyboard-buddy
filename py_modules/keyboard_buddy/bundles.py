@@ -5,11 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
-import tempfile
 import time
-import urllib.request
-from typing import Any, Callable
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Callable
 
 from .paths import (
     KBPaths,
@@ -19,7 +18,6 @@ from .paths import (
     load_state,
     save_state,
 )
-from .runtime import _safe_extract_tar, sha256_file
 
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -178,6 +176,11 @@ def install_bundle_archive(
     version: str = "",
 ) -> dict[str, Any]:
     """Verify, validate, and atomically install one bundle archive."""
+    import shutil
+    import tarfile
+    import tempfile
+    from .runtime import _safe_extract_tar, sha256_file
+
     archive = Path(archive_path)
     if not archive.is_file():
         raise FileNotFoundError(f"Bundle archive not found: {archive}")
@@ -198,8 +201,6 @@ def install_bundle_archive(
     target = _bundle_path(paths, safe_id)
     try:
         # r:gz accepts the deterministic archives produced by the companion CLI.
-        import tarfile
-
         with tarfile.open(archive, "r:gz") as tf:
             _safe_extract_tar(tf, staging)
         word_count, _payload = _validate_archive_contents(staging, safe_id)
@@ -261,6 +262,8 @@ def download_and_install_bundle(
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Download a manifest bundle or a caller-supplied URL and install it."""
+    import tempfile
+    import urllib.request
     entry = _bundle_entry(Path(plugin_dir), bundle_id)
     requested_custom_url = bool(str(custom_url or "").strip())
     supplied_sha = str(custom_sha256 or "").strip().lower()
@@ -328,6 +331,7 @@ def install_bundle(
 
 def remove_bundle(paths: KBPaths, bundle_id: str) -> None:
     """Remove only the bundle directory below the configured bundles root."""
+    import shutil
     target = _bundle_path(paths, bundle_id)
     root = paths.bundles_dir.resolve()
     if target == root or target.parent != root:

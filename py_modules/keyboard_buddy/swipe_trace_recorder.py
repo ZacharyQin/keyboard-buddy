@@ -5,13 +5,11 @@ import json
 import math
 import os
 from pathlib import Path
-import tempfile
 import threading
 import time
 from typing import Any, Sequence
 
 from .paths import KBPaths, ensure_owned_by_target_user, load_state
-from .swipe_decoder import KeyLayout, canonicalize_trace_and_keys
 
 
 SCHEMA_VERSION = 1
@@ -144,6 +142,11 @@ def _normalize_trace_points(
     ]
 
 
+def _lazy_decoder_geom():
+    from .swipe_decoder import KeyLayout, canonicalize_trace_and_keys
+    return KeyLayout, canonicalize_trace_and_keys
+
+
 def record_swipe_trace(
     paths: KBPaths,
     *,
@@ -171,6 +174,7 @@ def record_swipe_trace(
         return None
 
     bbox = _extract_canvas_bbox(keys)
+    KeyLayout, canonicalize_trace_and_keys = _lazy_decoder_geom()
     canon_trace, canon_keys, canon_meta = canonicalize_trace_and_keys(trace, keys)
     layout = KeyLayout.from_payload(canon_keys)
     if layout is None or bbox is None:
@@ -356,6 +360,8 @@ def update_trace_outcome(
                     break
             if not matched:
                 return False
+
+            import tempfile
 
             fd, tmp_name = tempfile.mkstemp(prefix=".swipe-traces.", dir=str(paths.traces_dir))
             try:

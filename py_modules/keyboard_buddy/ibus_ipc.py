@@ -4,16 +4,16 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import select
 import socket
 import stat
-import threading
-from typing import Any, Callable
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Callable
+    Handler = Callable[[dict[str, Any]], dict[str, Any]]
 
 
 MAX_MESSAGE_BYTES = 256 * 1024
 _BACKLOG = 8
-Handler = Callable[[dict[str, Any]], dict[str, Any]]
 
 
 class IbusControlServer:
@@ -42,8 +42,8 @@ class IbusControlServer:
             except FileNotFoundError:
                 pass
             raise
-        self._thread: threading.Thread | None = None
-        self._stop_event: threading.Event | None = None
+        self._thread: Any = None
+        self._stop_event: Any = None
 
     def fileno(self) -> int:
         return self._socket.fileno()
@@ -104,7 +104,9 @@ class IbusControlServer:
             conn.close()
         return True
 
-    def start_threaded(self, handler_fn: Handler) -> threading.Thread:
+    def start_threaded(self, handler_fn: Handler) -> Any:
+        import select
+        import threading
         if self._thread and self._thread.is_alive():
             return self._thread
         stop_event = threading.Event()
@@ -124,6 +126,7 @@ class IbusControlServer:
         return self._thread
 
     def stop(self) -> None:
+        import threading
         if self._stop_event is not None:
             self._stop_event.set()
         self.close()
@@ -181,3 +184,44 @@ def is_ibus_socket_ready(socket_path: Path | str) -> bool:
         return path.exists() and stat.S_ISSOCK(path.stat().st_mode)
     except OSError:
         return False
+
+
+async def async_send_ibus_command(
+    socket_path: Path | str,
+    payload: dict[str, Any],
+    timeout: float = 4.5,
+) -> dict[str, Any]:
+    """Pure single-threaded asyncio Unix domain socket RPC (zero ThreadPoolExecutor)."""
+    import asyncio
+
+    writer: asyncio.StreamWriter | None = None
+    try:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(body) > MAX_MESSAGE_BYTES:
+            return {"ok": False, "error": "IPC request exceeds 256 KiB"}
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_unix_connection(str(socket_path), limit=MAX_MESSAGE_BYTES + 64),
+            timeout=timeout,
+        )
+        writer.write(body + b"\n")
+        await asyncio.wait_for(writer.drain(), timeout=timeout)
+        line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+        if not line:
+            return {"ok": False, "error": "IPC response was incomplete"}
+        if len(line) > MAX_MESSAGE_BYTES + 1:
+            return {"ok": False, "error": "IPC response exceeds 256 KiB"}
+        value = json.loads(line.decode("utf-8"))
+        if isinstance(value, dict):
+            return value
+        return {"ok": False, "error": "IPC response must be an object"}
+    except (OSError, asyncio.TimeoutError) as exc:
+        return {"ok": False, "transportError": True, "error": str(exc) or exc.__class__.__name__}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc) or exc.__class__.__name__}
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass

@@ -1,60 +1,40 @@
-"""Thin Decky Loader RPC host delegating hot-path IME, swipe, and HID work to keyboard-buddy-core."""
+"""Ultra-thin single-threaded asyncio Decky RPC host for Keyboard Buddy."""
 from __future__ import annotations
 
 import asyncio
 import json
 import os
 from pathlib import Path
-import shutil
 import struct
-import subprocess
-import time
-from typing import Any
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Callable, TypeVar
 
-from .appearance import (
-    get_appearance_state,
-    import_wallpaper,
-    read_wallpaper_data,
-    remove_wallpaper,
-    update_appearance_config,
-)
-from .bundles import (
-    download_and_install_bundle,
-    get_bundle_statuses,
-    import_local_bundle,
-    list_installed_bundle_licenses,
-    load_english_swipe_lexicon,
-    remove_bundle,
-)
-from .custom_phrase import delete_phrase, list_phrases, upsert_phrase
-from .ibus_ipc import is_ibus_socket_ready, send_ibus_command
+from .ibus_ipc import async_send_ibus_command, is_ibus_socket_ready
 from .ibus_service import (
+    async_query_ibus_status,
+    async_reconcile_ibus_deployment,
     desired_ibus_engines,
-    query_ibus_status,
-    reconcile_ibus_deployment,
     sync_ibus_assets,
 )
-from .paths import KBPaths, clean_subprocess_env, load_state, run_as_target_user, save_state
-from .repos import (
-    assemble_rime_workspace,
-    download_repo,
-    list_catalog_with_status,
-    load_recommended_repos,
-    remove_repo,
-    run_rime_deploy_subprocess,
-)
-from .runtime import (
-    download_and_install_runtime,
-    get_runtime_status,
-    install_runtime_archive,
-    remove_runtime,
-)
-from .swipe_trace_recorder import clear_recorded_traces, get_trace_recording_stats
+from .paths import KBPaths, async_run_as_target_user, clean_subprocess_env, load_state, save_state
 from .version import __version__ as PLUGIN_VERSION
+
+_MAX_TRACE_RECORDS = 5000
+_MAX_TRACE_BYTES = 20 * 1024 * 1024
+
+
+async def _run_ephemeral_worker(fn: Callable[..., Any], *args: Any) -> Any:
+    """Run rare blocking archive/network work in a 1-thread pool that immediately exits afterward."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    loop = asyncio.get_running_loop()
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kb-task") as pool:
+        return await loop.run_in_executor(pool, fn, *args)
 
 
 def _read_ptrie_cached_count(paths: KBPaths) -> int:
-    """Read indexed node count from pinyin-ptrie-v5.bin 64-byte header without loading dictionaries into Python RAM."""
+    """Read indexed node count from pinyin-ptrie-v5.bin 64-byte header without loading dictionaries."""
     for bin_path in (paths.ptrie_cache_file, paths.cache_dir / "pinyin-ptrie-v4.bin"):
         if not bin_path.is_file():
             continue
@@ -75,6 +55,30 @@ def _read_ptrie_cached_count(paths: KBPaths) -> int:
     return 413
 
 
+def _fast_trace_stats(paths: KBPaths) -> dict[str, Any]:
+    """Read JSONL line & byte count directly without importing swipe_trace_recorder or swipe_decoder."""
+    tf = paths.swipe_traces_file
+    count = 0
+    size_bytes = 0
+    if tf.is_file() and not tf.is_symlink():
+        try:
+            size_bytes = tf.stat().st_size
+            with tf.open("rb") as fh:
+                for line in fh:
+                    if line.strip():
+                        count += 1
+        except OSError:
+            count, size_bytes = 0, 0
+    return {
+        "count": count,
+        "maxCount": _MAX_TRACE_RECORDS,
+        "bytes": size_bytes,
+        "maxBytes": _MAX_TRACE_BYTES,
+        "capReached": count >= _MAX_TRACE_RECORDS or size_bytes >= _MAX_TRACE_BYTES,
+        "filePath": str(tf),
+    }
+
+
 class Plugin:
     def __init__(self, plugin_dir: Path | None = None, data_dir: Path | None = None):
         self._plugin_dir: Path = plugin_dir or Path(__file__).resolve().parents[2]
@@ -89,7 +93,7 @@ class Plugin:
         self._bg_lock_loop: asyncio.AbstractEventLoop | None = None
         self._fallback_decoder: Any = None
         self._fallback_trigger: Any = None
-        self._daemon_proc: subprocess.Popen[bytes] | None = None
+        self._daemon_proc: asyncio.subprocess.Process | None = None
         self._event_task: asyncio.Task[None] | None = None
         self._stopping: bool = False
 
@@ -121,21 +125,26 @@ class Plugin:
             "progress": max(0, min(100, int(progress))),
         }
 
-    def _ensure_core_daemon_sync(self, paths: KBPaths) -> bool:
+    async def _ensure_core_daemon(self, paths: KBPaths) -> bool:
         sock = paths.ibus_socket_file
         if is_ibus_socket_ready(sock):
+            self._ensure_event_subscriber()
             return True
         if self._data_dir_override is not None and not os.environ.get("KB_RUNTIME_SOCK_DIR"):
             return False
         core_bin = self._core_binary_path()
         if not core_bin.is_file() or not os.access(core_bin, os.X_OK):
             return False
-        if self._daemon_proc is not None and self._daemon_proc.poll() is None:
+        if self._daemon_proc is not None and self._daemon_proc.returncode is None:
             for _ in range(10):
                 if is_ibus_socket_ready(sock):
+                    self._ensure_event_subscriber()
                     return True
-                time.sleep(0.025)
-            return is_ibus_socket_ready(sock)
+                await asyncio.sleep(0.025)
+            ok = is_ibus_socket_ready(sock)
+            if ok:
+                self._ensure_event_subscriber()
+            return ok
 
         env = clean_subprocess_env(
             {
@@ -144,26 +153,27 @@ class Plugin:
             }
         )
         try:
-            self._daemon_proc = subprocess.Popen(
-                [str(core_bin), "--daemon", "--data-dir", str(paths.data_dir)],
+            self._daemon_proc = await asyncio.create_subprocess_exec(
+                str(core_bin),
+                "--daemon",
+                "--data-dir",
+                str(paths.data_dir),
                 env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
             )
         except OSError:
             return False
 
         for _ in range(18):
             if is_ibus_socket_ready(sock):
+                self._ensure_event_subscriber()
                 return True
-            if self._daemon_proc.poll() is not None:
+            if self._daemon_proc.returncode is not None:
                 break
-            time.sleep(0.025)
-        return is_ibus_socket_ready(sock)
-
-    async def _ensure_core_daemon(self, paths: KBPaths) -> bool:
-        ok = await asyncio.to_thread(self._ensure_core_daemon_sync, paths)
+            await asyncio.sleep(0.025)
+        ok = is_ibus_socket_ready(sock)
         if ok:
             self._ensure_event_subscriber()
         return ok
@@ -221,12 +231,11 @@ class Plugin:
 
     async def _notify_core_reload(self, paths: KBPaths) -> None:
         if is_ibus_socket_ready(paths.ibus_socket_file):
-            await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "reload_state"}, 1.5)
+            await async_send_ibus_command(paths.ibus_socket_file, {"action": "reload_state"}, 1.5)
 
     async def _pause_core_before_rime_deploy(self, paths: KBPaths) -> None:
-        """Release rime_ice.userdb/LOCK before running RimeLibrary.deploy() subprocess."""
         if is_ibus_socket_ready(paths.ibus_socket_file):
-            await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "shutdown"}, 1.5)
+            await async_send_ibus_command(paths.ibus_socket_file, {"action": "shutdown"}, 1.5)
             await asyncio.sleep(0.05)
 
     async def _reconcile_ibus(self, paths: KBPaths, force_restart: bool = False) -> None:
@@ -235,7 +244,7 @@ class Plugin:
             sync_ibus_assets(self._plugin_dir, paths, engine_names=engines)
             return
         need_restart = force_restart or (bool(engines) and not is_ibus_socket_ready(paths.ibus_socket_file))
-        await asyncio.to_thread(reconcile_ibus_deployment, self._plugin_dir, paths, need_restart)
+        await async_reconcile_ibus_deployment(self._plugin_dir, paths, need_restart)
         await self._ensure_core_daemon(paths)
         await self._notify_core_reload(paths)
 
@@ -260,23 +269,28 @@ class Plugin:
             self._fallback_trigger = None
         proc = self._daemon_proc
         self._daemon_proc = None
-        if proc is not None and proc.poll() is None:
+        if proc is not None and proc.returncode is None:
             paths = self._paths()
             if is_ibus_socket_ready(paths.ibus_socket_file):
-                await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "shutdown"}, 0.8)
+                await async_send_ibus_command(paths.ibus_socket_file, {"action": "shutdown"}, 0.8)
             try:
                 proc.terminate()
             except OSError:
                 pass
 
-    def _swipe_state(self, paths: KBPaths, state: dict[str, Any], bundles: list[dict[str, Any]]) -> dict[str, Any]:
+    async def _swipe_state(self, paths: KBPaths, state: dict[str, Any], bundles: list[dict[str, Any]]) -> dict[str, Any]:
         installed = any(item.get("id") == "swipe-en-lexicon" and item.get("installed") for item in bundles)
         enabled_bundles = {str(item) for item in (state.get("enabledBundles") or []) if isinstance(item, str)}
         spellings_count = _read_ptrie_cached_count(paths)
         sock_ready = is_ibus_socket_ready(paths.ibus_socket_file)
+        trace_stats: dict[str, Any] | None = None
         if sock_ready:
-            send_ibus_command(paths.ibus_socket_file, {"action": "flush_traces"}, timeout=0.6)
-        trace_stats = get_trace_recording_stats(paths)
+            await async_send_ibus_command(paths.ibus_socket_file, {"action": "flush_traces"}, timeout=0.6)
+            ipc_st = await async_send_ibus_command(paths.ibus_socket_file, {"action": "trace_stats"}, timeout=0.6)
+            if ipc_st.get("ok") and "count" in ipc_st:
+                trace_stats = ipc_st
+        if trace_stats is None:
+            trace_stats = _fast_trace_stats(paths)
         return {
             "enabled": bool(state.get("swipeEnabled", False)),
             "touchEnabled": bool(state.get("swipeTouchEnabled", True)),
@@ -296,12 +310,18 @@ class Plugin:
         }
 
     async def get_state(self) -> dict[str, Any]:
+        from .appearance import get_appearance_state
+        from .bundles import get_bundle_statuses
+        from .custom_phrase import list_phrases
+        from .repos import list_catalog_with_status
+        from .runtime import get_runtime_status
+
         paths = self._paths()
         st = load_state(paths)
         rt = get_runtime_status(self._plugin_dir, paths)
         repos = list_catalog_with_status(self._plugin_dir, paths)
         try:
-            ibus_st = await asyncio.to_thread(query_ibus_status, paths)
+            ibus_st = await async_query_ibus_status(paths)
         except Exception:
             ibus_st = {
                 "dropinInstalled": paths.systemd_dropin_file.is_file(),
@@ -315,6 +335,7 @@ class Plugin:
         deployed = (paths.rime_user_dir / "build" / "default.yaml").is_file()
         phrases = list_phrases(paths)
         app_state = get_appearance_state(paths, st)
+        swipe_st = await self._swipe_state(paths, st, bundles)
         return {
             "enabled": bool(st.get("enabled", False)),
             "activeRepoId": st.get("activeRepoId"),
@@ -328,7 +349,7 @@ class Plugin:
             "phraseCount": len(phrases),
             "task": dict(self._task),
             "bundles": bundles,
-            "swipe": self._swipe_state(paths, st, bundles),
+            "swipe": swipe_st,
             "appearance": app_state,
         }
 
@@ -365,7 +386,7 @@ class Plugin:
             updates["swipeTraceRecordingEnabled"] = bool(trace_recording_enabled)
         save_state(paths, updates)
         if trace_recording_enabled is False and is_ibus_socket_ready(paths.ibus_socket_file):
-            await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "clear_trace_state"})
+            await async_send_ibus_command(paths.ibus_socket_file, {"action": "clear_trace_state"})
         await self._reconcile_ibus(paths, force_restart=False)
         return await self.get_state()
 
@@ -374,15 +395,23 @@ class Plugin:
         want = bool(enabled)
         save_state(paths, {"swipeTraceRecordingEnabled": want})
         if not want and is_ibus_socket_ready(paths.ibus_socket_file):
-            await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "clear_trace_state"})
+            await async_send_ibus_command(paths.ibus_socket_file, {"action": "clear_trace_state"})
         await self._notify_core_reload(paths)
         return await self.get_state()
 
     async def clear_swipe_traces(self) -> dict[str, Any]:
         paths = self._paths()
+        cleared_via_ipc = False
         if is_ibus_socket_ready(paths.ibus_socket_file):
-            await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "clear_traces"})
-        await asyncio.to_thread(clear_recorded_traces, paths)
+            res = await async_send_ibus_command(paths.ibus_socket_file, {"action": "clear_traces"})
+            cleared_via_ipc = bool(res.get("ok"))
+        if not cleared_via_ipc:
+            tf = paths.swipe_traces_file
+            if tf.is_file() and not tf.is_symlink():
+                try:
+                    tf.unlink()
+                except OSError:
+                    pass
         return await self.get_state()
 
     def _enable_bundle_flag(self, paths: KBPaths, bundle_id: str) -> None:
@@ -393,6 +422,8 @@ class Plugin:
             save_state(paths, {"enabledBundles": enabled_bundles})
 
     async def install_bundle(self, bundle_id: str, custom_url: str = "", custom_sha256: str = "") -> dict[str, Any]:
+        from .bundles import download_and_install_bundle
+
         async with self._lock():
             paths = self._paths()
             self._set_task("running", "downloading", f"正在安装可选词库 {bundle_id}...", 5)
@@ -402,7 +433,7 @@ class Plugin:
                 self._set_task("running", "downloading", f"正在下载可选词库 ({done // 1024} KiB)...", pct)
 
             try:
-                await asyncio.to_thread(
+                await _run_ephemeral_worker(
                     download_and_install_bundle,
                     self._plugin_dir,
                     paths,
@@ -420,11 +451,19 @@ class Plugin:
         return await self.get_state()
 
     async def import_local_bundle(self, bundle_id: str, archive_path: str) -> dict[str, Any]:
+        from .bundles import import_local_bundle
+
         async with self._lock():
             paths = self._paths()
             self._set_task("running", "verifying", "正在校验并导入本地可选词库...", 40)
             try:
-                await asyncio.to_thread(import_local_bundle, self._plugin_dir, paths, bundle_id, Path(archive_path.strip()))
+                await _run_ephemeral_worker(
+                    import_local_bundle,
+                    self._plugin_dir,
+                    paths,
+                    bundle_id,
+                    Path(archive_path.strip()),
+                )
                 self._enable_bundle_flag(paths, bundle_id)
                 await self._reconcile_ibus(paths, force_restart=False)
                 self._set_task("idle", "done", "本地可选词库导入完成", 100)
@@ -434,8 +473,10 @@ class Plugin:
         return await self.get_state()
 
     async def remove_bundle(self, bundle_id: str) -> dict[str, Any]:
+        from .bundles import remove_bundle
+
         paths = self._paths()
-        await asyncio.to_thread(remove_bundle, paths, bundle_id)
+        remove_bundle(paths, bundle_id)
         state = load_state(paths)
         enabled_bundles = [item for item in (state.get("enabledBundles") or []) if item != bundle_id]
         save_state(paths, {"enabledBundles": enabled_bundles})
@@ -445,6 +486,8 @@ class Plugin:
     async def get_swipe_lexicon(self, language: str) -> dict[str, Any]:
         lang = str(language or "").strip().lower()
         if lang == "en":
+            from .bundles import load_english_swipe_lexicon
+
             paths = self._paths()
             st = load_state(paths)
             enabled_bundles = {str(item) for item in (st.get("enabledBundles") or []) if isinstance(item, str)}
@@ -455,7 +498,7 @@ class Plugin:
         if lang == "pinyin":
             from .swipe_lexicon import get_pinyin_swipe_entries
 
-            version, entries = await asyncio.to_thread(get_pinyin_swipe_entries, self._paths())
+            version, entries = await _run_ephemeral_worker(get_pinyin_swipe_entries, self._paths())
             return {"language": "pinyin", "ready": bool(entries), "version": version, "entries": entries}
         raise ValueError("language must be en or pinyin")
 
@@ -466,6 +509,7 @@ class Plugin:
         trace: dict[str, Any],
         keys: list[dict[str, Any]],
     ) -> dict[str, Any]:
+        from .bundles import load_english_swipe_lexicon
         from .swipe_decoder import SwipeDecoder
         from .swipe_lexicon import get_pinyin_phrase_skeletons
         from .swipe_trace_recorder import record_swipe_trace
@@ -527,8 +571,7 @@ class Plugin:
             return {"ok": False, "via": "none", "language": lang, "committed": False, "candidates": [], "error": "Invalid trace"}
 
         if is_ibus_socket_ready(paths.ibus_socket_file):
-            res = await asyncio.to_thread(
-                send_ibus_command,
+            res = await async_send_ibus_command(
                 paths.ibus_socket_file,
                 {"action": "decode_swipe", "language": lang, "trace": trace, "keys": keys},
             )
@@ -554,7 +597,13 @@ class Plugin:
                     **({"error": err_msg} if err_msg else {}),
                 }
 
-        return await asyncio.to_thread(self._local_decode_fallback, paths, "en" if lang == "auto" else lang, trace, keys)
+        return await _run_ephemeral_worker(
+            self._local_decode_fallback,
+            paths,
+            "en" if lang == "auto" else lang,
+            trace,
+            keys,
+        )
 
     async def preview_swipe_decode(
         self,
@@ -568,8 +617,7 @@ class Plugin:
             return {"ok": False, "via": "none", "language": lang, "committed": False, "candidates": [], "error": "Invalid trace"}
 
         if await self._ensure_core_daemon(paths):
-            res = await asyncio.to_thread(
-                send_ibus_command,
+            res = await async_send_ibus_command(
                 paths.ibus_socket_file,
                 {"action": "preview_swipe", "language": lang, "trace": trace, "keys": keys},
             )
@@ -594,7 +642,7 @@ class Plugin:
                     **({"error": str(res["error"])} if res.get("error") else {}),
                 }
 
-        fb = await asyncio.to_thread(self._local_decode_fallback, paths, lang, trace, keys)
+        fb = await _run_ephemeral_worker(self._local_decode_fallback, paths, lang, trace, keys)
         cands = [str(x) for x in (fb.get("candidates") or [])]
         if not fb.get("ok"):
             return {"ok": False, "via": "local", "language": lang, "committed": False, "candidates": []}
@@ -610,7 +658,10 @@ class Plugin:
         }
 
     async def swipe_inject_pinyin(self, pinyin: str) -> dict[str, Any]:
-        result = await asyncio.to_thread(send_ibus_command, self._paths().ibus_socket_file, {"action": "set_pinyin", "pinyin": pinyin})
+        result = await async_send_ibus_command(
+            self._paths().ibus_socket_file,
+            {"action": "set_pinyin", "pinyin": pinyin},
+        )
         return {
             "ok": bool(result.get("ok", False)),
             "via": str(result.get("via") or "none"),
@@ -620,14 +671,20 @@ class Plugin:
         }
 
     async def ibus_commit_text(self, text: str) -> dict[str, Any]:
-        result = await asyncio.to_thread(send_ibus_command, self._paths().ibus_socket_file, {"action": "commit_text", "text": text})
+        result = await async_send_ibus_command(
+            self._paths().ibus_socket_file,
+            {"action": "commit_text", "text": text},
+        )
         output = {"ok": bool(result.get("ok", False))}
         if result.get("error"):
             output["error"] = str(result["error"])
         return output
 
     async def ibus_clear_composition(self) -> dict[str, Any]:
-        result = await asyncio.to_thread(send_ibus_command, self._paths().ibus_socket_file, {"action": "clear_composition"})
+        result = await async_send_ibus_command(
+            self._paths().ibus_socket_file,
+            {"action": "clear_composition"},
+        )
         output = {"ok": bool(result.get("ok", False))}
         if result.get("error"):
             output["error"] = str(result["error"])
@@ -649,6 +706,8 @@ class Plugin:
         return await self.get_state()
 
     async def install_runtime(self, custom_url: str = "", custom_sha256: str = "") -> dict[str, Any]:
+        from .runtime import download_and_install_runtime
+
         async with self._lock():
             paths = self._paths()
             self._set_task("running", "downloading", "正在下载并校验 librime 运行时...", 5)
@@ -658,7 +717,7 @@ class Plugin:
                 self._set_task("running", "downloading", f"正在下载 librime 运行时 ({done // 1024} KiB)...", pct)
 
             try:
-                await asyncio.to_thread(
+                await _run_ephemeral_worker(
                     download_and_install_runtime,
                     self._plugin_dir,
                     paths,
@@ -673,12 +732,14 @@ class Plugin:
         return await self.get_state()
 
     async def import_local_runtime(self, archive_path: str) -> dict[str, Any]:
+        from .runtime import get_runtime_status, install_runtime_archive
+
         async with self._lock():
             paths = self._paths()
             self._set_task("running", "verifying", "正在校验并导入本地 librime 运行时...", 40)
             try:
                 rt = get_runtime_status(self._plugin_dir, paths)
-                await asyncio.to_thread(
+                await _run_ephemeral_worker(
                     install_runtime_archive,
                     Path(archive_path.strip()),
                     paths,
@@ -692,15 +753,19 @@ class Plugin:
         return await self.get_state()
 
     async def remove_runtime_bundle(self) -> dict[str, Any]:
+        from .runtime import remove_runtime
+
         paths = self._paths()
         st = load_state(paths)
         if st.get("enabled"):
             save_state(paths, {"enabled": False})
             await self._reconcile_ibus(paths, force_restart=True)
-        await asyncio.to_thread(remove_runtime, paths)
+        await _run_ephemeral_worker(remove_runtime, paths)
         return await self.get_state()
 
     async def install_and_activate_repo(self, repo_id: str) -> dict[str, Any]:
+        from .repos import assemble_rime_workspace, download_repo, load_recommended_repos, run_rime_deploy_subprocess
+
         async with self._lock():
             paths = self._paths()
             catalog = {r["id"]: r for r in load_recommended_repos(self._plugin_dir)}
@@ -714,7 +779,7 @@ class Plugin:
                 self._set_task("running", "downloading", f"正在下载 {meta['name']} ({done // 1024} KiB)...", pct)
 
             try:
-                await asyncio.to_thread(download_repo, self._plugin_dir, paths, repo_id, None, _progress)
+                await _run_ephemeral_worker(download_repo, self._plugin_dir, paths, repo_id, None, _progress)
                 st = load_state(paths)
                 if meta["kind"] == "schema-pack":
                     save_state(
@@ -732,8 +797,8 @@ class Plugin:
                 if st_now.get("activeRepoId") and paths.librime_so.is_file():
                     self._set_task("running", "deploying", f"正在编译部署 Rime 词库（{meta['name']}）...", 70)
                     await self._pause_core_before_rime_deploy(paths)
-                    await asyncio.to_thread(assemble_rime_workspace, self._plugin_dir, paths)
-                    await asyncio.to_thread(run_rime_deploy_subprocess, self._plugin_dir, paths)
+                    await _run_ephemeral_worker(assemble_rime_workspace, self._plugin_dir, paths)
+                    await _run_ephemeral_worker(run_rime_deploy_subprocess, self._plugin_dir, paths)
                     await self._reconcile_ibus(paths, force_restart=True)
                 self._set_task("idle", "done", f"{meta['name']} 已就绪", 100)
             except Exception as e:
@@ -742,6 +807,8 @@ class Plugin:
         return await self.get_state()
 
     async def activate_repo(self, repo_id: str, enabled: bool = True) -> dict[str, Any]:
+        from .repos import assemble_rime_workspace, load_recommended_repos, run_rime_deploy_subprocess
+
         async with self._lock():
             paths = self._paths()
             catalog = {r["id"]: r for r in load_recommended_repos(self._plugin_dir)}
@@ -767,8 +834,8 @@ class Plugin:
                 self._set_task("running", "deploying", "正在重新部署 Rime 方案...", 60)
                 try:
                     await self._pause_core_before_rime_deploy(paths)
-                    await asyncio.to_thread(assemble_rime_workspace, self._plugin_dir, paths)
-                    await asyncio.to_thread(run_rime_deploy_subprocess, self._plugin_dir, paths)
+                    await _run_ephemeral_worker(assemble_rime_workspace, self._plugin_dir, paths)
+                    await _run_ephemeral_worker(run_rime_deploy_subprocess, self._plugin_dir, paths)
                     await self._reconcile_ibus(paths, force_restart=True)
                     self._set_task("idle", "done", "Rime 方案已切换生效", 100)
                 except Exception as e:
@@ -777,18 +844,22 @@ class Plugin:
         return await self.get_state()
 
     async def uninstall_repo(self, repo_id: str) -> dict[str, Any]:
+        from .repos import remove_repo
+
         paths = self._paths()
-        await asyncio.to_thread(remove_repo, self._plugin_dir, paths, repo_id)
+        await _run_ephemeral_worker(remove_repo, self._plugin_dir, paths, repo_id)
         return await self.get_state()
 
     async def redeploy_rime(self) -> dict[str, Any]:
+        from .repos import assemble_rime_workspace, run_rime_deploy_subprocess
+
         async with self._lock():
             paths = self._paths()
             self._set_task("running", "deploying", "正在重新编译部署 Rime 工作区...", 50)
             try:
                 await self._pause_core_before_rime_deploy(paths)
-                await asyncio.to_thread(assemble_rime_workspace, self._plugin_dir, paths)
-                await asyncio.to_thread(run_rime_deploy_subprocess, self._plugin_dir, paths)
+                await _run_ephemeral_worker(assemble_rime_workspace, self._plugin_dir, paths)
+                await _run_ephemeral_worker(run_rime_deploy_subprocess, self._plugin_dir, paths)
                 await self._reconcile_ibus(paths, force_restart=True)
                 self._set_task("idle", "done", "Rime 重新部署完成", 100)
             except Exception as e:
@@ -797,9 +868,13 @@ class Plugin:
         return await self.get_state()
 
     async def get_custom_phrases(self) -> list[dict[str, Any]]:
+        from .custom_phrase import list_phrases
+
         return list_phrases(self._paths())
 
     async def save_custom_phrase(self, word: str, code: str, weight: int = 100000) -> list[dict[str, Any]]:
+        from .custom_phrase import upsert_phrase
+
         paths = self._paths()
         items = upsert_phrase(paths, word, code, weight)
         st = load_state(paths)
@@ -808,6 +883,8 @@ class Plugin:
         return items
 
     async def remove_custom_phrase(self, word: str, code: str) -> list[dict[str, Any]]:
+        from .custom_phrase import delete_phrase
+
         paths = self._paths()
         items = delete_phrase(paths, word, code)
         st = load_state(paths)
@@ -823,8 +900,7 @@ class Plugin:
         if not paths.librime_so.is_file() or not (paths.rime_user_dir / "build" / "default.yaml").is_file():
             raise ValueError("运行时或 Rime 方案尚未部署就绪")
         if await self._ensure_core_daemon(paths):
-            ipc_res = await asyncio.to_thread(
-                send_ibus_command,
+            ipc_res = await async_send_ibus_command(
                 paths.ibus_socket_file,
                 {"action": "preview_pinyin", "pinyin": clean, "traditional": bool(traditional)},
             )
@@ -860,15 +936,16 @@ class Plugin:
             "lib.finalize()",
             "print(json.dumps(out, ensure_ascii=False))",
         ])
-        res = await asyncio.to_thread(
-            run_as_target_user, [shutil.which("python3") or "/usr/bin/python3", "-c", script], paths.user, None, 15.0
-        )
-        if res.returncode != 0:
-            raise RuntimeError((res.stderr or res.stdout or "试打查询失败").strip()[-300:])
-        lines = [ln for ln in res.stdout.splitlines() if ln.strip().startswith("{")]
+        rc, out_s, err_s = await async_run_as_target_user(["/usr/bin/python3", "-c", script], paths.user, None, 15.0)
+        if rc != 0:
+            raise RuntimeError((err_s or out_s or "试打查询失败").strip()[-300:])
+        lines = [ln for ln in out_s.splitlines() if ln.strip().startswith("{")]
         return json.loads(lines[-1]) if lines else {"input": clean, "preedit": "", "candidates": []}
 
     async def get_licenses(self) -> dict[str, Any]:
+        from .bundles import list_installed_bundle_licenses
+        from .repos import load_recommended_repos
+
         paths = self._paths()
         repos = load_recommended_repos(self._plugin_dir)
         runtime_files: list[dict[str, str]] = []
@@ -945,11 +1022,12 @@ class Plugin:
         paths = self._paths()
         eff_pct = threshold_pct
         if eff_pct is None:
+            from .appearance import get_appearance_state
+
             app = get_appearance_state(paths)
             eff_pct = int(app.get("trackpadTriggerSoftPullPct", 35))
         if await self._ensure_core_daemon(paths):
-            res = await asyncio.to_thread(
-                send_ibus_command,
+            res = await async_send_ibus_command(
                 paths.ibus_socket_file,
                 {"action": "set_trigger_watch", "active": bool(active), "thresholdPct": int(eff_pct)},
                 1.5,
@@ -968,21 +1046,29 @@ class Plugin:
         return self._fallback_trigger.set_watch(bool(active), eff_pct)
 
     async def set_appearance_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        from .appearance import update_appearance_config
+
         paths = self._paths()
-        await asyncio.to_thread(update_appearance_config, paths, patch if isinstance(patch, dict) else {})
+        update_appearance_config(paths, patch if isinstance(patch, dict) else {})
         await self._notify_core_reload(paths)
         return await self.get_state()
 
     async def import_keyboard_wallpaper(self, source_path: str) -> dict[str, Any]:
+        from .appearance import import_wallpaper
+
         paths = self._paths()
-        await asyncio.to_thread(import_wallpaper, paths, source_path)
+        await _run_ephemeral_worker(import_wallpaper, paths, source_path)
         return await self.get_state()
 
     async def remove_keyboard_wallpaper(self, wallpaper_id: str) -> dict[str, Any]:
+        from .appearance import remove_wallpaper
+
         paths = self._paths()
-        await asyncio.to_thread(remove_wallpaper, paths, wallpaper_id)
+        remove_wallpaper(paths, wallpaper_id)
         return await self.get_state()
 
     async def get_keyboard_wallpaper_data(self, wallpaper_id: str) -> dict[str, Any]:
+        from .appearance import read_wallpaper_data
+
         paths = self._paths()
-        return await asyncio.to_thread(read_wallpaper_data, paths, wallpaper_id)
+        return read_wallpaper_data(paths, wallpaper_id)

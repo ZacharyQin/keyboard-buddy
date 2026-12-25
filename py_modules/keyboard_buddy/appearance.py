@@ -1,17 +1,16 @@
 """Keyboard appearance, floating layout, iPhone-compact mode, original theme schema, and wallpaper store."""
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import tempfile
 import time
-from typing import Any
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
-from .paths import KBPaths, ensure_owned_by_target_user, load_state, save_state
+from .paths import KBPaths, atomic_write_json, ensure_owned_by_target_user, load_state, save_state
 
 
 VALID_ANCHORS: tuple[str, ...] = (
@@ -176,16 +175,7 @@ def _load_wallpaper_index(paths: KBPaths) -> list[dict[str, Any]]:
 
 def _save_wallpaper_index(paths: KBPaths, items: list[dict[str, Any]]) -> None:
     paths.wallpapers_dir.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".wallpapers.", dir=str(paths.wallpapers_dir))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(items, fh, indent=2, ensure_ascii=False)
-            fh.write("\n")
-        os.chmod(tmp_name, 0o644)
-        os.replace(tmp_name, paths.wallpapers_index_file)
-    finally:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+    atomic_write_json(paths.wallpapers_index_file, items, paths.user)
     ensure_owned_by_target_user(paths.wallpapers_dir, paths.user)
 
 
@@ -283,6 +273,8 @@ def update_appearance_config(paths: KBPaths, patch: dict[str, Any]) -> dict[str,
 
 
 def import_wallpaper(paths: KBPaths, source_path: str | Path) -> dict[str, Any]:
+    import hashlib
+    import tempfile
     raw_path = str(source_path or "").strip()
     if not raw_path:
         raise ValueError("未指定背景图片路径")
@@ -357,6 +349,7 @@ def remove_wallpaper(paths: KBPaths, wallpaper_id: str) -> dict[str, Any]:
 
 
 def read_wallpaper_data(paths: KBPaths, wallpaper_id: str) -> dict[str, Any]:
+    import base64
     wid = str(wallpaper_id or "").strip()
     if not _WALLPAPER_ID_RE.fullmatch(wid):
         return {"ok": False, "error": "Invalid wallpaper ID"}

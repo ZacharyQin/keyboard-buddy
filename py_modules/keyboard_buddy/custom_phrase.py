@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from .paths import KBPaths, ensure_owned_by_target_user
 

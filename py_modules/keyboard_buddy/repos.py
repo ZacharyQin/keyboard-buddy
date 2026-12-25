@@ -4,14 +4,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
-import shutil
 import sys
-import tarfile
-import tempfile
 import time
-from typing import Any, Callable
-import urllib.error
-import urllib.request
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Callable
 
 from .custom_phrase import HEADER as CUSTOM_PHRASE_HEADER
 from .paths import (
@@ -70,6 +67,8 @@ def list_catalog_with_status(plugin_dir: Path, paths: KBPaths) -> list[dict[str,
 
 
 def _download_file(url: str, dest: Path, on_progress: Callable[[int, int], None] | None = None) -> None:
+    import urllib.request
+
     req = urllib.request.Request(url, headers={"User-Agent": "KeyboardBuddy/0.1"})
     with urllib.request.urlopen(req, timeout=90, context=create_ssl_context()) as resp, dest.open("wb") as out:
         total = int(resp.headers.get("Content-Length") or 0)
@@ -91,6 +90,11 @@ def download_repo(
     local_archive: Path | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
+    import shutil
+    import tarfile
+    import tempfile
+    import urllib.error
+    import urllib.request
     catalog = {r["id"]: r for r in load_recommended_repos(plugin_dir)}
     if repo_id not in catalog:
         raise ValueError(f"Unknown repository id: {repo_id}")
@@ -192,6 +196,7 @@ def detect_base_dictionary(schema_yaml_path: Path, default_name: str) -> str:
 
 def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
     """Populate rime-user from active schema-pack + enabled dict-addons while preserving userdb & custom_phrase."""
+    import shutil
     state = load_state(paths)
     catalog = {r["id"]: r for r in load_recommended_repos(plugin_dir)}
     active_repo_id = state.get("activeRepoId")
@@ -268,6 +273,7 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
 
 
 def run_rime_deploy_subprocess(plugin_dir: Path, paths: KBPaths, timeout: float = 180.0) -> None:
+    import shutil
     if not paths.librime_so.is_file():
         raise RuntimeError("librime.so 运行时未安装，无法执行 Rime 部署编译")
 
@@ -290,6 +296,7 @@ def run_rime_deploy_subprocess(plugin_dir: Path, paths: KBPaths, timeout: float 
 
 
 def remove_repo(plugin_dir: Path, paths: KBPaths, repo_id: str) -> None:
+    import shutil
     state = load_state(paths)
     if state.get("activeRepoId") == repo_id and state.get("enabled"):
         raise ValueError("当前方案正在启用中，请先切换其他方案或关闭增强后再卸载")
