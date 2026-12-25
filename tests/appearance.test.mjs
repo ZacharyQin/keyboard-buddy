@@ -277,3 +277,15 @@ test("Appearance Studio floating dragbar preserves full vertical travel across 3
   // 3. Topmost drag position keeps .kb-sim-dragbar (top: -13px) clear of the 28px top HUD
   assert.ok(m42.bodyMinY - 13 >= SIM_STAGE_TOP_HUD_PX, `dragbar top (${m42.bodyMinY - 13}) must stay below HUD (${SIM_STAGE_TOP_HUD_PX})`);
 });
+
+test("Real OSK floating stylesheet avoids -valve-app-region: pass-through X11 ShapeInput DPI hole and keeps dragbar reachable", () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const oskCss = fs.readFileSync(path.join(rootDir, "src/appearance/osk-stylesheet.ts"), "utf8");
+  const ctrlSrc = fs.readFileSync(path.join(rootDir, "src/appearance/OskAppearanceController.ts"), "utf8");
+
+  assert.doesNotMatch(oskCss, /-valve-app-region:\s*pass-through/);
+  assert.match(oskCss, /\[data-kb-floating="1"\][\s\S]*?pointer-events:\s*none\s*!important/);
+  assert.match(oskCss, /\[data-kb-floating="1"\] \.kb-osk-dragbar[\s\S]*?top:\s*-22px;[\s\S]*?height:\s*22px;/);
+  assert.match(ctrlSrc, /bar\.addEventListener\("pointerdown",\s*onPointerDown/);
+  assert.match(ctrlSrc, /const topFloor = this\.cfg\.dragBarEnabled \? 22 : 4;/);
+});

@@ -18,7 +18,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   pointer-events: none !important;
 }
 
-/* Crucial: -valve-app-region: pass-through lets touch-drag & scroll pass straight through SP into Store/Workshop BrowserView */
+/* Floating root uses pure pointer-events: none so 1.5x DPI Gamescope X11 ShapeInput stays intact across all 1280x800 physical pixels */
 [data-kb-floating="1"] {
   position: fixed !important;
   inset: 0 !important;
@@ -27,7 +27,6 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   z-index: 7500 !important;
   pointer-events: none !important;
   background: transparent !important;
-  -valve-app-region: pass-through !important;
 }
 [data-kb-styled="1"] [data-kb-osk-panel="1"] {
   position: relative;
@@ -461,14 +460,14 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   opacity: var(--kb-native-key-opacity, 1);
 }
 
-/* Non-Intrusive Auto-Dimming Top Drag Handle */
+/* Non-Intrusive Auto-Dimming Top Drag Handle (flush 22px touch hit zone above panel) */
 [data-kb-floating="1"] .kb-osk-dragbar {
   position: absolute;
-  top: -16px;
+  top: -22px;
   left: 50%;
   transform: translateX(-50%);
-  width: 104px;
-  height: 15px;
+  width: 120px;
+  height: 22px;
   border-radius: 999px;
   background: rgba(15, 20, 29, 0.04);
   border: 1px solid transparent;
@@ -486,11 +485,11 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
 }
 [data-kb-floating="1"] .kb-osk-dragbar::after {
   content: "";
-  width: 34px;
-  height: 3px;
+  width: 36px;
+  height: 3.5px;
   border-radius: 999px;
-  background: rgba(235, 243, 252, 0.24);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  background: rgba(235, 243, 252, 0.34);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.26);
   transition: width 170ms cubic-bezier(0.22, 1, 0.36, 1), height 170ms ease, background 170ms ease, box-shadow 170ms ease, opacity 170ms ease;
 }
 [data-kb-floating="1"] .kb-osk-dragbar:hover:not(.is-dragging):not(:active) {

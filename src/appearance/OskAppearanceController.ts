@@ -1676,7 +1676,7 @@ export class OskAppearanceController {
 
       const minX = Math.min(8, Math.max(0, (vw - sw) * 0.5));
       const maxX = Math.max(minX, vw - sw - 8);
-      const minY = 4;
+      const minY = Math.min(22, Math.max(4, vh - sh - 8));
       const maxY = Math.max(minY, vh - sh - 8);
       const bodyMinY = Math.min(8, Math.max(0, (vh - keysBodyH) * 0.5));
       const bodyMaxY = Math.max(bodyMinY, vh - keysBodyH - 8);
@@ -1807,22 +1807,68 @@ export class OskAppearanceController {
       this.schedulePersist({ anchor: "custom", customX: normX, customY: normY });
     };
 
+    let activeTouchPointerId: number | null = null;
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      if (dragState) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      activeTouchPointerId = e.pointerType === "touch" ? e.pointerId : null;
+      beginDrag(e.clientX, e.clientY, e);
+    };
+    const onPointerMove = (e: PointerEvent) => {
+      if (!dragState) return;
+      if (activeTouchPointerId !== null && e.pointerType === "touch" && e.pointerId !== activeTouchPointerId) return;
+      moveDrag(e.clientX, e.clientY, e);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (!dragState) return;
+      if (activeTouchPointerId !== null && e.pointerType === "touch" && e.pointerId !== activeTouchPointerId) return;
+      activeTouchPointerId = null;
+      endDrag();
+    };
+
     const onTouchStart = (e: TouchEvent) => {
+      if (dragState) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (e.touches.length === 1) beginDrag(e.touches[0].clientX, e.touches[0].clientY, e);
     };
     const onTouchMove = (e: TouchEvent) => {
       if (dragState && e.touches.length >= 1) moveDrag(e.touches[0].clientX, e.touches[0].clientY, e);
     };
-    const onTouchEnd = () => endDrag();
+    const onTouchEnd = () => {
+      if (!dragState) return;
+      activeTouchPointerId = null;
+      endDrag();
+    };
 
     const onMouseDown = (e: MouseEvent) => {
+      if (dragState) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (e.button === 0) beginDrag(e.clientX, e.clientY, e);
     };
     const onMouseMove = (e: MouseEvent) => {
       if (dragState) moveDrag(e.clientX, e.clientY, e);
     };
-    const onMouseUp = () => endDrag();
+    const onMouseUp = () => {
+      if (!dragState) return;
+      activeTouchPointerId = null;
+      endDrag();
+    };
 
+    bar.addEventListener("pointerdown", onPointerDown, { capture: true });
+    win.addEventListener("pointermove", onPointerMove, { capture: true });
+    win.addEventListener("pointerup", onPointerUp, true);
+    win.addEventListener("pointercancel", onPointerUp, true);
     bar.addEventListener("touchstart", onTouchStart, { capture: true, passive: false });
     win.addEventListener("touchmove", onTouchMove, { capture: true, passive: false });
     win.addEventListener("touchend", onTouchEnd, true);
@@ -1835,8 +1881,13 @@ export class OskAppearanceController {
       if (dragState?.rafId) {
         win.cancelAnimationFrame(dragState.rafId);
       }
+      activeTouchPointerId = null;
       dragState = undefined;
       kbRoot.removeAttribute("data-kb-dragging");
+      bar.removeEventListener("pointerdown", onPointerDown, true);
+      win.removeEventListener("pointermove", onPointerMove, true);
+      win.removeEventListener("pointerup", onPointerUp, true);
+      win.removeEventListener("pointercancel", onPointerUp, true);
       bar.removeEventListener("touchstart", onTouchStart, true);
       win.removeEventListener("touchmove", onTouchMove, true);
       win.removeEventListener("touchend", onTouchEnd, true);
@@ -1900,7 +1951,8 @@ export class OskAppearanceController {
       customY: this.cfg.customY,
     });
 
-    const stableTop = Math.max(4, Math.min(Math.max(4, vh - actualHeight - 4), placedBody.top - imeExtraH));
+    const topFloor = this.cfg.dragBarEnabled ? 22 : 4;
+    const stableTop = Math.max(topFloor, Math.min(Math.max(topFloor, vh - actualHeight - 4), placedBody.top - imeExtraH));
     panel.style.setProperty("left", `${placedBody.left}px`, "important");
     panel.style.setProperty("top", `${stableTop}px`, "important");
     panel.style.removeProperty("transform");
