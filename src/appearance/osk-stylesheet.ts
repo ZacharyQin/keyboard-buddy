@@ -531,6 +531,29 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
 [data-kb-voice-active="1"] .kb-osk-voice-border {
   opacity: 1;
 }
+.kb-osk-voice-gap-fallback {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+[data-kb-voice-active="1"] .kb-osk-voice-gap-fallback {
+  opacity: 1;
+}
+[data-kb-voice-active="1"]:not([data-kb-styled="1"]) > .Panel {
+  position: relative;
+  z-index: 1;
+  background: transparent !important;
+}
+[data-kb-styled="1"][data-kb-voice-sweep="1"] [data-kb-keycap="1"] {
+  border-color: color-mix(in srgb, var(--kb-voice-wave-color, #62d9f5) 42%, var(--kb-key-border, rgba(255, 255, 255, 0.14))) !important;
+  transition: border-color 140ms ease !important;
+}
 .kb-osk-voice-pill {
   position: absolute;
   top: 6px;

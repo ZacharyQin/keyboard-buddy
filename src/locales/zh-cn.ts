@@ -150,7 +150,7 @@ export const zhCn: Record<MessageKey, string> = {
   voiceEnableDesc: "长按键盘切换语言键或手柄物理快捷键录音，经 OpenAI-Compat 或通用 OpenAI 兼容底座转写上屏",
   voiceQamDesc: "长按地球键 🌐 或 L1+R1 / R3 说话，驱动边框实时音波",
   voiceWaveform: "边框与键缝实时音波光效",
-  voiceWaveformDesc: "收音时沿虚拟键盘外边框与键帽缝隙渲染 60fps 8 频段声波律动",
+  voiceWaveformDesc: "收音时沿外边框与键缝渲染 60fps 8 频段声波，落字时触发键缝导光向上扫波",
   voiceProviderLabel: "语音服务预设",
   voiceProviderOpenAI-Compat: "OpenAI-Compat 网关 (acme-speech)",
   voiceProviderOpenai: "OpenAI 兼容通用底座",

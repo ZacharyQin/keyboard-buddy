@@ -262,6 +262,25 @@ const VOICE_CURSOR_DOC_CSS = `
 [data-kb-voice-active="1"] .kb-osk-voice-border {
   opacity: 1;
 }
+.kb-osk-voice-gap-fallback {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+[data-kb-voice-active="1"] .kb-osk-voice-gap-fallback {
+  opacity: 1;
+}
+[data-kb-voice-active="1"]:not([data-kb-styled="1"]) > .Panel {
+  position: relative;
+  z-index: 1;
+  background: transparent !important;
+}
 .kb-osk-voice-pill {
   position: absolute;
   top: 6px;

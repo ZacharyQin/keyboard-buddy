@@ -303,7 +303,7 @@ export const en = {
   voiceEnableDesc: "Hold virtual switch key or gamepad shortcut to dictate via OpenAI-Compat or OpenAI-compatible ASR",
   voiceQamDesc: "Hold Globe key or L1+R1 / R3 to speak with border soundwave",
   voiceWaveform: "Acoustic Border & Inter-Key Wave",
-  voiceWaveformDesc: "60fps reactive soundwave around keyboard border and keycap gaps while speaking",
+  voiceWaveformDesc: "60fps border & key-gap soundwave while speaking, plus upward key-gap light sweep on commit",
   voiceProviderLabel: "ASR Provider Preset",
   voiceProviderOpenAI-Compat: "OpenAI-Compat Gateway (acme-speech)",
   voiceProviderOpenai: "OpenAI Compatible (/v1/audio)",

@@ -3,7 +3,12 @@ import test from "node:test";
 import { Effect, Layer } from "effect";
 import {
   computeAcousticBorderDisplacement,
+  deriveVoiceCosinePalette,
+  easeOutQuart,
+  evaluateGlimmSweepSample,
   sampleRoundedRectPerimeter,
+  VOICE_COMMIT_SWEEP_MS,
+  VoiceBorderWaveformRenderer,
 } from "../src/appearance/voice-waveform.ts";
 import { createKeyboardBuddyApp } from "../src/effect/runtime.ts";
 import { KbEvents, KbRpc } from "../src/effect/services.ts";
@@ -151,4 +156,202 @@ test("Effect KbEvents subscribeVoiceState manages scoped subscription lifecycle 
   unsub();
   assert.equal(activeVoiceSubs, 0);
   await app.dispose();
+});
+
+test("Glimm cosine-palette upward inter-key wave sweep propagates bottom-to-top with convex center arch and theme adaptation", () => {
+  assert.equal(easeOutQuart(0), 0);
+  assert.equal(easeOutQuart(1), 1);
+  assert.ok(Math.abs(easeOutQuart(0.5) - 0.9375) < 1e-6);
+
+  const cyanPal = deriveVoiceCosinePalette([98, 217, 245]); // #62d9f5 Slate Glass
+  const amberPal = deriveVoiceCosinePalette([255, 159, 67]); // warm custom theme
+
+  // Wavefront rises monotonically from bottom (v ~ 1) toward top (v ~ 0)
+  const early = evaluateGlimmSweepSample(0.5, 0.92, 0.05, cyanPal);
+  const mid = evaluateGlimmSweepSample(0.5, 0.35, 0.22, cyanPal);
+  const late = evaluateGlimmSweepSample(0.5, 0.04, 0.46, cyanPal);
+  assert.ok(early.yFront > mid.yFront && mid.yFront > late.yFront, "wavefront must travel upward (decreasing v)");
+
+  // Convex horizontal arch: center (u = 0.5) leads left/right edges (u = 0.0) upward by ~0.085
+  const centerFront = evaluateGlimmSweepSample(0.5, 0.5, 0.2, cyanPal).yFront;
+  const edgeFront = evaluateGlimmSweepSample(0.0, 0.5, 0.2, cyanPal).yFront;
+  assert.ok(Math.abs((edgeFront - centerFront) - 0.085) < 1e-3, `arch lead should be ~0.085, got ${edgeFront - centerFront}`);
+
+  // Theme hue lock: cyan crest emphasizes blue/green over red; amber crest emphasizes red/green over blue
+  const cyanCrest = evaluateGlimmSweepSample(0.5, centerFront, 0.2, cyanPal);
+  const amberCrest = evaluateGlimmSweepSample(0.5, centerFront, 0.2, amberPal);
+  assert.ok(cyanCrest.intensity > 0.95);
+  assert.ok(cyanCrest.rgb[2] > cyanCrest.rgb[0], `cyan crest should favor blue (${cyanCrest.rgb})`);
+  assert.ok(amberCrest.rgb[0] > amberCrest.rgb[2], `amber crest should favor red (${amberCrest.rgb})`);
+
+  // End of sweep fades cleanly to zero intensity so no pop occurs on teardown
+  const doneSample = evaluateGlimmSweepSample(0.5, 0.1, 1.0, cyanPal);
+  assert.equal(doneSample.intensity, 0);
+});
+
+test("VoiceBorderWaveformRenderer drives 480ms inter-key stencil & border sweep on committed event and tears down cleanly", () => {
+  let nowMs = 1000;
+  let queuedRaf = null;
+  let borderDraws = 0;
+  let gapDraws = 0;
+
+  const makeMockCtx = (kind) => ({
+    clearRect() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    closePath() {},
+    stroke() {
+      if (kind === "border") borderDraws += 1;
+    },
+    quadraticCurveTo() {},
+    fill() {
+      if (kind === "gap") gapDraws += 1;
+    },
+    fillRect() {
+      if (kind === "gap") gapDraws += 1;
+    },
+    createLinearGradient() {
+      return { addColorStop() {} };
+    },
+    createImageData(w, h) {
+      return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+    },
+    putImageData() {},
+    drawImage() {
+      if (kind === "gap") gapDraws += 1;
+    },
+  });
+
+  const makeEl = (tag, cls = "") => {
+    const attrs = new Map();
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: cls,
+      width: 0,
+      height: 0,
+      isConnected: true,
+      textContent: "",
+      style: {
+        getPropertyValue(k) {
+          return k === "--kb-voice-wave-color" ? "#62d9f5" : "";
+        },
+      },
+      ownerDocument: null,
+      get firstChild() {
+        return children[0] ?? null;
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      removeAttribute(k) {
+        attrs.delete(k);
+      },
+      appendChild(c) {
+        c.parentNode = el;
+        children.push(c);
+        return c;
+      },
+      insertBefore(c, ref) {
+        c.parentNode = el;
+        const idx = children.indexOf(ref);
+        if (idx >= 0) children.splice(idx, 0, c);
+        else children.unshift(c);
+        return c;
+      },
+      remove() {
+        if (!el.parentNode) return;
+        const arr = el.parentNode._children;
+        const idx = arr.indexOf(el);
+        if (idx >= 0) arr.splice(idx, 1);
+      },
+      closest() {
+        return el;
+      },
+      getBoundingClientRect() {
+        return { width: 640, height: 240, left: 0, top: 0, right: 640, bottom: 240 };
+      },
+      getContext() {
+        if (el.className.includes("voice-border")) return makeMockCtx("border");
+        if (el.className.includes("layer-voice") || el.className.includes("voice-gap")) return makeMockCtx("gap");
+        return makeMockCtx("offscreen");
+      },
+      querySelector(sel) {
+        if (sel.includes("kb-osk-layer-voice")) {
+          return children.find((c) => c.className === "kb-osk-layer-voice") ?? null;
+        }
+        if (sel.includes("kb-osk-voice-border")) {
+          return children.find((c) => c.className === "kb-osk-voice-border") ?? null;
+        }
+        if (sel.includes("kb-osk-voice-pill")) {
+          return children.find((c) => c.className === "kb-osk-voice-pill") ?? null;
+        }
+        if (sel.includes("kb-osk-voice-gap-fallback")) {
+          return children.find((c) => c.className === "kb-osk-voice-gap-fallback") ?? null;
+        }
+        return null;
+      },
+      _children: children,
+    };
+    return el;
+  };
+
+  const mockWin = {
+    performance: { now: () => nowMs },
+    getComputedStyle: () => ({ borderRadius: "14px" }),
+    requestAnimationFrame(cb) {
+      queuedRaf = cb;
+      return 1;
+    },
+    cancelAnimationFrame() {
+      queuedRaf = null;
+    },
+  };
+  const mockDoc = {
+    defaultView: mockWin,
+    createElement(tag) {
+      const e = makeEl(tag);
+      e.ownerDocument = mockDoc;
+      return e;
+    },
+  };
+
+  const panel = makeEl("div", "kb-osk-panel");
+  panel.ownerDocument = mockDoc;
+  const voiceSlot = makeEl("canvas", "kb-osk-layer-voice");
+  voiceSlot.ownerDocument = mockDoc;
+  voiceSlot.setAttribute("data-kb-voice-slot", "1");
+  panel.appendChild(voiceSlot);
+
+  const renderer = new VoiceBorderWaveformRenderer();
+  renderer.attachPanel(panel);
+  renderer.onVoiceEvent({ phase: "committed", sessionId: 9, text: "你好" }, true);
+
+  assert.equal(panel.getAttribute("data-kb-voice-active"), "1");
+  assert.equal(panel.getAttribute("data-kb-voice-sweep"), "1");
+  assert.ok(typeof queuedRaf === "function", "rAF loop must start for committed upward sweep");
+
+  // Mid-sweep frame at +220ms (< 480ms): renders both outer border wavefront and inter-key light-guide stencil
+  nowMs = 1220;
+  const cb1 = queuedRaf;
+  queuedRaf = null;
+  cb1(nowMs);
+  assert.ok(borderDraws > 10, `expected outer border wavefront segments, got ${borderDraws}`);
+  assert.equal(gapDraws, 1, "expected inter-key stencil drawImage onto .kb-osk-layer-voice");
+  assert.equal(panel.getAttribute("data-kb-voice-sweep"), "1");
+
+  // Completion frame at +490ms (>= VOICE_COMMIT_SWEEP_MS): cleanly stops rAF and clears sweep attributes
+  nowMs = 1000 + VOICE_COMMIT_SWEEP_MS + 10;
+  const cb2 = queuedRaf;
+  queuedRaf = null;
+  cb2(nowMs);
+  assert.equal(panel.getAttribute("data-kb-voice-active"), null);
+  assert.equal(panel.getAttribute("data-kb-voice-sweep"), null);
+  assert.equal(queuedRaf, null, "rAF loop must halt at 0% idle overhead after 480ms sweep");
+
+  renderer.dispose();
 });
