@@ -586,6 +586,20 @@ test("Voice Studio page enforces WYSIWYG live stage, tabbed dockbar, focus-drive
   assert.match(simSrc, /kb-sim-key-callout/);
   assert.match(simSrc, /applyClampedDomCursorStep/);
 
+  // 3b. Voice stage hides 6-dot positioning anchors & dragbar and computes adaptive keyboard-fitted height;
+  //     Service dock uses unified protocol tabs + amber warning badge + dropdown-first speech model menu;
+  //     Wave dock separates ToggleRow switch from non-selectable audition bar; Cursor dock uses single ToggleRow without "仿 iOS"
+  assert.match(simSrc, /!voiceStudio\s*&&\s*effFloating/);
+  assert.match(simSrc, /voiceStageHeightPx/);
+  assert.match(voicePageSrc, /kb-voice-service-shell/);
+  assert.match(voicePageSrc, /kb-key-status-badge is-warn/);
+  assert.match(voicePageSrc, /FaExclamationTriangle/);
+  assert.match(voicePageSrc, /listVoiceModels/);
+  assert.match(voicePageSrc, /showContextMenu/);
+  assert.match(voicePageSrc, /kb-wave-audition-bar/);
+  const zhSrc = fs.readFileSync(path.join(rootDir, "src/locales/zh-cn.ts"), "utf8");
+  assert.equal(zhSrc.includes("仿 iOS"), false, "zh-cn.ts must not contain '仿 iOS'");
+
   // 4. Zero hardcoded OpenAI-Compat preset or private IP/model in frontend UI
   for (const [name, src] of [["VoicePage.tsx", voicePageSrc], ["QamDetailSheet.tsx", qamDetailSrc]]) {
     assert.equal(/gateway_compat/i.test(src), false, `${name} must not hardcode OpenAI-Compat as a separate UI provider`);

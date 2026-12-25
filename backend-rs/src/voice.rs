@@ -542,6 +542,11 @@ pub fn test_voice_endpoint_http(cfg: &ResolvedVoiceConfig) -> Value {
     let (body_str, code_str) = stdout.rsplit_once('\n').unwrap_or((&stdout, "000"));
     let http_code: u16 = code_str.trim().parse().unwrap_or(0);
     let ok = (200..300).contains(&http_code);
+    let (models, total_remote_models) = if ok {
+        parse_speech_models_payload(&cfg.provider, body_str)
+    } else {
+        (Vec::new(), 0usize)
+    };
     let msg = if ok {
         format!("HTTP {http_code} OK ({latency_ms} ms)")
     } else {
@@ -560,7 +565,256 @@ pub fn test_voice_endpoint_http(cfg: &ResolvedVoiceConfig) -> Value {
         "status": http_code,
         "latencyMs": latency_ms,
         "message": msg,
+        "models": models,
+        "totalRemoteModels": total_remote_models,
     })
+}
+
+fn has_delimited_token(hay: &str, token: &str) -> bool {
+    if hay == token {
+        return true;
+    }
+    for sep in ['-', '_', '/', '.', ':', ' '] {
+        let pfx = format!("{token}{sep}");
+        let sfx = format!("{sep}{token}");
+        if hay.starts_with(&pfx) || hay.ends_with(&sfx) || hay.contains(&format!("{sep}{token}{sep}")) {
+            return true;
+        }
+        if hay.contains(&sfx) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts and filters audio-transcription / speech-to-text models from an OpenAI-compatible
+/// (`/v1/models` `{"data":[...]}`) or ElevenLabs (`/v1/models` `[...]`) JSON payload.
+pub fn parse_speech_models_payload(provider: &str, body_str: &str) -> (Vec<Value>, usize) {
+    let parsed = match serde_json::from_str::<Value>(body_str) {
+        Ok(v) => v,
+        Err(_) => {
+            if provider == "elevenlabs" {
+                return (
+                    vec![
+                        json!({"id": "scribe_v2", "label": "scribe_v2", "audioTagged": true}),
+                        json!({"id": "scribe_v1", "label": "scribe_v1", "audioTagged": true}),
+                    ],
+                    0,
+                );
+            }
+            return (Vec::new(), 0);
+        }
+    };
+
+    let arr_opt = parsed
+        .as_array()
+        .or_else(|| parsed.get("data").and_then(Value::as_array))
+        .or_else(|| parsed.get("models").and_then(Value::as_array));
+
+    let Some(items) = arr_opt else {
+        return (Vec::new(), 0);
+    };
+
+    let total_count = items.len();
+    let mut matched: Vec<Value> = Vec::new();
+    let mut fallback_candidates: Vec<(String, String)> = Vec::new();
+    let mut has_general_llm = false;
+    let mut seen = std::collections::HashSet::<String>::new();
+
+    for item in items {
+        let id_raw = item
+            .get("id")
+            .or_else(|| item.get("model_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if id_raw.is_empty() || seen.contains(id_raw) {
+            continue;
+        }
+
+        let id_lc = id_raw.to_ascii_lowercase();
+        let owner_lc = item
+            .get("owned_by")
+            .or_else(|| item.get("provider"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let disp_name = item
+            .get("displayName")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+
+        let type_tag_lc = ["type", "sub_type", "task", "mode", "category", "pipeline_tag"]
+            .iter()
+            .filter_map(|k| item.get(*k).and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+
+        let can_stt = item
+            .get("can_do_speech_to_text")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || item
+                .get("supports_audio_transcription")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || item
+                .get("capabilities")
+                .and_then(Value::as_object)
+                .is_some_and(|caps| {
+                    caps.get("audio_transcription").and_then(Value::as_bool).unwrap_or(false)
+                        || caps.get("speech_to_text").and_then(Value::as_bool).unwrap_or(false)
+                        || caps.get("stt").and_then(Value::as_bool).unwrap_or(false)
+                });
+        let can_tts_only = item
+            .get("can_do_text_to_speech")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && !can_stt;
+
+        // Exclude TTS, Embedding, Rerank, Image/Video, and Realtime Chat Audio models
+        let explicitly_non_asr = can_tts_only
+            || [
+                "tts",
+                "text-to-speech",
+                "text_to_speech",
+                "audio_speech",
+                "embedding",
+                "rerank",
+                "image",
+                "video",
+                "moderation",
+            ]
+            .iter()
+            .any(|bad| has_delimited_token(&type_tag_lc, bad) || has_delimited_token(&id_lc, bad))
+            || [
+                "cosyvoice",
+                "kokoro",
+                "melotts",
+                "chattts",
+                "fish-speech",
+                "dall-e",
+                "gpt-image",
+                "sdxl",
+                "flux",
+                "realtime",
+                "audio-preview",
+            ]
+            .iter()
+            .any(|bad| id_lc.contains(bad));
+
+        if explicitly_non_asr {
+            continue;
+        }
+
+        if [
+            "gpt-3",
+            "gpt-4.",
+            "gpt-4-",
+            "gpt-4o-2",
+            "gpt-5",
+            "chatgpt",
+            "claude",
+            "deepseek",
+            "gemini",
+            "llama",
+            "mistral",
+            "glm-",
+            "qwen2.",
+            "qwen3-",
+            "bge-",
+            "jina-",
+        ]
+        .iter()
+        .any(|llm| id_lc.contains(llm) && !id_lc.contains("transcribe") && !id_lc.contains("asr"))
+        {
+            has_general_llm = true;
+        }
+
+        let explicit_audio_meta = can_stt
+            || [
+                "audio_transcription",
+                "speech-to-text",
+                "speech_to_text",
+                "automatic-speech-recognition",
+                "transcription",
+                "asr",
+                "stt",
+            ]
+            .iter()
+            .any(|tag| type_tag_lc.contains(tag));
+
+        let id_or_owner_audio = [
+            "transcribe",
+            "whisper",
+            "acme-speech",
+            "speech-to-text",
+            "speech_to_text",
+            "scribe",
+            "paraformer",
+            "sensevoice",
+            "funasr",
+            "firered",
+            "teleasr",
+            "canary",
+            "parakeet",
+            "voxtral",
+            "breeze-asr",
+            "owsm",
+        ]
+        .iter()
+        .any(|kw| id_lc.contains(kw) || owner_lc.contains(kw))
+            || has_delimited_token(&id_lc, "asr")
+            || has_delimited_token(&id_lc, "stt")
+            || has_delimited_token(&owner_lc, "asr")
+            || has_delimited_token(&owner_lc, "stt");
+
+        let label = if !disp_name.is_empty() && !disp_name.eq_ignore_ascii_case(id_raw) {
+            format!("{id_raw} ({disp_name})")
+        } else {
+            id_raw.to_string()
+        };
+
+        if explicit_audio_meta || id_or_owner_audio {
+            seen.insert(id_raw.to_string());
+            matched.push(json!({
+                "id": id_raw,
+                "label": label,
+                "audioTagged": true,
+            }));
+        } else {
+            fallback_candidates.push((id_raw.to_string(), label));
+        }
+    }
+
+    if provider == "elevenlabs" {
+        for std_scribe in ["scribe_v2", "scribe_v1"] {
+            if !seen.contains(std_scribe) {
+                seen.insert(std_scribe.to_string());
+                matched.push(json!({
+                    "id": std_scribe,
+                    "label": std_scribe,
+                    "audioTagged": true,
+                }));
+            }
+        }
+    } else if matched.is_empty() && !has_general_llm && (1..=16).contains(&total_count) {
+        // Dedicated single-purpose ASR gateway (e.g. standalone Speaches / local sherpa server)
+        for (fid, flabel) in fallback_candidates {
+            if seen.insert(fid.clone()) {
+                matched.push(json!({
+                    "id": fid,
+                    "label": flabel,
+                    "audioTagged": false,
+                }));
+            }
+        }
+    }
+
+    (matched, total_count)
 }
 
 #[derive(Clone, Debug)]

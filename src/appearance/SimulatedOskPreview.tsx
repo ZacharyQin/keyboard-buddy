@@ -421,9 +421,11 @@ export function SimulatedOskPreview({
     4 * (effKeyHeightPx + effCfg.keyGapPx);
   const totalWithImeBaseH = keysBodyBaseH + (imeRowBaseH + effCfg.keyGapPx + imeBottomGapBase);
 
-  // Scale consistently so mounting/unmounting .Row_IME NEVER changes unitScale or key dimensions!
+  // In Voice Studio, size unitScale purely from stage width (capped at 0.86) so stage height adapts snugly to the keyboard!
   const maxVertScale = (usableH - (effFloating ? 14 : 2)) / Math.max(160, totalWithImeBaseH);
-  const unitScale = Math.min(rawHorizScale, maxVertScale);
+  const unitScale = voiceStudio
+    ? Math.min(rawHorizScale, 0.86)
+    : Math.min(rawHorizScale, maxVertScale);
 
   const simPanelW = effFloating ? Math.round(stageSize.w * (effWidthPct / 100)) : stageSize.w;
   const simKeyH = Math.max(16, Number((effKeyHeightPx * unitScale).toFixed(1)));
@@ -458,9 +460,25 @@ export function SimulatedOskPreview({
   const bodyMinY = effFloating ? stageTopHud + (effCfg.dragBarEnabled ? 13 : 5) + simImeReserveMaxH : stageSize.h - simKeysBodyH;
   const bodyMaxY = Math.max(bodyMinY, stageSize.h - simKeysBodyH - (effFloating ? 6 : 0));
 
+  const hasPhysSpotlight = Boolean(
+    voiceStudio &&
+      (voiceStudio.spotlight === "phys_both" ||
+        voiceStudio.spotlight === "phys_l1_r1" ||
+        voiceStudio.spotlight === "phys_r3"),
+  );
+  const voiceBaseTopHeadroom = hasPhysSpotlight ? 34 : effFloating ? 14 : 10;
+  const voiceTopHeadroom = hasActiveIme
+    ? Math.max(voiceBaseTopHeadroom, simImeTotalH + 8)
+    : voiceBaseTopHeadroom;
+  const voiceBottomPad = effFloating ? 8 : 0;
+  const voiceStageHeightPx = stageTopHud + voiceTopHeadroom + simKeysBodyH + voiceBottomPad;
+
   let simLeft = 0;
   let baseBodySimTop = bodyMaxY;
-  if (effFloating) {
+  if (voiceStudio) {
+    simLeft = effFloating ? Math.max(0, Math.round((stageSize.w - simPanelW) / 2)) : 0;
+    baseBodySimTop = stageTopHud + voiceTopHeadroom;
+  } else if (effFloating) {
     const virt = computeFloatingPlacement({
       viewportWidth: 854,
       viewportHeight: 534,
@@ -477,9 +495,11 @@ export function SimulatedOskPreview({
     simLeft = Math.round(minX + nx * (maxX - minX));
     baseBodySimTop = Math.round(bodyMinY + ny * (bodyMaxY - bodyMinY));
   }
-  const simTop = effFloating
-    ? Math.max(stageTopHud + 2, Math.min(stageSize.h - simActualPanelH - 2, baseBodySimTop - (hasActiveIme ? simImeTotalH : 0)))
-    : stageSize.h - simActualPanelH;
+  const simTop = voiceStudio
+    ? voiceStageHeightPx - voiceBottomPad - simActualPanelH
+    : effFloating
+      ? Math.max(stageTopHud + 2, Math.min(stageSize.h - simActualPanelH - 2, baseBodySimTop - (hasActiveIme ? simImeTotalH : 0)))
+      : stageSize.h - simActualPanelH;
 
   const hasWallpaper = Boolean(cfg.enabled && !pureStock && wpDataUrl);
   const scrimAlpha = pureStock ? 1 : hasWallpaper ? effCfg.wallpaperScrim : effCfg.bgOpacity;
@@ -1186,7 +1206,19 @@ export function SimulatedOskPreview({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-      <div ref={stageRef} className="kb-sim-stage" aria-label={t("appearancePreviewStage")}>
+      <div
+        ref={stageRef}
+        className={`kb-sim-stage${voiceStudio ? " is-voice-stage" : ""}`}
+        style={
+          voiceStudio
+            ? {
+                height: `${voiceStageHeightPx}px`,
+                transition: "height 160ms cubic-bezier(0.22, 1, 0.36, 1)",
+              }
+            : undefined
+        }
+        aria-label={t("appearancePreviewStage")}
+      >
         {/* Top Interactive HUD: Live Scale Ratio + Click-to-Summon Real 1:1 OSK Input + Direct 1:1 Toggle Button */}
         <Focusable
           className="kb-sim-hud"
@@ -1272,8 +1304,8 @@ export function SimulatedOskPreview({
           </div>
         </div>
 
-        {/* Upper 3 Snap Anchor Hotspots (2D X-Maintaining Row 1) */}
-        {effFloating && (
+        {/* Upper 3 Snap Anchor Hotspots (2D X-Maintaining Row 1 — Appearance Studio only) */}
+        {!voiceStudio && effFloating && (
           <Focusable
             className="kb-screen-anchor-row is-top"
             flow-children="row"
@@ -1400,8 +1432,8 @@ export function SimulatedOskPreview({
             </div>
           )}
 
-          {/* Non-Intrusive Auto-Dimming Top Drag Bar */}
-          {effFloating && effCfg.dragBarEnabled && (
+          {/* Non-Intrusive Auto-Dimming Top Drag Bar (Appearance Studio only) */}
+          {!voiceStudio && effFloating && effCfg.dragBarEnabled && (
             <div
               className={`kb-sim-dragbar${isDraggingBar ? " is-dragging" : ""}`}
               style={{ ["--sim-accent" as any]: theme.accentHex }}
@@ -1732,8 +1764,8 @@ export function SimulatedOskPreview({
           </div>
         </div>
 
-        {/* Lower 3 Snap Anchor Hotspots (2D X-Maintaining Row 2) */}
-        {effFloating && (
+        {/* Lower 3 Snap Anchor Hotspots (2D X-Maintaining Row 2 — Appearance Studio only) */}
+        {!voiceStudio && effFloating && (
           <Focusable
             className="kb-screen-anchor-row is-bottom"
             flow-children="row"

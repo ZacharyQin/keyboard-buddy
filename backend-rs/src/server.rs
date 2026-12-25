@@ -1280,7 +1280,7 @@ impl CoreDaemon {
                 "sessionId": self.voice.current_session_id,
             }),
 
-            "voice_test" => {
+            "voice_test" | "voice_models" => {
                 let ov = req.get("override").and_then(Value::as_object);
                 let cfg = ResolvedVoiceConfig::load(&self.paths, ov);
                 test_voice_endpoint_http(&cfg)

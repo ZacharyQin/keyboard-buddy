@@ -77,6 +77,7 @@ export const setTriggerWatch = callable<
 
 export const setVoiceConfig = callable<[patch: VoiceConfigPatch], PluginState>("set_voice_config");
 export const testVoiceConnection = callable<[override?: VoiceConfigPatch], VoiceTestResult>("test_voice_connection");
+export const listVoiceModels = callable<[override?: VoiceConfigPatch], VoiceTestResult>("list_voice_models");
 export const voiceStart = callable<
   [source?: string, sensitive?: boolean],
   { ok: boolean; sessionId?: number; phase?: string; error?: string }

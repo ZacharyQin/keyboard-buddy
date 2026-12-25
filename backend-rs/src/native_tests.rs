@@ -249,14 +249,55 @@ fn test_voice_spectrum_wav_and_gateway_compat_openai_multipart_pipeline() {
     use crate::paths::{KBPaths, atomic_write_bytes};
     use crate::voice::{
         ResolvedVoiceConfig, VOICE_SAMPLE_RATE, VoiceEngine, compute_voice_spectrum,
-        encode_wav_s16le_mono, mask_api_key, transcribe_wav_http,
+        encode_wav_s16le_mono, mask_api_key, parse_speech_models_payload, transcribe_wav_http,
     };
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    // 1. API key masking never leaks full token
+    // 1. API key masking never leaks full token, and /v1/models parser extracts ONLY speech/ASR models
     assert_eq!(mask_api_key(""), "");
     assert_eq!(mask_api_key("sk-1234567890abcdef"), "sk-••••cdef");
+
+    let mixed_catalog = r#"{
+      "object": "list",
+      "data": [
+        {"id": "gpt-5.4", "object": "model", "owned_by": "openai"},
+        {"id": "gpt-4o-mini-tts", "object": "model", "owned_by": "openai"},
+        {"id": "text-embedding-3-large", "object": "model", "owned_by": "openai"},
+        {"id": "gpt-4o-audio-preview", "object": "model", "owned_by": "openai"},
+        {"id": "gpt-4o-mini-transcribe", "object": "model", "owned_by": "openai"},
+        {"id": "whisper-1", "object": "model", "owned_by": "openai"},
+        {"id": "acme-speech/transcribe-clean", "object": "model", "owned_by": "aic"},
+        {"id": "custom-sensevoice-small", "object": "model", "type": "audio_transcription"}
+      ]
+    }"#;
+    let (speech_models, total_n) = parse_speech_models_payload("openai_compat", mixed_catalog);
+    assert_eq!(total_n, 8);
+    let ids: Vec<&str> = speech_models
+        .iter()
+        .filter_map(|m| m.get("id").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "gpt-4o-mini-transcribe",
+            "whisper-1",
+            "acme-speech/transcribe-clean",
+            "custom-sensevoice-small"
+        ]
+    );
+
+    let eleven_catalog = r#"[
+      {"model_id": "eleven_multilingual_v2", "can_do_text_to_speech": true, "can_do_speech_to_text": false},
+      {"model_id": "scribe_v2", "name": "Scribe v2", "can_do_text_to_speech": false, "can_do_speech_to_text": true}
+    ]"#;
+    let (el_models, el_total) = parse_speech_models_payload("elevenlabs", eleven_catalog);
+    assert_eq!(el_total, 2);
+    let el_ids: Vec<&str> = el_models
+        .iter()
+        .filter_map(|m| m.get("id").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(el_ids, vec!["scribe_v2", "scribe_v1"]);
 
     // 2. 8-band Goertzel spectrum distinguishes low-frequency vowel fundamental (280 Hz) from high sibilant (3600 Hz)
     let low_wave: Vec<i16> = (0..512)

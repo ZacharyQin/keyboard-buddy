@@ -1205,7 +1205,16 @@ class Plugin:
             if isinstance(override, dict) and override:
                 cmd["override"] = override
             return await async_send_ibus_command(paths.ibus_socket_file, cmd, 9.0)
-        return {"ok": False, "status": 0, "latencyMs": 0, "message": "Native core daemon is not running"}
+        return {"ok": False, "status": 0, "latencyMs": 0, "message": "Native core daemon is not running", "models": []}
+
+    async def list_voice_models(self, override: dict[str, Any] | None = None) -> dict[str, Any]:
+        paths = self._paths()
+        if await self._ensure_core_daemon(paths):
+            cmd: dict[str, Any] = {"action": "voice_models"}
+            if isinstance(override, dict) and override:
+                cmd["override"] = override
+            return await async_send_ibus_command(paths.ibus_socket_file, cmd, 9.0)
+        return {"ok": False, "status": 0, "latencyMs": 0, "message": "Native core daemon is not running", "models": []}
 
     async def voice_start(self, source: str = "osk", sensitive: bool = False) -> dict[str, Any]:
         paths = self._paths()

@@ -359,6 +359,15 @@ export const en = {
   voiceSaveEndpoint: "Save Endpoint",
   voiceClearKey: "Clear Key",
   voiceTestBtn: "Test Connection",
+  voiceFetchModelsBtn: "Fetch List",
+  voiceFetchingModels: "Loading…",
+  voiceModelsDiscovered: "{count} speech models found",
+  voiceModelAudioTag: "Audio",
+  voiceModelCustomOption: "Enter custom model ID…",
+  voiceModelBackToList: "List",
+  voiceWaveShortDesc: "Links live border spectrum, orbit glow, and upward commit sweep",
+  voiceWaveAuditionLabel: "Stage Effect Audition (preview only):",
+  voiceWavePlayingBadge: "Playing",
   voiceTesting: "Testing…",
   voiceHoldKeyLabel: "OSK Hold-to-Speak Key",
   voiceHoldGlobe: "Hold Globe Key (🌐)",
@@ -369,9 +378,9 @@ export const en = {
   voicePhysChord: "L1+R1 Bumpers",
   voicePhysR3: "R3 Stick Press",
   voicePhysOff: "Disabled",
-  spaceCursorTitle: "iOS Spacebar Trackpad Cursor",
-  spaceCursorEnable: "Hold Space + Slide Anywhere to Move Cursor",
-  spaceCursorDesc: "Hold Spacebar (230ms) or drag horizontally across the keyboard; cursor clamps strictly inside active text boundaries without losing focus",
+  spaceCursorTitle: "Hold Spacebar and Slide to Move Cursor",
+  spaceCursorEnable: "Hold Spacebar and Slide Horizontally to Move Cursor",
+  spaceCursorDesc: "Hold Spacebar for 0.23s or slide horizontally to turn the whole keyboard surface into a cursor trackpad (slow precision glide, fast multi-word sweep). Clamps strictly at text start/end without losing focus or dismissing the keyboard; hold Space on the stage above to try it.",
 } as const;
 
 export type MessageKey = keyof typeof en;

@@ -1,6 +1,19 @@
-import { Focusable } from "@decky/ui";
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { FaKey } from "react-icons/fa";
+import {
+  Focusable,
+  Menu,
+  MenuItem,
+  MenuSeparator,
+  NavEntryPositionPreferences,
+  showContextMenu,
+} from "@decky/ui";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  FaCheckCircle,
+  FaExclamationTriangle,
+  FaKey,
+  FaPlay,
+  FaSyncAlt,
+} from "react-icons/fa";
 import {
   SimulatedOskPreview,
   type VoiceStudioDemoMode,
@@ -13,17 +26,20 @@ import {
   SpaceScrubGlyph,
   VoiceDockIcon,
   VoiceHoldKeyGlyph,
-  WaveStageGlyph,
 } from "../appearance/StudioIcons";
 import { DEFAULT_APPEARANCE_CONFIG } from "../appearance/themes";
 import { DEFAULT_VOICE_WAVEFORM_OPACITY_PCT } from "../appearance/voice-waveform";
-import { setVoiceConfig, testVoiceConnection } from "../backend";
+import {
+  listVoiceModels,
+  setVoiceConfig,
+  testVoiceConnection,
+} from "../backend";
 import {
   ActionButton,
   FocusGrid,
   KbSliderTile,
-  StatusPill,
   TextInputField,
+  ToggleRow,
 } from "../components";
 import { kbApp } from "../effect/live.ts";
 import { t } from "../i18n";
@@ -34,14 +50,29 @@ import type {
   VoiceHoldKeyId,
   VoicePhysicalShortcutId,
   VoiceProviderId,
+  VoiceRemoteModelItem,
   VoiceTestResult,
 } from "../types";
 
 type VoiceStudioDockId = "trigger" | "wave" | "cursor" | "service";
 
-const STANDARD_MODEL_CHIPS: Record<VoiceProviderId, string[]> = {
-  openai_compat: ["gpt-4o-mini-transcribe", "gpt-4o-transcribe", "whisper-1"],
-  elevenlabs: ["scribe_v2", "scribe_v1"],
+const FALLBACK_SPEECH_MODELS: Record<VoiceProviderId, VoiceRemoteModelItem[]> = {
+  openai_compat: [
+    { id: "gpt-4o-mini-transcribe", label: "gpt-4o-mini-transcribe", audioTagged: true },
+    { id: "gpt-4o-transcribe", label: "gpt-4o-transcribe", audioTagged: true },
+    { id: "whisper-1", label: "whisper-1", audioTagged: true },
+  ],
+  elevenlabs: [
+    { id: "scribe_v2", label: "scribe_v2", audioTagged: true },
+    { id: "scribe_v1", label: "scribe_v1", audioTagged: true },
+  ],
+};
+
+const DEMO_DURATION_MS: Record<Exclude<VoiceStudioDemoMode, "idle">, number> = {
+  listening: 2200,
+  transcribing: 2000,
+  sweep: 560,
+  cycle: 1900,
 };
 
 function defaultSpotlightForHoldKey(holdKey: VoiceHoldKeyId): VoiceStudioSpotlight {
@@ -73,11 +104,12 @@ export function VoicePage({
   const [spotlight, setSpotlight] = useState<VoiceStudioSpotlight>(() =>
     defaultSpotlightForHoldKey(holdKey),
   );
-  const [activeWaveCard, setActiveWaveCard] = useState<VoiceStudioDemoMode>("listening");
   const [stageDemo, setStageDemo] = useState<{ mode: VoiceStudioDemoMode; nonce: number }>({
     mode: "idle",
     nonce: 0,
   });
+  const [playingAudition, setPlayingAudition] = useState<VoiceStudioDemoMode>("idle");
+  const playingResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [liveOpacityPct, setLiveOpacityPct] = useState(
     voice?.waveformOpacityPct ?? DEFAULT_VOICE_WAVEFORM_OPACITY_PCT,
@@ -90,7 +122,17 @@ export function VoicePage({
   const [language, setLanguage] = useState(voice?.language ?? "");
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [testing, setTesting] = useState(false);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [manualModelMode, setManualModelMode] = useState(false);
+  const [discoveredByProto, setDiscoveredByProto] = useState<
+    Record<VoiceProviderId, VoiceRemoteModelItem[]>
+  >({
+    openai_compat: [],
+    elevenlabs: [],
+  });
   const [testResult, setTestResult] = useState<VoiceTestResult | null>(null);
+  const autoFetchedKeyRef = useRef<string>("");
+  const selectTriggerRef = useRef<HTMLDivElement | null>(null);
 
   const savedOpenaiEndpointRef = useRef<{ baseUrl: string; model: string }>({
     baseUrl:
@@ -107,6 +149,9 @@ export function VoicePage({
     return () => {
       if (opacityCommitTimerRef.current !== null) {
         clearTimeout(opacityCommitTimerRef.current);
+      }
+      if (playingResetTimerRef.current !== null) {
+        clearTimeout(playingResetTimerRef.current);
       }
       void kbApp.flushAppearanceNow();
     };
@@ -138,6 +183,7 @@ export function VoicePage({
     mode: VoiceStudioDemoMode,
     nextSpotlight?: VoiceStudioSpotlight,
     throttleMs = 0,
+    markAuditionPill = false,
   ) => {
     if (nextSpotlight !== undefined) {
       setSpotlight(nextSpotlight);
@@ -148,15 +194,102 @@ export function VoicePage({
     }
     lastWavePreviewAtRef.current = now;
     setStageDemo((prev) => ({ mode, nonce: prev.nonce + 1 }));
+
+    if (playingResetTimerRef.current !== null) {
+      clearTimeout(playingResetTimerRef.current);
+      playingResetTimerRef.current = null;
+    }
+    if (markAuditionPill && mode !== "idle") {
+      setPlayingAudition(mode);
+      playingResetTimerRef.current = setTimeout(() => {
+        playingResetTimerRef.current = null;
+        setPlayingAudition("idle");
+      }, DEMO_DURATION_MS[mode]);
+    } else if (mode === "idle") {
+      setPlayingAudition("idle");
+    }
   };
+
+  const fetchSpeechModels = async (
+    targetProvider: VoiceProviderId = provider,
+    targetUrl: string = baseUrl,
+    quiet = false,
+  ) => {
+    const cleanUrl = targetUrl.trim();
+    if (!cleanUrl) return;
+    setFetchingModels(true);
+    try {
+      const ov: Record<string, unknown> = {
+        provider: targetProvider,
+        baseUrl: cleanUrl,
+      };
+      if (apiKeyInput.trim()) {
+        ov.apiKey = apiKeyInput.trim();
+      }
+      const res = await listVoiceModels(ov);
+      if (res?.ok && Array.isArray(res.models) && res.models.length > 0) {
+        setDiscoveredByProto((prev) => ({
+          ...prev,
+          [targetProvider]: res.models!,
+        }));
+        // If current model is empty or belongs to the other protocol, snap to the first discovered speech model
+        const currentTrim = model.trim();
+        const inList = res.models.some((m) => m.id === currentTrim);
+        if (
+          !currentTrim ||
+          (targetProvider === "openai_compat" && currentTrim.startsWith("scribe_")) ||
+          (targetProvider === "elevenlabs" && !inList && !currentTrim.startsWith("scribe_"))
+        ) {
+          setModel(res.models[0].id);
+        }
+        if (!quiet) {
+          setTestResult({
+            ...res,
+            message: `${res.message} · ${t("voiceModelsDiscovered", { count: res.models.length })}`,
+          });
+        }
+      } else if (!quiet && res && !res.ok) {
+        setTestResult(res);
+      }
+    } catch (e) {
+      if (!quiet) {
+        setTestResult({
+          ok: false,
+          status: 0,
+          latencyMs: 0,
+          message: e instanceof Error ? e.message : String(e),
+        });
+      }
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
+  // Auto-discover speech models when entering the Service dock if a key or local HTTP gateway is configured
+  useEffect(() => {
+    if (dock !== "service") return;
+    const cleanUrl = baseUrl.trim();
+    const canProbeWithoutNewKey =
+      Boolean(voice?.hasApiKey) ||
+      Boolean(apiKeyInput.trim()) ||
+      cleanUrl.startsWith("http://127.") ||
+      cleanUrl.startsWith("http://localhost") ||
+      cleanUrl.startsWith("http://10.") ||
+      cleanUrl.startsWith("http://192.168.") ||
+      cleanUrl.startsWith("http://100.");
+    if (!cleanUrl || !canProbeWithoutNewKey) return;
+    const sig = `${provider}|${cleanUrl}|${Boolean(voice?.hasApiKey)}`;
+    if (autoFetchedKeyRef.current === sig) return;
+    autoFetchedKeyRef.current = sig;
+    void fetchSpeechModels(provider, cleanUrl, true);
+  }, [dock, provider, baseUrl, voice?.hasApiKey]);
 
   const switchDock = (nextDock: VoiceStudioDockId) => {
     setDock(nextDock);
     if (nextDock === "trigger") {
       triggerStageDemo("listening", defaultSpotlightForHoldKey(holdKey));
     } else if (nextDock === "wave") {
-      setActiveWaveCard("cycle");
-      triggerStageDemo("cycle", "wave_listening");
+      triggerStageDemo("cycle", "wave_listening", 0, true);
     } else if (nextDock === "cursor") {
       triggerStageDemo("idle", "space_cursor");
     } else {
@@ -166,9 +299,7 @@ export function VoicePage({
 
   const handleOpacityScrub = (nextPct: number) => {
     setLiveOpacityPct(nextPct);
-    const previewMode: VoiceStudioDemoMode =
-      activeWaveCard === "transcribing" ? "transcribing" : "listening";
-    triggerStageDemo(previewMode, "wave_listening", 420);
+    triggerStageDemo("listening", "wave_listening", 420);
     if (opacityCommitTimerRef.current !== null) {
       clearTimeout(opacityCommitTimerRef.current);
     }
@@ -179,7 +310,9 @@ export function VoicePage({
   };
 
   const selectProtocol = (next: VoiceProviderId) => {
+    if (next === provider) return;
     setTestResult(null);
+    setManualModelMode(false);
     if (provider === "openai_compat" && baseUrl.trim() && !baseUrl.includes("elevenlabs.io")) {
       savedOpenaiEndpointRef.current = {
         baseUrl: baseUrl.trim(),
@@ -210,6 +343,7 @@ export function VoicePage({
     setTestResult(null);
     const cleanUrl = baseUrl.trim();
     const cleanModel = model.trim();
+    const hadTypedKey = Boolean(apiKeyInput.trim());
     if (provider === "openai_compat" && cleanUrl) {
       savedOpenaiEndpointRef.current = { baseUrl: cleanUrl, model: cleanModel };
     }
@@ -219,11 +353,18 @@ export function VoicePage({
       model: cleanModel,
       language: language.trim(),
     };
-    if (apiKeyInput.trim()) {
+    if (hadTypedKey) {
       patch.apiKey = apiKeyInput.trim();
     }
     setApiKeyInput("");
-    void runAction(() => setVoiceConfig(patch));
+    void runAction(async () => {
+      const nextSt = await setVoiceConfig(patch);
+      if (cleanUrl && (hadTypedKey || nextSt?.voice?.hasApiKey)) {
+        autoFetchedKeyRef.current = "";
+        void fetchSpeechModels(provider, cleanUrl, true);
+      }
+      return nextSt;
+    });
   };
 
   const handleTest = async () => {
@@ -240,7 +381,18 @@ export function VoicePage({
         ov.apiKey = apiKeyInput.trim();
       }
       const res = await testVoiceConnection(ov);
-      setTestResult(res);
+      if (res?.ok && Array.isArray(res.models) && res.models.length > 0) {
+        setDiscoveredByProto((prev) => ({
+          ...prev,
+          [provider]: res.models!,
+        }));
+        setTestResult({
+          ...res,
+          message: `${res.message} · ${t("voiceModelsDiscovered", { count: res.models.length })}`,
+        });
+      } else {
+        setTestResult(res);
+      }
     } catch (e) {
       setTestResult({
         ok: false,
@@ -251,6 +403,55 @@ export function VoicePage({
     } finally {
       setTesting(false);
     }
+  };
+
+  const remoteModels = discoveredByProto[provider];
+  const modelDropdownItems = useMemo(() => {
+    const baseList = remoteModels.length > 0 ? remoteModels : FALLBACK_SPEECH_MODELS[provider];
+    const items: VoiceRemoteModelItem[] = [...baseList];
+    const cur = model.trim();
+    if (cur && !items.some((m) => m.id === cur)) {
+      items.unshift({ id: cur, label: cur, audioTagged: false });
+    }
+    return items;
+  }, [remoteModels, provider, model]);
+
+  const selectedModelMeta = useMemo(
+    () => modelDropdownItems.find((m) => m.id === model.trim()) ?? modelDropdownItems[0],
+    [modelDropdownItems, model],
+  );
+
+  const openModelDropdownMenu = (anchorEl?: EventTarget | null) => {
+    showContextMenu(
+      <Menu label={t("voiceModel")}>
+        {modelDropdownItems.map((item) => {
+          const isSel = !manualModelMode && model.trim() === item.id;
+          return (
+            <MenuItem
+              key={item.id}
+              selected={isSel}
+              onSelected={() => {
+                setManualModelMode(false);
+                setModel(item.id);
+                void runAction(() => setVoiceConfig({ provider, model: item.id }));
+              }}
+            >
+              {item.audioTagged ? `${item.label}  [${t("voiceModelAudioTag")}]` : item.label}
+            </MenuItem>
+          );
+        })}
+        <MenuSeparator />
+        <MenuItem
+          selected={manualModelMode}
+          onSelected={() => {
+            setManualModelMode(true);
+          }}
+        >
+          ✎ {t("voiceModelCustomOption")}
+        </MenuItem>
+      </Menu>,
+      (anchorEl || selectTriggerRef.current) ?? undefined,
+    );
   };
 
   const docks: Array<{ id: VoiceStudioDockId; labelKey: Parameters<typeof t>[0]; icon: ReactNode }> = [
@@ -294,7 +495,7 @@ export function VoicePage({
       },
       onToggle: () => {
         const next = !waveformEnabled;
-        if (next) triggerStageDemo("cycle", "wave_listening");
+        if (next) triggerStageDemo("cycle", "wave_listening", 0, true);
         else triggerStageDemo("idle", "none");
         void runAction(() => setVoiceConfig({ waveformEnabled: next }));
       },
@@ -356,46 +557,25 @@ export function VoicePage({
     { id: "off", titleKey: "voicePhysOff", badgeKey: "voicePhysOffBadge", spot: "none" },
   ];
 
-  const waveCards: Array<{
-    mode: "listening" | "transcribing" | "sweep" | "cycle";
-    glyph: "listening" | "transcribing" | "sweep";
+  const auditionPhases: Array<{
+    mode: "listening" | "transcribing" | "sweep";
     titleKey: Parameters<typeof t>[0];
-    badgeKey: Parameters<typeof t>[0];
-    spot: VoiceStudioSpotlight;
   }> = [
-    {
-      mode: "listening",
-      glyph: "listening",
-      titleKey: "voiceWavePhaseListen",
-      badgeKey: "voiceWavePhaseListenBadge",
-      spot: "wave_listening",
-    },
-    {
-      mode: "transcribing",
-      glyph: "transcribing",
-      titleKey: "voiceWavePhaseOrbit",
-      badgeKey: "voiceWavePhaseOrbitBadge",
-      spot: "wave_transcribing",
-    },
-    {
-      mode: "sweep",
-      glyph: "sweep",
-      titleKey: "voiceWavePhaseSweep",
-      badgeKey: "voiceWavePhaseSweepBadge",
-      spot: "wave_sweep",
-    },
-    {
-      mode: "cycle",
-      glyph: "sweep",
-      titleKey: "voiceWaveReplayFull",
-      badgeKey: "voiceWaveReplayFullBadge",
-      spot: "wave_listening",
-    },
+    { mode: "listening", titleKey: "voiceWavePhaseListen" },
+    { mode: "transcribing", titleKey: "voiceWavePhaseOrbit" },
+    { mode: "sweep", titleKey: "voiceWavePhaseSweep" },
   ];
+
+  const endpointRoutePreview = useMemo(() => {
+    const clean = (baseUrl.trim() || (provider === "elevenlabs" ? "https://api.elevenlabs.io/v1" : "https://api.openai.com/v1")).replace(/\/+$/, "");
+    return provider === "elevenlabs"
+      ? `POST ${clean}/speech-to-text`
+      : `POST ${clean}/audio/transcriptions`;
+  }, [baseUrl, provider]);
 
   return (
     <Focusable className="kb-wysiwyg-studio" flow-children="column">
-      {/* Upper Pinned 1:1 Live Stage — Spotlights hold-to-speak keys, live border/inter-key acoustic waves, and Spacebar cursor scrubbing */}
+      {/* Compact Keyboard-Fitted Live Stage — Adapts height to actual keyboard size without positioning hotspots */}
       <SimulatedOskPreview
         cfg={draftAppearance}
         trailEnabled={state?.swipe?.trailEnabled ?? true}
@@ -561,175 +741,193 @@ export function VoicePage({
 
         {dock === "wave" && (
           <div className="kb-u-col kb-u-gap-6">
-            <FocusGrid className="kb-studio-grid-4" focusable={Boolean(state)}>
-              {waveCards.map((w) => {
-                const isAct = activeWaveCard === w.mode;
-                const playThis = (throttle = 0) => {
-                  setActiveWaveCard(w.mode);
-                  if (!waveformEnabled) {
-                    void runAction(() => setVoiceConfig({ waveformEnabled: true }));
-                  }
-                  triggerStageDemo(w.mode, w.spot, throttle);
-                };
-                return (
-                  <Focusable
-                    key={w.mode}
-                    noFocusRing
-                    className={`kb-iconic-card${isAct ? " active" : ""}`}
-                    onGamepadFocus={() => {
-                      setActiveWaveCard(w.mode);
-                      if (waveformEnabled) triggerStageDemo(w.mode, w.spot, 240);
-                    }}
-                    onFocus={() => {
-                      setActiveWaveCard(w.mode);
-                      if (waveformEnabled) triggerStageDemo(w.mode, w.spot, 240);
-                    }}
-                    onMouseEnter={() => {
-                      setActiveWaveCard(w.mode);
-                      if (waveformEnabled) triggerStageDemo(w.mode, w.spot, 240);
-                    }}
-                    onActivate={() => playThis(0)}
-                    onOKButton={() => playThis(0)}
-                    onClick={() => playThis(0)}
-                    onOKActionDescription={t(w.titleKey)}
-                  >
-                    <WaveStageGlyph kind={w.glyph} />
-                    <div className="kb-u-minw0" style={{ flex: 1 }}>
-                      <div className="kb-list-title" style={{ fontSize: "10.5px" }}>
-                        {t(w.titleKey)}
-                      </div>
-                      <span className="kb-preset-badge" style={{ marginTop: 2, display: "inline-block" }}>
-                        {t(w.badgeKey)}
-                      </span>
-                    </div>
-                  </Focusable>
-                );
-              })}
+            {/* Primary Settings: Real Switch + Live Opacity Slider */}
+            <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "stretch" }} focusable={Boolean(state)}>
+              <ToggleRow
+                icon={<VoiceDockIcon kind="waveform" />}
+                title={t("voiceWaveform")}
+                description={t("voiceWaveShortDesc")}
+                checked={waveformEnabled}
+                disabled={!state || !voiceEnabled}
+                onPreviewFocus={() => {
+                  if (waveformEnabled) triggerStageDemo("listening", "wave_listening", 400);
+                }}
+                onChange={(next) => {
+                  if (next) triggerStageDemo("cycle", "wave_listening", 0, true);
+                  else triggerStageDemo("idle", "none");
+                  void runAction(() => setVoiceConfig({ waveformEnabled: next }));
+                }}
+              />
+
+              <KbSliderTile
+                icon={<OpacityGlyph alpha={liveOpacityPct / 100} />}
+                label={t("voiceWaveformOpacity")}
+                hint={t("voiceWaveformOpacityHint")}
+                value={liveOpacityPct}
+                min={10}
+                max={100}
+                step={5}
+                unit="%"
+                defaultValue={DEFAULT_VOICE_WAVEFORM_OPACITY_PCT}
+                disabled={!state || !voiceEnabled || !waveformEnabled}
+                onPreviewFocus={() => {
+                  triggerStageDemo("listening", "wave_listening", 360);
+                }}
+                onChange={handleOpacityScrub}
+              />
             </FocusGrid>
 
-            <KbSliderTile
-              icon={<OpacityGlyph alpha={liveOpacityPct / 100} />}
-              label={t("voiceWaveformOpacity")}
-              hint={t("voiceWaveformOpacityHint")}
-              value={liveOpacityPct}
-              min={10}
-              max={100}
-              step={5}
-              unit="%"
-              defaultValue={DEFAULT_VOICE_WAVEFORM_OPACITY_PCT}
-              disabled={!state || !voiceEnabled || !waveformEnabled}
-              onPreviewFocus={() => {
-                const mode = activeWaveCard === "transcribing" ? "transcribing" : "listening";
-                triggerStageDemo(mode, "wave_listening", 360);
-              }}
-              onChange={handleOpacityScrub}
-            />
+            {/* Non-Selectable Stage Audition Player Strip (clearly separated from switches/presets) */}
+            <div className="kb-wave-audition-bar">
+              <span className="kb-wave-audition-label">
+                <FaPlay aria-hidden="true" style={{ fontSize: "8.5px", color: "var(--kb-cyan)" }} />
+                <span>{t("voiceWaveAuditionLabel")}</span>
+              </span>
+
+              <FocusGrid className="kb-wave-audition-steps" focusable={Boolean(state)}>
+                {auditionPhases.map((step, idx) => {
+                  const isPlayingNow = playingAudition === step.mode;
+                  const audition = (throttle = 0) => {
+                    if (!waveformEnabled) {
+                      void runAction(() => setVoiceConfig({ waveformEnabled: true }));
+                    }
+                    triggerStageDemo(step.mode, "wave_listening", throttle, true);
+                  };
+                  return (
+                    <div key={step.mode} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                      {idx > 0 && <span className="kb-wave-step-arrow" aria-hidden="true">→</span>}
+                      <Focusable
+                        noFocusRing
+                        className={`kb-wave-play-pill${isPlayingNow ? " is-playing" : ""}`}
+                        onGamepadFocus={() => {
+                          if (waveformEnabled) triggerStageDemo(step.mode, "wave_listening", 260, true);
+                        }}
+                        onFocus={() => {
+                          if (waveformEnabled) triggerStageDemo(step.mode, "wave_listening", 260, true);
+                        }}
+                        onActivate={() => audition(0)}
+                        onOKButton={() => audition(0)}
+                        onClick={() => audition(0)}
+                        onOKActionDescription={t(step.titleKey)}
+                        role="button"
+                      >
+                        <FaPlay aria-hidden="true" style={{ fontSize: "7.5px" }} />
+                        <span>{t(step.titleKey)}</span>
+                      </Focusable>
+                    </div>
+                  );
+                })}
+
+                <span className="kb-wave-step-sep" aria-hidden="true" />
+
+                <Focusable
+                  noFocusRing
+                  className={`kb-wave-play-pill${playingAudition === "cycle" ? " is-playing" : ""}`}
+                  onActivate={() => {
+                    if (!waveformEnabled) {
+                      void runAction(() => setVoiceConfig({ waveformEnabled: true }));
+                    }
+                    triggerStageDemo("cycle", "wave_listening", 0, true);
+                  }}
+                  onOKButton={() => {
+                    if (!waveformEnabled) {
+                      void runAction(() => setVoiceConfig({ waveformEnabled: true }));
+                    }
+                    triggerStageDemo("cycle", "wave_listening", 0, true);
+                  }}
+                  onClick={() => {
+                    if (!waveformEnabled) {
+                      void runAction(() => setVoiceConfig({ waveformEnabled: true }));
+                    }
+                    triggerStageDemo("cycle", "wave_listening", 0, true);
+                  }}
+                  onOKActionDescription={t("voiceWaveReplayFull")}
+                  role="button"
+                >
+                  <FaPlay aria-hidden="true" style={{ fontSize: "7.5px", color: "var(--kb-mint)" }} />
+                  <span>{t("voiceWaveReplayFull")}</span>
+                </Focusable>
+              </FocusGrid>
+            </div>
           </div>
         )}
 
         {dock === "cursor" && (
-          <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "stretch" }} focusable={Boolean(state)}>
-            <Focusable
-              noFocusRing
-              className={`kb-iconic-card${spaceCursorEnabled ? " active" : ""}`}
-              onGamepadFocus={() => triggerStageDemo("idle", "space_cursor")}
-              onFocus={() => triggerStageDemo("idle", "space_cursor")}
-              onMouseEnter={() => triggerStageDemo("idle", "space_cursor")}
-              onActivate={() => {
-                const next = !spaceCursorEnabled;
+          <FocusGrid focusable={Boolean(state)}>
+            <ToggleRow
+              icon={<SpaceScrubGlyph active={spaceCursorEnabled} />}
+              title={t("spaceCursorEnable")}
+              description={t("spaceCursorDesc")}
+              checked={spaceCursorEnabled}
+              disabled={!state}
+              onPreviewFocus={() => triggerStageDemo("idle", "space_cursor")}
+              onChange={(next) => {
                 triggerStageDemo("idle", next ? "space_cursor" : "none");
                 void runAction(() => setVoiceConfig({ spaceCursorEnabled: next }));
               }}
-              onOKButton={() => {
-                const next = !spaceCursorEnabled;
-                triggerStageDemo("idle", next ? "space_cursor" : "none");
-                void runAction(() => setVoiceConfig({ spaceCursorEnabled: next }));
-              }}
-              onClick={() => {
-                const next = !spaceCursorEnabled;
-                triggerStageDemo("idle", next ? "space_cursor" : "none");
-                void runAction(() => setVoiceConfig({ spaceCursorEnabled: next }));
-              }}
-              onOKActionDescription={t("spaceCursorEnable")}
-            >
-              <SpaceScrubGlyph active={spaceCursorEnabled} />
-              <div className="kb-u-minw0" style={{ flex: 1 }}>
-                <div className="kb-list-title" style={{ fontSize: "11px" }}>
-                  {t("spaceCursorEnable")}
-                </div>
-                <span className="kb-preset-badge" style={{ marginTop: 3, display: "inline-block" }}>
-                  {t("voiceCursorSpeedBadge")}
-                </span>
-              </div>
-              <StatusPill ok={spaceCursorEnabled}>
-                {spaceCursorEnabled ? t("commonEnabled") : t("commonDisabled")}
-              </StatusPill>
-            </Focusable>
-
-            <div className="kb-bento-tile" style={{ justifyContent: "center" }}>
-              <div className="kb-list-title" style={{ fontSize: "10.5px" }}>
-                {t("spaceCursorTitle")}
-              </div>
-              <div className="kb-muted" style={{ fontSize: "9.8px", lineHeight: 1.42 }}>
-                {t("voiceCursorBoundaryHint")}
-              </div>
-            </div>
+            />
           </FocusGrid>
         )}
 
         {dock === "service" && (
-          <div className="kb-u-col kb-u-gap-6">
-            <div className="kb-voice-subhead">
-              <span>{t("voiceProviderLabel")}</span>
-              <StatusPill ok={Boolean(voice?.hasApiKey || provider === "openai_compat")}>
-                {voice?.hasApiKey
-                  ? t("voiceKeySaved", { preview: voice.apiKeyPreview })
-                  : t("voiceKeyUnset")}
-              </StatusPill>
+          <div className="kb-voice-service-shell">
+            {/* Top Connected Protocol Sub-Tabs + Key Warning/Saved Status Badge */}
+            <div className="kb-voice-proto-header">
+              <FocusGrid className="kb-voice-proto-tabs" focusable={Boolean(state)}>
+                <Focusable
+                  noFocusRing
+                  className={`kb-voice-proto-tab${provider === "openai_compat" ? " active" : ""}`}
+                  onActivate={() => selectProtocol("openai_compat")}
+                  onOKButton={() => selectProtocol("openai_compat")}
+                  onClick={() => selectProtocol("openai_compat")}
+                  onOKActionDescription={t("voiceProviderOpenai")}
+                  role="tab"
+                  aria-selected={provider === "openai_compat"}
+                >
+                  <AsrProtocolGlyph kind="openai_compat" />
+                  <span>{t("voiceProviderOpenai")}</span>
+                </Focusable>
+
+                <Focusable
+                  noFocusRing
+                  className={`kb-voice-proto-tab${provider === "elevenlabs" ? " active" : ""}`}
+                  onActivate={() => selectProtocol("elevenlabs")}
+                  onOKButton={() => selectProtocol("elevenlabs")}
+                  onClick={() => selectProtocol("elevenlabs")}
+                  onOKActionDescription={t("voiceProviderEleven")}
+                  role="tab"
+                  aria-selected={provider === "elevenlabs"}
+                >
+                  <AsrProtocolGlyph kind="elevenlabs" />
+                  <span>{t("voiceProviderEleven")}</span>
+                </Focusable>
+              </FocusGrid>
+
+              {voice?.hasApiKey ? (
+                <span className="kb-key-status-badge is-ok">
+                  <FaCheckCircle aria-hidden="true" />
+                  <span>{t("voiceKeySaved", { preview: voice.apiKeyPreview })}</span>
+                </span>
+              ) : (
+                <span className="kb-key-status-badge is-warn">
+                  <FaExclamationTriangle aria-hidden="true" />
+                  <span>{t("voiceKeyUnset")}</span>
+                </span>
+              )}
             </div>
 
-            <FocusGrid className="kb-studio-grid-2" focusable={Boolean(state)}>
-              <Focusable
-                noFocusRing
-                className={`kb-iconic-card${provider === "openai_compat" ? " active" : ""}`}
-                onActivate={() => selectProtocol("openai_compat")}
-                onOKButton={() => selectProtocol("openai_compat")}
-                onClick={() => selectProtocol("openai_compat")}
-                onOKActionDescription={t("voiceProviderOpenai")}
-              >
-                <AsrProtocolGlyph kind="openai_compat" />
-                <div className="kb-u-minw0" style={{ flex: 1 }}>
-                  <div className="kb-list-title" style={{ fontSize: "11px" }}>
-                    {t("voiceProviderOpenai")}
-                  </div>
-                  <span className="kb-preset-badge" style={{ marginTop: 2, display: "inline-block" }}>
-                    {t("voiceProtoOpenaiBadge")}
-                  </span>
-                </div>
-              </Focusable>
+            {/* Unified Form Panel Directly Belonging to the Active Protocol Tab */}
+            <div className="kb-voice-proto-body">
+              <div className="kb-voice-proto-route">
+                <code>{endpointRoutePreview}</code>
+                <span>
+                  {provider === "elevenlabs"
+                    ? t("voiceProtoElevenBadge")
+                    : t("voiceProtoOpenaiBadge")}
+                </span>
+              </div>
 
-              <Focusable
-                noFocusRing
-                className={`kb-iconic-card${provider === "elevenlabs" ? " active" : ""}`}
-                onActivate={() => selectProtocol("elevenlabs")}
-                onOKButton={() => selectProtocol("elevenlabs")}
-                onClick={() => selectProtocol("elevenlabs")}
-                onOKActionDescription={t("voiceProviderEleven")}
-              >
-                <AsrProtocolGlyph kind="elevenlabs" />
-                <div className="kb-u-minw0" style={{ flex: 1 }}>
-                  <div className="kb-list-title" style={{ fontSize: "11px" }}>
-                    {t("voiceProviderEleven")}
-                  </div>
-                  <span className="kb-preset-badge" style={{ marginTop: 2, display: "inline-block" }}>
-                    {t("voiceProtoElevenBadge")}
-                  </span>
-                </div>
-              </Focusable>
-            </FocusGrid>
-
-            <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "start" }} focusable={Boolean(state)}>
-              <div className="kb-bento-tile">
+              <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "start" }} focusable={Boolean(state)}>
                 <TextInputField
                   label={t("voiceBaseUrl")}
                   prefix="URL"
@@ -742,39 +940,7 @@ export function VoicePage({
                   }
                   onChange={setBaseUrl}
                 />
-                <TextInputField
-                  label={t("voiceModel")}
-                  prefix="MDL"
-                  mono
-                  value={model}
-                  placeholder={provider === "elevenlabs" ? "scribe_v2" : "gpt-4o-mini-transcribe"}
-                  onChange={setModel}
-                />
-                <FocusGrid className="kb-voice-model-strip" focusable={Boolean(state)}>
-                  {STANDARD_MODEL_CHIPS[provider].map((presetModel) => {
-                    const isCurrentModel = model.trim() === presetModel;
-                    const pickModel = () => {
-                      setModel(presetModel);
-                      void runAction(() => setVoiceConfig({ provider, model: presetModel }));
-                    };
-                    return (
-                      <Focusable
-                        key={presetModel}
-                        noFocusRing
-                        className={`kb-voice-model-pill${isCurrentModel ? " active" : ""}`}
-                        onActivate={pickModel}
-                        onOKButton={pickModel}
-                        onClick={pickModel}
-                        onOKActionDescription={presetModel}
-                      >
-                        {presetModel}
-                      </Focusable>
-                    );
-                  })}
-                </FocusGrid>
-              </div>
 
-              <div className="kb-bento-tile">
                 <TextInputField
                   label={t("voiceApiKey")}
                   prefix="KEY"
@@ -787,6 +953,86 @@ export function VoicePage({
                   }
                   onChange={setApiKeyInput}
                 />
+
+                {/* Speech Model Field: Dropdown First (from /models audio filter), Manual Input Fallback Second */}
+                {manualModelMode ? (
+                  <TextInputField
+                    label={t("voiceModel")}
+                    hint={
+                      remoteModels.length > 0
+                        ? t("voiceModelsDiscovered", { count: remoteModels.length })
+                        : undefined
+                    }
+                    prefix="MDL"
+                    mono
+                    value={model}
+                    placeholder={provider === "elevenlabs" ? "scribe_v2" : "gpt-4o-mini-transcribe"}
+                    onChange={setModel}
+                    trailing={
+                      <Focusable
+                        noFocusRing
+                        className="kb-field-mini-btn"
+                        onActivate={(ev) => openModelDropdownMenu(ev?.currentTarget)}
+                        onOKButton={(ev) => openModelDropdownMenu(ev?.currentTarget)}
+                        onClick={(ev) => openModelDropdownMenu(ev.currentTarget)}
+                        onOKActionDescription={t("voiceModelBackToList")}
+                        role="button"
+                      >
+                        <span>{t("voiceModelBackToList")} ▾</span>
+                      </Focusable>
+                    }
+                  />
+                ) : (
+                  <div className="kb-field-tile">
+                    <div className="kb-field-top">
+                      <span className="kb-field-label">{t("voiceModel")}</span>
+                      {remoteModels.length > 0 && (
+                        <span className="kb-field-hint" style={{ color: "var(--kb-mint)" }}>
+                          {t("voiceModelsDiscovered", { count: remoteModels.length })}
+                        </span>
+                      )}
+                    </div>
+                    <Focusable
+                      className="kb-field-row"
+                      flow-children="row"
+                      navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
+                    >
+                      <div className="kb-field-box is-select-box">
+                        <span className="kb-field-prefix">MDL</span>
+                        <Focusable
+                          ref={selectTriggerRef}
+                          noFocusRing
+                          className="kb-select-trigger"
+                          onActivate={(ev) => openModelDropdownMenu(ev?.currentTarget)}
+                          onOKButton={(ev) => openModelDropdownMenu(ev?.currentTarget)}
+                          onClick={(ev) => openModelDropdownMenu(ev.currentTarget)}
+                          onOKActionDescription={t("voiceModel")}
+                          role="button"
+                          aria-haspopup="listbox"
+                        >
+                          <span className="kb-select-val">{selectedModelMeta?.label || model || "—"}</span>
+                          {selectedModelMeta?.audioTagged && (
+                            <span className="kb-select-audio-tag">{t("voiceModelAudioTag")}</span>
+                          )}
+                          <span aria-hidden="true" style={{ fontSize: "10px", opacity: 0.72 }}>▾</span>
+                        </Focusable>
+                      </div>
+                      <Focusable
+                        noFocusRing
+                        className="kb-field-mini-btn"
+                        onActivate={() => void fetchSpeechModels(provider, baseUrl, false)}
+                        onOKButton={() => void fetchSpeechModels(provider, baseUrl, false)}
+                        onClick={() => void fetchSpeechModels(provider, baseUrl, false)}
+                        onOKActionDescription={t("voiceFetchModelsBtn")}
+                        role="button"
+                      >
+                        <FaSyncAlt aria-hidden="true" style={{ fontSize: "9px" }} />
+                        <span>{fetchingModels ? t("voiceFetchingModels") : t("voiceFetchModelsBtn")}</span>
+                      </Focusable>
+                    </Focusable>
+                  </div>
+                )}
+
                 <TextInputField
                   label={t("voiceLanguage")}
                   prefix="LNG"
@@ -795,11 +1041,21 @@ export function VoicePage({
                   placeholder="zh / en"
                   onChange={setLanguage}
                 />
-                <FocusGrid
-                  className="kb-voice-chip-row kb-u-mt-5"
-                  style={{ justifyContent: "flex-end" }}
-                  focusable={Boolean(state)}
-                >
+              </FocusGrid>
+
+              <div className="kb-u-between kb-u-wrap kb-u-gap-8" style={{ marginTop: 2 }}>
+                <div className="kb-u-minw0" style={{ flex: 1 }}>
+                  {testResult && (
+                    <div
+                      className={`kb-voice-test-banner ${testResult.ok ? "is-ok" : "is-err"}`}
+                      style={{ marginTop: 0 }}
+                    >
+                      {testResult.message}
+                    </div>
+                  )}
+                </div>
+
+                <FocusGrid className="kb-voice-chip-row" style={{ justifyContent: "flex-end" }} focusable={Boolean(state)}>
                   {voice?.hasApiKey && (
                     <ActionButton
                       variant="danger"
@@ -819,13 +1075,8 @@ export function VoicePage({
                     {t("voiceSaveEndpoint")}
                   </ActionButton>
                 </FocusGrid>
-                {testResult && (
-                  <div className={`kb-voice-test-banner ${testResult.ok ? "is-ok" : "is-err"}`}>
-                    {testResult.message}
-                  </div>
-                )}
               </div>
-            </FocusGrid>
+            </div>
           </div>
         )}
       </div>

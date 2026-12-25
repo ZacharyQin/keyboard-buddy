@@ -193,6 +193,7 @@ export function ToggleRow({
   checked,
   disabled = false,
   onChange,
+  onPreviewFocus,
 }: {
   title: string;
   description?: string;
@@ -200,6 +201,7 @@ export function ToggleRow({
   checked: boolean;
   disabled?: boolean;
   onChange: (next: boolean) => void;
+  onPreviewFocus?: () => void;
 }) {
   const inner = (
     <>
@@ -229,11 +231,14 @@ export function ToggleRow({
     <Focusable
       noFocusRing
       className="kb-toggle-row"
+      onFocus={onPreviewFocus ? () => onPreviewFocus() : undefined}
+      onMouseEnter={onPreviewFocus ? () => onPreviewFocus() : undefined}
       onActivate={toggle}
       onOKButton={toggle}
       onOKActionDescription={title}
       onGamepadFocus={(event) => {
         (event.currentTarget as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
+        onPreviewFocus?.();
       }}
       onClick={toggle}
       aria-label={title}

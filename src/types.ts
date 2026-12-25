@@ -212,11 +212,19 @@ export interface VoiceConfigPatch {
   spaceCursorEnabled?: boolean;
 }
 
+export interface VoiceRemoteModelItem {
+  id: string;
+  label: string;
+  audioTagged?: boolean;
+}
+
 export interface VoiceTestResult {
   ok: boolean;
   status: number;
   latencyMs: number;
   message: string;
+  models?: VoiceRemoteModelItem[];
+  totalRemoteModels?: number;
 }
 
 export interface VoiceStateEvent {
