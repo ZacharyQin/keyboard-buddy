@@ -1,0 +1,374 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { Deferred, Effect, Exit, Layer, Scope } from "effect";
+import { DEFAULT_APPEARANCE_CONFIG } from "../src/appearance/themes.ts";
+import { KbRpcError } from "../src/effect/errors.ts";
+import { createKeyboardBuddyApp } from "../src/effect/runtime.ts";
+import {
+  acquireScopedCallbackInterceptor,
+  acquireScopedNavTreePassiveSuspension,
+  closeScopeSync,
+  KbEvents,
+  KbRpc,
+  makeCloseableScope,
+  registerScopeFinalizer,
+} from "../src/effect/services.ts";
+import {
+  kbBentoStyles,
+  kbCoreStyles,
+  kbLayoutUtilityStyles,
+  kbPrimitiveStyles,
+  kbShellStyles,
+  kbSimOskStyles,
+  kbStudioStyles,
+  kbStyles,
+  kbTokenStyles,
+} from "../src/styles/index.ts";
+import { OskSafetyFuse } from "../src/swipe/safety-contract.ts";
+
+function makeMockPluginState(overrides = {}) {
+  return {
+    enabled: true,
+    deployed: true,
+    activeRepoId: "rime-ice",
+    activeSchema: "rime_ice",
+    cdnBaseUrl: "https://example.invalid",
+    repositories: [],
+    bundles: [],
+    enabledBundles: ["swipe-en-lexicon"],
+    runtime: {
+      installed: true,
+      librimeVersion: "1.19.0",
+      installedSha256: "",
+      expectedSha256: "",
+      needsUpdate: false,
+    },
+    ibus: {
+      dropinInstalled: true,
+      serviceActive: true,
+      launcherReady: true,
+    },
+    task: {
+      status: "idle",
+      progress: 0,
+      message: "",
+    },
+    swipe: {
+      enabled: true,
+      touchEnabled: true,
+      padsEnabled: true,
+      trailEnabled: true,
+      enLexiconInstalled: true,
+      enLexiconEnabled: true,
+      traceRecordingEnabled: false,
+      traceCount: 0,
+      traceMaxCount: 5000,
+    },
+    appearance: {
+      ...DEFAULT_APPEARANCE_CONFIG,
+      wallpapers: [],
+      ...(overrides.appearance || {}),
+    },
+    ...overrides,
+  };
+}
+
+function makeTestLayer(handlers = {}) {
+  let activeEventListeners = 0;
+  const listeners = new Set();
+
+  const notImpl = (method) => () => Effect.fail(new KbRpcError({ method, message: `${method} not mocked` }));
+
+  const rpcLayer = Layer.succeed(KbRpc, {
+    getState: handlers.getState ?? (() => Effect.succeed(makeMockPluginState())),
+    setEnabled: handlers.setEnabled ?? notImpl("setEnabled"),
+    setCdnBaseUrl: notImpl("setCdnBaseUrl"),
+    installRuntime: notImpl("installRuntime"),
+    importLocalRuntime: notImpl("importLocalRuntime"),
+    removeRuntimeBundle: notImpl("removeRuntimeBundle"),
+    installAndActivateRepo: notImpl("installAndActivateRepo"),
+    activateRepo: notImpl("activateRepo"),
+    uninstallRepo: notImpl("uninstallRepo"),
+    redeployRime: notImpl("redeployRime"),
+    getCustomPhrases: notImpl("getCustomPhrases"),
+    saveCustomPhrase: notImpl("saveCustomPhrase"),
+    removeCustomPhrase: notImpl("removeCustomPhrase"),
+    previewCandidates: handlers.previewCandidates ?? notImpl("previewCandidates"),
+    getLicenses: notImpl("getLicenses"),
+    setSwipeConfig: notImpl("setSwipeConfig"),
+    setSwipeTraceRecording: notImpl("setSwipeTraceRecording"),
+    clearSwipeTraces: notImpl("clearSwipeTraces"),
+    installBundle: notImpl("installBundle"),
+    importLocalBundle: notImpl("importLocalBundle"),
+    removeBundle: notImpl("removeBundle"),
+    getSwipeLexicon: notImpl("getSwipeLexicon"),
+    swipeDecodeTrace: handlers.swipeDecodeTrace ?? notImpl("swipeDecodeTrace"),
+    previewSwipeDecode: handlers.previewSwipeDecode ?? notImpl("previewSwipeDecode"),
+    swipeInjectPinyin: notImpl("swipeInjectPinyin"),
+    ibusCommitText: notImpl("ibusCommitText"),
+    ibusClearComposition: notImpl("ibusClearComposition"),
+    setAppearanceConfig: handlers.setAppearanceConfig ?? ((patch) => Effect.succeed(makeMockPluginState({ appearance: { ...DEFAULT_APPEARANCE_CONFIG, wallpapers: [], ...patch } }))),
+    importKeyboardWallpaper: notImpl("importKeyboardWallpaper"),
+    removeKeyboardWallpaper: notImpl("removeKeyboardWallpaper"),
+    getKeyboardWallpaperData: handlers.getKeyboardWallpaperData ?? notImpl("getKeyboardWallpaperData"),
+    setTriggerWatch: handlers.setTriggerWatch ?? ((active, thresholdPct = 35) => Effect.succeed({ ok: true, active, thresholdPct, device: "/dev/hidraw0" })),
+  });
+
+  const eventsLayer = Layer.succeed(KbEvents, {
+    subscribeSoftTrigger: (cb) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          activeEventListeners += 1;
+          listeners.add(cb);
+          return cb;
+        }),
+        (registered) =>
+          Effect.sync(() => {
+            listeners.delete(registered);
+            activeEventListeners -= 1;
+          }),
+      ).pipe(Effect.asVoid),
+  });
+
+  return {
+    layer: Layer.mergeAll(rpcLayer, eventsLayer),
+    getActiveEventListeners: () => activeEventListeners,
+    pushSoftTrigger: (side, isDown) => {
+      for (const fn of listeners) fn(side, isDown);
+    },
+  };
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("Modular CSS split preserves exact 52,162-byte core stylesheet and pixel-locked layout utilities", () => {
+  assert.equal(kbCoreStyles.length, 52162, "kbCoreStyles must preserve exact 52,162-byte cascade without 1px drift");
+  assert.equal(
+    kbCoreStyles,
+    [kbTokenStyles, kbPrimitiveStyles, kbShellStyles, kbBentoStyles, kbSimOskStyles, kbStudioStyles].join(""),
+  );
+  assert.ok(kbStyles.startsWith(kbCoreStyles));
+  assert.ok(kbStyles.endsWith(kbLayoutUtilityStyles));
+  assert.equal(/rem/.test(kbLayoutUtilityStyles), false, "Layout utilities must use pixel-locked units, never rem");
+});
+
+test("Effect PluginStateStore overlays optimistic slider scrubs without poll snap-back and coalesces debounced flushes", async () => {
+  const savedPatches = [];
+  let serverWidthPct = 54;
+
+  const { layer } = makeTestLayer({
+    getState: () =>
+      Effect.sync(() =>
+        makeMockPluginState({
+          appearance: { ...DEFAULT_APPEARANCE_CONFIG, widthPct: serverWidthPct, wallpapers: [] },
+        }),
+      ),
+    setAppearanceConfig: (patch) =>
+      Effect.promise(async () => {
+        await sleep(25);
+        savedPatches.push(patch);
+        if (typeof patch.widthPct === "number") serverWidthPct = patch.widthPct;
+        return makeMockPluginState({
+          appearance: { ...DEFAULT_APPEARANCE_CONFIG, widthPct: serverWidthPct, wallpapers: [] },
+        });
+      }),
+  });
+
+  const app = createKeyboardBuddyApp(layer, {
+    pollMs: 40,
+    appearanceDebounceMs: 30,
+    triggerThresholdDebounceMs: 15,
+    triggerHeartbeatMs: 500,
+  });
+
+  try {
+    await app.refreshNow();
+    assert.equal(app.getEffectiveState()?.appearance.widthPct, 54);
+
+    // Rapid slider scrubs: 54 -> 60 -> 66 -> 72
+    app.patchAppearanceLive({ widthPct: 60 });
+    app.patchAppearanceLive({ widthPct: 66 });
+    app.patchAppearanceLive({ widthPct: 72 });
+    assert.equal(app.getEffectiveState()?.appearance.widthPct, 72);
+
+    // Stale background server poll arrives BEFORE debounced setAppearanceConfig finishes: must NOT snap back to 54!
+    app.receiveServerState(
+      makeMockPluginState({
+        appearance: { ...DEFAULT_APPEARANCE_CONFIG, widthPct: 54, wallpapers: [] },
+      }),
+    );
+    assert.equal(app.getEffectiveState()?.appearance.widthPct, 72, "Optimistic overlay must prevent poll snap-back");
+
+    // Wait for 30ms FiberHandle debounce + 25ms RPC completion
+    await sleep(90);
+    assert.equal(savedPatches.length, 1, "FiberHandle must coalesce rapid scrubs into 1 RPC");
+    assert.equal(savedPatches[0].widthPct, 72);
+    assert.equal(app.getEffectiveState()?.appearance.widthPct, 72);
+    assert.deepEqual(app.getStore().pendingAppearancePatch, {});
+  } finally {
+    await app.dispose();
+  }
+});
+
+test("Effect session-refcounted polling runs only while QAM or ManagerPage is mounted", async () => {
+  let getStateCalls = 0;
+  const { layer } = makeTestLayer({
+    getState: () =>
+      Effect.sync(() => {
+        getStateCalls += 1;
+        return makeMockPluginState();
+      }),
+  });
+
+  const app = createKeyboardBuddyApp(layer, {
+    pollMs: 25,
+    appearanceDebounceMs: 30,
+    triggerThresholdDebounceMs: 15,
+    triggerHeartbeatMs: 500,
+  });
+
+  try {
+    await sleep(40);
+    assert.equal(getStateCalls, 0, "Zero background polling when no UI session is mounted");
+
+    const qamOwner = Symbol("qam");
+    const managerOwner = Symbol("manager");
+    app.setSessionActive(qamOwner, true);
+    app.setSessionActive(managerOwner, true);
+    await sleep(65);
+    const activeCalls = getStateCalls;
+    assert.ok(activeCalls >= 2, `Expected >=2 polls while active, got ${activeCalls}`);
+
+    app.setSessionActive(qamOwner, false);
+    // Still active because managerOwner is mounted
+    await sleep(35);
+    assert.ok(getStateCalls > activeCalls);
+
+    app.setSessionActive(managerOwner, false);
+    const stoppedAt = getStateCalls;
+    await sleep(65);
+    assert.equal(getStateCalls, stoppedAt, "Polling Fiber must interrupt immediately when last UI session closes");
+  } finally {
+    await app.dispose();
+  }
+});
+
+test("Effect SoftTriggerService manages scoped event binding, threshold debounce, and clean release", async () => {
+  const watchCalls = [];
+  const { layer, getActiveEventListeners, pushSoftTrigger } = makeTestLayer({
+    setTriggerWatch: (active, thresholdPct = 35) =>
+      Effect.sync(() => {
+        watchCalls.push({ active, thresholdPct });
+        return { ok: true, active, thresholdPct, device: "/dev/hidraw0" };
+      }),
+  });
+
+  const app = createKeyboardBuddyApp(layer, {
+    pollMs: 1000,
+    appearanceDebounceMs: 30,
+    triggerThresholdDebounceMs: 20,
+    triggerHeartbeatMs: 500,
+  });
+
+  try {
+    const received = [];
+    const unsub = app.subscribeSoftTrigger((side, isDown) => received.push([side, isDown]));
+    assert.equal(getActiveEventListeners(), 1);
+
+    app.setSoftTriggerLease("osk-live", true, 35);
+    await sleep(15);
+    assert.deepEqual(watchCalls.at(-1), { active: true, thresholdPct: 35 });
+
+    pushSoftTrigger("left", true);
+    assert.deepEqual(received, [["left", true]]);
+
+    // Rapid threshold scrub coalesced by FiberHandle
+    app.syncSoftTriggerThreshold(40);
+    app.syncSoftTriggerThreshold(45);
+    app.syncSoftTriggerThreshold(50);
+    await sleep(45);
+    assert.deepEqual(watchCalls.at(-1), { active: true, thresholdPct: 50 });
+
+    // Releasing lease sends active=false, and unsubscribing closes event Scope
+    app.setSoftTriggerLease("osk-live", false);
+    unsub();
+    await sleep(15);
+    assert.deepEqual(watchCalls.at(-1), { active: false, thresholdPct: 50 });
+    assert.equal(getActiveEventListeners(), 0, "Event Scope must deterministically unbind listener when idle");
+  } finally {
+    await app.dispose();
+  }
+});
+
+test("Effect SimulatorController FiberHandle cancels stale slow Pinyin RPCs automatically", async () => {
+  const slowGate = Effect.runSync(Deferred.make());
+  const { layer } = makeTestLayer({
+    previewCandidates: (pinyin) =>
+      pinyin === "s"
+        ? Deferred.await(slowGate).pipe(Effect.as({ ok: true, input: "s", preedit: "s", candidates: ["stale"] }))
+        : Effect.succeed({ ok: true, input: pinyin, preedit: "sh", candidates: ["手", "是"] }),
+  });
+
+  const app = createKeyboardBuddyApp(layer);
+  const sim = app.createSimulatorController();
+  try {
+    const seen = [];
+    sim.queryTapPinyin("s", (res) => seen.push(res?.candidates?.[0] || "empty"));
+    // Immediately type 'h' -> FiberHandle interrupts the in-flight "s" fiber!
+    sim.queryTapPinyin("sh", (res) => seen.push(res?.candidates?.[0] || "empty"));
+    await sleep(20);
+    Effect.runSync(Deferred.succeed(slowGate, undefined));
+    await sleep(20);
+    assert.deepEqual(seen, ["手"], "Interrupted stale 's' fiber must never overwrite 'sh'");
+  } finally {
+    sim.dispose();
+    await app.dispose();
+  }
+});
+
+test("Effect ScopedSafety hooks restore NavTree and callback interceptors in strict LIFO order", () => {
+  const order = [];
+  let navEnabled = true;
+  const navTree = {
+    SetIsEnabled(v) {
+      navEnabled = Boolean(v);
+      order.push(`nav:${navEnabled}`);
+    },
+  };
+  const kbNode = {
+    m_keyboardDiv: { nodeType: 1 },
+    HandleTrackpadClick: () => {},
+    TypeKey: () => {},
+    m_trackpadInput: {
+      RegisterForGamepadButtonDown: () => ({ Unregister() {} }),
+      RegisterForGamepadButtonUp: () => ({ Unregister() {} }),
+    },
+  };
+  const cbList = {
+    Dispatch(...args) {
+      return args[0];
+    },
+  };
+
+  const scope = makeCloseableScope();
+  const fuse = new OskSafetyFuse();
+
+  registerScopeFinalizer(scope, () => order.push("first-acquired-last-released"));
+  const suspended = Effect.runSync(acquireScopedNavTreePassiveSuspension(kbNode, navTree, fuse).pipe(Scope.provide(scope)));
+  assert.equal(suspended, true);
+  assert.equal(navEnabled, false);
+
+  Effect.runSync(
+    acquireScopedCallbackInterceptor(cbList, (args, next) => next(...args)).pipe(Scope.provide(scope)),
+  );
+  registerScopeFinalizer(scope, () => order.push("last-acquired-first-released"));
+
+  closeScopeSync(scope);
+  assert.equal(navEnabled, true, "NavTree must be re-enabled on Scope close");
+  assert.deepEqual(order, [
+    "nav:false",
+    "last-acquired-first-released",
+    "nav:true",
+    "first-acquired-last-released",
+  ]);
+});

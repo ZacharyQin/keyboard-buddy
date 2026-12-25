@@ -1,6 +1,6 @@
-import { swipeDecodeTrace } from "../backend";
+import { kbApp } from "../effect/live.ts";
+import { closeScopeSync, makeCloseableScope, registerScopeFinalizer } from "../effect/services.ts";
 import type { PluginState } from "../types";
-// @ts-expect-error Node test runner resolves explicit TypeScript modules.
 import { cleanupSharedSwipeFeedback, KeyboardFeedback, type FeedbackKey } from "./feedback.ts";
 import {
   DualPadSwipeCapture,
@@ -14,12 +14,13 @@ import {
   type KeyboardBinding,
   type NativeWatcher,
   type SwipeGeometry,
-} from "./native-osk";
+} from "./native-osk.ts";
 
 interface BindingEntry {
   binding: KeyboardBinding;
   geometry: SwipeGeometry;
   feedbackKeys: FeedbackKey[];
+  scope: ReturnType<typeof makeCloseableScope>;
   cachedLanguage?: "en" | "pinyin";
   touch?: NativeTouchCapture;
   pads?: DualPadSwipeCapture;
@@ -74,6 +75,7 @@ export class InputCoordinator {
       binding,
       geometry: extracted.geometry,
       feedbackKeys: extracted.feedbackKeys,
+      scope: makeCloseableScope(),
     };
     this.bindings.set(binding.id, entry);
     void this.detectLanguage(binding).then(lang => {
@@ -132,6 +134,7 @@ export class InputCoordinator {
             binding,
             geometry: extracted.geometry,
             feedbackKeys: extracted.feedbackKeys,
+            scope: makeCloseableScope(),
           };
           this.bindings.set(binding.id, entry);
           void this.detectLanguage(binding).then(lang => {
@@ -191,16 +194,10 @@ export class InputCoordinator {
     const pads = entry.pads;
     entry.touch = undefined;
     entry.pads = undefined;
-    try {
-      touch?.dispose();
-    } catch {
-      /* isolate listener cleanup */
-    }
-    try {
-      pads?.dispose();
-    } catch {
-      /* isolate listener cleanup */
-    }
+    if (touch) registerScopeFinalizer(entry.scope, () => touch.dispose());
+    if (pads) registerScopeFinalizer(entry.scope, () => pads.dispose());
+    closeScopeSync(entry.scope);
+    entry.scope = makeCloseableScope();
   }
 
   private teardown(): void {
@@ -247,7 +244,7 @@ export class InputCoordinator {
         },
       };
       this.syncEntryGeometry(entry);
-      const result = await swipeDecodeTrace(language, compactTrace, entry.geometry.keys);
+      const result = await kbApp.runRpc((rpc) => rpc.swipeDecodeTrace(language, compactTrace, entry.geometry.keys));
       if (generation !== this.generation || !this.state?.swipe?.enabled || !result.ok) return;
 
       // Fallback only when IBus xkb:us::eng engine has not attached yet

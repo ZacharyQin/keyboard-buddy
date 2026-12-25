@@ -29,7 +29,7 @@ export function RepositoriesPage({
     return (
       <div className={`kb-bento-tile${repo.active ? " highlight" : ""}`} key={repo.id}>
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
-          <div style={{ minWidth: 0 }}>
+          <div className="kb-u-minw0">
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
               <span className="kb-list-title">{repo.name}</span>
               {repo.recommended && <span className="kb-preset-badge">{t("repoRecommended")}</span>}
@@ -92,7 +92,7 @@ export function RepositoriesPage({
 
           <div className="kb-bento-tile">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <div style={{ minWidth: 0 }}>
+              <div className="kb-u-minw0">
                 <div className="kb-list-title">{t("repoWorkspaceTile")}</div>
                 <div className="kb-muted">{t("repoWorkspaceDesc")}</div>
               </div>

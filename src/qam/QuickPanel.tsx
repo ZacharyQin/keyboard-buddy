@@ -1,9 +1,9 @@
 import { Focusable } from "@decky/ui";
 import { useState } from "react";
 import { FaBook, FaCommentAlt, FaExpand, FaFileAlt, FaHandPointer, FaMicrochip, FaPalette, FaVial } from "react-icons/fa";
-import { notifyAppearancePatchLive } from "../appearance/OskAppearanceController";
+import { kbApp } from "../effect/live.ts";
 import { buildLayoutPresetPatch } from "../appearance/themes";
-import { clearSwipeTraces, setAppearanceConfig, setEnabled, setSwipeConfig, setSwipeTraceRecording } from "../backend";
+import { clearSwipeTraces, setEnabled, setSwipeConfig, setSwipeTraceRecording } from "../backend";
 import { ActionButton, Card, confirmDestructive, ErrorBanner, FocusGrid, MetricGrid, StatusPill, ToggleRow } from "../components";
 import { t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
@@ -34,11 +34,11 @@ export function QuickPanel() {
     <Focusable className="kb-qam" flow-children="column">
       <KeyboardBuddyStyles />
       <div className="kb-header">
-        <div style={{ minWidth: 0 }}>
+        <div className="kb-u-minw0">
           <div className="kb-title">{t("qamTitle")}</div>
           <div className="kb-subtitle">{t("qamSubtitle")}</div>
         </div>
-        <Focusable style={{ display: "flex", gap: 6, alignItems: "center" }} flow-children="row">
+        <Focusable className="kb-u-row kb-u-gap-6" flow-children="row">
           <LocaleSwitcher />
           <ActionButton
             ariaLabel={t("navOpenFull")}
@@ -77,8 +77,7 @@ export function QuickPanel() {
                 : next
                   ? { enabled: true, floating: true, passiveTouchFocus: true }
                   : buildLayoutPresetPatch("native-docked");
-            notifyAppearancePatchLive(patch);
-            void runAction(() => setAppearanceConfig(patch));
+            kbApp.patchAppearanceLive(patch, true);
           }}
         />
         <ToggleRow
@@ -89,7 +88,7 @@ export function QuickPanel() {
           onChange={(next) => void runAction(() => setSwipeTraceRecording(next))}
         />
         {(state?.swipe?.traceCount ?? 0) > 0 && (
-          <div style={{ marginTop: 8 }}>
+          <div className="kb-u-mt-8">
             <ActionButton
               variant="danger"
               onClick={() =>
@@ -111,7 +110,7 @@ export function QuickPanel() {
             <div className="kb-progress">
               <span style={{ width: `${Math.max(0, Math.min(100, state.task.progress))}%` }} />
             </div>
-            <div className="kb-muted" style={{ marginTop: 5 }}>
+            <div className="kb-muted kb-u-mt-5">
               {state.task.message || t("qamTask")}
             </div>
           </>

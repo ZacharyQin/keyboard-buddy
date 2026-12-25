@@ -171,7 +171,7 @@ export function PreviewPage({ state }: { state: PluginState | null }) {
           </div>
         </div>
       ) : (
-        <div style={{ marginTop: 8 }}>
+        <div className="kb-u-mt-8">
           <EmptyState>{t("previewNoCandidates")}</EmptyState>
         </div>
       )}

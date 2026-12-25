@@ -1,10 +1,7 @@
 import { openFilePicker, type FileSelectionType } from "@decky/api";
 import { Focusable } from "@decky/ui";
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import {
-  notifyAppearancePatchLive,
-  notifyAppearanceStateChanged,
-} from "../appearance/OskAppearanceController";
+import { useEffect, useState, type ReactNode } from "react";
+import { kbApp } from "../effect/live.ts";
 import { SimulatedOskPreview } from "../appearance/SimulatedOskPreview";
 import {
   AccelCurveGlyph,
@@ -29,8 +26,7 @@ import {
 import {
   importKeyboardWallpaper,
   removeKeyboardWallpaper,
-  setAppearanceConfig,
-} from "../backend";
+} from "../backend.ts";
 import { ActionButton, FocusGrid, KbSliderTile, SegmentedSwitch } from "../components";
 import { t } from "../i18n";
 import { formatBytes } from "../oskState";
@@ -69,59 +65,21 @@ export function AppearancePage({
   state: PluginState | null;
   runAction: (action: () => Promise<PluginState | void>) => Promise<void>;
 }) {
-  const serverCfg: AppearanceState = state?.appearance ?? { ...DEFAULT_APPEARANCE_CONFIG, wallpapers: [] };
-  const [draftCfg, setDraftCfg] = useState<AppearanceState>(serverCfg);
+  const draftCfg: AppearanceState = state?.appearance ?? { ...DEFAULT_APPEARANCE_CONFIG, wallpapers: [] };
   const [dock, setDock] = useState<StudioDockId>("layout");
 
-  const pendingPatchRef = useRef<Partial<AppearanceConfig>>({});
-  const debounceTimerRef = useRef<number | undefined>(undefined);
-  const inFlightRef = useRef(0);
-
-  // Sync external state changes (e.g. wallpaper import/remove) when user is not actively scrubbing
   useEffect(() => {
-    const incoming = state?.appearance;
-    if (!incoming) return;
-    if (debounceTimerRef.current === undefined && inFlightRef.current === 0 && Object.keys(pendingPatchRef.current).length === 0) {
-      setDraftCfg(incoming);
-    } else {
-      setDraftCfg((prev) => ({ ...prev, wallpapers: incoming.wallpapers }));
-    }
-  }, [state?.appearance]);
-
-  const flushPending = () => {
-    if (debounceTimerRef.current !== undefined) {
-      window.clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = undefined;
-    }
-    const payload = pendingPatchRef.current;
-    if (Object.keys(payload).length === 0) return;
-    pendingPatchRef.current = {};
-    inFlightRef.current += 1;
-    void setAppearanceConfig(payload)
-      .catch(() => undefined)
-      .finally(() => {
-        inFlightRef.current = Math.max(0, inFlightRef.current - 1);
-      });
-  };
-
-  useEffect(() => () => flushPending(), []);
+    return () => {
+      void kbApp.flushAppearanceNow();
+    };
+  }, []);
 
   const patchLive = (updates: Partial<AppearanceConfig>, flushImmediate = false) => {
-    setDraftCfg((prev) => ({ ...prev, ...updates }));
-    notifyAppearancePatchLive(updates);
-    pendingPatchRef.current = { ...pendingPatchRef.current, ...updates };
-    if (flushImmediate) {
-      flushPending();
-      return;
-    }
-    if (debounceTimerRef.current !== undefined) {
-      window.clearTimeout(debounceTimerRef.current);
-    }
-    debounceTimerRef.current = window.setTimeout(flushPending, 110);
+    kbApp.patchAppearanceLive(updates, flushImmediate);
   };
 
   const pickWallpaper = async (startDir: string) => {
-    flushPending();
+    await kbApp.flushAppearanceNow();
     const res = await openFilePicker(
       FILE_SELECTION_FILE,
       startDir,
@@ -132,12 +90,7 @@ export function AppearancePage({
     );
     const chosen = res?.realpath || res?.path;
     if (chosen) {
-      await runAction(async () => {
-        const next = await importKeyboardWallpaper(chosen);
-        if (next.appearance) setDraftCfg(next.appearance);
-        notifyAppearanceStateChanged(next);
-        return next;
-      });
+      await runAction(() => importKeyboardWallpaper(chosen));
     }
   };
 
@@ -622,12 +575,7 @@ export function AppearancePage({
                     const isCurrent = wp.id === draftCfg.wallpaperId;
                     const toggleWp = () => patchLive({ wallpaperId: isCurrent ? "" : wp.id }, true);
                     const deleteWp = () =>
-                      void runAction(async () => {
-                        const next = await removeKeyboardWallpaper(wp.id);
-                        if (next.appearance) setDraftCfg(next.appearance);
-                        notifyAppearanceStateChanged(next);
-                        return next;
-                      });
+                      void runAction(() => removeKeyboardWallpaper(wp.id));
                     return (
                       <div key={wp.id} className={`kb-wp-pill${isCurrent ? " active" : ""}`}>
                         <Focusable

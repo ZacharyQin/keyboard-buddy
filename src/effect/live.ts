@@ -1,0 +1,85 @@
+import { addEventListener, removeEventListener } from "@decky/api";
+import { Effect, Layer } from "effect";
+import * as backend from "../backend.ts";
+import { KbRpcError } from "./errors.ts";
+import { createKeyboardBuddyApp } from "./runtime.ts";
+import { KbEvents, KbRpc, type SoftTriggerListener } from "./services.ts";
+
+function wrapRpc<A>(method: string, thunk: () => Promise<A>): Effect.Effect<A, KbRpcError> {
+  return Effect.tryPromise({
+    try: thunk,
+    catch: (cause) =>
+      new KbRpcError({
+        method,
+        message: cause instanceof Error ? cause.message : String(cause),
+        cause,
+      }),
+  });
+}
+
+export const LiveKbRpcLayer = Layer.succeed(KbRpc, {
+  getState: () => wrapRpc("get_state", () => backend.getState()),
+  setEnabled: (enabled) => wrapRpc("set_enabled", () => backend.setEnabled(enabled)),
+  setCdnBaseUrl: (url) => wrapRpc("set_cdn_base_url", () => backend.setCdnBaseUrl(url)),
+  installRuntime: (url, sha) => wrapRpc("install_runtime", () => backend.installRuntime(url, sha)),
+  importLocalRuntime: (p) => wrapRpc("import_local_runtime", () => backend.importLocalRuntime(p)),
+  removeRuntimeBundle: () => wrapRpc("remove_runtime_bundle", () => backend.removeRuntimeBundle()),
+  installAndActivateRepo: (id) => wrapRpc("install_and_activate_repo", () => backend.installAndActivateRepo(id)),
+  activateRepo: (id, en) => wrapRpc("activate_repo", () => backend.activateRepo(id, en)),
+  uninstallRepo: (id) => wrapRpc("uninstall_repo", () => backend.uninstallRepo(id)),
+  redeployRime: () => wrapRpc("redeploy_rime", () => backend.redeployRime()),
+  getCustomPhrases: () => wrapRpc("get_custom_phrases", () => backend.getCustomPhrases()),
+  saveCustomPhrase: (w, c, wt) => wrapRpc("save_custom_phrase", () => backend.saveCustomPhrase(w, c, wt)),
+  removeCustomPhrase: (w, c) => wrapRpc("remove_custom_phrase", () => backend.removeCustomPhrase(w, c)),
+  previewCandidates: (py, trad) => wrapRpc("preview_candidates", () => backend.previewCandidates(py, trad)),
+  getLicenses: () => wrapRpc("get_licenses", () => backend.getLicenses()),
+  setSwipeConfig: (en, touch, pads, trail, enLex, traceRec) =>
+    wrapRpc("set_swipe_config", () => backend.setSwipeConfig(en, touch, pads, trail, enLex, traceRec)),
+  setSwipeTraceRecording: (en) => wrapRpc("set_swipe_trace_recording", () => backend.setSwipeTraceRecording(en)),
+  clearSwipeTraces: () => wrapRpc("clear_swipe_traces", () => backend.clearSwipeTraces()),
+  installBundle: (id, url, sha) => wrapRpc("install_bundle", () => backend.installBundle(id, url, sha)),
+  importLocalBundle: (id, p) => wrapRpc("import_local_bundle", () => backend.importLocalBundle(id, p)),
+  removeBundle: (id) => wrapRpc("remove_bundle", () => backend.removeBundle(id)),
+  getSwipeLexicon: (lang) => wrapRpc("get_swipe_lexicon", () => backend.getSwipeLexicon(lang)),
+  swipeDecodeTrace: (lang, tr, keys) => wrapRpc("swipe_decode_trace", () => backend.swipeDecodeTrace(lang, tr, keys)),
+  previewSwipeDecode: (lang, tr, keys) => wrapRpc("preview_swipe_decode", () => backend.previewSwipeDecode(lang, tr, keys)),
+  swipeInjectPinyin: (py) => wrapRpc("swipe_inject_pinyin", () => backend.swipeInjectPinyin(py)),
+  ibusCommitText: (txt) => wrapRpc("ibus_commit_text", () => backend.ibusCommitText(txt)),
+  ibusClearComposition: () => wrapRpc("ibus_clear_composition", () => backend.ibusClearComposition()),
+  setAppearanceConfig: (patch) => wrapRpc("set_appearance_config", () => backend.setAppearanceConfig(patch)),
+  importKeyboardWallpaper: (p) => wrapRpc("import_keyboard_wallpaper", () => backend.importKeyboardWallpaper(p)),
+  removeKeyboardWallpaper: (id) => wrapRpc("remove_keyboard_wallpaper", () => backend.removeKeyboardWallpaper(id)),
+  getKeyboardWallpaperData: (id) => wrapRpc("get_keyboard_wallpaper_data", () => backend.getKeyboardWallpaperData(id)),
+  setTriggerWatch: (active, pct) => wrapRpc("set_trigger_watch", () => backend.setTriggerWatch(active, pct)),
+});
+
+export const LiveKbEventsLayer = Layer.succeed(KbEvents, {
+  subscribeSoftTrigger: (listener: SoftTriggerListener) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        const rawHandler = (side: unknown, isDown: unknown) => {
+          if (side === "left" || side === "right") {
+            listener(side, Boolean(isDown));
+          }
+        };
+        try {
+          addEventListener<[string, boolean]>("kb_soft_trigger", rawHandler);
+        } catch {
+          /* safe outside Decky runtime */
+        }
+        return rawHandler;
+      }),
+      (rawHandler) =>
+        Effect.sync(() => {
+          try {
+            removeEventListener<[string, boolean]>("kb_soft_trigger", rawHandler);
+          } catch {
+            /* ignore */
+          }
+        }),
+    ).pipe(Effect.asVoid),
+});
+
+export const LiveKbAppLayer = Layer.mergeAll(LiveKbRpcLayer, LiveKbEventsLayer);
+
+export const kbApp = createKeyboardBuddyApp(LiveKbAppLayer);

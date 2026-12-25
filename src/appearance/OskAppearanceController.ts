@@ -1,4 +1,5 @@
-import { getKeyboardWallpaperData, getState, setAppearanceConfig } from "../backend";
+import { kbApp } from "../effect/live.ts";
+import { closeScopeSync, makeCloseableScope, registerScopeFinalizer } from "../effect/services.ts";
 import {
   computeTrackpadSpanRatio,
   normalizePadButtonArgs,
@@ -7,7 +8,7 @@ import {
   TrackpadDirectMapper,
   triggerKeyboardGeometryScan,
   type PadButtonCallbackArg,
-} from "../swipe/native-osk";
+} from "../swipe/native-osk.ts";
 import {
   installSafeCallbackInterceptor,
   isSteamVkmShowing,
@@ -15,90 +16,47 @@ import {
   probePassiveFocusContract,
   probeTrackpadPipelineContract,
   type SafeInterceptorHandle,
-} from "../swipe/safety-contract";
+} from "../swipe/safety-contract.ts";
+import type { AppearanceConfig, OskAnchorPreset, PluginState } from "../types.ts";
+import {
+  ALL_SIX_LOCATIONS,
+  asRec,
+  isEditableDomElement,
+  KB_ROOT_VAR_NAMES,
+  nowMs,
+  PAD_BTN_BUMPER_LEFT,
+  PAD_BTN_BUMPER_RIGHT,
+  PAD_BTN_LPAD_CLICK,
+  PAD_BTN_LPAD_TOUCH,
+  PAD_BTN_OPTIONS,
+  PAD_BTN_RPAD_CLICK,
+  PAD_BTN_RPAD_TOUCH,
+  PAD_BTN_SECONDARY,
+  PAD_BTN_TRIGGER_LEFT,
+  PAD_BTN_TRIGGER_RIGHT,
+  REPEATABLE_PAD_KEYS,
+  stampKeyButton,
+  stampKeyboardStructure,
+  toggleAttr,
+  unregisterTrackpadSub,
+  unstampKeyboardStructure,
+} from "./dom-stamper.ts";
+import { measureOskImeExtraHeight, mountOskImeChrome } from "./ime-chrome.ts";
+import { buildOskStyleSheetText } from "./osk-stylesheet.ts";
 import {
   setSoftTriggerLease,
   subscribeSoftTrigger,
   syncSoftTriggerThreshold,
   teardownSoftTriggerBridge,
-} from "./softTriggerBridge";
-import type { AppearanceConfig, OskAnchorPreset, PluginState } from "../types";
+} from "./softTriggerBridge.ts";
 import {
   computeFloatingPlacement,
   DEFAULT_APPEARANCE_CONFIG,
   isPureNativeStockConfig,
   resolveOskTheme,
   rgbaString,
-} from "./themes";
-
-const ALL_SIX_LOCATIONS: OskAnchorPreset[] = [
-  "center-bottom",
-  "lower-left",
-  "upper-left",
-  "center-top",
-  "upper-right",
-  "lower-right",
-];
-
-const KB_ROOT_VAR_NAMES = [
-  "--kb-key-height",
-  "--kb-key-gap",
-  "--kb-backdrop-blur",
-  "--kb-key-radius",
-  "--kb-key-pad",
-  "--kb-key-border",
-  "--kb-key-shadow",
-  "--kb-key-font-size",
-  "--kb-key-num-font-size",
-  "--kb-key-sub-font-size",
-  "--kb-key-mod-font-size",
-  "--kb-key-icon-size",
-  "--kb-ime-font-size",
-  "--kb-ime-preedit-size",
-  "--kb-ime-row-height",
-  "--kb-ime-preedit-band",
-  "--kb-ime-bottom-gap",
-  "--kb-ime-right-guard",
-  "--kb-ime-pill-bg",
-  "--kb-ime-primary-border",
-  "--kb-panel-pad",
-  "--kb-wallpaper-url",
-  "--kb-wallpaper-fit",
-  "--kb-wallpaper-posy",
-  "--kb-wallpaper-blur",
-  "--kb-wallpaper-overscan",
-  "--kb-scrim-fill",
-  "--kb-key-bg",
-  "--kb-meta-key-bg",
-  "--kb-key-fg",
-  "--kb-native-key-opacity",
-  "--kb-accent-color",
-  "--kb-trail-touch",
-  "--kb-trail-left",
-  "--kb-trail-right",
-  "--kb-voice-wave-color",
-  "--kb-pad-span-pct",
-] as const;
-
-const PAD_BTN_SECONDARY = 3; // X button -> Backspace + hold-to-repeat
-const PAD_BTN_OPTIONS = 4; // Y button -> Space
-const PAD_BTN_BUMPER_LEFT = 5; // L1 -> IME_LUT_Up (prev candidate page)
-const PAD_BTN_BUMPER_RIGHT = 6; // R1 -> IME_LUT_Down (next candidate page)
-const PAD_BTN_TRIGGER_LEFT = 7; // L2 -> Left pad click (when pad active) or Shift hold
-const PAD_BTN_TRIGGER_RIGHT = 8; // R2 -> Right pad click (when pad active) or Enter
-const PAD_BTN_LPAD_TOUCH = 19;
-const PAD_BTN_LPAD_CLICK = 20;
-const PAD_BTN_RPAD_TOUCH = 21;
-const PAD_BTN_RPAD_CLICK = 22;
-
-function unregisterTrackpadSub(sub: any): void {
-  try {
-    if (typeof sub?.Unregister === "function") sub.Unregister();
-    else if (typeof sub?.unregister === "function") sub.unregister();
-  } catch {
-    /* ignore */
-  }
-}
+} from "./themes.ts";
+import { OskWallpaperCache } from "./wallpaper-cache.ts";
 
 interface PatchedVkmRecord {
   origShow: (...args: any[]) => any;
@@ -129,349 +87,6 @@ interface CachedQamHostInfo {
   embedded?: boolean;
 }
 
-const COMPACT_HIDDEN_KEYS = new Set([
-  "·",
-  "`",
-  "~",
-  "-",
-  "_",
-  "—",
-  "=",
-  "+",
-  "Tab",
-  "[",
-  "{",
-  "【",
-  "]",
-  "}",
-  "】",
-  "\\",
-  "|",
-  "、",
-  "CapsLock",
-  ";",
-  ":",
-  "；",
-  "：",
-  "'",
-  "\"",
-  "‘",
-  "’",
-  "“",
-  "”",
-  "/",
-  "?",
-  "？",
-  "VKPaste",
-]);
-
-const META_EXACT_KEYS = new Set([
-  "Shift",
-  "Backspace",
-  "Enter",
-  "Tab",
-  "CapsLock",
-  "ArrowLeft",
-  "ArrowRight",
-]);
-
-const MOD_LABEL_EXACT_KEYS = new Set([
-  "Backspace",
-  "Enter",
-  "Shift",
-  "Tab",
-  "CapsLock",
-]);
-
-const REPEATABLE_PAD_KEYS = new Set(["Backspace", "ArrowLeft", "ArrowRight"]);
-
-const KB_STAMP_ATTRS = [
-  "data-kb-std-layout",
-  "data-kb-pad-active",
-  "data-kb-pad-layer",
-  "data-kb-pad-hover",
-  "data-kb-subpanel",
-  "data-kb-row",
-  "data-kb-key",
-  "data-kb-row0-key",
-  "data-kb-compact-hide",
-  "data-kb-compact-bs",
-  "data-kb-compact-enter",
-  "data-kb-compact-lshift",
-  "data-kb-keycap",
-  "data-kb-meta-keycap",
-  "data-kb-key-svg",
-  "data-kb-key-img",
-  "data-kb-key-label",
-  "data-kb-key-sub",
-  "data-kb-close-sub",
-  "data-kb-mod-label",
-  "data-kb-num-main",
-  "data-kb-arrow-span",
-  "data-kb-arrow-empty",
-  "data-kb-has-ime",
-  "data-kb-ime-has-aux",
-  "data-kb-ime-expanded",
-  "data-kb-ime-row",
-  "data-kb-ime-slot",
-  "data-kb-ime-aux",
-  "data-kb-ime-aux-text",
-  "data-kb-ime-cell",
-  "data-kb-ime-pager",
-  "data-kb-ime-empty",
-  "data-kb-ime-pill",
-  "data-kb-ime-primary",
-  "data-kb-ime-text",
-] as const;
-
-function toggleAttr(el: Element, attr: string, on: boolean, val = "1"): void {
-  if (on) {
-    if (el.getAttribute(attr) !== val) el.setAttribute(attr, val);
-  } else if (el.hasAttribute(attr)) {
-    el.removeAttribute(attr);
-  }
-}
-
-function stampKeyButton(btn: HTMLElement, rowIdxHint = -1): void {
-  if (btn.hasAttribute("parent-row")) return;
-  const dk = btn.getAttribute("data-key") || "";
-  const col = btn.getAttribute("data-key-col") || "";
-  const rowAttr = btn.getAttribute("data-key-row");
-  const isRow0 = rowIdxHint === 0 || rowAttr === "0";
-
-  toggleAttr(btn, "data-kb-key", true);
-  toggleAttr(btn, "data-kb-row0-key", isRow0);
-  toggleAttr(btn, "data-kb-compact-hide", COMPACT_HIDDEN_KEYS.has(dk) || (dk === "Shift" && col !== "0"));
-  toggleAttr(btn, "data-kb-compact-bs", dk === "Backspace" && isRow0);
-  toggleAttr(btn, "data-kb-compact-enter", dk === "Enter");
-  toggleAttr(btn, "data-kb-compact-lshift", dk === "Shift" && col === "0");
-
-  const face = btn.firstElementChild as HTMLElement | null;
-  if (!face || face.tagName !== "DIV" || face.hasAttribute("parent-row")) return;
-
-  const isMeta = META_EXACT_KEYS.has(dk) || dk.startsWith("VK") || dk.startsWith("SwitchKeys");
-  const isModText = MOD_LABEL_EXACT_KEYS.has(dk) || dk.startsWith("SwitchKeys");
-  const isArrow = dk === "ArrowLeft" || dk === "ArrowRight";
-  const isClose = dk === "VKClose";
-
-  toggleAttr(face, "data-kb-keycap", true);
-  toggleAttr(face, "data-kb-meta-keycap", isMeta);
-
-  for (const svg of Array.from(face.querySelectorAll("svg"))) {
-    toggleAttr(svg, "data-kb-key-svg", true);
-  }
-  for (const img of Array.from(face.querySelectorAll("img"))) {
-    toggleAttr(img, "data-kb-key-img", true);
-  }
-
-  const spans: HTMLElement[] = [];
-  for (const ch of Array.from(face.children)) {
-    if (ch.tagName === "SPAN") spans.push(ch as HTMLElement);
-  }
-
-  if (isArrow) {
-    for (const sp of spans) {
-      const empty = !sp.textContent && sp.childElementCount === 0;
-      toggleAttr(sp, "data-kb-arrow-empty", empty);
-      toggleAttr(sp, "data-kb-arrow-span", !empty);
-      toggleAttr(sp, "data-kb-key-label", false);
-      toggleAttr(sp, "data-kb-key-sub", false);
-    }
-    return;
-  }
-
-  if (spans.length >= 2) {
-    const first = spans[0];
-    const last = spans[spans.length - 1];
-    toggleAttr(first, "data-kb-close-sub", isClose);
-    toggleAttr(first, "data-kb-key-sub", !isClose);
-    toggleAttr(first, "data-kb-key-label", false);
-
-    toggleAttr(last, "data-kb-key-label", true);
-    toggleAttr(last, "data-kb-mod-label", isModText);
-    toggleAttr(last, "data-kb-num-main", isRow0 && !isMeta);
-    toggleAttr(last, "data-kb-key-sub", false);
-    toggleAttr(last, "data-kb-close-sub", false);
-  } else if (spans.length === 1) {
-    const only = spans[0];
-    const hideCloseLabel = isClose && Boolean(face.querySelector("svg"));
-    toggleAttr(only, "data-kb-close-sub", hideCloseLabel);
-    toggleAttr(only, "data-kb-key-label", !hideCloseLabel);
-    toggleAttr(only, "data-kb-mod-label", !hideCloseLabel && isModText);
-    toggleAttr(only, "data-kb-num-main", false);
-    toggleAttr(only, "data-kb-key-sub", false);
-  }
-}
-
-function stampImeRow(imeRow: HTMLElement): { auxText: string; candCount: number } {
-  toggleAttr(imeRow, "data-kb-ime-row", true);
-  let auxText = "";
-  let candCount = 0;
-  const kids = Array.from(imeRow.children) as HTMLElement[];
-  for (let i = 0; i < kids.length; i++) {
-    const slot = kids[i];
-    toggleAttr(slot, "data-kb-ime-slot", true);
-    const dk = slot.getAttribute("data-key") || "";
-    const isPager = dk === "IME_LUT_Up" || dk === "IME_LUT_Down";
-    const isCol = !isPager && (dk.startsWith("IME_LUT_") || slot.hasAttribute("data-key-col"));
-    if (!isPager && !isCol && i === 0) {
-      auxText = (slot.textContent || "").trim();
-      toggleAttr(slot, "data-kb-ime-aux", true);
-      toggleAttr(slot, "data-kb-ime-cell", false);
-      toggleAttr(slot, "data-kb-ime-pager", false);
-      toggleAttr(slot, "data-kb-ime-empty", false);
-      const sp = slot.querySelector("span");
-      if (sp) toggleAttr(sp, "data-kb-ime-aux-text", true);
-    } else if (isPager) {
-      toggleAttr(slot, "data-kb-ime-pager", true);
-      toggleAttr(slot, "data-kb-ime-cell", false);
-      toggleAttr(slot, "data-kb-ime-aux", false);
-      toggleAttr(slot, "data-kb-ime-empty", false);
-      const pill = slot.firstElementChild as HTMLElement | null;
-      if (pill && pill.tagName === "DIV") {
-        toggleAttr(pill, "data-kb-ime-pill", true);
-        toggleAttr(pill, "data-kb-ime-primary", false);
-      }
-      const sp = slot.querySelector("span");
-      if (sp) toggleAttr(sp, "data-kb-ime-text", true);
-    } else if (isCol) {
-      const txt = (slot.textContent || "").trim();
-      const isEmpty = txt.length === 0;
-      if (!isEmpty) candCount += 1;
-      toggleAttr(slot, "data-kb-ime-cell", true);
-      toggleAttr(slot, "data-kb-ime-pager", false);
-      toggleAttr(slot, "data-kb-ime-aux", false);
-      toggleAttr(slot, "data-kb-ime-empty", isEmpty);
-      const pill = slot.firstElementChild as HTMLElement | null;
-      if (pill && pill.tagName === "DIV") {
-        toggleAttr(pill, "data-kb-ime-pill", true);
-        toggleAttr(pill, "data-kb-ime-primary", slot.getAttribute("data-key-col") === "0" || slot.classList.contains("Col_0"));
-      }
-      const sp = slot.querySelector("span");
-      if (sp) toggleAttr(sp, "data-kb-ime-text", true);
-    }
-  }
-  return { auxText, candCount };
-}
-
-function syncImeChromeOverlay(panel: HTMLElement, hasIme: boolean, auxText: string, candCount: number): void {
-  toggleAttr(panel, "data-kb-has-ime", hasIme);
-  toggleAttr(panel, "data-kb-ime-has-aux", hasIme && auxText.length > 0);
-  if (!hasIme || candCount === 0) {
-    toggleAttr(panel, "data-kb-ime-expanded", false);
-  }
-  const lip = panel.querySelector<HTMLElement>(':scope > .kb-osk-ime-chrome > .kb-osk-ime-preedit-lip');
-  if (lip && lip.textContent !== auxText) {
-    lip.textContent = auxText;
-  }
-  const btn = panel.querySelector<HTMLElement>(':scope > .kb-osk-ime-chrome > .kb-osk-ime-expand-btn');
-  if (btn) {
-    const showBtn = hasIme && candCount > 0;
-    toggleAttr(btn, "data-kb-visible", showBtn);
-    toggleAttr(btn, "data-kb-expanded", showBtn && panel.getAttribute("data-kb-ime-expanded") === "1");
-  }
-}
-
-function stampKeyboardStructure(panel: HTMLElement): void {
-  let hasStandardRows = false;
-  let foundIme = false;
-  let imeAuxText = "";
-  let imeCandCount = 0;
-  for (const raw of Array.from(panel.children)) {
-    if (raw.nodeType !== 1) continue;
-    const child = raw as HTMLElement;
-    if (child.hasAttribute("data-kb-injected")) continue;
-
-    if (child.classList.contains("Row_IME")) {
-      const info = stampImeRow(child);
-      foundIme = info.candCount > 0 || info.auxText.length > 0;
-      imeAuxText = info.auxText;
-      imeCandCount = info.candCount;
-      continue;
-    }
-
-    let matchedRow = -1;
-    for (let r = 0; r <= 4; r++) {
-      if (child.classList.contains(`Row_${r}`)) {
-        matchedRow = r;
-        break;
-      }
-    }
-    if (matchedRow >= 0) {
-      if (matchedRow === 1) hasStandardRows = true;
-      toggleAttr(child, "data-kb-row", true, String(matchedRow));
-      for (const btn of Array.from(child.querySelectorAll<HTMLElement>('[role="button"][data-key]'))) {
-        stampKeyButton(btn, matchedRow);
-      }
-      continue;
-    }
-
-    if (
-      child.tagName === "DIV" &&
-      child.childElementCount === 1 &&
-      child.firstElementChild?.tagName?.toLowerCase() === "svg"
-    ) {
-      toggleAttr(child, "data-kb-pad-layer", true);
-      continue;
-    }
-
-    if (child.classList.contains("Panel")) {
-      toggleAttr(child, "data-kb-subpanel", true);
-      for (const btn of Array.from(child.querySelectorAll<HTMLElement>('[role="button"][data-key]'))) {
-        stampKeyButton(btn, -1);
-      }
-    }
-  }
-  toggleAttr(panel, "data-kb-std-layout", hasStandardRows);
-  syncImeChromeOverlay(panel, foundIme, imeAuxText, imeCandCount);
-}
-
-function unstampKeyboardStructure(panel: HTMLElement): void {
-  for (const attr of KB_STAMP_ATTRS) {
-    panel.removeAttribute(attr);
-  }
-  const selector = KB_STAMP_ATTRS.map((a) => `[${a}]`).join(",");
-  for (const el of Array.from(panel.querySelectorAll<HTMLElement>(selector))) {
-    for (const attr of KB_STAMP_ATTRS) {
-      el.removeAttribute(attr);
-    }
-  }
-}
-
-interface WindowWallpaperSlot {
-  wallpaperId: string;
-  objectUrl: string;
-  win: Window & typeof globalThis;
-}
-
-function asRec(val: unknown): Record<string, any> | undefined {
-  return val !== null && (typeof val === "object" || typeof val === "function")
-    ? (val as Record<string, any>)
-    : undefined;
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-function nowMs(): number {
-  return typeof performance !== "undefined" && typeof performance.now === "function"
-    ? performance.now()
-    : Date.now();
-}
-
-function isEditableDomElement(el: unknown): boolean {
-  const node = asRec(el);
-  if (!node || node.nodeType !== 1) return false;
-  const tag = String(node.tagName || "").toUpperCase();
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
-  if (node.isContentEditable === true) return true;
-  const ce = typeof node.getAttribute === "function" ? String(node.getAttribute("contenteditable") || "") : "";
-  return ce === "true" || ce === "plaintext-only";
-}
 
 let activeAppearanceController: OskAppearanceController | undefined;
 
@@ -508,9 +123,8 @@ export class OskAppearanceController {
   private imeCleanups = new Map<HTMLElement, () => void>();
   private focusGuardCleanups = new Map<HTMLElement, () => void>();
   private focusGuardTrackpadInputs = new WeakMap<HTMLElement, object>();
-  private wallpaperBytesCache = new Map<string, { mime: string; bytes: Uint8Array }>();
-  private wallpaperInflight = new Map<string, Promise<void>>();
-  private windowObjectUrls = new Map<Document, WindowWallpaperSlot>();
+  private readonly wallpaperCache = new OskWallpaperCache();
+  private readonly scope = makeCloseableScope();
   private liveCustomPos: { x: number; y: number } | undefined;
   private livePatchHoldUntil = 0;
   private qamOpenedAt = 0;
@@ -538,10 +152,10 @@ export class OskAppearanceController {
           !holdActive
         ) {
           this.syncInFlight = true;
-          void getState()
+          void kbApp.refreshNow()
             .then((st) => {
               if (!this.disposed && nowMs() >= this.livePatchHoldUntil) {
-                this.setState(st);
+                this.setState(st ?? undefined);
               }
             })
             .catch(() => undefined)
@@ -569,8 +183,8 @@ export class OskAppearanceController {
     if (patch.trackpadTriggerSoftPullPct !== undefined) {
       syncSoftTriggerThreshold(patch.trackpadTriggerSoftPullPct);
     }
-    if (this.cfg.wallpaperId && (this.cfg.wallpaperId !== prevWp || !this.wallpaperBytesCache.has(this.cfg.wallpaperId))) {
-      void this.ensureWallpaperLoaded(this.cfg.wallpaperId);
+    if (this.cfg.wallpaperId && (this.cfg.wallpaperId !== prevWp || !this.wallpaperCache.has(this.cfg.wallpaperId))) {
+      void this.wallpaperCache.ensureLoaded(this.cfg.wallpaperId, () => this.cfg.wallpaperId, () => this.reconcileAll());
     }
     this.reconcileAll();
   }
@@ -614,78 +228,14 @@ export class OskAppearanceController {
       trackpadThumbBias: next.trackpadThumbBias ?? 0.06,
       trackpadTriggerSoftPullPct: next.trackpadTriggerSoftPullPct ?? 35,
     };
-    if (next.wallpaperId && (next.wallpaperId !== prevWp || !this.wallpaperBytesCache.has(next.wallpaperId))) {
-      void this.ensureWallpaperLoaded(next.wallpaperId);
+    if (next.wallpaperId && (next.wallpaperId !== prevWp || !this.wallpaperCache.has(next.wallpaperId))) {
+      void this.wallpaperCache.ensureLoaded(next.wallpaperId, () => this.cfg.wallpaperId, () => this.reconcileAll());
     }
     this.reconcileAll();
   }
 
-  private async ensureWallpaperLoaded(wallpaperId: string): Promise<void> {
-    if (!wallpaperId || this.wallpaperBytesCache.has(wallpaperId) || this.wallpaperInflight.has(wallpaperId)) {
-      return;
-    }
-    const task = (async () => {
-      try {
-        const res = await getKeyboardWallpaperData(wallpaperId);
-        if (this.disposed || !res?.ok || !res.base64 || !res.mime) return;
-        this.wallpaperBytesCache.set(wallpaperId, {
-          mime: res.mime,
-          bytes: base64ToBytes(res.base64),
-        });
-        while (this.wallpaperBytesCache.size > 3) {
-          const oldest = this.wallpaperBytesCache.keys().next().value;
-          if (!oldest || oldest === this.cfg.wallpaperId) break;
-          this.wallpaperBytesCache.delete(oldest);
-        }
-        this.reconcileAll();
-      } catch {
-        /* ignore transient IPC error */
-      } finally {
-        this.wallpaperInflight.delete(wallpaperId);
-      }
-    })();
-    this.wallpaperInflight.set(wallpaperId, task);
-    await task;
-  }
-
   private resolveWindowWallpaperUrl(doc: Document, wallpaperId: string): string {
-    const existing = this.windowObjectUrls.get(doc);
-    if (!wallpaperId || !this.cfg.enabled) {
-      if (existing) {
-        try {
-          existing.win.URL.revokeObjectURL(existing.objectUrl);
-        } catch {
-          /* ignore */
-        }
-        this.windowObjectUrls.delete(doc);
-      }
-      return "none";
-    }
-    if (existing && existing.wallpaperId === wallpaperId) {
-      return `url("${existing.objectUrl}")`;
-    }
-    const cached = this.wallpaperBytesCache.get(wallpaperId);
-    const win = doc.defaultView as (Window & typeof globalThis) | null;
-    if (!cached || !win || typeof win.Blob !== "function" || typeof win.URL?.createObjectURL !== "function") {
-      void this.ensureWallpaperLoaded(wallpaperId);
-      return "none";
-    }
-    if (existing) {
-      try {
-        existing.win.URL.revokeObjectURL(existing.objectUrl);
-      } catch {
-        /* ignore */
-      }
-      this.windowObjectUrls.delete(doc);
-    }
-    try {
-      const blob = new win.Blob([cached.bytes as BlobPart], { type: cached.mime });
-      const objectUrl = win.URL.createObjectURL(blob);
-      this.windowObjectUrls.set(doc, { wallpaperId, objectUrl, win });
-      return `url("${objectUrl}")`;
-    } catch {
-      return "none";
-    }
+    return this.wallpaperCache.resolveWindowUrl(doc, wallpaperId, this.cfg.enabled, () => this.reconcileAll());
   }
 
   private discoverSteamWindows(): Array<{ instance?: Record<string, any>; doc: Document }> {
@@ -1994,534 +1544,13 @@ export class OskAppearanceController {
     }
   }
 
-  private buildStyleSheetText(): string {
-    return `
-/* Zero-Hash & O(1) Blink RuleSet-Bucketed Stylesheet */
-body[data-kb-floating-mode="1"] [data-kb-qam-host="1"] {
-  height: auto !important;
-}
-body[data-kb-floating-mode="1"] [data-kb-qam-embedded="1"]:not([data-kb-qam-ingame="1"]) {
-  height: calc(100% - 80px) !important;
-}
-body[data-kb-floating-mode="1"] [data-kb-qam-embedded="1"][data-kb-qam-ingame="1"] {
-  height: 100% !important;
-}
-body[data-kb-floating-mode="1"] [data-kb-qam-embedded-inner="1"] {
-  transform: translateY(var(--kb-qam-lift, 0px));
-  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
-  pointer-events: none !important;
-}
-
-/* Crucial: -valve-app-region: pass-through lets touch-drag & scroll pass straight through SP into Store/Workshop BrowserView */
-[data-kb-floating="1"] {
-  position: fixed !important;
-  inset: 0 !important;
-  width: 100vw !important;
-  height: 100vh !important;
-  z-index: 7500 !important;
-  pointer-events: none !important;
-  background: transparent !important;
-  -valve-app-region: pass-through !important;
-}
-[data-kb-styled="1"] [data-kb-osk-panel="1"] {
-  position: relative;
-  background: transparent !important;
-  background-color: transparent !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-[data-kb-floating="1"] [data-kb-osk-panel="1"] {
-  position: fixed !important;
-  right: auto !important;
-  bottom: auto !important;
-  margin: 0 !important;
-  padding: 5px 5px 6px !important;
-  box-sizing: border-box !important;
-  pointer-events: auto !important;
-  -valve-app-region: no-drag !important;
-  border-radius: 16px !important;
-  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.14) !important;
-  overflow: visible !important;
-  contain: layout style;
-}
-[data-kb-floating="1"]:not([data-kb-dragging="1"]) [data-kb-osk-panel="1"] {
-  transform: none !important;
-}
-
-/* 60fps GPU-composited drag & active trackpad mode: zero backdrop-blur re-sampling & zero CSS transition lag */
-[data-kb-dragging="1"] [data-kb-osk-panel="1"],
-[data-kb-dragging="1"] [data-kb-keycap="1"],
-[data-kb-osk-panel="1"][data-kb-pad-active="1"] [data-kb-keycap="1"] {
-  transition: none !important;
-}
-[data-kb-dragging="1"] [data-kb-osk-panel="1"] {
-  will-change: transform !important;
-}
-[data-kb-dragging="1"] .kb-osk-underlay-stack {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-/* Width-Adaptive Single-Pad Coverage Span (Frame-0 .Panel fallback + stamped [data-kb-pad-layer="1"]) */
-[data-kb-styled="1"] [data-kb-pad-layer="1"],
-[data-kb-styled="1"] [data-kb-std-layout="1"] > .Panel:not(.Row_0):not(.Row_1):not(.Row_2):not(.Row_3):not(.Row_4):not(.Row_IME) {
-  width: var(--kb-pad-span-pct, 55%) !important;
-  z-index: 7 !important;
-}
-
-/* Suppress white key focus ring at rest in Passive Touch-First mode, while keeping active trackpad hover crisp */
-[data-kb-no-focus="1"] [data-kb-osk-panel="1"]:not([data-kb-pad-active="1"]) {
-  --key-focused-background-color: var(--key-background-color) !important;
-  --key-focused-color: var(--key-color) !important;
-  --key-focused-shift-label-color: var(--key-shift-label-color) !important;
-}
-[data-kb-no-focus="1"] [data-kb-osk-panel="1"]:not([data-kb-pad-active="1"]) [data-kb-key-img="1"] {
-  filter: none !important;
-}
-
-/* Fluid Row & Symmetric Horizontal/Vertical Key Spacing */
-[data-kb-styled="1"] [data-kb-row] {
-  position: relative;
-  z-index: 1;
-  background: transparent !important;
-  background-color: transparent !important;
-  margin: 0 !important;
-}
-[data-kb-styled="1"] [data-kb-subpanel="1"] {
-  position: relative;
-  z-index: 1;
-  background: transparent !important;
-  background-color: transparent !important;
-}
-[data-kb-styled="1"] [data-kb-key="1"] {
-  padding: var(--kb-key-pad, 1.5px) !important;
-  margin: 0 !important;
-  box-sizing: border-box !important;
-}
-[data-kb-floating="1"] [data-kb-row] [data-kb-key="1"] {
-  height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
-  min-height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
-  max-height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
-}
-[data-kb-styled="1"] [data-kb-key="1"]:active {
-  z-index: 999 !important;
-}
-[data-kb-styled="1"] [data-kb-keycap="1"] {
-  position: relative !important;
-  display: flex !important;
-  flex-direction: row !important;
-  align-items: center !important;
-  justify-content: center !important;
-  width: 100% !important;
-  height: 100% !important;
-  min-height: 0 !important;
-  max-height: none !important;
-  margin: 0 !important;
-  box-sizing: border-box !important;
-  pointer-events: none !important;
-  border-radius: var(--kb-key-radius, 0px) !important;
-  border: 1px solid var(--kb-key-border, transparent) !important;
-  box-shadow: var(--kb-key-shadow, none) !important;
-  transition: border-radius 120ms ease, background-color 90ms ease, border-color 90ms ease;
-}
-
-/* Proportional Keycap Typography, Top-Right Secondary Symbols & VKClose Cleanup */
-[data-kb-styled="1"] [data-kb-key-label="1"] {
-  font-size: var(--kb-key-font-size, 14.5px) !important;
-  line-height: 1.08 !important;
-  margin: 0 !important;
-  transform: none !important;
-  text-align: center !important;
-  pointer-events: none !important;
-}
-[data-kb-styled="1"] [data-kb-num-main="1"] {
-  font-size: var(--kb-key-num-font-size, 13.4px) !important;
-  transform: translateY(2px) !important;
-}
-[data-kb-styled="1"] [data-kb-arrow-span="1"] {
-  position: static !important;
-  margin: 0 !important;
-  transform: none !important;
-  opacity: 1 !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-}
-[data-kb-styled="1"] [data-kb-arrow-empty="1"],
-[data-kb-styled="1"] [data-kb-close-sub="1"] {
-  display: none !important;
-}
-[data-kb-styled="1"] [data-kb-key-sub="1"] {
-  position: absolute !important;
-  top: 2px !important;
-  right: 3px !important;
-  margin: 0 !important;
-  transform: none !important;
-  font-size: var(--kb-key-sub-font-size, 8.2px) !important;
-  line-height: 1 !important;
-  opacity: 0.62 !important;
-  pointer-events: none !important;
-}
-[data-kb-styled="1"] [data-kb-key-svg="1"] {
-  width: var(--kb-key-icon-size, 17px) !important;
-  height: var(--kb-key-icon-size, 17px) !important;
-  margin: auto !important;
-  flex-shrink: 0 !important;
-}
-[data-kb-styled="1"] [data-kb-key-img="1"] {
-  max-width: var(--kb-key-icon-size, 16px) !important;
-  max-height: var(--kb-key-icon-size, 16px) !important;
-}
-[data-kb-styled="1"] [data-kb-mod-label="1"] {
-  font-size: var(--kb-key-mod-font-size, 11px) !important;
-  letter-spacing: -0.02em !important;
-}
-
-/* Apple iOS 2-Tier Pinyin Syllable Lip + Non-Truncating Scroll Ribbon + Expandable Candidate Sheet */
-[data-kb-styled="1"] [data-kb-ime-aux="1"],
-[data-kb-styled="1"] [data-kb-ime-empty="1"] {
-  display: none !important;
-}
-[data-kb-styled="1"] [data-kb-ime-row="1"] {
-  position: relative;
-  z-index: 2;
-  display: flex !important;
-  flex-wrap: nowrap !important;
-  overflow-x: auto !important;
-  overflow-y: hidden !important;
-  scrollbar-width: none !important;
-  min-height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px)) !important;
-  max-height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px)) !important;
-  margin: 0 var(--kb-ime-right-guard, 28px) var(--kb-ime-bottom-gap, 5px) 0 !important;
-  padding: 0 !important;
-  box-sizing: border-box !important;
-  align-items: stretch !important;
-  background: transparent !important;
-  background-color: transparent !important;
-}
-[data-kb-styled="1"] [data-kb-ime-row="1"]::-webkit-scrollbar {
-  display: none !important;
-}
-[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-ime-has-aux="1"] [data-kb-ime-row="1"] {
-  margin-top: var(--kb-ime-preedit-band, 15px) !important;
-}
-[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-has-ime="1"][data-kb-ime-expanded="1"] {
-  padding-top: calc(var(--kb-panel-pad, 5px) + var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px) + var(--kb-ime-bottom-gap, 5px)) !important;
-}
-[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-has-ime="1"][data-kb-ime-has-aux="1"][data-kb-ime-expanded="1"] {
-  padding-top: calc(var(--kb-panel-pad, 5px) + var(--kb-ime-preedit-band, 15px) + var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px) + var(--kb-ime-bottom-gap, 5px)) !important;
-}
-[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-ime-expanded="1"] [data-kb-ime-row="1"] {
-  position: absolute !important;
-  left: var(--kb-panel-pad, 5px) !important;
-  right: var(--kb-panel-pad, 5px) !important;
-  top: var(--kb-panel-pad, 5px) !important;
-  bottom: var(--kb-panel-pad, 5px) !important;
-  height: auto !important;
-  min-height: 0 !important;
-  max-height: none !important;
-  margin: 0 !important;
-  padding: 4px 30px 6px 4px !important;
-  z-index: 4 !important;
-  flex-wrap: wrap !important;
-  align-content: flex-start !important;
-  overflow-x: hidden !important;
-  overflow-y: auto !important;
-  background: var(--kb-scrim-fill, rgba(16, 22, 31, 0.95)) !important;
-  backdrop-filter: blur(14px) !important;
-  -webkit-backdrop-filter: blur(14px) !important;
-  border-radius: calc(var(--kb-key-radius, 8px) * 0.9) !important;
-  border: 1px solid var(--kb-key-border, rgba(255, 255, 255, 0.14)) !important;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45) !important;
-}
-[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-ime-has-aux="1"][data-kb-ime-expanded="1"] [data-kb-ime-row="1"] {
-  top: calc(var(--kb-panel-pad, 5px) + var(--kb-ime-preedit-band, 15px)) !important;
-}
-[data-kb-styled="1"] [data-kb-ime-slot="1"] {
-  background: transparent !important;
-  background-color: transparent !important;
-  height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px)) !important;
-  min-height: 0 !important;
-  max-height: none !important;
-  padding: var(--kb-key-pad, 1.5px) !important;
-  margin: 0 !important;
-  box-sizing: border-box !important;
-}
-[data-kb-styled="1"] [data-kb-ime-cell="1"] {
-  flex: 1 0 auto !important;
-  width: auto !important;
-  max-width: none !important;
-  min-width: 34px !important;
-}
-[data-kb-styled="1"] [data-kb-ime-pager="1"] {
-  flex: 0 0 24px !important;
-  width: 24px !important;
-  max-width: 24px !important;
-  min-width: 24px !important;
-}
-[data-kb-styled="1"] [data-kb-ime-pill="1"] {
-  pointer-events: none !important;
-  width: 100% !important;
-  height: 100% !important;
-  min-height: 0 !important;
-  max-height: none !important;
-  margin: 0 !important;
-  padding: 0 8px !important;
-  box-sizing: border-box !important;
-  display: flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  background: var(--kb-ime-pill-bg, rgba(20, 27, 38, 0.72)) !important;
-  background-color: var(--kb-ime-pill-bg, rgba(20, 27, 38, 0.72)) !important;
-  border-radius: calc(var(--kb-key-radius, 0px) * 0.82) !important;
-  border: 1px solid var(--kb-key-border, rgba(255, 255, 255, 0.13)) !important;
-  box-shadow: var(--kb-key-shadow, none) !important;
-}
-[data-kb-styled="1"] [data-kb-ime-pager="1"] [data-kb-ime-pill="1"] {
-  padding: 0 2px !important;
-}
-[data-kb-styled="1"] [data-kb-ime-primary="1"] {
-  border-color: var(--kb-ime-primary-border, rgba(123, 220, 197, 0.48)) !important;
-}
-[data-kb-styled="1"] [data-kb-ime-text="1"] {
-  pointer-events: none !important;
-  font-size: var(--kb-ime-font-size, 11.8px) !important;
-  line-height: 1.2 !important;
-  font-weight: 650 !important;
-  color: var(--kb-key-fg, #f2f6fc) !important;
-  margin: 0 !important;
-  letter-spacing: -0.01em !important;
-  white-space: nowrap !important;
-  overflow: visible !important;
-  text-overflow: clip !important;
-}
-[data-kb-styled="1"] .kb-osk-ime-chrome {
-  position: absolute;
-  left: var(--kb-panel-pad, 5px);
-  right: var(--kb-panel-pad, 5px);
-  top: var(--kb-panel-pad, 5px);
-  height: 0;
-  pointer-events: none;
-  z-index: 6;
-  display: none;
-}
-[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-has-ime="1"] .kb-osk-ime-chrome {
-  display: block;
-}
-[data-kb-styled="1"] .kb-osk-ime-preedit-lip {
-  display: none;
-  height: var(--kb-ime-preedit-band, 15px);
-  line-height: var(--kb-ime-preedit-band, 15px);
-  padding: 0 30px 0 4px;
-  font-size: var(--kb-ime-preedit-size, 10.5px);
-  font-weight: 750;
-  letter-spacing: 0.01em;
-  color: var(--kb-accent-color, #62d9f5);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  pointer-events: none;
-}
-[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-ime-has-aux="1"] .kb-osk-ime-preedit-lip {
-  display: block;
-}
-[data-kb-styled="1"] .kb-osk-ime-expand-btn {
-  display: none;
-  position: absolute;
-  right: 1px;
-  top: var(--kb-key-pad, 1.5px);
-  width: 24px;
-  height: calc(var(--kb-ime-row-height, 28px) + var(--kb-key-gap, 4px) - (var(--kb-key-pad, 1.5px) * 2));
-  align-items: center;
-  justify-content: center;
-  pointer-events: auto;
-  cursor: pointer;
-  user-select: none;
-  box-sizing: border-box;
-  border-radius: calc(var(--kb-key-radius, 6px) * 0.82);
-  border: 1px solid var(--kb-key-border, rgba(255, 255, 255, 0.16));
-  background: var(--kb-ime-pill-bg, rgba(20, 27, 38, 0.82));
-  color: var(--kb-key-fg, #f2f6fc);
-  transition: background-color 90ms ease, border-color 90ms ease;
-}
-[data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-ime-has-aux="1"] .kb-osk-ime-expand-btn {
-  top: calc(var(--kb-ime-preedit-band, 15px) + var(--kb-key-pad, 1.5px));
-}
-[data-kb-styled="1"] .kb-osk-ime-expand-btn[data-kb-visible="1"] {
-  display: flex;
-}
-[data-kb-styled="1"] .kb-osk-ime-expand-btn:hover,
-[data-kb-styled="1"] .kb-osk-ime-expand-btn[data-kb-pad-hover="1"] {
-  border-color: var(--kb-accent-color, #62d9f5) !important;
-  background: color-mix(in srgb, var(--kb-accent-color, #62d9f5) 32%, rgba(20, 27, 38, 0.9)) !important;
-}
-[data-kb-styled="1"] .kb-osk-ime-chevron {
-  width: 13px;
-  height: 13px;
-  pointer-events: none;
-  transition: transform 130ms ease;
-}
-[data-kb-styled="1"] .kb-osk-ime-expand-btn[data-kb-expanded="1"] .kb-osk-ime-chevron {
-  transform: rotate(180deg);
-}
-
-/* iPhone Portrait 10-Column Compact Ergonomic Mode (single O(1) rules) */
-[data-kb-compact="1"] [data-kb-key-img="1"],
-[data-kb-compact="1"] [data-kb-compact-hide="1"] {
-  display: none !important;
-}
-[data-kb-floating="1"][data-kb-compact="1"] [data-kb-row0-key="1"] {
-  height: calc(var(--kb-key-height, 42px) * 0.96 + var(--kb-key-gap, 4px)) !important;
-  min-height: calc(var(--kb-key-height, 42px) * 0.96 + var(--kb-key-gap, 4px)) !important;
-  max-height: calc(var(--kb-key-height, 42px) * 0.96 + var(--kb-key-gap, 4px)) !important;
-}
-[data-kb-compact="1"] [data-kb-compact-bs="1"] {
-  flex-grow: 0 !important;
-  width: 14.5% !important;
-}
-[data-kb-compact="1"] [data-kb-row="1"] {
-  padding: 0 1% !important;
-  box-sizing: border-box !important;
-}
-[data-kb-compact="1"] [data-kb-row="2"] {
-  padding-left: 1.8% !important;
-  box-sizing: border-box !important;
-}
-[data-kb-compact="1"] [data-kb-compact-enter="1"] {
-  flex-grow: 0 !important;
-  width: 10% !important;
-}
-[data-kb-compact="1"] [data-kb-compact-lshift="1"] {
-  flex-grow: 0 !important;
-  width: 11.8% !important;
-}
-
-/* Underlay Stack: Wallpaper -> Dimming Scrim -> Reserved Voice Waveform Light-Guide */
-[data-kb-styled="1"] .kb-osk-underlay-stack {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  border-radius: inherit;
-  overflow: hidden;
-  pointer-events: none;
-  contain: strict;
-  transform: translateZ(0);
-  backdrop-filter: blur(var(--kb-backdrop-blur, 0px));
-  -webkit-backdrop-filter: blur(var(--kb-backdrop-blur, 0px));
-}
-[data-kb-styled="1"] .kb-osk-layer-wallpaper {
-  position: absolute;
-  inset: 0;
-  background-image: var(--kb-wallpaper-url, none);
-  background-repeat: no-repeat;
-  background-size: var(--kb-wallpaper-fit, cover);
-  background-position: 50% var(--kb-wallpaper-posy, 50%);
-  filter: blur(var(--kb-wallpaper-blur, 0px));
-  transform: scale(var(--kb-wallpaper-overscan, 1));
-  transform-origin: center;
-}
-[data-kb-styled="1"] .kb-osk-layer-scrim {
-  position: absolute;
-  inset: 0;
-  background: var(--kb-scrim-fill, rgba(35, 38, 46, 1));
-}
-[data-kb-styled="1"] .kb-osk-layer-voice {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-  transition: opacity 160ms ease;
-}
-[data-kb-styled="1"][data-kb-voice-active="1"] .kb-osk-layer-voice {
-  opacity: 1;
-}
-
-/* Theme Key Colors & O(1) Trackpad Hover Highlight */
-[data-kb-custom-colors="1"] [data-kb-keycap="1"] {
-  background-color: var(--kb-key-bg) !important;
-  color: var(--kb-key-fg) !important;
-}
-[data-kb-custom-colors="1"] [data-kb-meta-keycap="1"] {
-  background-color: var(--kb-meta-key-bg) !important;
-}
-[data-kb-custom-colors="1"] [data-kb-osk-panel="1"][data-kb-pad-active="1"] [data-kb-pad-hover="1"] > [data-kb-keycap="1"],
-[data-kb-custom-colors="1"] [data-kb-osk-panel="1"][data-kb-pad-active="1"] [data-kb-pad-hover="1"] > [data-kb-ime-pill="1"] {
-  background-color: color-mix(in srgb, var(--kb-accent-color, #62d9f5) 36%, var(--kb-key-bg, rgba(46, 55, 70, 0.92))) !important;
-  border-color: color-mix(in srgb, var(--kb-accent-color, #62d9f5) 76%, rgba(255, 255, 255, 0.36)) !important;
-  color: #ffffff !important;
-}
-[data-kb-custom-colors="0"] [data-kb-keycap="1"] {
-  opacity: var(--kb-native-key-opacity, 1);
-}
-
-/* Non-Intrusive Auto-Dimming Top Drag Handle */
-[data-kb-floating="1"] .kb-osk-dragbar {
-  position: absolute;
-  top: -16px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: 104px;
-  height: 15px;
-  border-radius: 999px;
-  background: rgba(15, 20, 29, 0.04);
-  border: 1px solid transparent;
-  box-shadow: none;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: grab;
-  touch-action: none;
-  user-select: none;
-  pointer-events: auto;
-  -valve-app-region: no-drag !important;
-  z-index: 20;
-  transition: background 170ms ease, border-color 170ms ease, box-shadow 170ms ease, transform 170ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-[data-kb-floating="1"] .kb-osk-dragbar::after {
-  content: "";
-  width: 34px;
-  height: 3px;
-  border-radius: 999px;
-  background: rgba(235, 243, 252, 0.24);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
-  transition: width 170ms cubic-bezier(0.22, 1, 0.36, 1), height 170ms ease, background 170ms ease, box-shadow 170ms ease, opacity 170ms ease;
-}
-[data-kb-floating="1"] .kb-osk-dragbar:hover:not(.is-dragging):not(:active) {
-  background: rgba(15, 20, 29, 0.36);
-  border-color: rgba(255, 255, 255, 0.11);
-}
-[data-kb-floating="1"] .kb-osk-dragbar:hover:not(.is-dragging):not(:active)::after {
-  width: 40px;
-  background: rgba(235, 243, 252, 0.58);
-}
-[data-kb-floating="1"] .kb-osk-dragbar.is-dragging,
-[data-kb-floating="1"] .kb-osk-dragbar:active {
-  cursor: grabbing;
-  background: rgba(14, 19, 28, 0.94);
-  border-color: rgba(255, 255, 255, 0.24);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.54);
-  transform: translateX(-50%) scale(1.04);
-}
-[data-kb-floating="1"] .kb-osk-dragbar.is-dragging::after,
-[data-kb-floating="1"] .kb-osk-dragbar:active::after {
-  width: 46px;
-  height: 4px;
-  background: var(--kb-accent-color, #62d9f5);
-  box-shadow: 0 0 10px var(--kb-accent-color, #62d9f5);
-}
-`;
-  }
-
   private ensureDocStyle(doc: Document, active: boolean): void {
     const existing = doc.querySelector<HTMLStyleElement>('style[data-kb-osk-appearance="1"]');
     if (!active) {
       existing?.remove();
       return;
     }
-    const css = this.buildStyleSheetText();
+    const css = buildOskStyleSheetText();
     if (existing) {
       if (existing.textContent !== css) existing.textContent = css;
       return;
@@ -2565,172 +1594,6 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
       stack.append(wpLayer, scrimLayer, voiceCanvas);
       panel.appendChild(stack);
     }
-  }
-
-  private measureImeExtraHeight(panel: HTMLElement): number {
-    const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
-    if (!imeRow) return 0;
-    if (panel.getAttribute("data-kb-ime-expanded") === "1") {
-      const hasAux = panel.getAttribute("data-kb-ime-has-aux") === "1";
-      const effKeyH = this.cfg.floating ? this.cfg.keyHeightPx : 44;
-      const rowH = Math.max(25, Math.min(33, Math.round(effKeyH * 0.66)));
-      const gap = this.cfg.keyGapPx || 4;
-      const bottomGap = this.cfg.floating ? 5 : 3;
-      return Math.round(rowH + gap + bottomGap + (hasAux ? 15 : 0));
-    }
-    const h = imeRow.offsetHeight || 0;
-    if (h <= 0) return 0;
-    const win = panel.ownerDocument?.defaultView;
-    const cs = win ? win.getComputedStyle(imeRow) : undefined;
-    const mt = cs ? parseFloat(cs.marginTop || "0") || 0 : 0;
-    const mb = cs ? parseFloat(cs.marginBottom || "0") || 0 : 5;
-    return Math.round(h + mt + mb);
-  }
-
-  private ensureImeChrome(doc: Document, panel: HTMLElement): void {
-    let chrome = panel.querySelector<HTMLElement>(':scope > .kb-osk-ime-chrome[data-kb-injected="ime-chrome"]');
-    if (chrome) return;
-
-    chrome = doc.createElement("div");
-    chrome.className = "kb-osk-ime-chrome";
-    chrome.setAttribute("data-kb-injected", "ime-chrome");
-
-    const lip = doc.createElement("div");
-    lip.className = "kb-osk-ime-preedit-lip";
-    lip.setAttribute("aria-hidden", "true");
-
-    const btn = doc.createElement("div");
-    btn.className = "kb-osk-ime-expand-btn";
-    btn.setAttribute("role", "button");
-    btn.setAttribute("aria-label", "Toggle candidate sheet");
-
-    const svgNs = "http://www.w3.org/2000/svg";
-    const svg = doc.createElementNS(svgNs, "svg");
-    svg.setAttribute("class", "kb-osk-ime-chevron");
-    svg.setAttribute("viewBox", "0 0 16 16");
-    svg.setAttribute("fill", "none");
-    svg.setAttribute("aria-hidden", "true");
-    const pathEl = doc.createElementNS(svgNs, "path");
-    pathEl.setAttribute("d", "M4.2 6.2L8 10L11.8 6.2");
-    pathEl.setAttribute("stroke", "currentColor");
-    pathEl.setAttribute("stroke-width", "1.9");
-    pathEl.setAttribute("stroke-linecap", "round");
-    pathEl.setAttribute("stroke-linejoin", "round");
-    svg.appendChild(pathEl);
-    btn.appendChild(svg);
-
-    chrome.append(lip, btn);
-    panel.appendChild(chrome);
-
-    let lastToggleAt = 0;
-    const toggleExpand = (ev: Event) => {
-      ev.preventDefault?.();
-      ev.stopPropagation?.();
-      const tNow = nowMs();
-      if (tNow - lastToggleAt < 90) return;
-      lastToggleAt = tNow;
-      const next = panel.getAttribute("data-kb-ime-expanded") !== "1";
-      toggleAttr(panel, "data-kb-ime-expanded", next);
-      toggleAttr(btn, "data-kb-expanded", next);
-      const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
-      if (imeRow) {
-        imeRow.scrollLeft = 0;
-        imeRow.scrollTop = 0;
-      }
-    };
-    const preventFocus = (ev: Event) => {
-      ev.preventDefault?.();
-      ev.stopPropagation?.();
-    };
-
-    btn.addEventListener("mousedown", preventFocus, true);
-    btn.addEventListener("touchstart", preventFocus, { capture: true, passive: false });
-    btn.addEventListener("click", toggleExpand, true);
-    btn.addEventListener("touchend", toggleExpand, { capture: true, passive: false });
-    btn.addEventListener("vgp_onbuttonup", toggleExpand as EventListener);
-
-    // Touch horizontal scroll on 1-row .Row_IME + auto-collapse expanded sheet on word candidate tap/click
-    let touchScroll: { startX: number; startScroll: number; moved: boolean } | undefined;
-    const onPanelTouchStart = (ev: TouchEvent) => {
-      if (panel.getAttribute("data-kb-ime-expanded") === "1" || ev.touches.length !== 1) {
-        touchScroll = undefined;
-        return;
-      }
-      const target = ev.target as HTMLElement | null;
-      const imeRow = target?.closest?.(".Row_IME") as HTMLElement | null;
-      if (!imeRow || !panel.contains(imeRow)) {
-        touchScroll = undefined;
-        return;
-      }
-      touchScroll = {
-        startX: ev.touches[0].clientX,
-        startScroll: imeRow.scrollLeft,
-        moved: false,
-      };
-    };
-    const onPanelTouchMove = (ev: TouchEvent) => {
-      if (!touchScroll || ev.touches.length !== 1) return;
-      const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
-      if (!imeRow) return;
-      const dx = ev.touches[0].clientX - touchScroll.startX;
-      if (!touchScroll.moved && Math.abs(dx) >= 6) {
-        touchScroll.moved = true;
-      }
-      if (touchScroll.moved) {
-        imeRow.scrollLeft = touchScroll.startScroll - dx;
-        ev.stopPropagation();
-      }
-    };
-    const onPanelClickCapture = (ev: Event) => {
-      if (touchScroll?.moved) {
-        touchScroll = undefined;
-        ev.preventDefault?.();
-        ev.stopPropagation?.();
-        return;
-      }
-      touchScroll = undefined;
-      if (panel.getAttribute("data-kb-ime-expanded") === "1") {
-        const target = ev.target as HTMLElement | null;
-        const cell = target?.closest?.('[data-kb-ime-cell="1"]');
-        if (cell && panel.contains(cell)) {
-          queueMicrotask(() => {
-            toggleAttr(panel, "data-kb-ime-expanded", false);
-            toggleAttr(btn, "data-kb-expanded", false);
-          });
-        }
-      }
-    };
-    const onPanelVgpUp = (ev: Event) => {
-      if (panel.getAttribute("data-kb-ime-expanded") === "1") {
-        const target = ev.target as HTMLElement | null;
-        const cell = target?.closest?.('[data-kb-ime-cell="1"]');
-        if (cell && panel.contains(cell)) {
-          queueMicrotask(() => {
-            toggleAttr(panel, "data-kb-ime-expanded", false);
-            toggleAttr(btn, "data-kb-expanded", false);
-          });
-        }
-      }
-    };
-
-    panel.addEventListener("touchstart", onPanelTouchStart, { capture: true, passive: true });
-    panel.addEventListener("touchmove", onPanelTouchMove, { capture: true, passive: true });
-    panel.addEventListener("click", onPanelClickCapture, true);
-    panel.addEventListener("vgp_onbuttonup", onPanelVgpUp, false);
-
-    stampKeyboardStructure(panel);
-
-    this.imeCleanups.set(panel, () => {
-      btn.removeEventListener("mousedown", preventFocus, true);
-      btn.removeEventListener("touchstart", preventFocus, true);
-      btn.removeEventListener("click", toggleExpand, true);
-      btn.removeEventListener("touchend", toggleExpand, true);
-      btn.removeEventListener("vgp_onbuttonup", toggleExpand as EventListener);
-      panel.removeEventListener("touchstart", onPanelTouchStart, true);
-      panel.removeEventListener("touchmove", onPanelTouchMove, true);
-      panel.removeEventListener("click", onPanelClickCapture, true);
-      panel.removeEventListener("vgp_onbuttonup", onPanelVgpUp, false);
-    });
   }
 
   private ensureDragBar(
@@ -2808,7 +1671,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
       const vh = win.innerHeight || 534;
       const sw = rect.width || panel.offsetWidth || 460;
       const sh = rect.height || panel.offsetHeight || 214;
-      const imeExtraH = this.measureImeExtraHeight(panel);
+      const imeExtraH = measureOskImeExtraHeight(panel, this.cfg);
       const keysBodyH = Math.max(120, sh - imeExtraH);
 
       const minX = Math.min(8, Math.max(0, (vw - sw) * 0.5));
@@ -2986,13 +1849,9 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
 
   private schedulePersist(patch: Partial<AppearanceConfig>): void {
     this.livePatchHoldUntil = nowMs() + 1800;
-    if (this.saveTimer !== undefined) clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(() => {
-      this.saveTimer = undefined;
-      if (!this.disposed) {
-        void setAppearanceConfig(patch).catch(() => undefined);
-      }
-    }, 220);
+    if (!this.disposed) {
+      kbApp.patchAppearanceLive(patch);
+    }
   }
 
   /**
@@ -3027,7 +1886,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
     const spanRatio = computeTrackpadSpanRatio(prelim.targetWidth, vw);
     kbRoot.style.setProperty("--kb-pad-span-pct", `${Number((spanRatio * 100).toFixed(2))}%`);
     const actualHeight = panel.offsetHeight || 214;
-    const imeExtraH = this.measureImeExtraHeight(panel);
+    const imeExtraH = measureOskImeExtraHeight(panel, this.cfg);
     const keysBodyHeight = Math.max(120, actualHeight - imeExtraH);
 
     const placedBody = computeFloatingPlacement({
@@ -3268,7 +2127,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
         kbRoot.style.setProperty("--kb-pad-span-pct", `${Number((initSpanRatio * 100).toFixed(2))}%`);
         panel.style.setProperty("--key-pointer-background-color", rgbaString(theme.accentRgb, this.cfg.pointerOpacity));
 
-        this.ensureImeChrome(doc, panel);
+        mountOskImeChrome(doc, panel, this.imeCleanups);
         this.reconcileKeyboardStructureAndHooks(kbRoot, panel);
         this.ensureUnderlayStack(doc, panel);
         this.ensureDragBar(instance, doc, kbRoot, panel, floatingHere && this.cfg.dragBarEnabled);
@@ -3370,15 +2229,8 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
     for (const fn of this.focusGuardCleanups.values()) fn();
     this.focusGuardCleanups.clear();
 
-    for (const slot of this.windowObjectUrls.values()) {
-      try {
-        slot.win.URL.revokeObjectURL(slot.objectUrl);
-      } catch {
-        /* ignore */
-      }
-    }
-    this.windowObjectUrls.clear();
-    this.wallpaperBytesCache.clear();
+    this.wallpaperCache.dispose();
+    closeScopeSync(this.scope);
 
     for (const { instance, doc } of this.discoverSteamWindows()) {
       this.reconcileAdaptiveQamLift(instance, doc, undefined, false);

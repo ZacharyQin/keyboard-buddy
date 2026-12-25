@@ -1,37 +1,78 @@
-import { getState } from "./backend";
 import { definePlugin, routerHook } from "@decky/api";
 import { staticClasses } from "@decky/ui";
-import { FaKeyboard } from "react-icons/fa";
-import { QuickPanel } from "./qam/QuickPanel";
-import { ManagerPage } from "./pages/ManagerPage";
-import { MANAGER_ROUTE } from "./navigation";
 import { useEffect } from "react";
-import { OskAppearanceController, registerAppearanceController } from "./appearance/OskAppearanceController";
-import { InputCoordinator, registerInputCoordinator } from "./swipe/InputCoordinator";
+import { FaKeyboard } from "react-icons/fa";
+import { OskAppearanceController, registerAppearanceController } from "./appearance/OskAppearanceController.ts";
+import { kbApp } from "./effect/live.ts";
+import { closeScopeSync, makeCloseableScope, registerScopeFinalizer } from "./effect/services.ts";
+import { MANAGER_ROUTE } from "./navigation.ts";
+import { ManagerPage } from "./pages/ManagerPage.tsx";
+import { QuickPanel } from "./qam/QuickPanel.tsx";
+import { InputCoordinator, registerInputCoordinator } from "./swipe/InputCoordinator.ts";
 
 function FullPageRoute() {
   useEffect(() => {
     const scroller = document.querySelector<HTMLElement>(".kb-fullpage .kb-content");
     if (!scroller) return;
-    const onFocus = (event: Event) => { const target = event.target; if (target instanceof HTMLElement && scroller.contains(target)) target.scrollIntoView({ block: "nearest" }); };
+    const onFocus = (event: Event) => {
+      const target = event.target;
+      if (target instanceof HTMLElement && scroller.contains(target)) {
+        target.scrollIntoView({ block: "nearest" });
+      }
+    };
     scroller.addEventListener("focusin", onFocus);
     scroller.addEventListener("vgp_onfocus", onFocus);
-    return () => { scroller.removeEventListener("focusin", onFocus); scroller.removeEventListener("vgp_onfocus", onFocus); };
+    return () => {
+      scroller.removeEventListener("focusin", onFocus);
+      scroller.removeEventListener("vgp_onfocus", onFocus);
+    };
   }, []);
   return <ManagerPage />;
 }
 
 export default definePlugin(() => {
+  const pluginScope = makeCloseableScope();
+
   const inputCoordinator = new InputCoordinator();
   registerInputCoordinator(inputCoordinator);
+  registerScopeFinalizer(pluginScope, () => {
+    registerInputCoordinator(undefined);
+    inputCoordinator.dispose();
+  });
+
   const appearanceController = new OskAppearanceController();
   registerAppearanceController(appearanceController);
-  void getState()
-    .then((state) => {
-      inputCoordinator.setState(state);
-      appearanceController.setState(state);
-    })
-    .catch(() => undefined);
+  registerScopeFinalizer(pluginScope, () => {
+    registerAppearanceController(undefined);
+    appearanceController.dispose();
+  });
+
+  const unsubState = kbApp.subscribeEffectiveState((state) => {
+    inputCoordinator.setState(state);
+    appearanceController.setState(state);
+  });
+  registerScopeFinalizer(pluginScope, unsubState);
+
+  const unsubLivePatch = kbApp.subscribeLiveAppearancePatch((patch) => {
+    appearanceController.applyLivePatch(patch);
+  });
+  registerScopeFinalizer(pluginScope, unsubLivePatch);
+
   routerHook.addRoute(MANAGER_ROUTE, () => <FullPageRoute />);
-  return { name: "Keyboard Buddy", titleView: <div className={staticClasses.Title}>Keyboard Buddy</div>, icon: <FaKeyboard />, content: <QuickPanel />, onDismount() { registerAppearanceController(undefined); appearanceController.dispose(); registerInputCoordinator(undefined); inputCoordinator.dispose(); routerHook.removeRoute(MANAGER_ROUTE); } };
+  registerScopeFinalizer(pluginScope, () => {
+    routerHook.removeRoute(MANAGER_ROUTE);
+  });
+
+  void kbApp.refreshNow();
+
+  return {
+    name: "Keyboard Buddy",
+    titleView: <div className={staticClasses.Title}>Keyboard Buddy</div>,
+    icon: <FaKeyboard />,
+    content: <QuickPanel />,
+    onDismount() {
+      closeScopeSync(pluginScope);
+      void kbApp.teardownSoftTrigger();
+    },
+  };
 });

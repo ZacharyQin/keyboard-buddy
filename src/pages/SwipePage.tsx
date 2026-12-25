@@ -79,7 +79,7 @@ export function SwipePage({
       <Card
         title={t("swipeMaster")}
         right={
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          <div className="kb-u-row kb-u-wrap kb-u-gap-6">
             <StatusPill ok={Boolean(swipe?.pinyinLexiconReady)}>
               {t("swipePinyinIndex")} · {swipe?.pinyinSpellingsCount || 0}
             </StatusPill>

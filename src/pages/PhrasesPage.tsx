@@ -107,7 +107,7 @@ export function PhrasesPage({ runAction }: { runAction: (action: () => Promise<u
                 key={`${item.code}:${item.word}`}
                 style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
               >
-                <div style={{ minWidth: 0 }}>
+                <div className="kb-u-minw0">
                   <div className="kb-list-title">{item.word}</div>
                   <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 4, flexWrap: "wrap" }}>
                     <span className="kb-mono-tag">{item.code}</span>

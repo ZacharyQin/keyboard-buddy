@@ -1,0 +1,748 @@
+import {
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  FiberHandle,
+  Layer,
+  ManagedRuntime,
+  Scope,
+  SubscriptionRef,
+} from "effect";
+import type {
+  AppearanceConfig,
+  ManagerPageId,
+  PluginState,
+  PreviewResult,
+  SwipeDecodeResult,
+} from "../types.ts";
+import { formatKbError, KbRpcError } from "./errors.ts";
+import {
+  KbEvents,
+  KbRpc,
+  type KbRpcService,
+  type SoftTriggerListener,
+  type SoftTriggerSide,
+} from "./services.ts";
+
+export interface ViewState {
+  readonly page: ManagerPageId;
+  readonly focus: "nav" | "content";
+  readonly fromQam: boolean;
+}
+
+export const INITIAL_VIEW_STATE: ViewState = {
+  page: "repos",
+  focus: "nav",
+  fromQam: false,
+};
+
+export interface KbStoreSnapshot {
+  readonly serverState: PluginState | null;
+  readonly effectiveState: PluginState | null;
+  readonly pendingAppearancePatch: Partial<AppearanceConfig>;
+  readonly busy: boolean;
+  readonly loading: boolean;
+  readonly error: string;
+}
+
+export const INITIAL_KB_STORE: KbStoreSnapshot = {
+  serverState: null,
+  effectiveState: null,
+  pendingAppearancePatch: {},
+  busy: false,
+  loading: true,
+  error: "",
+};
+
+export interface KbRuntimeIntervals {
+  readonly pollMs: number;
+  readonly appearanceDebounceMs: number;
+  readonly triggerThresholdDebounceMs: number;
+  readonly triggerHeartbeatMs: number;
+}
+
+export const DEFAULT_KB_INTERVALS: KbRuntimeIntervals = {
+  pollMs: 2500,
+  appearanceDebounceMs: 110,
+  triggerThresholdDebounceMs: 55,
+  triggerHeartbeatMs: 9000,
+};
+
+export function mergeEffectiveState(
+  serverState: PluginState | null,
+  pendingPatch: Partial<AppearanceConfig>,
+): PluginState | null {
+  if (!serverState) return null;
+  const patchKeys = Object.keys(pendingPatch);
+  if (patchKeys.length === 0 || !serverState.appearance) return serverState;
+  return {
+    ...serverState,
+    appearance: {
+      ...serverState.appearance,
+      ...pendingPatch,
+    },
+  };
+}
+
+export interface SimulatorAsyncCallbacks {
+  readonly onPinyinResult?: (pinyin: string, result: PreviewResult) => void;
+  readonly onSwipeResult?: (result: SwipeDecodeResult) => void;
+  readonly onWallpaperDataUrl?: (dataUrl: string) => void;
+}
+
+export interface SimulatorAsyncController {
+  queryTapPinyin(pinyin: string, onResult: (res: PreviewResult | null) => void): void;
+  cancelTapPinyin(): void;
+  querySwipePreview(
+    language: "en" | "pinyin",
+    trace: Record<string, unknown>,
+    keys: Array<{ key: string; x: number; y: number; width: number; height: number }>,
+    onResult: (res: SwipeDecodeResult | null) => void,
+  ): void;
+  loadWallpaper(wallpaperId: string | undefined, enabled: boolean, onDataUrl: (url: string) => void): void;
+  dispose(): void;
+}
+
+export interface KeyboardBuddyApp {
+  readonly runtime: ManagedRuntime.ManagedRuntime<KbRpc | KbEvents, never>;
+  readonly storeRef: SubscriptionRef.SubscriptionRef<KbStoreSnapshot>;
+  readonly viewRef: SubscriptionRef.SubscriptionRef<ViewState>;
+
+  getStore(): KbStoreSnapshot;
+  getEffectiveState(): PluginState | null;
+  subscribeStore(listener: () => void): () => void;
+  subscribeEffectiveState(listener: (state: PluginState | undefined) => void): () => void;
+  subscribeLiveAppearancePatch(listener: (patch: Partial<AppearanceConfig>) => void): () => void;
+
+  getView(): ViewState;
+  updateView(patch: Partial<ViewState>): ViewState;
+  resetView(): ViewState;
+  subscribeView(listener: () => void): () => void;
+
+  receiveServerState(next: PluginState): void;
+  refreshNow(): Promise<PluginState | null>;
+  runAction<A>(action: () => Promise<A> | Effect.Effect<A, KbRpcError, KbRpc>): Promise<A | undefined>;
+  runRpc<A>(fn: (rpc: KbRpcService) => Effect.Effect<A, KbRpcError>): Promise<A>;
+
+  patchAppearanceLive(updates: Partial<AppearanceConfig>, flushImmediate?: boolean): void;
+  flushAppearanceNow(): Promise<void>;
+
+  setSessionActive(owner: symbol, active: boolean): void;
+
+  subscribeSoftTrigger(listener: SoftTriggerListener): () => void;
+  setSoftTriggerLease(leaseId: string, active: boolean, thresholdPct?: number): void;
+  syncSoftTriggerThreshold(thresholdPct: number): void;
+  emitSoftTriggerForTest(side: SoftTriggerSide, isDown: boolean): void;
+  teardownSoftTrigger(): Promise<void>;
+
+  createSimulatorController(): SimulatorAsyncController;
+  resetForTests(): Promise<void>;
+  dispose(): Promise<void>;
+}
+
+function clampThreshold(pct: number): number {
+  return Math.max(15, Math.min(95, Math.round(pct)));
+}
+
+export function createKeyboardBuddyApp(
+  layer: Layer.Layer<KbRpc | KbEvents>,
+  intervals: KbRuntimeIntervals = DEFAULT_KB_INTERVALS,
+): KeyboardBuddyApp {
+  const runtime = ManagedRuntime.make(layer);
+  const storeRef = runtime.runSync(SubscriptionRef.make<KbStoreSnapshot>(INITIAL_KB_STORE));
+  const viewRef = runtime.runSync(SubscriptionRef.make<ViewState>(INITIAL_VIEW_STATE));
+  const appScope = Scope.makeUnsafe();
+  const appearanceDebounceHandle = runtime.runSync(FiberHandle.make().pipe(Scope.provide(appScope)));
+  const triggerThresholdHandle = runtime.runSync(FiberHandle.make().pipe(Scope.provide(appScope)));
+
+  const storeListeners = new Set<() => void>();
+  const stateSideEffectListeners = new Set<(state: PluginState | undefined) => void>();
+  const livePatchListeners = new Set<(patch: Partial<AppearanceConfig>) => void>();
+  const viewListeners = new Set<() => void>();
+  const softTriggerListeners = new Set<SoftTriggerListener>();
+
+  const activeSessionOwners = new Set<symbol>();
+  const activeTriggerLeases = new Set<string>();
+
+  let sessionPollFiber: Fiber.Fiber<void, never> | null = null;
+  let triggerHeartbeatScope: Scope.Closeable | null = null;
+  let triggerEventScope: Scope.Closeable | null = null;
+
+  let currentThresholdPct = 35;
+  let triggerSyncInFlight = false;
+  let triggerNeedsSync = false;
+  let triggerLastAck: { active: boolean; thresholdPct: number } | null = null;
+  let triggerDrainPromise: Promise<void> = Promise.resolve();
+
+  let actionInFlight = false;
+  let refreshInFlightPromise: Promise<PluginState | null> | null = null;
+  let appearanceFlushPromise: Promise<void> = Promise.resolve();
+  let pendingPatchVersion = 0;
+  let keyVersions = new Map<string, number>();
+  let disposed = false;
+
+  const notifyStore = () => {
+    storeListeners.forEach((fn) => fn());
+  };
+
+  const notifyEffectiveState = (state: PluginState | null) => {
+    for (const fn of Array.from(stateSideEffectListeners)) {
+      try {
+        fn(state ?? undefined);
+      } catch {
+        /* isolate OSK/swipe subscriber */
+      }
+    }
+  };
+
+  const updateStore = (
+    updater: (prev: KbStoreSnapshot) => KbStoreSnapshot,
+    broadcastState = false,
+  ): KbStoreSnapshot => {
+    const prev = SubscriptionRef.getUnsafe(storeRef);
+    const next = updater(prev);
+    if (next === prev) return prev;
+    runtime.runSync(SubscriptionRef.set(storeRef, next));
+    notifyStore();
+    if (broadcastState && next.effectiveState !== prev.effectiveState) {
+      notifyEffectiveState(next.effectiveState);
+    }
+    return next;
+  };
+
+  const receiveServerState = (next: PluginState) => {
+    if (disposed) return;
+    updateStore(
+      (prev) => ({
+        ...prev,
+        serverState: next,
+        effectiveState: mergeEffectiveState(next, prev.pendingAppearancePatch),
+        loading: false,
+        error: "",
+      }),
+      true,
+    );
+  };
+
+  const pullStateEffect = Effect.gen(function* () {
+    const rpc = yield* KbRpc;
+    const next = yield* rpc.getState();
+    receiveServerState(next);
+    return next;
+  }).pipe(
+    Effect.catch((err: KbRpcError) =>
+      Effect.sync(() => {
+        updateStore((prev) => ({
+          ...prev,
+          loading: false,
+          error: formatKbError(err),
+        }));
+        return null;
+      }),
+    ),
+  );
+
+  const refreshNow = (): Promise<PluginState | null> => {
+    if (disposed) return Promise.resolve(null);
+    if (refreshInFlightPromise) return refreshInFlightPromise;
+    const p = runtime.runPromise(pullStateEffect).finally(() => {
+      if (refreshInFlightPromise === p) {
+        refreshInFlightPromise = null;
+      }
+    });
+    refreshInFlightPromise = p;
+    return p;
+  };
+
+  // Debounced + version-tracked optimistic appearance persistence pipeline:
+  // Only keys whose version has NOT been superseded by a newer slider scrub while the RPC was in flight
+  // are cleared on completion — eliminating slider snap-back during concurrent 2.5s polls or rapid scrubs!
+  const performAppearanceFlushEffect = Effect.gen(function* () {
+    const snap = SubscriptionRef.getUnsafe(storeRef).pendingAppearancePatch;
+    const entries = Object.entries(snap);
+    if (entries.length === 0) return;
+
+    const sentVersions = new Map<string, number>();
+    for (const [k] of entries) {
+      sentVersions.set(k, keyVersions.get(k) ?? 0);
+    }
+
+    const rpc = yield* KbRpc;
+    const savedState = yield* rpc
+      .setAppearanceConfig(snap)
+      .pipe(Effect.catch(() => Effect.succeed<PluginState | null>(null)));
+
+    updateStore((prev) => {
+      const remaining: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(prev.pendingAppearancePatch)) {
+        const curVer = keyVersions.get(k) ?? 0;
+        const flushedVer = sentVersions.get(k);
+        if (flushedVer === undefined || curVer > flushedVer) {
+          remaining[k] = v;
+        }
+      }
+      const nextPatch = remaining as Partial<AppearanceConfig>;
+      const baseServer = savedState ?? prev.serverState;
+      return {
+        ...prev,
+        serverState: baseServer,
+        pendingAppearancePatch: nextPatch,
+        effectiveState: mergeEffectiveState(baseServer, nextPatch),
+      };
+    }, true);
+  });
+
+  const enqueueAppearanceFlush = (): Promise<void> => {
+    const nextFlush = appearanceFlushPromise.then(() =>
+      runtime.runPromise(performAppearanceFlushEffect),
+    );
+    appearanceFlushPromise = nextFlush.catch(() => undefined);
+    return appearanceFlushPromise;
+  };
+
+  const flushAppearanceNow = (): Promise<void> => {
+    runtime.runSync(FiberHandle.clear(appearanceDebounceHandle));
+    return enqueueAppearanceFlush();
+  };
+
+  const patchAppearanceLive = (updates: Partial<AppearanceConfig>, flushImmediate = false): void => {
+    if (disposed) return;
+    pendingPatchVersion += 1;
+    for (const k of Object.keys(updates)) {
+      keyVersions.set(k, pendingPatchVersion);
+    }
+
+    for (const fn of Array.from(livePatchListeners)) {
+      try {
+        fn(updates);
+      } catch {
+        /* isolate live OSK subscriber */
+      }
+    }
+
+    updateStore((prev) => {
+      const mergedPatch = { ...prev.pendingAppearancePatch, ...updates };
+      return {
+        ...prev,
+        pendingAppearancePatch: mergedPatch,
+        effectiveState: mergeEffectiveState(prev.serverState, mergedPatch),
+      };
+    }, false);
+
+    if (flushImmediate) {
+      void flushAppearanceNow();
+      return;
+    }
+
+    runtime.runSync(
+      FiberHandle.run(
+        appearanceDebounceHandle,
+        Effect.sleep(Duration.millis(intervals.appearanceDebounceMs)).pipe(
+          Effect.andThen(Effect.promise(() => enqueueAppearanceFlush())),
+        ),
+      ),
+    );
+  };
+
+  const runAction = async <A>(
+    action: () => Promise<A> | Effect.Effect<A, KbRpcError, KbRpc>,
+  ): Promise<A | undefined> => {
+    if (disposed || actionInFlight) return undefined;
+    actionInFlight = true;
+    updateStore((prev) => ({ ...prev, busy: true, error: "" }));
+    try {
+      const candidate = action();
+      const result = Effect.isEffect(candidate)
+        ? await runtime.runPromise(candidate as Effect.Effect<A, KbRpcError, KbRpc>)
+        : await candidate;
+      if (result && typeof result === "object" && "repositories" in (result as Record<string, unknown>) && "runtime" in (result as Record<string, unknown>)) {
+        receiveServerState(result as unknown as PluginState);
+      } else {
+        await refreshNow();
+      }
+      return result;
+    } catch (err) {
+      updateStore((prev) => ({ ...prev, error: formatKbError(err) }));
+      await refreshNow();
+      return undefined;
+    } finally {
+      actionInFlight = false;
+      if (!disposed) {
+        updateStore((prev) => ({ ...prev, busy: false }));
+      }
+    }
+  };
+
+  // Session-refcounted background polling fiber (runs ONLY while QAM or ManagerPage is open)
+  const sessionPollingEffect = Effect.scoped(
+    Effect.gen(function* () {
+      yield* pullStateEffect;
+      const loop = Effect.sleep(Duration.millis(intervals.pollMs)).pipe(
+        Effect.andThen(pullStateEffect),
+        Effect.forever,
+      );
+      yield* Effect.forkScoped(loop);
+      return yield* Effect.never;
+    }),
+  );
+
+  const reconcileSessionPolling = () => {
+    const shouldPoll = !disposed && activeSessionOwners.size > 0;
+    const isPolling = sessionPollFiber !== null;
+    if (shouldPoll === isPolling) return;
+    if (shouldPoll) {
+      sessionPollFiber = runtime.runFork(sessionPollingEffect);
+    } else if (sessionPollFiber) {
+      const f = sessionPollFiber;
+      sessionPollFiber = null;
+      void runtime.runPromise(Fiber.interrupt(f));
+    }
+  };
+
+  const setSessionActive = (owner: symbol, active: boolean) => {
+    if (disposed && active) return;
+    if (active) activeSessionOwners.add(owner);
+    else activeSessionOwners.delete(owner);
+    reconcileSessionPolling();
+  };
+
+  // Soft-trigger event binding + serialized state-converging RPC + 9s watchdog heartbeat fiber
+  const dispatchSoftTrigger = (side: SoftTriggerSide, isDown: boolean) => {
+    for (const fn of Array.from(softTriggerListeners)) {
+      try {
+        fn(side, isDown);
+      } catch {
+        /* isolate subscriber */
+      }
+    }
+  };
+
+  const ensureTriggerEventScope = () => {
+    if (disposed || triggerEventScope !== null) return;
+    const scope = Scope.makeUnsafe();
+    triggerEventScope = scope;
+    runtime.runSync(
+      Effect.gen(function* () {
+        const events = yield* KbEvents;
+        yield* events.subscribeSoftTrigger(dispatchSoftTrigger);
+      }).pipe(Scope.provide(scope)),
+    );
+  };
+
+  const releaseTriggerEventScopeIfIdle = () => {
+    if (triggerEventScope && softTriggerListeners.size === 0 && activeTriggerLeases.size === 0) {
+      const s = triggerEventScope;
+      triggerEventScope = null;
+      runtime.runSync(Scope.close(s, Exit.void));
+    }
+  };
+
+  const scheduleTriggerWatchSync = (forcePush = false) => {
+    if (forcePush) triggerLastAck = null;
+    triggerNeedsSync = true;
+    if (triggerSyncInFlight) return;
+    triggerSyncInFlight = true;
+    triggerDrainPromise = runtime.runPromise(
+      Effect.gen(function* () {
+        const rpc = yield* KbRpc;
+        while (triggerNeedsSync) {
+          triggerNeedsSync = false;
+          const wantActive = !disposed && activeTriggerLeases.size > 0 && currentThresholdPct < 92;
+          const wantThreshold = currentThresholdPct;
+          if (
+            triggerLastAck &&
+            triggerLastAck.active === wantActive &&
+            (!wantActive || triggerLastAck.thresholdPct === wantThreshold)
+          ) {
+            continue;
+          }
+          const res = yield* rpc
+            .setTriggerWatch(wantActive, wantThreshold)
+            .pipe(Effect.catch(() => Effect.succeed(null)));
+          if (res && res.ok) {
+            triggerLastAck = { active: wantActive, thresholdPct: wantThreshold };
+          } else {
+            triggerLastAck = null;
+          }
+        }
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            triggerSyncInFlight = false;
+            if (triggerNeedsSync) scheduleTriggerWatchSync();
+          }),
+        ),
+      ),
+    );
+  };
+
+  const reconcileTriggerHeartbeatScope = () => {
+    const wantHeartbeat = !disposed && activeTriggerLeases.size > 0;
+    const hasHeartbeat = triggerHeartbeatScope !== null;
+    if (wantHeartbeat === hasHeartbeat) return;
+    if (wantHeartbeat) {
+      const scope = Scope.makeUnsafe();
+      triggerHeartbeatScope = scope;
+      runtime.runFork(
+        Effect.sleep(Duration.millis(intervals.triggerHeartbeatMs)).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              if (activeTriggerLeases.size > 0) {
+                scheduleTriggerWatchSync(true);
+              }
+            }),
+          ),
+          Effect.forever,
+          Effect.forkScoped,
+          Scope.provide(scope),
+        ),
+      );
+    } else if (triggerHeartbeatScope) {
+      const s = triggerHeartbeatScope;
+      triggerHeartbeatScope = null;
+      runtime.runSync(Scope.close(s, Exit.void));
+    }
+  };
+
+  const subscribeSoftTrigger = (listener: SoftTriggerListener): (() => void) => {
+    softTriggerListeners.add(listener);
+    ensureTriggerEventScope();
+    return () => {
+      softTriggerListeners.delete(listener);
+      releaseTriggerEventScopeIfIdle();
+    };
+  };
+
+  const setSoftTriggerLease = (leaseId: string, active: boolean, thresholdPct?: number): void => {
+    if (disposed && active) return;
+    if (typeof thresholdPct === "number" && Number.isFinite(thresholdPct)) {
+      currentThresholdPct = clampThreshold(thresholdPct);
+    }
+    const hadAny = activeTriggerLeases.size > 0;
+    const hadThis = activeTriggerLeases.has(leaseId);
+    if (active) {
+      activeTriggerLeases.add(leaseId);
+      ensureTriggerEventScope();
+    } else {
+      activeTriggerLeases.delete(leaseId);
+    }
+    const hasAny = activeTriggerLeases.size > 0;
+    reconcileTriggerHeartbeatScope();
+    if (hadAny !== hasAny || (active && !hadThis)) {
+      scheduleTriggerWatchSync(true);
+    }
+    if (!hasAny) {
+      releaseTriggerEventScopeIfIdle();
+    }
+  };
+
+  const syncSoftTriggerThreshold = (thresholdPct: number): void => {
+    if (disposed || !Number.isFinite(thresholdPct)) return;
+    const next = clampThreshold(thresholdPct);
+    if (next === currentThresholdPct) return;
+    currentThresholdPct = next;
+    runtime.runSync(
+      FiberHandle.run(
+        triggerThresholdHandle,
+        Effect.sleep(Duration.millis(intervals.triggerThresholdDebounceMs)).pipe(
+          Effect.andThen(Effect.sync(() => scheduleTriggerWatchSync(true))),
+        ),
+      ),
+    );
+  };
+
+  const teardownSoftTrigger = async (): Promise<void> => {
+    activeTriggerLeases.clear();
+    runtime.runSync(FiberHandle.clear(triggerThresholdHandle));
+    reconcileTriggerHeartbeatScope();
+    softTriggerListeners.clear();
+    releaseTriggerEventScopeIfIdle();
+    scheduleTriggerWatchSync(true);
+    await triggerDrainPromise;
+  };
+
+  // Cancellable FiberHandle-backed Simulator Controller (replaces ++pinyinReqRef / ++swipeReqRef / let cancelled)
+  const createSimulatorController = (): SimulatorAsyncController => {
+    const simScope = Scope.makeUnsafe();
+    const pinyinHandle = runtime.runSync(FiberHandle.make().pipe(Scope.provide(simScope)));
+    const swipeHandle = runtime.runSync(FiberHandle.make().pipe(Scope.provide(simScope)));
+    const wallpaperHandle = runtime.runSync(FiberHandle.make().pipe(Scope.provide(simScope)));
+    let controllerDisposed = false;
+
+    return {
+      queryTapPinyin(pinyin, onResult) {
+        if (controllerDisposed) return;
+        if (!pinyin) {
+          runtime.runSync(FiberHandle.clear(pinyinHandle));
+          onResult(null);
+          return;
+        }
+        runtime.runSync(
+          FiberHandle.run(
+            pinyinHandle,
+            Effect.gen(function* () {
+              const rpc = yield* KbRpc;
+              const res = yield* rpc
+                .previewCandidates(pinyin, false)
+                .pipe(Effect.catch(() => Effect.succeed<PreviewResult | null>(null)));
+              if (!controllerDisposed) onResult(res);
+            }),
+          ),
+        );
+      },
+      cancelTapPinyin() {
+        runtime.runSync(FiberHandle.clear(pinyinHandle));
+      },
+      querySwipePreview(language, trace, keys, onResult) {
+        if (controllerDisposed) return;
+        runtime.runSync(
+          FiberHandle.run(
+            swipeHandle,
+            Effect.gen(function* () {
+              const rpc = yield* KbRpc;
+              const res = yield* rpc
+                .previewSwipeDecode(language, trace, keys)
+                .pipe(Effect.catch(() => Effect.succeed<SwipeDecodeResult | null>(null)));
+              if (!controllerDisposed) onResult(res);
+            }),
+          ),
+        );
+      },
+      loadWallpaper(wallpaperId, enabled, onDataUrl) {
+        if (controllerDisposed) return;
+        if (!enabled || !wallpaperId) {
+          runtime.runSync(FiberHandle.clear(wallpaperHandle));
+          onDataUrl("");
+          return;
+        }
+        runtime.runSync(
+          FiberHandle.run(
+            wallpaperHandle,
+            Effect.gen(function* () {
+              const rpc = yield* KbRpc;
+              const res = yield* rpc
+                .getKeyboardWallpaperData(wallpaperId)
+                .pipe(Effect.catch(() => Effect.succeed(null)));
+              if (!controllerDisposed) {
+                if (res?.ok && res.base64 && res.mime) {
+                  onDataUrl(`data:${res.mime};base64,${res.base64}`);
+                } else {
+                  onDataUrl("");
+                }
+              }
+            }),
+          ),
+        );
+      },
+      dispose() {
+        if (controllerDisposed) return;
+        controllerDisposed = true;
+        runtime.runSync(Scope.close(simScope, Exit.void));
+      },
+    };
+  };
+
+  return {
+    runtime,
+    storeRef,
+    viewRef,
+    getStore: () => SubscriptionRef.getUnsafe(storeRef),
+    getEffectiveState: () => SubscriptionRef.getUnsafe(storeRef).effectiveState,
+    subscribeStore(listener) {
+      storeListeners.add(listener);
+      return () => {
+        storeListeners.delete(listener);
+      };
+    },
+    subscribeEffectiveState(listener) {
+      stateSideEffectListeners.add(listener);
+      const cur = SubscriptionRef.getUnsafe(storeRef).effectiveState;
+      if (cur) {
+        try {
+          listener(cur);
+        } catch {
+          /* ignore initial listener error */
+        }
+      }
+      return () => {
+        stateSideEffectListeners.delete(listener);
+      };
+    },
+    subscribeLiveAppearancePatch(listener) {
+      livePatchListeners.add(listener);
+      return () => {
+        livePatchListeners.delete(listener);
+      };
+    },
+    getView: () => SubscriptionRef.getUnsafe(viewRef),
+    updateView(patch) {
+      const prev = SubscriptionRef.getUnsafe(viewRef);
+      const next: ViewState = { ...prev, ...patch };
+      if (next.page === prev.page && next.focus === prev.focus && next.fromQam === prev.fromQam) {
+        return prev;
+      }
+      runtime.runSync(SubscriptionRef.set(viewRef, next));
+      viewListeners.forEach((fn) => fn());
+      return next;
+    },
+    resetView() {
+      runtime.runSync(SubscriptionRef.set(viewRef, INITIAL_VIEW_STATE));
+      viewListeners.forEach((fn) => fn());
+      return INITIAL_VIEW_STATE;
+    },
+    subscribeView(listener) {
+      viewListeners.add(listener);
+      return () => {
+        viewListeners.delete(listener);
+      };
+    },
+    receiveServerState,
+    refreshNow,
+    runAction,
+    runRpc(fn) {
+      return runtime.runPromise(
+        Effect.gen(function* () {
+          const rpc = yield* KbRpc;
+          return yield* fn(rpc);
+        }),
+      );
+    },
+    patchAppearanceLive,
+    flushAppearanceNow,
+    setSessionActive,
+    subscribeSoftTrigger,
+    setSoftTriggerLease,
+    syncSoftTriggerThreshold,
+    emitSoftTriggerForTest: dispatchSoftTrigger,
+    teardownSoftTrigger,
+    createSimulatorController,
+    async resetForTests() {
+      activeSessionOwners.clear();
+      reconcileSessionPolling();
+      await teardownSoftTrigger();
+      runtime.runSync(FiberHandle.clear(appearanceDebounceHandle));
+      pendingPatchVersion = 0;
+      keyVersions = new Map();
+      triggerLastAck = null;
+      runtime.runSync(SubscriptionRef.set(storeRef, INITIAL_KB_STORE));
+      runtime.runSync(SubscriptionRef.set(viewRef, INITIAL_VIEW_STATE));
+      notifyStore();
+      viewListeners.forEach((fn) => fn());
+    },
+    async dispose() {
+      if (disposed) return;
+      disposed = true;
+      activeSessionOwners.clear();
+      reconcileSessionPolling();
+      await flushAppearanceNow();
+      await teardownSoftTrigger();
+      storeListeners.clear();
+      stateSideEffectListeners.clear();
+      livePatchListeners.clear();
+      viewListeners.clear();
+      runtime.runSync(Scope.close(appScope, Exit.void));
+      await runtime.dispose();
+    },
+  };
+}

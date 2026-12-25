@@ -116,7 +116,11 @@ test("Zero-Hash & Blink O(1) RuleSet selector performance guard across src/ and 
   }
   assert.deepEqual(hashedFindings, [], "Entire codebase must have 0 hardcoded hashed SteamUI CSS classes");
 
-  for (const rel of ["src/appearance/OskAppearanceController.ts", "src/swipe/feedback.ts"]) {
+  const oskCssGuardFiles = [
+    ...walk(path.join(rootDir, "src/appearance")).map((f) => path.relative(rootDir, f)),
+    "src/swipe/feedback.ts",
+  ];
+  for (const rel of oskCssGuardFiles) {
     const src = fs.readFileSync(path.join(rootDir, rel), "utf8");
     const stripped = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
     assert.equal(stripped.includes(":has("), false, `${rel} must not use relational :has() selectors`);
@@ -162,10 +166,21 @@ test("Pstack 2D geometric focus hierarchy & slider non-trap invariants across al
   }
 });
 
+function readTreeCombined(rootDir, relPath) {
+  const full = path.join(rootDir, relPath);
+  if (fs.statSync(full).isFile()) return fs.readFileSync(full, "utf8");
+  return fs
+    .readdirSync(full)
+    .sort()
+    .filter((f) => /\.(ts|tsx|css)$/.test(f))
+    .map((f) => fs.readFileSync(path.join(full, f), "utf8"))
+    .join("\n");
+}
+
 test("KbSliderTile supports edge-safe drag promotion off -/+ buttons and inset frosted rail", () => {
   const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const compSrc = fs.readFileSync(path.join(rootDir, "src/components.tsx"), "utf8");
-  const stylesSrc = fs.readFileSync(path.join(rootDir, "src/styles.tsx"), "utf8");
+  const stylesSrc = readTreeCombined(rootDir, "src/styles");
 
   assert.match(compSrc, /className="kb-slider-ctrl"[\s\S]*?onPointerDown=/);
   assert.match(compSrc, /Math\.abs\(e\.clientX - g\.startX\) >= 5/);
@@ -175,9 +190,9 @@ test("KbSliderTile supports edge-safe drag promotion off -/+ buttons and inset f
 
 test("Apple iOS 2-tier Pinyin preedit lip, non-truncating horizontal scroll ribbon, and expandable multi-row candidate sheet", () => {
   const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const ctrlSrc = fs.readFileSync(path.join(rootDir, "src/appearance/OskAppearanceController.ts"), "utf8");
-  const simSrc = fs.readFileSync(path.join(rootDir, "src/appearance/SimulatedOskPreview.tsx"), "utf8");
-  const stylesSrc = fs.readFileSync(path.join(rootDir, "src/styles.tsx"), "utf8");
+  const ctrlSrc = readTreeCombined(rootDir, "src/appearance");
+  const simSrc = readTreeCombined(rootDir, "src/appearance");
+  const stylesSrc = readTreeCombined(rootDir, "src/styles");
 
   // Real SteamOS OSK: top preedit lip, 0-shrink candidate pills with overflow: visible, fixed-width pagers, expandable sheet
   assert.match(ctrlSrc, /kb-osk-ime-preedit-lip/);
@@ -195,8 +210,8 @@ test("Apple iOS 2-tier Pinyin preedit lip, non-truncating horizontal scroll ribb
 
 test("10-column compact mode enforces uniform 9.80% letter key width across QWERTY, ASDF, and ZXCV rows", () => {
   const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const ctrlSrc = fs.readFileSync(path.join(rootDir, "src/appearance/OskAppearanceController.ts"), "utf8");
-  const simSrc = fs.readFileSync(path.join(rootDir, "src/appearance/SimulatedOskPreview.tsx"), "utf8");
+  const ctrlSrc = readTreeCombined(rootDir, "src/appearance");
+  const simSrc = readTreeCombined(rootDir, "src/appearance");
 
   // Row 1: 1% + 10 * 9.8% + 1% = 100%; Row 2: 1.8% + 9 * 9.8% + 10% = 100%; Row 3: 11.8% + 9 * 9.8% = 100%
   assert.match(ctrlSrc, /\[data-kb-compact="1"\] \[data-kb-row="1"\][\s\S]*?padding: 0 1% !important/);
@@ -210,7 +225,7 @@ test("10-column compact mode enforces uniform 9.80% letter key width across QWER
 
 test("Appearance Studio HUD exposes live scale ratio badge, interactive TextField, and in-place 1:1 Real OSK toggle", () => {
   const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const simSrc = fs.readFileSync(path.join(rootDir, "src/appearance/SimulatedOskPreview.tsx"), "utf8");
+  const simSrc = readTreeCombined(rootDir, "src/appearance");
 
   assert.match(simSrc, /className="kb-sim-hud"[\s\S]*?flow-children="row"/);
   assert.match(simSrc, /className="kb-sim-hud-scale"/);

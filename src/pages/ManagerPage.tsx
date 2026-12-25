@@ -101,7 +101,7 @@ export function ManagerPage() {
           <div className="kb-rail-brand">
             <div style={{ display: "flex", alignItems: "center", justifyContent: navCollapsed ? "center" : "space-between", gap: 4 }}>
               {!navCollapsed && (
-                <div style={{ minWidth: 0 }}>
+                <div className="kb-u-minw0">
                   <h1 className="kb-rail-title">{t("appName")}</h1>
                   <span className={`kb-rail-rec${ready ? "" : " warn"}`}>
                     <i />
@@ -137,7 +137,7 @@ export function ManagerPage() {
             >
               <Icon aria-hidden="true" style={{ flexShrink: 0, fontSize: navCollapsed ? "13px" : "11.5px" }} />
               {!navCollapsed && (
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t(label)}</span>
+                <span className="kb-u-truncate">{t(label)}</span>
               )}
             </ActionButton>
           ))}
@@ -150,7 +150,7 @@ export function ManagerPage() {
               ariaLabel={t("navClose")}
               description={t("commonBack")}
             >
-              <FaChevronLeft aria-hidden="true" style={{ flexShrink: 0 }} />
+              <FaChevronLeft aria-hidden="true" className="kb-u-shrink0" />
               {!navCollapsed && <span>{t("commonBack")}</span>}
             </ActionButton>
           </div>
@@ -163,7 +163,7 @@ export function ManagerPage() {
                 <div className="kb-title">{t(pageTitle[page])}</div>
                 <div className="kb-subtitle">{t("qamSubtitle")}</div>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <div className="kb-u-row kb-u-gap-8">
                 <StatusPill ok={Boolean(state?.runtime.installed)}>
                   {state?.runtime.librimeVersion ? `librime ${state.runtime.librimeVersion}` : t("runtimeNotInstalled")}
                 </StatusPill>
