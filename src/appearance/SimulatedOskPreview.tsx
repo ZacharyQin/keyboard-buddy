@@ -30,9 +30,11 @@ import {
 } from "./sim-layouts.ts";
 import {
   computeFloatingPlacement,
+  computeSimStageVerticalMetrics,
   isPureNativeStockConfig,
   resolveOskTheme,
   rgbaString,
+  SIM_STAGE_TOP_HUD_PX,
 } from "./themes.ts";
 import { useSimulatedTrackpadBridge } from "./useSimulatedTrackpadBridge.ts";
 
@@ -408,9 +410,7 @@ export function SimulatedOskPreview({
   }, [simPreedit, simCands]);
 
 
-  const stageTopHud = 28;
-  const usableH = Math.max(160, stageSize.h - stageTopHud);
-  const rawHorizScale = stageSize.w / 854;
+  const stageTopHud = SIM_STAGE_TOP_HUD_PX;
   const imeRowBaseH = Math.max(25, Math.min(33, Math.round(effKeyHeightPx * 0.66)));
   const imeBottomGapBase = pureStock ? 0 : effFloating ? 5 : 3;
   const row0BaseH = effCompact ? Math.round(effKeyHeightPx * 0.96) : effKeyHeightPx;
@@ -421,30 +421,39 @@ export function SimulatedOskPreview({
     4 * (effKeyHeightPx + effCfg.keyGapPx);
   const totalWithImeBaseH = keysBodyBaseH + (imeRowBaseH + effCfg.keyGapPx + imeBottomGapBase);
 
-  // In Voice Studio, size unitScale purely from stage width (capped at 0.86) so stage height adapts snugly to the keyboard!
-  const maxVertScale = (usableH - (effFloating ? 14 : 2)) / Math.max(160, totalWithImeBaseH);
-  const unitScale = voiceStudio
-    ? Math.min(rawHorizScale, 0.86)
-    : Math.min(rawHorizScale, maxVertScale);
+  const vertMetrics = computeSimStageVerticalMetrics({
+    stageW: stageSize.w,
+    stageH: stageSize.h,
+    floating: effFloating,
+    isVoiceStage: Boolean(voiceStudio),
+    dragBarEnabled: Boolean(effCfg.dragBarEnabled),
+    compactLayout: effCompact,
+    pureStock,
+    keyHeightPx: effKeyHeightPx,
+    keyGapPx: effCfg.keyGapPx,
+    totalWithImeBaseH,
+  });
+
+  const {
+    unitScale,
+    simKeyH,
+    simRow0H,
+    simGap,
+    simPanelPad,
+    simKeysBodyH,
+    minSimPanelTop,
+    bodyMinY,
+    bodyMaxY,
+  } = vertMetrics;
 
   const simPanelW = effFloating ? Math.round(stageSize.w * (effWidthPct / 100)) : stageSize.w;
-  const simKeyH = Math.max(16, Number((effKeyHeightPx * unitScale).toFixed(1)));
-  const simRow0H = effCompact ? Math.max(15, Number((simKeyH * 0.96).toFixed(1))) : simKeyH;
   const simImeH = Math.max(14, Number((imeRowBaseH * unitScale).toFixed(1)));
   const simImeBottomGap = pureStock ? 0 : Math.max(2, Math.round(imeBottomGapBase * unitScale));
-  const simGap = Number((effCfg.keyGapPx * unitScale).toFixed(2));
   const simPad = Number((simGap * 0.5).toFixed(2));
   const simRadius = pureStock ? 0 : Math.max(0, Number((effCfg.keyRadiusPx * unitScale).toFixed(1)));
-  const simPanelPad = pureStock ? Math.max(1, Math.round(2 * unitScale)) : Math.max(3, Math.round(5 * unitScale));
 
   const simPreeditLipH = simPreedit ? Math.max(10, Math.round(13 * unitScale)) : 0;
-  const simImeReserveMaxH = Math.round(simImeH + Math.max(10, Math.round(13 * unitScale)) + simGap + simImeBottomGap);
   const simImeTotalH = Math.round(simPreeditLipH + simImeH + simGap + simImeBottomGap);
-  const simKeysBodyH = Math.round(
-    simPanelPad * 2 +
-      (simRow0H + simGap) +
-      4 * (simKeyH + simGap),
-  );
   const simActualPanelH = simKeysBodyH + (hasActiveIme ? simImeTotalH : 0);
   useEffect(() => {
     (oskRef.current as any)?.__kbSimTrackpad?.reprojectActivePads?.();
@@ -456,9 +465,6 @@ export function SimulatedOskPreview({
 
   const minX = effFloating ? 8 : 0;
   const maxX = Math.max(minX, stageSize.w - simPanelW - (effFloating ? 8 : 0));
-  // Anchor vertical range strictly by 5-row key body so .Row_IME grows UPWARD with 0px Backspace shift!
-  const bodyMinY = effFloating ? stageTopHud + (effCfg.dragBarEnabled ? 13 : 5) + simImeReserveMaxH : stageSize.h - simKeysBodyH;
-  const bodyMaxY = Math.max(bodyMinY, stageSize.h - simKeysBodyH - (effFloating ? 6 : 0));
 
   const hasPhysSpotlight = Boolean(
     voiceStudio &&
@@ -498,7 +504,7 @@ export function SimulatedOskPreview({
   const simTop = voiceStudio
     ? voiceStageHeightPx - voiceBottomPad - simActualPanelH
     : effFloating
-      ? Math.max(stageTopHud + 2, Math.min(stageSize.h - simActualPanelH - 2, baseBodySimTop - (hasActiveIme ? simImeTotalH : 0)))
+      ? Math.max(minSimPanelTop, Math.min(stageSize.h - simActualPanelH - 2, baseBodySimTop - (hasActiveIme ? simImeTotalH : 0)))
       : stageSize.h - simActualPanelH;
 
   const hasWallpaper = Boolean(cfg.enabled && !pureStock && wpDataUrl);
@@ -590,6 +596,34 @@ export function SimulatedOskPreview({
     }
     setIsDraggingBar(false);
   };
+
+  useEffect(() => {
+    if (!isDraggingBar) return;
+    const win = stageRef.current?.ownerDocument?.defaultView || (typeof window !== "undefined" ? window : undefined);
+    if (!win) return;
+    const onWinMove = (ev: PointerEvent) => {
+      const next = computeNormFromPointer(ev.clientX, ev.clientY);
+      if (!next) return;
+      onLivePatch({ anchor: "custom", customX: next.x, customY: next.y }, false);
+    };
+    const onWinUp = (ev: PointerEvent) => {
+      if (!dragOriginRef.current) return;
+      const finalPos = computeNormFromPointer(ev.clientX, ev.clientY);
+      dragOriginRef.current = null;
+      if (finalPos) {
+        onLivePatch({ anchor: "custom", customX: finalPos.x, customY: finalPos.y }, true);
+      }
+      setIsDraggingBar(false);
+    };
+    win.addEventListener("pointermove", onWinMove, true);
+    win.addEventListener("pointerup", onWinUp, true);
+    win.addEventListener("pointercancel", onWinUp, true);
+    return () => {
+      win.removeEventListener("pointermove", onWinMove, true);
+      win.removeEventListener("pointerup", onWinUp, true);
+      win.removeEventListener("pointercancel", onWinUp, true);
+    };
+  }, [isDraggingBar]);
 
   const hitSimTargetAtPoint = (clientX: number, clientY: number): HTMLElement | null => {
     const panelEl = oskRef.current;

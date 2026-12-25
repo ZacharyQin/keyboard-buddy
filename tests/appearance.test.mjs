@@ -3,9 +3,11 @@ import test from "node:test";
 import {
   buildLayoutPresetPatch,
   computeFloatingPlacement,
+  computeSimStageVerticalMetrics,
   DEFAULT_APPEARANCE_CONFIG,
   isPureNativeStockConfig,
   resolveOskTheme,
+  SIM_STAGE_TOP_HUD_PX,
 } from "../src/appearance/themes.ts";
 
 test("computeFloatingPlacement keeps iPhone-narrow 54% width and all 6 anchors inside 854x534 viewport", () => {
@@ -232,4 +234,46 @@ test("Appearance Studio HUD exposes live scale ratio badge, interactive TextFiel
   assert.match(simSrc, /className="kb-sim-hud-scale"/);
   assert.match(simSrc, /<TextField[\s\S]*?value=\{typedText\}/);
   assert.match(simSrc, /className=\{`kb-sim-hud-realbtn/);
+});
+
+test("Appearance Studio floating dragbar preserves full vertical travel across 30..54px key heights and decouples unitScale from keyHeightPx", () => {
+  const calc = (keyHeightPx) => {
+    const imeRowBaseH = Math.max(25, Math.min(33, Math.round(keyHeightPx * 0.66)));
+    const row0BaseH = Math.round(keyHeightPx * 0.96);
+    const keysBodyBaseH = 10 + (row0BaseH + 3) + 4 * (keyHeightPx + 3);
+    const totalWithImeBaseH = keysBodyBaseH + (imeRowBaseH + 3 + 5);
+    return computeSimStageVerticalMetrics({
+      stageW: 782,
+      stageH: 252, // Exact Steam Deck 854x534 logical viewport stage height
+      floating: true,
+      isVoiceStage: false,
+      dragBarEnabled: true,
+      compactLayout: true,
+      pureStock: false,
+      keyHeightPx,
+      keyGapPx: 3,
+      totalWithImeBaseH,
+    });
+  };
+
+  const m30 = calc(30);
+  const m42 = calc(42);
+  const m54 = calc(54);
+
+  // 1. unitScale stays invariant when adjusting keyHeightPx so key height changes don't inversely zoom the whole keyboard
+  assert.equal(m30.unitScale, m42.unitScale);
+  assert.equal(m42.unitScale, m54.unitScale);
+  assert.ok(m30.simKeysBodyH < m42.simKeysBodyH && m42.simKeysBodyH < m54.simKeysBodyH);
+
+  // 2. Vertical drag range (bodyMaxY - bodyMinY) is positive across all key heights and strictly expands as keyHeightPx decreases
+  const travel30 = m30.bodyMaxY - m30.bodyMinY;
+  const travel42 = m42.bodyMaxY - m42.bodyMinY;
+  const travel54 = m54.bodyMaxY - m54.bodyMinY;
+  assert.ok(travel54 >= 28, `even max 54px key height must allow vertical drag (>=28px), got ${travel54}`);
+  assert.ok(travel42 >= 60, `default 42px key height must allow >=60px vertical drag, got ${travel42}`);
+  assert.ok(travel30 >= 95, `compact 30px key height must allow >=95px vertical drag, got ${travel30}`);
+  assert.ok(travel30 > travel42 && travel42 > travel54);
+
+  // 3. Topmost drag position keeps .kb-sim-dragbar (top: -13px) clear of the 28px top HUD
+  assert.ok(m42.bodyMinY - 13 >= SIM_STAGE_TOP_HUD_PX, `dragbar top (${m42.bodyMinY - 13}) must stay below HUD (${SIM_STAGE_TOP_HUD_PX})`);
 });

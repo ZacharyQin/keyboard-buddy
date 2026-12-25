@@ -319,3 +319,88 @@ export function computeFloatingPlacement(input: FloatingPlacementInput): Floatin
     normY: Number(Math.max(0, Math.min(1, (top - minY) / spanY)).toFixed(4)),
   };
 }
+
+export const SIM_STAGE_TOP_HUD_PX = 28;
+export const SIM_FLOAT_VIRTUAL_SCREEN_H = 360;
+
+/**
+ * Computes decoupled `unitScale` and vertical drag bounds `[bodyMinY, bodyMaxY]` for `SimulatedOskPreview`:
+ * - In Appearance Studio floating mode (`!isVoiceStage && floating`), `unitScale` is anchored to a fixed
+ *   virtual screen height (`SIM_FLOAT_VIRTUAL_SCREEN_H = 360`) independent of `keyHeightPx`, so lowering
+ *   `keyHeightPx` shrinks the simulated keyboard in place and expands vertical drag travel (`bodyMaxY - bodyMinY`),
+ *   instead of inversely inflating `unitScale` and locking `bodyMaxY === bodyMinY`.
+ * - `bodyMinY` reserves `14px` below the `28px` HUD when `dragBarEnabled` is active so `.kb-sim-dragbar` (`top: -13px`)
+ *   never hides behind `.kb-sim-hud`, while allowing full upward travel to the top edge (pushing down only when `.Row_IME` mounts).
+ */
+export function computeSimStageVerticalMetrics(params: {
+  stageW: number;
+  stageH: number;
+  floating: boolean;
+  isVoiceStage: boolean;
+  dragBarEnabled: boolean;
+  compactLayout: boolean;
+  pureStock: boolean;
+  keyHeightPx: number;
+  keyGapPx: number;
+  totalWithImeBaseH: number;
+}): {
+  unitScale: number;
+  simKeyH: number;
+  simRow0H: number;
+  simGap: number;
+  simPanelPad: number;
+  simKeysBodyH: number;
+  minSimPanelTop: number;
+  bodyMinY: number;
+  bodyMaxY: number;
+} {
+  const {
+    stageW,
+    stageH,
+    floating,
+    isVoiceStage,
+    dragBarEnabled,
+    compactLayout,
+    pureStock,
+    keyHeightPx,
+    keyGapPx,
+    totalWithImeBaseH,
+  } = params;
+  const usableH = Math.max(160, stageH - SIM_STAGE_TOP_HUD_PX);
+  const rawHorizScale = stageW / 854;
+  const dockedVertScale = (usableH - 2) / Math.max(160, totalWithImeBaseH);
+  const floatingVertScale = (usableH - 14) / SIM_FLOAT_VIRTUAL_SCREEN_H;
+
+  const unitScale = isVoiceStage
+    ? Math.min(rawHorizScale, 0.86)
+    : floating
+      ? Math.min(rawHorizScale, floatingVertScale)
+      : Math.min(rawHorizScale, dockedVertScale);
+
+  const simKeyH = Math.max(16, Number((keyHeightPx * unitScale).toFixed(1)));
+  const simRow0H = compactLayout ? Math.max(15, Number((simKeyH * 0.96).toFixed(1))) : simKeyH;
+  const simGap = Number((keyGapPx * unitScale).toFixed(2));
+  const simPanelPad = pureStock
+    ? Math.max(1, Math.round(2 * unitScale))
+    : Math.max(3, Math.round(5 * unitScale));
+  const simKeysBodyH = Math.round(
+    simPanelPad * 2 + (simRow0H + simGap) + 4 * (simKeyH + simGap),
+  );
+
+  const dragTopClearance = floating ? (dragBarEnabled ? 14 : 4) : 0;
+  const minSimPanelTop = SIM_STAGE_TOP_HUD_PX + dragTopClearance;
+  const bodyMinY = floating ? minSimPanelTop : stageH - simKeysBodyH;
+  const bodyMaxY = Math.max(bodyMinY, stageH - simKeysBodyH - (floating ? 6 : 0));
+
+  return {
+    unitScale,
+    simKeyH,
+    simRow0H,
+    simGap,
+    simPanelPad,
+    simKeysBodyH,
+    minSimPanelTop,
+    bodyMinY,
+    bodyMaxY,
+  };
+}
