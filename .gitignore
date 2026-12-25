@@ -1,11 +1,12 @@
 node_modules/
+bin/
+backend-rs/target/
 dist/
+dist-runtime/
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
 artifacts/
 *.zip
 .DS_Store
-dist-runtime/
-*.zip
 traces/

@@ -97,6 +97,9 @@ def is_ready(data_dir: Path) -> bool:
 
 
 def main() -> None:
+    here_bin = Path(__file__).resolve().parent / "keyboard-buddy-core"
+    if here_bin.is_file() and os.access(here_bin, os.X_OK):
+        os.execv(str(here_bin), [str(here_bin), *sys.argv[1:]])
     data_dir = resolve_data_dir()
     rime_ready, en_ready = check_modes(data_dir)
     prefer_simple = en_ready and not rime_ready

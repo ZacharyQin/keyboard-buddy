@@ -1,0 +1,11 @@
+pub mod engine_state;
+pub mod ibus_dbus;
+pub mod paths;
+pub mod rime_ffi;
+pub mod server;
+pub mod swipe;
+pub mod trace_recorder;
+pub mod trigger;
+
+#[cfg(test)]
+mod native_tests;

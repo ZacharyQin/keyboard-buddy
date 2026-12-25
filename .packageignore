@@ -17,6 +17,7 @@
 **/*~
 **/*.sqlite*
 **/*.zip
+backend-rs/target/**
 dist-runtime/**
 dist/*.zip
 test-results/**
@@ -25,6 +26,11 @@ coverage/**
 traces/**
 
 [runtime]
+backend-rs/**
+.cargo/**
+rust-toolchain.toml
+requirements-build.txt
+bin/rust-notices.json
 tests/**
 scripts/**
 docs/**

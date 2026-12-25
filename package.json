@@ -8,7 +8,7 @@
   "type": "module",
   "packageManager": "pnpm@9.15.9",
   "scripts": {
-    "build": "rollup -c",
+    "build": "python3 scripts/backend_build.py && rollup -c",
     "typecheck": "tsc --noEmit",
     "check:release": "node scripts/check-release.mjs",
     "test": "node scripts/test.mjs",
@@ -16,7 +16,8 @@
     "test:python": "python3 -m unittest discover -s tests -p 'test_*.py'",
     "test:packaging": "python3 -m unittest discover -s tests -p 'test_packaging.py'",
     "package": "python3 scripts/package-plugin.py",
-    "test:sources": "python3 scripts/test-sources.py"
+    "test:sources": "python3 scripts/test-sources.py",
+    "test:native": "node scripts/test.mjs --native"
   },
   "dependencies": {
     "@decky/api": "1.1.3",

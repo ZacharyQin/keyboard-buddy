@@ -19,10 +19,13 @@ class TestPackaging(unittest.TestCase):
     def fixture(self):
         temp = tempfile.TemporaryDirectory()
         root = Path(temp.name) / "project"
-        shutil.copytree(REPO_ROOT, root, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "dist", "dist-runtime", "node_modules"))
+        shutil.copytree(REPO_ROOT, root, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "dist", "dist-runtime", "node_modules", "target"))
         (root / "dist").mkdir()
         (root / "dist" / "index.js").write_text("console.log('keyboard-buddy');\n", encoding="utf-8")
         (root / "dist" / "notices.json").write_text("{\"entries\": []}\n", encoding="utf-8")
+        (root / "bin").mkdir(exist_ok=True)
+        (root / "bin" / "keyboard-buddy-core").write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56)
+        (root / "bin" / "backend.json").write_text("{\"version\": \"0.1.0\", \"protocol\": 1}\n", encoding="utf-8")
         return temp, root
 
     def test_runtime_allowlist_and_packageignore(self):
@@ -38,8 +41,12 @@ class TestPackaging(unittest.TestCase):
             self.assertNotIn("keyboard-buddy/tests/fixture-only.txt", names)
             self.assertNotIn("keyboard-buddy/scripts/fixture-only.mjs", names)
             self.assertIn("keyboard-buddy/py_modules/keyboard_buddy/version.py", names)
+            self.assertIn("keyboard-buddy/bin/keyboard-buddy-core", names)
+            self.assertIn("keyboard-buddy/bin/backend.json", names)
             with zipfile.ZipFile(source) as archive:
                 self.assertIn("tests/fixture-only.txt", archive.namelist())
+                self.assertIn("backend-rs/Cargo.toml", archive.namelist())
+                self.assertNotIn("bin/keyboard-buddy-core", archive.namelist())
 
     def test_rejects_so_and_elf_payloads(self):
         temp, root = self.fixture()

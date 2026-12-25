@@ -114,12 +114,23 @@ def _sync_ibus_assets_with_diff(
     pkg_dst.mkdir(parents=True, exist_ok=True)
 
     changed = False
+    core_bin_src = plugin_dir / "bin" / "keyboard-buddy-core"
+    if not core_bin_src.is_file():
+        core_bin_src = plugin_dir / "ibus" / "keyboard-buddy-core"
+    exec_target = paths.ibus_launcher
+    if core_bin_src.is_file():
+        if _copy_file_track_change(core_bin_src, paths.ibus_core_binary):
+            changed = True
+        paths.ibus_core_binary.chmod(0o755)
+        exec_target = paths.ibus_core_binary
+
     if _copy_file_track_change(plugin_dir / "ibus" / "launcher.py", paths.ibus_launcher):
         changed = True
     paths.ibus_launcher.chmod(0o755)
-    if _copy_file_track_change(plugin_dir / "ibus" / "engine.py", paths.ibus_engine):
-        changed = True
-    paths.ibus_engine.chmod(0o755)
+    if (plugin_dir / "ibus" / "engine.py").is_file():
+        if _copy_file_track_change(plugin_dir / "ibus" / "engine.py", paths.ibus_engine):
+            changed = True
+        paths.ibus_engine.chmod(0o755)
 
     pkg_src = plugin_dir / "py_modules" / "keyboard_buddy"
     for mod in _SYNCED_MODULES:
@@ -131,7 +142,7 @@ def _sync_ibus_assets_with_diff(
     active_names = tuple(engine_names) if engine_names is not None else desired_ibus_engines(paths)
     tpl = (plugin_dir / "ibus" / "component.xml.in").read_text(encoding="utf-8")
     rendered = (
-        tpl.replace("@LAUNCHER_PATH@", str(paths.ibus_launcher))
+        tpl.replace("@LAUNCHER_PATH@", str(exec_target))
         .replace("@VERSION@", version)
         .replace("@ENGINES_XML@", render_engines_xml(active_names))
     )
@@ -206,6 +217,14 @@ def reconcile_ibus_deployment(
 
 
 def reload_and_maybe_restart(paths: KBPaths, restart_service: bool = True) -> dict[str, Any]:
+    prev_engine = ""
+    if restart_service and paths.systemd_dropin_file.is_file():
+        cur = run_as_target_user(["ibus", "engine"], paths.user, timeout=2.5)
+        if cur.returncode == 0:
+            cand = cur.stdout.strip()
+            if cand in desired_ibus_engines(paths):
+                prev_engine = cand
+
     dr = run_as_target_user(["systemctl", "--user", "daemon-reload"], paths.user, timeout=15.0)
     restarted = False
     err = ""
@@ -218,6 +237,8 @@ def reload_and_maybe_restart(paths: KBPaths, restart_service: bool = True) -> di
         restarted = rs.returncode == 0
         if rs.returncode != 0:
             err = (rs.stderr or rs.stdout).strip()
+        elif prev_engine:
+            run_as_target_user(["ibus", "engine", prev_engine], paths.user, timeout=3.0)
     return {
         "daemonReloaded": dr.returncode == 0,
         "serviceRestarted": restarted,
@@ -236,5 +257,5 @@ def query_ibus_status(paths: KBPaths) -> dict[str, Any]:
     return {
         "dropinInstalled": dropin,
         "serviceActive": res.stdout.strip() == "active",
-        "launcherReady": paths.ibus_launcher.is_file(),
+        "launcherReady": paths.ibus_core_binary.is_file() or paths.ibus_launcher.is_file(),
     }

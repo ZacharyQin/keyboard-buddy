@@ -21,7 +21,7 @@ function walkFiles(dir, extRegex) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) {
-      if (ent.name !== "__pycache__" && ent.name !== "node_modules") {
+      if (ent.name !== "__pycache__" && ent.name !== "node_modules" && ent.name !== "target") {
         out.push(...walkFiles(full, extRegex));
       }
     } else if (extRegex.test(ent.name)) {
@@ -39,6 +39,8 @@ test("Gate 1 [Host Non-Bricking Static Audit]: zero Steam/OS system file writes,
     ...walkFiles(path.join(rootDir, "src"), /\.(ts|tsx)$/),
     ...walkFiles(path.join(rootDir, "py_modules"), /\.py$/),
     ...walkFiles(path.join(rootDir, "ibus"), /\.py$/),
+    ...walkFiles(path.join(rootDir, "backend-rs/src"), /\.rs$/),
+    ...walkFiles(path.join(rootDir, "backend-rs/csrc"), /\.c$/),
     path.join(rootDir, "main.py"),
   ];
 
@@ -70,6 +72,20 @@ test("Gate 1 [Host Non-Bricking Static Audit]: zero Steam/OS system file writes,
       );
       assert.equal(
         /open\s*\([^)]*hidraw[^)]*["'][wa+]/.test(stripped),
+        false,
+        `${rel} must never open hardware /dev/hidraw nodes with write flags`,
+      );
+    }
+
+    
+    if (rel.endsWith(".rs") && (stripped.includes("/dev/hidraw") || stripped.includes("class/hidraw"))) {
+      assert.equal(
+        stripped.includes("O_RDONLY"),
+        true,
+        `${rel} touches hidraw without explicit O_RDONLY`,
+      );
+      assert.equal(
+        /O_WRONLY|O_RDWR/.test(stripped),
         false,
         `${rel} must never open hardware /dev/hidraw nodes with write flags`,
       );
@@ -296,5 +312,51 @@ test("Gate 5 [TLA+ Formal Spec Parity]: tests/formal/OskSafetyHardened.tla & .cf
   for (const inv of requiredInvariants) {
     assert.ok(tla.includes(`${inv} ==`), `OskSafetyHardened.tla must define invariant ${inv}`);
     assert.ok(cfg.includes(`INVARIANT ${inv}`), `OskSafetyHardened.cfg must verify INVARIANT ${inv}`);
+  }
+});
+
+test("Gate 6 [Rust Native Core Fail-Safe Crash-Guard]: keyboard-buddy-core --ibus immediately execv-fallbacks to stock engine when disabled or crash-looping", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const os = await import("node:os");
+  const coreBin = path.join(rootDir, "bin/keyboard-buddy-core");
+  assert.equal(fs.existsSync(coreBin), true, "bin/keyboard-buddy-core must be built");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kb-gate6-"));
+  try {
+    // Case A: Disabled / fresh unconfigured data dir -> must execv KB_NATIVE_ENGINE (/bin/echo) cleanly with 0 error!
+    const outDisabled = execFileSync(coreBin, ["--ibus"], {
+      env: {
+        ...process.env,
+        KB_DATA_DIR: tmpDir,
+        KB_NATIVE_ENGINE: "/bin/echo",
+        KB_CRASH_FILE: path.join(tmpDir, "crashes.json"),
+      },
+      encoding: "utf8",
+      timeout: 3000,
+    });
+    assert.equal(outDisabled.trim(), "--ibus", "Disabled state must execv straight into stock native IBus engine");
+
+    // Case B: Enabled state, but >=3 crashes recorded within 15s window -> must trip crash-guard and execv stock engine!
+    fs.mkdirSync(path.join(tmpDir, "runtime/lib"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, "rime-user/build"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "runtime/lib/librime.so"), "stub");
+    fs.writeFileSync(path.join(tmpDir, "rime-user/build/default.yaml"), "schema_list: []\n");
+    fs.writeFileSync(path.join(tmpDir, "state.json"), JSON.stringify({ enabled: true }));
+    const nowSec = Date.now() / 1000;
+    fs.writeFileSync(path.join(tmpDir, "crashes.json"), JSON.stringify([nowSec - 2, nowSec - 1, nowSec - 0.5]));
+
+    const outCrashed = execFileSync(coreBin, ["--ibus"], {
+      env: {
+        ...process.env,
+        KB_DATA_DIR: tmpDir,
+        KB_NATIVE_ENGINE: "/bin/echo",
+        KB_CRASH_FILE: path.join(tmpDir, "crashes.json"),
+      },
+      encoding: "utf8",
+      timeout: 3000,
+    });
+    assert.equal(outCrashed.trim(), "--ibus", "Crash-loop state must trip 3-strike fuse and execv stock native IBus engine");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

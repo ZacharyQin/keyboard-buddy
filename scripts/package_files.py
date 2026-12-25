@@ -25,7 +25,11 @@ RUNTIME_FILES = (
     "LICENSE",
     "dist/index.js",
     "dist/notices.json",
+    "bin/keyboard-buddy-core",
+    "bin/backend.json",
 )
+ALLOWED_ELF_MEMBERS = frozenset({"bin/keyboard-buddy-core"})
+EXECUTABLE_RUNTIME_MEMBERS = frozenset({"bin/keyboard-buddy-core", "ibus/launcher.py"})
 RUNTIME_TREES = ("config", "ibus", "py_modules", "licenses")
 FORBIDDEN_SHARED_OBJECT = re.compile(r"\.so(?:\.|$)")
 
@@ -126,7 +130,7 @@ def tree_files(root: Path, directory: str, rules: list[str]) -> list[Path]:
 
 
 def source_files(root: Path, global_rules: list[str]) -> list[Path]:
-    return _walk_non_excluded(root, root, global_rules + ["dist/**"])
+    return _walk_non_excluded(root, root, global_rules + ["dist/**", "bin/**"])
 
 
 def validate_metadata(root: Path) -> tuple[str, dict]:
@@ -162,7 +166,9 @@ def zip_bytes(paths: list[Path], root: Path, runtime: bool) -> bytes:
             info = zipfile.ZipInfo(name, ZIP_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.create_system = 3
-            info.external_attr = 0o100644 << 16
+            rel_posix = path.relative_to(root).as_posix()
+            mode_bits = 0o100755 if (runtime and rel_posix in EXECUTABLE_RUNTIME_MEMBERS) else 0o100644
+            info.external_attr = mode_bits << 16
             archive.writestr(info, payload)
     return content.getvalue()
 
@@ -175,7 +181,10 @@ def validate_runtime_payload(paths: list[Path], root: Path) -> None:
         if FORBIDDEN_SHARED_OBJECT.search(name) or name.endswith(".rs"):
             raise ValueError(f"runtime archive input contains forbidden shared object: {name}")
         data = path.read_bytes()
-        if data.startswith(b"\x7fELF"):
+        if name in ALLOWED_ELF_MEMBERS:
+            if not data.startswith(b"\x7fELF\x02"):
+                raise ValueError(f"expected ELF64 binary for {name}")
+        elif data.startswith(b"\x7fELF"):
             raise ValueError(f"runtime archive input contains ELF payload: {name}")
         if re.search(rb"sourceMappingURL\s*=", data):
             raise ValueError(f"runtime archive input contains sourceMappingURL: {name}")

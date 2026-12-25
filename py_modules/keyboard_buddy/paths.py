@@ -145,6 +145,14 @@ class KBPaths:
         return self.ibus_component_dir / "keyboard-buddy.xml"
 
     @property
+    def ibus_core_binary(self) -> Path:
+        return self.ibus_dir / "keyboard-buddy-core"
+
+    @property
+    def ptrie_cache_file(self) -> Path:
+        return self.cache_dir / "pinyin-ptrie-v5.bin"
+
+    @property
     def ibus_launcher(self) -> Path:
         return self.ibus_dir / "launcher.py"
 

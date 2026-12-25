@@ -26,6 +26,29 @@ const versionText = existsSync(join(root, "py_modules/keyboard_buddy/version.py"
 const versionMatch = versionText.match(/__version__\s*=\s*["']([^"']+)["']/);
 if (!versionMatch || versionMatch[1] !== version) fail("version.py does not match package.json");
 
+const rustChecks = [
+  { file: "backend-rs/Cargo.toml", re: /^version\s*=\s*"([^"]+)"/m, label: "backend-rs/Cargo.toml" },
+  { file: "backend-rs/Cargo.lock", re: /name = "keyboard-buddy-core"\nversion = "([^"]+)"/m, label: "backend-rs/Cargo.lock" },
+  { file: "backend-rs/src/paths.rs", re: /pub const VERSION:\s*&str\s*=\s*"([^"]+)"/, label: "backend-rs/src/paths.rs" },
+];
+for (const { file, re, label } of rustChecks) {
+  if (!existsSync(join(root, file))) {
+    fail(`Missing ${file}`);
+    continue;
+  }
+  const m = read(file).match(re);
+  if (!m || m[1] !== version) fail(`${label} version does not match package.json (${version})`);
+}
+if (existsSync(join(root, "bin/backend.json"))) {
+  try {
+    const bm = JSON.parse(read("bin/backend.json"));
+    if (bm.version !== version) fail(`bin/backend.json version ${bm.version} does not match ${version}`);
+  } catch (e) {
+    fail(`Invalid bin/backend.json: ${e.message}`);
+  }
+}
+
+
 let manifest;
 try { manifest = JSON.parse(read("config/runtime-manifest.json")); } catch (error) { fail(`Invalid runtime-manifest.json: ${error.message}`); }
 for (const [arch, artifact] of Object.entries(manifest?.artifacts || {})) {
@@ -80,7 +103,7 @@ else {
   if (!/^### 中文$/m.test(section)) fail("CHANGELOG release section is missing ### 中文");
 }
 
-const forbidden = ["Swift" + "Input", ["decky", "-capabilities-sdk"].join(""), ["backend", "-rs"].join("")];
+const forbidden = ["Swift" + "Input", ["decky", "-capabilities-sdk"].join("")];
 const scanRoots = ["src", "py_modules", "ibus", "config", "main.py", "plugin.json", "package.json", "rollup.config.js", "scripts"];
 const filesUnder = (base) => {
   if (!existsSync(base)) return [];

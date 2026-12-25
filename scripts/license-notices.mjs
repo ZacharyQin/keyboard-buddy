@@ -75,6 +75,13 @@ export function createNotices() {
     }
     if (entry) entries.push(entry);
   }
+  const rustNoticesPath = join(root, "bin", "rust-notices.json");
+  if (existsSync(rustNoticesPath)) {
+    const native = JSON.parse(readFileSync(rustNoticesPath, "utf8"));
+    if (Array.isArray(native.entries)) {
+      entries.push(...native.entries);
+    }
+  }
   return {
     entries,
     sourceArchive: {

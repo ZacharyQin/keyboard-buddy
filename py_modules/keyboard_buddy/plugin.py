@@ -1,10 +1,14 @@
-"""Decky Loader RPC facade for Keyboard Buddy."""
+"""Thin Decky Loader RPC host delegating hot-path IME, swipe, and HID work to keyboard-buddy-core."""
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import shutil
+import struct
+import subprocess
+import time
 from typing import Any
 
 from .appearance import (
@@ -28,10 +32,9 @@ from .ibus_service import (
     desired_ibus_engines,
     query_ibus_status,
     reconcile_ibus_deployment,
-    remove_dropin,
     sync_ibus_assets,
 )
-from .paths import KBPaths, load_state, run_as_target_user, save_state
+from .paths import KBPaths, clean_subprocess_env, load_state, run_as_target_user, save_state
 from .repos import (
     assemble_rime_workspace,
     download_repo,
@@ -46,15 +49,30 @@ from .runtime import (
     install_runtime_archive,
     remove_runtime,
 )
-from .swipe_decoder import SwipeDecoder
-from .swipe_trace_recorder import (
-    clear_recorded_traces,
-    get_trace_recording_stats,
-    record_swipe_trace,
-)
-from .swipe_lexicon import get_pinyin_phrase_skeletons, get_pinyin_swipe_entries
-from .trigger_monitor import NeptuneTriggerMonitor
+from .swipe_trace_recorder import clear_recorded_traces, get_trace_recording_stats
 from .version import __version__ as PLUGIN_VERSION
+
+
+def _read_ptrie_cached_count(paths: KBPaths) -> int:
+    """Read indexed node count from pinyin-ptrie-v5.bin 64-byte header without loading dictionaries into Python RAM."""
+    for bin_path in (paths.ptrie_cache_file, paths.cache_dir / "pinyin-ptrie-v4.bin"):
+        if not bin_path.is_file():
+            continue
+        try:
+            with bin_path.open("rb") as fh:
+                head = fh.read(1100)
+            if len(head) >= 24 and head[:4] == b"KBPT":
+                sig_len = struct.unpack_from("<I", head, 8)[0]
+                meta_off = 12 + sig_len
+                if meta_off + 12 <= len(head):
+                    _n_syls, n_nodes, _n_edges = struct.unpack_from("<III", head, meta_off)
+                    if n_nodes > 0:
+                        return min(12000, int(n_nodes))
+        except OSError:
+            pass
+    if (paths.rime_user_dir / "build" / "default.yaml").is_file() or any(paths.repos_dir.glob("**/*.dict.yaml")):
+        return 12000
+    return 413
 
 
 class Plugin:
@@ -69,8 +87,11 @@ class Plugin:
         }
         self._bg_lock: asyncio.Lock | None = None
         self._bg_lock_loop: asyncio.AbstractEventLoop | None = None
-        self._fallback_decoder: SwipeDecoder | None = None
-        self._trigger_monitor = NeptuneTriggerMonitor(self._emit_soft_trigger)
+        self._fallback_decoder: Any = None
+        self._fallback_trigger: Any = None
+        self._daemon_proc: subprocess.Popen[bytes] | None = None
+        self._event_task: asyncio.Task[None] | None = None
+        self._stopping: bool = False
 
     def _lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -82,6 +103,16 @@ class Plugin:
     def _paths(self) -> KBPaths:
         return KBPaths.resolve(self._data_dir_override)
 
+    def _core_binary_path(self) -> Path:
+        for cand in (
+            self._plugin_dir / "bin" / "keyboard-buddy-core",
+            self._plugin_dir / "ibus" / "keyboard-buddy-core",
+            self._paths().ibus_core_binary,
+        ):
+            if cand.is_file():
+                return cand
+        return self._plugin_dir / "bin" / "keyboard-buddy-core"
+
     def _set_task(self, status: str, phase: str = "", message: str = "", progress: int = 0) -> None:
         self._task = {
             "status": status,
@@ -90,6 +121,114 @@ class Plugin:
             "progress": max(0, min(100, int(progress))),
         }
 
+    def _ensure_core_daemon_sync(self, paths: KBPaths) -> bool:
+        sock = paths.ibus_socket_file
+        if is_ibus_socket_ready(sock):
+            return True
+        if self._data_dir_override is not None and not os.environ.get("KB_RUNTIME_SOCK_DIR"):
+            return False
+        core_bin = self._core_binary_path()
+        if not core_bin.is_file() or not os.access(core_bin, os.X_OK):
+            return False
+        if self._daemon_proc is not None and self._daemon_proc.poll() is None:
+            for _ in range(10):
+                if is_ibus_socket_ready(sock):
+                    return True
+                time.sleep(0.025)
+            return is_ibus_socket_ready(sock)
+
+        env = clean_subprocess_env(
+            {
+                "KB_DATA_DIR": str(paths.data_dir),
+                "KB_IBUS_SOCKET": str(sock),
+            }
+        )
+        try:
+            self._daemon_proc = subprocess.Popen(
+                [str(core_bin), "--daemon", "--data-dir", str(paths.data_dir)],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return False
+
+        for _ in range(18):
+            if is_ibus_socket_ready(sock):
+                return True
+            if self._daemon_proc.poll() is not None:
+                break
+            time.sleep(0.025)
+        return is_ibus_socket_ready(sock)
+
+    async def _ensure_core_daemon(self, paths: KBPaths) -> bool:
+        ok = await asyncio.to_thread(self._ensure_core_daemon_sync, paths)
+        if ok:
+            self._ensure_event_subscriber()
+        return ok
+
+    def _ensure_event_subscriber(self) -> None:
+        if self._stopping:
+            return
+        if self._event_task is not None and not self._event_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._event_task = loop.create_task(self._event_subscriber_loop())
+
+    async def _event_subscriber_loop(self) -> None:
+        while not self._stopping:
+            paths = self._paths()
+            sock = paths.ibus_socket_file
+            if not sock.exists():
+                await asyncio.sleep(0.4)
+                continue
+            writer: asyncio.StreamWriter | None = None
+            try:
+                reader, writer = await asyncio.open_unix_connection(str(sock))
+                writer.write(b'{"action":"subscribe_events"}\n')
+                await writer.drain()
+                ack_line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+                if not ack_line:
+                    await asyncio.sleep(0.3)
+                    continue
+                while not self._stopping:
+                    raw = await reader.readline()
+                    if not raw:
+                        break
+                    try:
+                        evt = json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        continue
+                    if evt.get("event") == "soft_trigger":
+                        side = str(evt.get("side") or "right")
+                        is_down = bool(evt.get("isDown", False))
+                        await self._emit_soft_trigger(side, is_down)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                await asyncio.sleep(0.3)
+            finally:
+                if writer is not None:
+                    try:
+                        writer.close()
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+
+    async def _notify_core_reload(self, paths: KBPaths) -> None:
+        if is_ibus_socket_ready(paths.ibus_socket_file):
+            await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "reload_state"}, 1.5)
+
+    async def _pause_core_before_rime_deploy(self, paths: KBPaths) -> None:
+        """Release rime_ice.userdb/LOCK before running RimeLibrary.deploy() subprocess."""
+        if is_ibus_socket_ready(paths.ibus_socket_file):
+            await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "shutdown"}, 1.5)
+            await asyncio.sleep(0.05)
+
     async def _reconcile_ibus(self, paths: KBPaths, force_restart: bool = False) -> None:
         engines = desired_ibus_engines(paths)
         if self._data_dir_override is not None:
@@ -97,8 +236,11 @@ class Plugin:
             return
         need_restart = force_restart or (bool(engines) and not is_ibus_socket_ready(paths.ibus_socket_file))
         await asyncio.to_thread(reconcile_ibus_deployment, self._plugin_dir, paths, need_restart)
+        await self._ensure_core_daemon(paths)
+        await self._notify_core_reload(paths)
 
     async def _main(self) -> None:
+        self._stopping = False
         try:
             import decky  # type: ignore
 
@@ -106,20 +248,34 @@ class Plugin:
         except Exception:
             pass
         paths = self._paths()
-        if not (paths.bundles_dir / "swipe-ctc-encoder" / "libkb_swipe_ctc.so").is_file():
-            asyncio.create_task(asyncio.to_thread(get_pinyin_phrase_skeletons, paths))
         await self._reconcile_ibus(paths, force_restart=False)
 
     async def _unload(self) -> None:
-        self._trigger_monitor.close()
+        self._stopping = True
+        if self._event_task is not None:
+            self._event_task.cancel()
+            self._event_task = None
+        if self._fallback_trigger is not None:
+            self._fallback_trigger.close()
+            self._fallback_trigger = None
+        proc = self._daemon_proc
+        self._daemon_proc = None
+        if proc is not None and proc.poll() is None:
+            paths = self._paths()
+            if is_ibus_socket_ready(paths.ibus_socket_file):
+                await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "shutdown"}, 0.8)
+            try:
+                proc.terminate()
+            except OSError:
+                pass
 
     def _swipe_state(self, paths: KBPaths, state: dict[str, Any], bundles: list[dict[str, Any]]) -> dict[str, Any]:
         installed = any(item.get("id") == "swipe-en-lexicon" and item.get("installed") for item in bundles)
         enabled_bundles = {str(item) for item in (state.get("enabledBundles") or []) if isinstance(item, str)}
-        try:
-            _version, pinyin_entries = get_pinyin_swipe_entries(paths)
-        except Exception:
-            pinyin_entries = []
+        spellings_count = _read_ptrie_cached_count(paths)
+        sock_ready = is_ibus_socket_ready(paths.ibus_socket_file)
+        if sock_ready:
+            send_ibus_command(paths.ibus_socket_file, {"action": "flush_traces"}, timeout=0.6)
         trace_stats = get_trace_recording_stats(paths)
         return {
             "enabled": bool(state.get("swipeEnabled", False)),
@@ -128,9 +284,9 @@ class Plugin:
             "trailEnabled": bool(state.get("swipeTrailEnabled", True)),
             "enLexiconInstalled": installed,
             "enLexiconEnabled": "swipe-en-lexicon" in enabled_bundles,
-            "pinyinLexiconReady": bool(pinyin_entries),
-            "pinyinSpellingsCount": len(pinyin_entries),
-            "ipcSocketReady": is_ibus_socket_ready(paths.ibus_socket_file),
+            "pinyinLexiconReady": spellings_count > 0,
+            "pinyinSpellingsCount": spellings_count,
+            "ipcSocketReady": sock_ready,
             "traceRecordingEnabled": bool(state.get("swipeTraceRecordingEnabled", False)),
             "traceCount": int(trace_stats["count"]),
             "traceMaxCount": int(trace_stats["maxCount"]),
@@ -150,7 +306,7 @@ class Plugin:
             ibus_st = {
                 "dropinInstalled": paths.systemd_dropin_file.is_file(),
                 "serviceActive": False,
-                "launcherReady": paths.ibus_launcher.is_file(),
+                "launcherReady": paths.ibus_core_binary.is_file() or paths.ibus_launcher.is_file(),
             }
         try:
             bundles = get_bundle_statuses(self._plugin_dir, paths)
@@ -159,7 +315,6 @@ class Plugin:
         deployed = (paths.rime_user_dir / "build" / "default.yaml").is_file()
         phrases = list_phrases(paths)
         app_state = get_appearance_state(paths, st)
-        self._trigger_monitor.set_threshold_pct(app_state.get("trackpadTriggerSoftPullPct", 35))
         return {
             "enabled": bool(st.get("enabled", False)),
             "activeRepoId": st.get("activeRepoId"),
@@ -220,13 +375,14 @@ class Plugin:
         save_state(paths, {"swipeTraceRecordingEnabled": want})
         if not want and is_ibus_socket_ready(paths.ibus_socket_file):
             await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "clear_trace_state"})
+        await self._notify_core_reload(paths)
         return await self.get_state()
 
     async def clear_swipe_traces(self) -> dict[str, Any]:
         paths = self._paths()
-        await asyncio.to_thread(clear_recorded_traces, paths)
         if is_ibus_socket_ready(paths.ibus_socket_file):
-            await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "clear_trace_state"})
+            await asyncio.to_thread(send_ibus_command, paths.ibus_socket_file, {"action": "clear_traces"})
+        await asyncio.to_thread(clear_recorded_traces, paths)
         return await self.get_state()
 
     def _enable_bundle_flag(self, paths: KBPaths, bundle_id: str) -> None:
@@ -297,6 +453,8 @@ class Plugin:
             version, entries = load_english_swipe_lexicon(paths)
             return {"language": "en", "ready": bool(entries), "version": version, "entries": entries}
         if lang == "pinyin":
+            from .swipe_lexicon import get_pinyin_swipe_entries
+
             version, entries = await asyncio.to_thread(get_pinyin_swipe_entries, self._paths())
             return {"language": "pinyin", "ready": bool(entries), "version": version, "entries": entries}
         raise ValueError("language must be en or pinyin")
@@ -308,6 +466,10 @@ class Plugin:
         trace: dict[str, Any],
         keys: list[dict[str, Any]],
     ) -> dict[str, Any]:
+        from .swipe_decoder import SwipeDecoder
+        from .swipe_lexicon import get_pinyin_phrase_skeletons
+        from .swipe_trace_recorder import record_swipe_trace
+
         if self._fallback_decoder is None:
             self._fallback_decoder = SwipeDecoder.for_paths(paths)
         dec = self._fallback_decoder
@@ -323,14 +485,7 @@ class Plugin:
             cands = dec.decode_english(trace, keys, top_k=8)
             words = [c.text for c in cands]
             if not words:
-                record_swipe_trace(
-                    paths,
-                    language="en",
-                    trace=trace,
-                    keys=keys,
-                    candidates=[],
-                    accept_via="unmatched",
-                )
+                record_swipe_trace(paths, language="en", trace=trace, keys=keys, candidates=[], accept_via="unmatched")
                 return {"ok": False, "via": "none", "language": "en", "committed": False, "candidates": [], "error": "No matching English swipe word"}
             record_swipe_trace(
                 paths,
@@ -343,14 +498,7 @@ class Plugin:
                 accepted_slot=0,
                 accept_via="local_fallback",
             )
-            return {
-                "ok": True,
-                "via": "local",
-                "language": "en",
-                "committed": False,
-                "word": words[0],
-                "candidates": words,
-            }
+            return {"ok": True, "via": "local", "language": "en", "committed": False, "word": words[0], "candidates": words}
         if lang == "pinyin":
             try:
                 if not (dec.has_native_ptrie and dec.set_mandarin_dict_sources(paths)):
@@ -361,36 +509,10 @@ class Plugin:
             cands = dec.decode_pinyin(trace, keys, top_k=6)
             paths_list = [c.text for c in cands]
             if not paths_list:
-                record_swipe_trace(
-                    paths,
-                    language="pinyin",
-                    trace=trace,
-                    keys=keys,
-                    candidates=[],
-                    decoded_pinyin="",
-                    decoded_paths=[],
-                    accept_via="unmatched",
-                )
+                record_swipe_trace(paths, language="pinyin", trace=trace, keys=keys, candidates=[], decoded_pinyin="", decoded_paths=[], accept_via="unmatched")
                 return {"ok": False, "via": "none", "language": "pinyin", "committed": False, "candidates": [], "error": "No valid Pinyin swipe path"}
-            record_swipe_trace(
-                paths,
-                language="pinyin",
-                trace=trace,
-                keys=keys,
-                candidates=[],
-                decoded_pinyin=paths_list[0],
-                decoded_paths=paths_list,
-                accept_via="local_fallback",
-            )
-            return {
-                "ok": True,
-                "via": "local",
-                "language": "pinyin",
-                "committed": False,
-                "pinyin": paths_list[0],
-                "paths": paths_list,
-                "candidates": [],
-            }
+            record_swipe_trace(paths, language="pinyin", trace=trace, keys=keys, candidates=[], decoded_pinyin=paths_list[0], decoded_paths=paths_list, accept_via="local_fallback")
+            return {"ok": True, "via": "local", "language": "pinyin", "committed": False, "pinyin": paths_list[0], "paths": paths_list, "candidates": []}
         return {"ok": False, "via": "none", "language": lang, "committed": False, "candidates": [], "error": "Unsupported language"}
 
     async def swipe_decode_trace(
@@ -399,7 +521,6 @@ class Plugin:
         trace: dict[str, Any],
         keys: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Decode one swipe gesture via the active IBus engine (with local fallback)."""
         paths = self._paths()
         lang = str(language or "auto").strip().lower()
         if not isinstance(trace, dict) or not isinstance(keys, list):
@@ -422,7 +543,6 @@ class Plugin:
                     "paths": [str(x) for x in (res.get("paths") or [])],
                     "candidates": [str(x) for x in (res.get("candidates") or [])],
                 }
-            # If IPC engine is up and explicitly rejected (e.g. no match), only fallback when English engine wasn't registered yet
             err_msg = str(res.get("error") or "")
             if not res.get("transportError") and "not active" not in err_msg:
                 return {
@@ -442,13 +562,12 @@ class Plugin:
         trace: dict[str, Any],
         keys: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Pure read-only swipe decode for Appearance Studio preview (no active focus needed, no trace writes)."""
         paths = self._paths()
         lang = "en" if str(language or "pinyin").strip().lower() == "en" else "pinyin"
         if not isinstance(trace, dict) or not isinstance(keys, list):
             return {"ok": False, "via": "none", "language": lang, "committed": False, "candidates": [], "error": "Invalid trace"}
 
-        if is_ibus_socket_ready(paths.ibus_socket_file):
+        if await self._ensure_core_daemon(paths):
             res = await asyncio.to_thread(
                 send_ibus_command,
                 paths.ibus_socket_file,
@@ -465,98 +584,29 @@ class Plugin:
                     "paths": [str(x) for x in (res.get("paths") or [])],
                     "candidates": [str(x) for x in (res.get("candidates") or [])],
                 }
+            if not res.get("transportError"):
+                return {
+                    "ok": False,
+                    "via": "ipc",
+                    "language": lang,
+                    "committed": False,
+                    "candidates": [],
+                    **({"error": str(res["error"])} if res.get("error") else {}),
+                }
 
-        def _decode_local() -> tuple[list[tuple[str, float, bool]], list[str]]:
-            if self._fallback_decoder is None:
-                self._fallback_decoder = SwipeDecoder.for_paths(paths)
-            dec = self._fallback_decoder
-            if lang == "en":
-                ver, entries = load_english_swipe_lexicon(paths)
-                if not entries:
-                    return [], []
-                dec.set_english_lexicon(ver or "v1", entries)
-                return [], [c.text for c in dec.decode_english(trace, keys, top_k=5)]
-            try:
-                if not (dec.has_native_ptrie and dec.set_mandarin_dict_sources(paths)):
-                    ver_zh, phrases_zh, bigrams_zh = get_pinyin_phrase_skeletons(paths)
-                    dec.set_mandarin_lexicon(ver_zh, phrases_zh, bigrams_zh)
-            except Exception:
-                pass
-            cands = dec.decode_pinyin(trace, keys, top_k=6)
-            scored = [(c.text.strip("'"), float(c.cost), bool(dec.is_known_phrase(c.text.strip("'")))) for c in cands if c.text.strip("'")]
-            return scored, []
-
-        py_scored, en_items = await asyncio.to_thread(_decode_local)
-        if lang == "en":
-            if not en_items:
-                return {"ok": False, "via": "local", "language": "en", "committed": False, "candidates": []}
-            return {"ok": True, "via": "local", "language": "en", "committed": False, "word": en_items[0], "candidates": en_items[:5]}
-
-        if not py_scored or not paths.librime_so.is_file() or not (paths.rime_user_dir / "build" / "default.yaml").is_file():
-            return {"ok": False, "via": "local", "language": "pinyin", "committed": False, "candidates": []}
-
-        st = load_state(paths)
-        schema = str(st.get("activeSchema") or "rime_ice")
-        rerank_script = "\n".join([
-            "import json, sys",
-            "from pathlib import Path",
-            f"sys.path.insert(0, {str(self._plugin_dir / 'py_modules')!r})",
-            "from keyboard_buddy.rime_api import RimeLibrary",
-            f"items = {py_scored!r}",
-            f"lib = RimeLibrary(Path({str(paths.librime_so)!r}))",
-            f"lib.initialize(Path({str(paths.shared_data_dir)!r}), Path({str(paths.rime_user_dir)!r}))",
-            f"sid = lib.create_session({schema!r})",
-            "lib.set_simplified(sid, True)",
-            "ev = []",
-            "for code, cost, is_known in items[:6]:",
-            "    lib.clear_composition(sid)",
-            "    if not lib.set_input(sid, code): continue",
-            "    snap = lib.get_context_snapshot(sid)",
-            "    words = [c.text for c in snap.candidates[:8] if c.text]",
-            "    if not words: continue",
-            "    n_syl = max(1, len([p for p in code.split(chr(39)) if p]))",
-            "    top_cjk = sum(1 for ch in words[0] if '\u4e00' <= ch <= '\u9fff')",
-            "    best_cjk = max((sum(1 for ch in w if '\u4e00' <= ch <= '\u9fff') for w in words[:5]), default=0)",
-            "    if n_syl >= 2:",
-            "        if (not words[0].isascii()) and top_cjk >= n_syl:",
-            "            bonus = (0.72 + 0.12 * min(3, n_syl - 2)) if is_known else (0.18 if n_syl >= 3 else 0.26)",
-            "        elif best_cjk >= n_syl: bonus = 0.32",
-            "        else: bonus = -0.52 * max(1, n_syl - max(top_cjk, 1))",
-            "    else: bonus = 0.30 if ((not words[0].isascii()) and top_cjk >= 1) else 0.0",
-            "    ev.append((cost - bonus, cost, code, snap.preedit, words))",
-            "lib.destroy_session(sid)",
-            "lib.finalize()",
-            "ev.sort(key=lambda x: (x[0], x[1]))",
-            "out = {'ok': False, 'candidates': []}",
-            "if ev:", 
-            "    bf, _, bcode, bpre, bwords = ev[0]",
-            "    cands = [bwords[0]]; seen = {bwords[0]}; alt = 0",
-            "    for f, _, _, _, ws in ev[1:]:",
-            "        if alt >= 3 or (f - bf) > 1.85: continue",
-            "        if ws[0] not in seen and ws[0] not in bwords[:2]: cands.append(ws[0]); seen.add(ws[0]); alt += 1",
-            "    for w in bwords[1:]:",
-            "        if len(cands) >= 5: break",
-            "        if w not in seen: cands.append(w); seen.add(w)",
-            "    out = {'ok': True, 'pinyin': bpre or bcode.replace(chr(39), ' '), 'candidates': cands[:5], 'word': cands[0]}",
-            "print(json.dumps(out, ensure_ascii=False))",
-        ])
-        res = await asyncio.to_thread(
-            run_as_target_user, [shutil.which("python3") or "/usr/bin/python3", "-c", rerank_script], paths.user, None, 15.0
-        )
-        lines = [ln for ln in (res.stdout or "").splitlines() if ln.strip().startswith("{")]
-        parsed = json.loads(lines[-1]) if (res.returncode == 0 and lines) else {}
-        cands_list = [str(x) for x in (parsed.get("candidates") or [])]
-        if not parsed.get("ok") or not cands_list:
-            return {"ok": False, "via": "local", "language": "pinyin", "committed": False, "candidates": []}
+        fb = await asyncio.to_thread(self._local_decode_fallback, paths, lang, trace, keys)
+        cands = [str(x) for x in (fb.get("candidates") or [])]
+        if not fb.get("ok"):
+            return {"ok": False, "via": "local", "language": lang, "committed": False, "candidates": []}
         return {
             "ok": True,
             "via": "local",
-            "language": "pinyin",
+            "language": lang,
             "committed": False,
-            "word": cands_list[0],
-            "pinyin": str(parsed.get("pinyin") or ""),
-            "paths": [x[0] for x in py_scored],
-            "candidates": cands_list[:5],
+            "word": cands[0] if cands else str(fb.get("pinyin") or ""),
+            "pinyin": str(fb.get("pinyin") or ""),
+            "paths": [str(x) for x in (fb.get("paths") or [])],
+            "candidates": cands[:5],
         }
 
     async def swipe_inject_pinyin(self, pinyin: str) -> dict[str, Any]:
@@ -681,8 +731,10 @@ class Plugin:
                 st_now = load_state(paths)
                 if st_now.get("activeRepoId") and paths.librime_so.is_file():
                     self._set_task("running", "deploying", f"正在编译部署 Rime 词库（{meta['name']}）...", 70)
+                    await self._pause_core_before_rime_deploy(paths)
                     await asyncio.to_thread(assemble_rime_workspace, self._plugin_dir, paths)
                     await asyncio.to_thread(run_rime_deploy_subprocess, self._plugin_dir, paths)
+                    await self._reconcile_ibus(paths, force_restart=True)
                 self._set_task("idle", "done", f"{meta['name']} 已就绪", 100)
             except Exception as e:
                 self._set_task("error", "error", str(e), 0)
@@ -714,8 +766,10 @@ class Plugin:
             if load_state(paths).get("activeRepoId") and paths.librime_so.is_file():
                 self._set_task("running", "deploying", "正在重新部署 Rime 方案...", 60)
                 try:
+                    await self._pause_core_before_rime_deploy(paths)
                     await asyncio.to_thread(assemble_rime_workspace, self._plugin_dir, paths)
                     await asyncio.to_thread(run_rime_deploy_subprocess, self._plugin_dir, paths)
+                    await self._reconcile_ibus(paths, force_restart=True)
                     self._set_task("idle", "done", "Rime 方案已切换生效", 100)
                 except Exception as e:
                     self._set_task("error", "error", str(e), 0)
@@ -732,8 +786,10 @@ class Plugin:
             paths = self._paths()
             self._set_task("running", "deploying", "正在重新编译部署 Rime 工作区...", 50)
             try:
+                await self._pause_core_before_rime_deploy(paths)
                 await asyncio.to_thread(assemble_rime_workspace, self._plugin_dir, paths)
                 await asyncio.to_thread(run_rime_deploy_subprocess, self._plugin_dir, paths)
+                await self._reconcile_ibus(paths, force_restart=True)
                 self._set_task("idle", "done", "Rime 重新部署完成", 100)
             except Exception as e:
                 self._set_task("error", "error", str(e), 0)
@@ -748,6 +804,7 @@ class Plugin:
         items = upsert_phrase(paths, word, code, weight)
         st = load_state(paths)
         save_state(paths, {"reloadEpoch": int(st.get("reloadEpoch") or 0) + 1})
+        await self._notify_core_reload(paths)
         return items
 
     async def remove_custom_phrase(self, word: str, code: str) -> list[dict[str, Any]]:
@@ -755,6 +812,7 @@ class Plugin:
         items = delete_phrase(paths, word, code)
         st = load_state(paths)
         save_state(paths, {"reloadEpoch": int(st.get("reloadEpoch") or 0) + 1})
+        await self._notify_core_reload(paths)
         return items
 
     async def preview_candidates(self, pinyin: str, traditional: bool = False) -> dict[str, Any]:
@@ -762,7 +820,9 @@ class Plugin:
         clean = "".join(ch for ch in (pinyin or "").strip().lower() if 0x21 <= ord(ch) <= 0x7E)[:48]
         if not clean:
             return {"input": "", "preedit": "", "candidates": []}
-        if is_ibus_socket_ready(paths.ibus_socket_file):
+        if not paths.librime_so.is_file() or not (paths.rime_user_dir / "build" / "default.yaml").is_file():
+            raise ValueError("运行时或 Rime 方案尚未部署就绪")
+        if await self._ensure_core_daemon(paths):
             ipc_res = await asyncio.to_thread(
                 send_ibus_command,
                 paths.ibus_socket_file,
@@ -774,8 +834,6 @@ class Plugin:
                     "preedit": str(ipc_res.get("preedit") or ""),
                     "candidates": [str(x) for x in (ipc_res.get("candidates") or [])],
                 }
-        if not paths.librime_so.is_file() or not (paths.rime_user_dir / "build" / "default.yaml").is_file():
-            raise ValueError("运行时或 Rime 方案尚未部署就绪")
 
         st = load_state(paths)
         schema = str(st.get("activeSchema") or "rime_ice")
@@ -884,16 +942,35 @@ class Plugin:
             pass
 
     async def set_trigger_watch(self, active: bool, threshold_pct: int | None = None) -> dict[str, Any]:
+        paths = self._paths()
         eff_pct = threshold_pct
         if eff_pct is None:
-            app = get_appearance_state(self._paths())
+            app = get_appearance_state(paths)
             eff_pct = int(app.get("trackpadTriggerSoftPullPct", 35))
-        return self._trigger_monitor.set_watch(bool(active), eff_pct)
+        if await self._ensure_core_daemon(paths):
+            res = await asyncio.to_thread(
+                send_ibus_command,
+                paths.ibus_socket_file,
+                {"action": "set_trigger_watch", "active": bool(active), "thresholdPct": int(eff_pct)},
+                1.5,
+            )
+            if res.get("ok"):
+                return {
+                    "ok": True,
+                    "active": bool(res.get("active", False)),
+                    "thresholdPct": int(res.get("thresholdPct", eff_pct)),
+                    "device": res.get("device"),
+                }
+        if self._fallback_trigger is None:
+            from .trigger_monitor import NeptuneTriggerMonitor
+
+            self._fallback_trigger = NeptuneTriggerMonitor(self._emit_soft_trigger)
+        return self._fallback_trigger.set_watch(bool(active), eff_pct)
 
     async def set_appearance_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         paths = self._paths()
-        updated = await asyncio.to_thread(update_appearance_config, paths, patch if isinstance(patch, dict) else {})
-        self._trigger_monitor.set_threshold_pct(updated.get("trackpadTriggerSoftPullPct", 35))
+        await asyncio.to_thread(update_appearance_config, paths, patch if isinstance(patch, dict) else {})
+        await self._notify_core_reload(paths)
         return await self.get_state()
 
     async def import_keyboard_wallpaper(self, source_path: str) -> dict[str, Any]:
