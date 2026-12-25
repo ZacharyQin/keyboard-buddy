@@ -3,6 +3,7 @@ import test from "node:test";
 import { Effect, Layer } from "effect";
 import {
   computeAcousticBorderDisplacement,
+  computeSweepAcousticRipple,
   deriveVoiceCosinePalette,
   easeOutQuart,
   evaluateGlimmSweepSample,
@@ -172,10 +173,18 @@ test("Glimm cosine-palette upward inter-key wave sweep propagates bottom-to-top 
   const late = evaluateGlimmSweepSample(0.5, 0.04, 0.46, cyanPal);
   assert.ok(early.yFront > mid.yFront && mid.yFront > late.yFront, "wavefront must travel upward (decreasing v)");
 
-  // Convex horizontal arch: center (u = 0.5) leads left/right edges (u = 0.0) upward by ~0.085
+  // Zero-jitter arch baseline leads center upward by ~0.075, while default jitter adds multi-harmonic spatial & temporal ripples
+  const centerNoJitter = evaluateGlimmSweepSample(0.5, 0.5, 0.2, cyanPal, 14, 0, undefined, 0).yFront;
+  const edgeNoJitter = evaluateGlimmSweepSample(0.0, 0.5, 0.2, cyanPal, 14, 0, undefined, 0).yFront;
+  assert.ok(Math.abs((edgeNoJitter - centerNoJitter) - 0.075) < 1e-3, `arch lead should be ~0.075, got ${edgeNoJitter - centerNoJitter}`);
+
+  const ripplesAcrossCols = Array.from({ length: 16 }, (_, i) =>
+    computeSweepAcousticRipple((i + 1) / 17, 0.25, 0.35),
+  );
+  const minR = Math.min(...ripplesAcrossCols);
+  const maxR = Math.max(...ripplesAcrossCols);
+  assert.ok(maxR - minR > 0.05, `wavefront must undulate across key columns instead of flat line (span=${maxR - minR})`);
   const centerFront = evaluateGlimmSweepSample(0.5, 0.5, 0.2, cyanPal).yFront;
-  const edgeFront = evaluateGlimmSweepSample(0.0, 0.5, 0.2, cyanPal).yFront;
-  assert.ok(Math.abs((edgeFront - centerFront) - 0.085) < 1e-3, `arch lead should be ~0.085, got ${edgeFront - centerFront}`);
 
   // Theme hue lock: cyan crest emphasizes blue/green over red; amber crest emphasizes red/green over blue
   const cyanCrest = evaluateGlimmSweepSample(0.5, centerFront, 0.2, cyanPal);
@@ -203,6 +212,7 @@ test("VoiceBorderWaveformRenderer drives 480ms inter-key stencil & border sweep 
     closePath() {},
     stroke() {
       if (kind === "border") borderDraws += 1;
+      if (kind === "gap") gapDraws += 1;
     },
     quadraticCurveTo() {},
     fill() {
@@ -341,7 +351,7 @@ test("VoiceBorderWaveformRenderer drives 480ms inter-key stencil & border sweep 
   queuedRaf = null;
   cb1(nowMs);
   assert.ok(borderDraws > 10, `expected outer border wavefront segments, got ${borderDraws}`);
-  assert.equal(gapDraws, 1, "expected inter-key stencil drawImage onto .kb-osk-layer-voice");
+  assert.ok(gapDraws >= 5, `expected layered undulating inter-key wave strokes, got ${gapDraws}`);
   assert.equal(panel.getAttribute("data-kb-voice-sweep"), "1");
 
   // Completion frame at +490ms (>= VOICE_COMMIT_SWEEP_MS): cleanly stops rAF and clears sweep attributes

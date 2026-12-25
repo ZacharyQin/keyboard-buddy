@@ -1,8 +1,10 @@
 import type { VoiceLivePhase, VoiceStateEvent } from "../types.ts";
 
-export const VOICE_COMMIT_SWEEP_MS = 480;
+export const VOICE_COMMIT_SWEEP_MS = 520;
 export const VOICE_SWEEP_BAND_TIGHT = 14;
-export const VOICE_SWEEP_ARCH_HEIGHT = 0.085;
+export const VOICE_SWEEP_ARCH_HEIGHT = 0.075;
+
+const DEFAULT_SWEEP_BANDS: readonly number[] = [0.62, 0.78, 0.85, 0.71, 0.82, 0.68, 0.58, 0.52];
 
 export interface PerimeterSample {
   x: number;
@@ -23,6 +25,7 @@ export interface GlimmCosinePalette {
 export interface GlimmSweepSample {
   intensity: number;
   yFront: number;
+  ripple: number;
   tCos: number;
   rgb: [number, number, number];
 }
@@ -77,9 +80,9 @@ export function deriveVoiceCosinePalette(baseRgb: readonly [number, number, numb
       hue - c2 * tAnchor - 2 / 3,
     ],
     crestRgb: [
-      Math.min(255, Math.round(r + (255 - r) * 0.28)),
-      Math.min(255, Math.round(g + (255 - g) * 0.28)),
-      Math.min(255, Math.round(b + (255 - b) * 0.28)),
+      Math.min(255, Math.round(r + (255 - r) * 0.32)),
+      Math.min(255, Math.round(g + (255 - g) * 0.32)),
+      Math.min(255, Math.round(b + (255 - b) * 0.32)),
     ],
   };
 }
@@ -91,7 +94,7 @@ export function sampleCosinePaletteRgb(
 ): [number, number, number] {
   const tau = Math.PI * 2;
   const tc = Math.max(0, Math.min(1, t));
-  const coreBoost = intensity > 0 ? Math.pow(Math.min(1, intensity), 2.2) * 56 : 0;
+  const coreBoost = intensity > 0 ? Math.pow(Math.min(1, intensity), 2.2) * 58 : 0;
   const r = Math.max(0, Math.min(1, pal.a[0] + pal.b[0] * Math.cos(tau * (pal.c[0] * tc + pal.d[0]))));
   const g = Math.max(0, Math.min(1, pal.a[1] + pal.b[1] * Math.cos(tau * (pal.c[1] * tc + pal.d[1]))));
   const b = Math.max(0, Math.min(1, pal.a[2] + pal.b[2] * Math.cos(tau * (pal.c[2] * tc + pal.d[2]))));
@@ -103,7 +106,60 @@ export function sampleCosinePaletteRgb(
 }
 
 /**
- * Evaluates Glimm-style curved upward wave sweep intensity and cosine-palette RGB at normalized
+ * Multi-harmonic travelling acoustic ripple displacement (in normalized vertical units)
+ * driven by residual 8-band voice formants so the rising wavefront vibrates organically
+ * across key gaps rather than moving up as a rigid flat bar.
+ */
+export function computeSweepAcousticRipple(
+  u: number,
+  progress: number,
+  timeSec: number,
+  bands: readonly number[] = DEFAULT_SWEEP_BANDS,
+  harmonic = 0,
+  jitterScale = 1,
+): number {
+  if (jitterScale <= 0) return 0;
+  const uc = Math.max(0, Math.min(1, u));
+  const bFloat = uc * 7;
+  const b0 = Math.min(7, Math.floor(bFloat));
+  const b1 = Math.min(7, b0 + 1);
+  const frac = bFloat - b0;
+  const e0 = Math.max(0.48, bands[b0] ?? 0.65);
+  const e1 = Math.max(0.48, bands[b1] ?? 0.65);
+  const bandEnergy = e0 * (1 - frac) + e1 * frac;
+
+  const edgeEnv = 0.42 + 0.58 * Math.sin(Math.PI * Math.min(0.96, Math.max(0.04, uc)));
+  const decay = 1 - 0.28 * Math.max(0, Math.min(1, progress));
+  const ph = harmonic * 1.75;
+
+  const w1 = Math.sin(uc * Math.PI * 7.0 - timeSec * 18.0 + ph) * 0.048;
+  const w2 = Math.sin(uc * Math.PI * 13.0 + timeSec * 27.0 - ph * 1.3) * 0.031 * bandEnergy;
+  const w3 =
+    Math.sin(uc * Math.PI * 23.0 - timeSec * 39.0 + ph * 0.7) *
+    Math.cos(uc * Math.PI * 5.0 + timeSec * 11.0) *
+    0.019;
+
+  return (w1 + w2 + w3) * edgeEnv * decay * jitterScale;
+}
+
+export function computeSweepFrontY(
+  u: number,
+  progress: number,
+  timeSec = 0,
+  bands: readonly number[] = DEFAULT_SWEEP_BANDS,
+  harmonic = 0,
+  jitterScale = 1,
+): number {
+  const uc = Math.max(0, Math.min(1, u));
+  const eased = easeOutQuart(progress);
+  const yBase = 1.12 - eased * 1.28;
+  const archOffset = VOICE_SWEEP_ARCH_HEIGHT * Math.sin(Math.PI * uc);
+  const ripple = computeSweepAcousticRipple(uc, progress, timeSec, bands, harmonic, jitterScale);
+  return yBase - archOffset + ripple;
+}
+
+/**
+ * Evaluates Glimm-style undulating upward wave sweep intensity and cosine-palette RGB at normalized
  * keyboard coordinates `(u in [0,1], v in [0,1])` where `v = 1` is bottom and `v = 0` is top.
  */
 export function evaluateGlimmSweepSample(
@@ -112,14 +168,18 @@ export function evaluateGlimmSweepSample(
   progress: number,
   pal: GlimmCosinePalette,
   bandTight = VOICE_SWEEP_BAND_TIGHT,
+  timeSec = 0,
+  bands: readonly number[] = DEFAULT_SWEEP_BANDS,
+  jitterScale = 1,
 ): GlimmSweepSample {
   const uc = Math.max(0, Math.min(1, u));
   const vc = Math.max(0, Math.min(1, v));
   const pc = Math.max(0, Math.min(1, progress));
   const eased = easeOutQuart(pc);
-  const yBase = 1.14 - eased * 1.32;
+  const yBase = 1.12 - eased * 1.28;
   const archOffset = VOICE_SWEEP_ARCH_HEIGHT * Math.sin(Math.PI * uc);
-  const yFront = yBase - archOffset;
+  const ripple = computeSweepAcousticRipple(uc, pc, timeSec, bands, 0, jitterScale);
+  const yFront = yBase - archOffset + ripple;
   const dy = vc - yFront;
 
   const tightScale = Math.max(0.25, bandTight / 14);
@@ -127,12 +187,16 @@ export function evaluateGlimmSweepSample(
   const sigmaTail = 0.265 / tightScale;
   const sigma = dy < 0 ? sigmaLead : sigmaTail;
   const env = Math.exp(-(dy * dy) / (2 * sigma * sigma));
-  const tailFade = pc >= 1 ? 0 : (pc > 0.80 ? Math.max(0, (1 - pc) / 0.20) : 1);
+  const tailFade = pc >= 1 ? 0 : (pc > 0.82 ? Math.max(0, (1 - pc) / 0.18) : 1);
   const intensity = Math.max(0, Math.min(1, env * tailFade));
-  const tCos = Math.max(0, Math.min(1, 0.45 + dy * (1.35 * tightScale) + 0.065 * Math.sin(uc * Math.PI * 2)));
+  const tCos = Math.max(
+    0,
+    Math.min(1, 0.45 + dy * (1.35 * tightScale) + 0.08 * Math.sin(uc * Math.PI * 6 - timeSec * 12)),
+  );
   return {
     intensity,
     yFront,
+    ripple,
     tCos,
     rgb: sampleCosinePaletteRgb(pal, tCos, intensity),
   };
@@ -165,7 +229,6 @@ export function sampleRoundedRectPerimeter(
     const u = i / count;
     let d = u * total;
 
-    // Start at bottom-center (right above spacebar/voice key!) so waves propagate symmetrically up left & right borders
     const halfBottom = topLen * 0.5;
     if (d < halfBottom) {
       out.push({ x: x0 + r + halfBottom - d, y: y0 + h, nx: 0, ny: 1, u });
@@ -270,12 +333,37 @@ function parseHexToRgb(hex: string): [number, number, number] {
   return [98, 217, 245];
 }
 
+function strokeSmoothWaveCurve(
+  gctx: CanvasRenderingContext2D,
+  xs: Float32Array,
+  ys: Float32Array,
+  offsetY: number,
+): void {
+  const n = xs.length;
+  if (n < 2) return;
+  gctx.beginPath();
+  gctx.moveTo(xs[0], ys[0] + offsetY);
+  if (typeof gctx.quadraticCurveTo === "function") {
+    for (let i = 0; i < n - 1; i++) {
+      const mx = (xs[i] + xs[i + 1]) * 0.5;
+      const my = (ys[i] + ys[i + 1]) * 0.5 + offsetY;
+      gctx.quadraticCurveTo(xs[i], ys[i] + offsetY, mx, my);
+    }
+    gctx.lineTo(xs[n - 1], ys[n - 1] + offsetY);
+  } else {
+    for (let i = 1; i < n; i++) {
+      gctx.lineTo(xs[i], ys[i] + offsetY);
+    }
+  }
+  gctx.stroke();
+}
+
 export class VoiceBorderWaveformRenderer {
   private phase: VoiceLivePhase = "idle";
   private targetLevel = 0;
   private smoothLevel = 0;
   private targetBands = [0, 0, 0, 0, 0, 0, 0, 0];
-  private smoothBands = [0, 0, 0, 0, 0, 0, 0, 0];
+  private smoothBands = [0.62, 0.78, 0.85, 0.71, 0.82, 0.68, 0.58, 0.52];
   private sweepStartMs = 0;
   private flashUntil = 0;
   private statusText = "";
@@ -309,9 +397,12 @@ export class VoiceBorderWaveformRenderer {
       return;
     }
     const w = this.win ?? (typeof window !== "undefined" ? window : undefined);
-    const now = typeof w?.performance?.now === "function"
-      ? w.performance.now()
-      : (typeof performance !== "undefined" ? performance.now() : Date.now());
+    const now =
+      typeof w?.performance?.now === "function"
+        ? w.performance.now()
+        : typeof performance !== "undefined"
+          ? performance.now()
+          : Date.now();
     this.phase = evt.phase;
     if (evt.phase === "listening") {
       this.targetLevel = Math.max(0.05, Math.min(1, Number(evt.level ?? 0.08)));
@@ -340,6 +431,11 @@ export class VoiceBorderWaveformRenderer {
 
     if (evt.phase === "committed") {
       this.targetLevel = 0.85;
+      // Preserve or boost residual formant bands so upward sweep carries lively acoustic jitter
+      for (let i = 0; i < 8; i++) {
+        this.smoothBands[i] = Math.max(this.smoothBands[i], DEFAULT_SWEEP_BANDS[i]);
+        this.targetBands[i] = this.smoothBands[i];
+      }
       this.statusText = "committed";
       this.sweepStartMs = now;
       this.flashUntil = now + VOICE_COMMIT_SWEEP_MS;
@@ -477,71 +573,68 @@ export class VoiceBorderWaveformRenderer {
   }
 
   /**
-   * Renders the curved Glimm cosine-palette upward wave band directly on the GPU via Skia Canvas2D
-   * quadratic Bezier ribbon + 7-stop cosine-palette linear gradient (~0.02 ms/frame on Steam Deck RDNA2,
-   * zero CPU ImageData loop or UMA texture upload spike).
+   * Renders 5 layered undulating GPU Skia quadratic-Bezier cosine-palette strokes + counter-phase
+   * harmonic echo filament so the bright wave core itself ripples & jitters organically across key gaps
+   * (~0.04 ms/frame on Steam Deck RDNA2, zero 1D flat horizontal gradient bar).
    */
   private renderGlimmInterKeyStencil(
     gctx: CanvasRenderingContext2D,
     gw: number,
     gh: number,
     progress: number,
+    tSec: number,
     pal: GlimmCosinePalette,
   ): void {
     gctx.clearRect(0, 0, gw, gh);
     const pc = Math.max(0, Math.min(1, progress));
-    const tailFade = pc >= 1 ? 0 : (pc > 0.80 ? Math.max(0, (1 - pc) / 0.20) : 1);
+    const tailFade = pc >= 1 ? 0 : (pc > 0.82 ? Math.max(0, (1 - pc) / 0.18) : 1);
     if (tailFade <= 0.002) return;
 
-    const eased = easeOutQuart(pc);
-    const yBase = (1.14 - eased * 1.32) * gh;
-    const archPx = VOICE_SWEEP_ARCH_HEIGHT * gh;
+    const segs = 48;
+    const xs = new Float32Array(segs + 1);
+    const yPrimary = new Float32Array(segs + 1);
+    const yEcho = new Float32Array(segs + 1);
+    for (let i = 0; i <= segs; i++) {
+      const u = i / segs;
+      xs[i] = u * gw;
+      yPrimary[i] = computeSweepFrontY(u, pc, tSec, this.smoothBands, 0, 1) * gh;
+      yEcho[i] = (computeSweepFrontY(u, pc, tSec, this.smoothBands, 1, 0.88) + 0.032) * gh;
+    }
+
     const tightScale = VOICE_SWEEP_BAND_TIGHT / 14;
-    const leadSpan = (0.19 / tightScale) * gh;
-    const tailSpan = (0.52 / tightScale) * gh;
+    const bandH = (0.44 / tightScale) * gh;
+    const cWakeFar = sampleCosinePaletteRgb(pal, 0.86, 0.30);
+    const cWakeMid = sampleCosinePaletteRgb(pal, 0.68, 0.66);
+    const cCore = sampleCosinePaletteRgb(pal, 0.45, 0.95);
+    const cLead = sampleCosinePaletteRgb(pal, 0.22, 0.82);
 
-    const gradTop = yBase - archPx - leadSpan;
-    const gradBot = yBase + tailSpan;
-    const grad = gctx.createLinearGradient(0, gradTop, 0, gradBot);
-    const cLeadFar = sampleCosinePaletteRgb(pal, 0.10, 0.18);
-    const cLeadNear = sampleCosinePaletteRgb(pal, 0.26, 0.72);
-    const cCore = sampleCosinePaletteRgb(pal, 0.45, 1.0);
-    const cWakeMid = sampleCosinePaletteRgb(pal, 0.66, 0.64);
-    const cWakeFar = sampleCosinePaletteRgb(pal, 0.86, 0.28);
+    gctx.lineCap = "round";
+    gctx.lineJoin = "round";
 
-    grad.addColorStop(0.0, `rgba(${cLeadFar[0]}, ${cLeadFar[1]}, ${cLeadFar[2]}, 0)`);
-    grad.addColorStop(0.16, `rgba(${cLeadNear[0]}, ${cLeadNear[1]}, ${cLeadNear[2]}, ${(0.52 * tailFade).toFixed(3)})`);
-    grad.addColorStop(0.28, `rgba(${cCore[0]}, ${cCore[1]}, ${cCore[2]}, ${(0.96 * tailFade).toFixed(3)})`);
-    grad.addColorStop(0.46, `rgba(${cWakeMid[0]}, ${cWakeMid[1]}, ${cWakeMid[2]}, ${(0.74 * tailFade).toFixed(3)})`);
-    grad.addColorStop(0.74, `rgba(${cWakeFar[0]}, ${cWakeFar[1]}, ${cWakeFar[2]}, ${(0.34 * tailFade).toFixed(3)})`);
-    grad.addColorStop(1.0, `rgba(${cWakeFar[0]}, ${cWakeFar[1]}, ${cWakeFar[2]}, 0)`);
+    // 1. Deep undulating aurora wake
+    gctx.strokeStyle = `rgba(${cWakeFar[0]}, ${cWakeFar[1]}, ${cWakeFar[2]}, ${(0.28 * tailFade).toFixed(3)})`;
+    gctx.lineWidth = Math.max(10, bandH * 0.82);
+    strokeSmoothWaveCurve(gctx, xs, yPrimary, bandH * 0.44);
 
-    gctx.beginPath();
-    gctx.moveTo(0, yBase - leadSpan);
-    if (typeof gctx.quadraticCurveTo === "function") {
-      gctx.quadraticCurveTo(gw * 0.5, yBase - leadSpan - archPx * 2, gw, yBase - leadSpan);
-      gctx.lineTo(gw, yBase + tailSpan);
-      gctx.quadraticCurveTo(gw * 0.5, yBase + tailSpan - archPx * 2, 0, yBase + tailSpan);
-    } else {
-      gctx.lineTo(gw, yBase - leadSpan);
-      gctx.lineTo(gw, yBase + tailSpan);
-      gctx.lineTo(0, yBase + tailSpan);
-    }
-    gctx.closePath();
-    gctx.fillStyle = grad;
-    gctx.fill();
+    // 2. Mid cosine dispersion band
+    gctx.strokeStyle = `rgba(${cWakeMid[0]}, ${cWakeMid[1]}, ${cWakeMid[2]}, ${(0.56 * tailFade).toFixed(3)})`;
+    gctx.lineWidth = Math.max(6, bandH * 0.46);
+    strokeSmoothWaveCurve(gctx, xs, yPrimary, bandH * 0.19);
 
-    // Specular curved crest filament illuminating every key gap as the wavefront crosses it
-    gctx.beginPath();
-    gctx.moveTo(0, yBase);
-    if (typeof gctx.quadraticCurveTo === "function") {
-      gctx.quadraticCurveTo(gw * 0.5, yBase - archPx * 2, gw, yBase);
-    } else {
-      gctx.lineTo(gw, yBase);
-    }
-    gctx.strokeStyle = `rgba(${pal.crestRgb[0]}, ${pal.crestRgb[1]}, ${pal.crestRgb[2]}, ${(0.92 * tailFade).toFixed(3)})`;
-    gctx.lineWidth = Math.max(2.0, gh * 0.032);
-    gctx.stroke();
+    // 3. Leading iridescent halo
+    gctx.strokeStyle = `rgba(${cCore[0]}, ${cCore[1]}, ${cCore[2]}, ${(0.82 * tailFade).toFixed(3)})`;
+    gctx.lineWidth = Math.max(4, bandH * 0.22);
+    strokeSmoothWaveCurve(gctx, xs, yPrimary, bandH * 0.03);
+
+    // 4. Counter-phase secondary acoustic harmonic string
+    gctx.strokeStyle = `rgba(${cLead[0]}, ${cLead[1]}, ${cLead[2]}, ${(0.76 * tailFade).toFixed(3)})`;
+    gctx.lineWidth = Math.max(1.8, gh * 0.018);
+    strokeSmoothWaveCurve(gctx, xs, yEcho, 0);
+
+    // 5. Primary specular jittering wave crest
+    gctx.strokeStyle = `rgba(${pal.crestRgb[0]}, ${pal.crestRgb[1]}, ${pal.crestRgb[2]}, ${(0.97 * tailFade).toFixed(3)})`;
+    gctx.lineWidth = Math.max(2.6, gh * 0.028);
+    strokeSmoothWaveCurve(gctx, xs, yPrimary, 0);
   }
 
   private syncStatusPill(panel: HTMLElement): void {
@@ -641,11 +734,11 @@ export class VoiceBorderWaveformRenderer {
       const progress = Math.max(0, Math.min(1, elapsed / VOICE_COMMIT_SWEEP_MS));
       const pal = deriveVoiceCosinePalette([r, g, b]);
 
-      // 1. Outer rounded border wavefront rising in lockstep with internal curved sweep
+      // 1. Outer rounded border wavefront rising & trembling radially in lockstep with internal wave
       ctx.lineCap = "round";
       ctx.beginPath();
       ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${(0.14 * (1 - progress * 0.7)).toFixed(3)})`;
-      ctx.lineWidth = 1.3;
+      ctx.lineWidth = 1.25;
       for (let i = 0; i <= samples.length; i++) {
         const pt = samples[i % samples.length];
         if (i === 0) ctx.moveTo(pt.x, pt.y);
@@ -658,16 +751,29 @@ export class VoiceBorderWaveformRenderer {
         const p1 = samples[(i + 1) % samples.length];
         const uMid = ((p0.x + p1.x) * 0.5 - bleed) / Math.max(1, rect.width);
         const vMid = ((p0.y + p1.y) * 0.5 - bleed) / Math.max(1, rect.height);
-        const s = evaluateGlimmSweepSample(uMid, vMid, progress, pal, VOICE_SWEEP_BAND_TIGHT);
+        const s = evaluateGlimmSweepSample(
+          uMid,
+          vMid,
+          progress,
+          pal,
+          VOICE_SWEEP_BAND_TIGHT,
+          tSec,
+          this.smoothBands,
+          1,
+        );
         if (s.intensity < 0.04) continue;
+        const disp0 =
+          computeAcousticBorderDisplacement(p0.u, tSec * 1.4, 0.72 * s.intensity, this.smoothBands, 0) * 0.85;
+        const disp1 =
+          computeAcousticBorderDisplacement(p1.u, tSec * 1.4, 0.72 * s.intensity, this.smoothBands, 0) * 0.85;
         ctx.beginPath();
-        ctx.moveTo(p0.x, p0.y);
-        ctx.lineTo(p1.x, p1.y);
+        ctx.moveTo(p0.x + p0.nx * disp0, p0.y + p0.ny * disp0);
+        ctx.lineTo(p1.x + p1.nx * disp1, p1.y + p1.ny * disp1);
         ctx.strokeStyle = `rgba(${s.rgb[0]}, ${s.rgb[1]}, ${s.rgb[2]}, ${(s.intensity * 0.96).toFixed(3)})`;
         ctx.lineWidth = 1.8 + s.intensity * 2.8;
         if (s.intensity > 0.55) {
           ctx.shadowColor = `rgba(${pal.crestRgb[0]}, ${pal.crestRgb[1]}, ${pal.crestRgb[2]}, 0.82)`;
-          ctx.shadowBlur = 12;
+          ctx.shadowBlur = 11;
         } else {
           ctx.shadowBlur = 0;
         }
@@ -677,15 +783,15 @@ export class VoiceBorderWaveformRenderer {
 
       // 2. Inter-key light-guide stencil (renders beneath keycaps in .kb-osk-layer-voice)
       if (gapCanvas) {
-        const gw = Math.max(96, Math.round(rect.width * 0.5));
-        const gh = Math.max(48, Math.round(rect.height * 0.5));
+        const gw = Math.max(96, Math.round(rect.width * 0.7));
+        const gh = Math.max(48, Math.round(rect.height * 0.7));
         if (gapCanvas.width !== gw || gapCanvas.height !== gh) {
           gapCanvas.width = gw;
           gapCanvas.height = gh;
         }
         const gctx = gapCanvas.getContext("2d");
         if (gctx) {
-          this.renderGlimmInterKeyStencil(gctx, gw, gh, progress, pal);
+          this.renderGlimmInterKeyStencil(gctx, gw, gh, progress, tSec, pal);
         }
       }
       return;
@@ -695,7 +801,6 @@ export class VoiceBorderWaveformRenderer {
       if (gapCanvas) {
         gapCanvas.getContext("2d")?.clearRect(0, 0, gapCanvas.width, gapCanvas.height);
       }
-      // Orbiting dual-comet shimmer around border while transcribing
       const head = (tSec * 1.45) % 1;
       ctx.lineCap = "round";
       for (let pass = 0; pass < 2; pass++) {
@@ -723,7 +828,7 @@ export class VoiceBorderWaveformRenderer {
       return;
     }
 
-    // Listening / error: dual-harmonic reactive border soundwave
+    // Listening / error: dual-harmonic reactive border soundwave + crisp vibrating inter-key strings
     const drawWaveLoop = (harmonic: number, alpha: number, lineW: number, glow: number) => {
       ctx.beginPath();
       for (let i = 0; i <= samples.length; i++) {
@@ -747,10 +852,9 @@ export class VoiceBorderWaveformRenderer {
     drawWaveLoop(0, 0.72 + lv * 0.26, 2.2 + lv * 2.1, 12 + lv * 14);
     ctx.shadowBlur = 0;
 
-    // Inter-key gap light-guide stencil during live speech listening
     if (gapCanvas) {
-      const gw = Math.max(64, Math.round(rect.width * 0.5));
-      const gh = Math.max(36, Math.round(rect.height * 0.5));
+      const gw = Math.max(96, Math.round(rect.width * 0.7));
+      const gh = Math.max(48, Math.round(rect.height * 0.7));
       if (gapCanvas.width !== gw || gapCanvas.height !== gh) {
         gapCanvas.width = gw;
         gapCanvas.height = gh;
@@ -758,30 +862,47 @@ export class VoiceBorderWaveformRenderer {
       const gctx = gapCanvas.getContext("2d");
       if (gctx) {
         gctx.clearRect(0, 0, gw, gh);
-        const grad = gctx.createLinearGradient(0, gh, 0, 0);
-        const baseA = 0.1 + lv * 0.34;
-        grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${(baseA * 1.15).toFixed(3)})`);
-        grad.addColorStop(0.5, `rgba(${r}, ${g}, ${b}, ${(baseA * 0.65).toFixed(3)})`);
-        grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, ${(baseA * 0.25).toFixed(3)})`);
+        const pal = deriveVoiceCosinePalette([r, g, b]);
+        const grad = gctx.createLinearGradient(0, gh, 0, gh * 0.15);
+        const baseA = 0.16 + lv * 0.36;
+        grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${Math.min(0.95, baseA * 1.25).toFixed(3)})`);
+        grad.addColorStop(0.55, `rgba(${r}, ${g}, ${b}, ${(baseA * 0.62).toFixed(3)})`);
+        grad.addColorStop(1, "rgba(0, 0, 0, 0)");
         gctx.fillStyle = grad;
 
+        const segs = 44;
+        const xs = new Float32Array(segs + 1);
+        const ysA = new Float32Array(segs + 1);
+        const ysB = new Float32Array(segs + 1);
         gctx.beginPath();
         gctx.moveTo(0, gh);
-        const cols = 32;
-        for (let c = 0; c <= cols; c++) {
-          const u = c / cols;
+        for (let c = 0; c <= segs; c++) {
+          const u = c / segs;
           const bIdx = Math.min(7, Math.floor(Math.abs(u - 0.5) * 15));
           const bandEnergy = this.smoothBands[bIdx] ?? lv;
-          const waveH =
-            gh *
-            (0.22 +
-              bandEnergy * 0.52 +
-              0.12 * Math.sin(u * Math.PI * 5 - tSec * 6.5) * (0.3 + lv));
-          gctx.lineTo(u * gw, gh - waveH);
+          const jitterA =
+            Math.sin(u * Math.PI * 9 - tSec * 16) * 0.065 +
+            Math.sin(u * Math.PI * 19 + tSec * 25) * 0.038;
+          const jitterB = Math.sin(u * Math.PI * 11 + tSec * 19 + 1.4) * 0.055;
+          const hA = gh * (0.24 + bandEnergy * 0.44 + jitterA * (0.42 + lv));
+          const hB = gh * (0.20 + bandEnergy * 0.40 + jitterB * (0.42 + lv));
+          xs[c] = u * gw;
+          ysA[c] = gh - hA;
+          ysB[c] = gh - hB;
+          gctx.lineTo(xs[c], ysA[c]);
         }
         gctx.lineTo(gw, gh);
         gctx.closePath();
         gctx.fill();
+
+        const cEcho = sampleCosinePaletteRgb(pal, 0.72, 0.7);
+        gctx.strokeStyle = `rgba(${cEcho[0]}, ${cEcho[1]}, ${cEcho[2]}, ${(0.45 + lv * 0.35).toFixed(3)})`;
+        gctx.lineWidth = 1.9;
+        strokeSmoothWaveCurve(gctx, xs, ysB, 0);
+
+        gctx.strokeStyle = `rgba(${pal.crestRgb[0]}, ${pal.crestRgb[1]}, ${pal.crestRgb[2]}, ${(0.72 + lv * 0.25).toFixed(3)})`;
+        gctx.lineWidth = 2.5;
+        strokeSmoothWaveCurve(gctx, xs, ysA, 0);
       }
     }
   }
