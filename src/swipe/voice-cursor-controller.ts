@@ -9,6 +9,7 @@ import type {
 } from "../types.ts";
 import {
   asRecord,
+  discoverDocuments,
   isSensitiveInputContext,
   normalizePadButtonArgs,
   unregisterSubscription,
@@ -245,6 +246,157 @@ export function resolveVoiceHoldKeyElement(
 }
 
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  "button",
+  "checkbox",
+  "color",
+  "file",
+  "hidden",
+  "image",
+  "radio",
+  "range",
+  "reset",
+  "submit",
+]);
+
+export function isEditableTextTarget(el: unknown): boolean {
+  const rec = asRecord(el);
+  if (!rec) return false;
+  const tag = String(rec.nodeName ?? rec.tagName ?? "").toUpperCase();
+  if (tag === "TEXTAREA") return !rec.disabled;
+  if (tag === "INPUT") {
+    if (rec.disabled) return false;
+    const rawType = String(rec.type ?? rec.getAttribute?.("type") ?? "text")
+      .trim()
+      .toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(rawType);
+  }
+  if (rec.isContentEditable === true) return true;
+  if (typeof rec.hasAttribute === "function" && rec.hasAttribute("contenteditable")) {
+    const attr = String(rec.getAttribute?.("contenteditable") ?? "").trim().toLowerCase();
+    return attr !== "false";
+  }
+  return false;
+}
+
+/**
+ * Moves the caret or selection strictly within `[0, value.length]` of a focused DOM `<input>`,
+ * `<textarea>`, or `[contenteditable]` element WITHOUT emitting synthetic OS `ArrowLeft`/`ArrowRight`
+ * key events that SteamUI's `CKeyboardNavigationSource.TranslateKey` would convert into `DIR_LEFT` /
+ * `DIR_RIGHT` spatial focus navigation at text boundaries (which blurs the input and closes the OSK).
+ */
+export function applyClampedDomCursorStep(
+  el: unknown,
+  steps: number,
+  shifted = false,
+): "handled" | "unhandled" {
+  if (!isEditableTextTarget(el)) return "unhandled";
+  const rec = asRecord(el)!;
+  const tag = String(rec.nodeName ?? rec.tagName ?? "").toUpperCase();
+
+  if (tag === "INPUT" || tag === "TEXTAREA") {
+    try {
+      if (typeof rec.selectionStart === "number" && typeof rec.setSelectionRange === "function") {
+        const val = typeof rec.value === "string" ? rec.value : "";
+        const len = val.length;
+        const start = Math.max(0, Math.min(len, rec.selectionStart));
+        const end = Math.max(
+          start,
+          Math.min(len, typeof rec.selectionEnd === "number" ? rec.selectionEnd : start),
+        );
+        if (steps === 0) return "handled";
+
+        if (!shifted) {
+          const target =
+            steps < 0
+              ? start !== end
+                ? Math.max(0, start + steps + 1)
+                : Math.max(0, start + steps)
+              : start !== end
+                ? Math.min(len, end + steps - 1)
+                : Math.min(len, end + steps);
+          if (target !== start || target !== end) {
+            rec.setSelectionRange(target, target, "none");
+          }
+          // Even when already at boundary (0 or len), return "handled" so excess steps NEVER escape!
+          return "handled";
+        }
+
+        const dir = rec.selectionDirection === "backward" ? "backward" : "forward";
+        const anchor = start === end ? start : dir === "backward" ? end : start;
+        const active = start === end ? end : dir === "backward" ? start : end;
+        const nextActive = Math.max(0, Math.min(len, active + steps));
+        const nextStart = Math.min(anchor, nextActive);
+        const nextEnd = Math.max(anchor, nextActive);
+        const nextDir = nextActive < anchor ? "backward" : nextActive > anchor ? "forward" : "none";
+        if (nextStart !== start || nextEnd !== end || nextDir !== rec.selectionDirection) {
+          rec.setSelectionRange(nextStart, nextEnd, nextDir);
+        }
+        return "handled";
+      }
+    } catch {
+      /* e.g. <input type="email"> throws or returns null on selectionStart in Blink; fall through to Selection.modify */
+    }
+  }
+
+  // Fallback for [contenteditable] or non-selectionStart inputs (<input type="email">)
+  try {
+    const sel = asRecord(asRecord(rec.ownerDocument)?.defaultView)?.getSelection?.();
+    if (sel && typeof sel.modify === "function") {
+      const count = Math.min(16, Math.abs(steps));
+      const alter = shifted ? "extend" : "move";
+      const direction = steps < 0 ? "backward" : "forward";
+      for (let i = 0; i < count; i++) {
+        sel.modify(alter, direction, "character");
+      }
+      return "handled";
+    }
+  } catch {
+    /* fall through */
+  }
+
+  return "unhandled";
+}
+
+function unwrapDeepActiveElement(doc: Document | undefined | null): Element | undefined {
+  let cur: Element | null | undefined = doc?.activeElement;
+  let depth = 0;
+  while (cur && depth < 6) {
+    const sr = (cur as HTMLElement).shadowRoot;
+    if (sr?.activeElement && sr.activeElement !== cur) {
+      cur = sr.activeElement;
+      depth += 1;
+    } else {
+      break;
+    }
+  }
+  return cur ?? undefined;
+}
+
+export function resolveFocusedEditableElement(
+  binding: KeyboardBinding,
+  panel?: HTMLElement,
+): Element | undefined {
+  const mgr = asRecord(binding.manager);
+  const directInput = asRecord(mgr?.m_ActiveElementProps)?.m_elInput;
+  if (isEditableTextTarget(directInput)) return directInput as Element;
+
+  const candidateDocs = new Set<Document>();
+  if (panel?.ownerDocument?.nodeType === 9) candidateDocs.add(panel.ownerDocument);
+  if (binding.root?.ownerDocument?.nodeType === 9) candidateDocs.add(binding.root.ownerDocument);
+  const ownerDoc = asRecord(mgr?.m_ownerWindow)?.document as Document | undefined;
+  if (ownerDoc?.nodeType === 9) candidateDocs.add(ownerDoc);
+  for (const d of discoverDocuments()) {
+    candidateDocs.add(d);
+  }
+
+  for (const d of candidateDocs) {
+    const active = unwrapDeepActiveElement(d);
+    if (isEditableTextTarget(active)) return active;
+  }
+  return undefined;
+}
+
 const VOICE_CURSOR_DOC_CSS = `
 [data-kb-voice-active="1"], [data-kb-cursor-scrub="1"] {
   position: relative;
@@ -292,7 +444,7 @@ const VOICE_CURSOR_DOC_CSS = `
   letter-spacing: 0.04em;
   color: #e9f9ff;
   background: rgba(12, 18, 28, 0.88);
-  border: 1px solid rgba(98, 217, 245, 0.55);
+  border: 1px solid rgba(98, 217, 245, 0.26);
   box-shadow: 0 3px 12px rgba(0, 0, 0, 0.45);
   pointer-events: none;
   z-index: 22;
@@ -301,7 +453,7 @@ const VOICE_CURSOR_DOC_CSS = `
   transition: opacity 140ms ease, transform 140ms ease;
 }
 .kb-osk-voice-pill[data-kb-open="1"] {
-  opacity: 1;
+  opacity: 0.74;
   transform: translateY(0);
 }
 .kb-osk-voice-pill[data-kb-tone="err"] {
@@ -388,6 +540,7 @@ export class VoiceAndCursorController {
   setState(state?: PluginState): void {
     if (this.disposed) return;
     this.state = state;
+    this.waveform.setOpacityPct(state?.voice?.waveformOpacityPct);
     if (state?.voice && !state.voice.enabled && this.pttHeld) {
       this.cancelVoicePtt();
     }
@@ -491,12 +644,37 @@ export class VoiceAndCursorController {
     return r.width > 40 && r.height > 40;
   }
 
-  private dispatchArrowSteps(binding: KeyboardBinding, steps: number): void {
+  private dispatchArrowSteps(binding: KeyboardBinding, panel: HTMLElement, steps: number): void {
     if (steps === 0) return;
-    const key = steps > 0 ? "ArrowRight" : "ArrowLeft";
-    const count = Math.min(16, Math.abs(steps));
+    const clampedSteps = steps > 0 ? Math.min(16, steps) : Math.max(-16, steps);
     const shiftState = Number(asRecord(asRecord(binding.keyboard.state)?.toggleStates)?.Shift ?? 0);
     const shifted = shiftState > 0;
+
+    // Layer 1: Direct synchronous clamped DOM selection update (0ms lag, hard-clamped to [0, value.length])
+    const editable = resolveFocusedEditableElement(binding, panel);
+    if (editable && applyClampedDomCursorStep(editable, clampedSteps, shifted) === "handled") {
+      return;
+    }
+
+    const key = clampedSteps > 0 ? "ArrowRight" : "ArrowLeft";
+    const count = Math.abs(clampedSteps);
+
+    // Layer 2: Direct virtual buffer callback (e.g. VR/custom SteamUI text buffers that clamp in JS)
+    const mgr = asRecord(binding.manager);
+    const customOnText =
+      mgr?.m_fnVROnTextEnteredOverride ?? asRecord(mgr?.m_ActiveElementProps)?.onTextEntered;
+    if (typeof customOnText === "function") {
+      for (let i = 0; i < count; i++) {
+        try {
+          customOnText(key);
+        } catch {
+          /* isolate */
+        }
+      }
+      return;
+    }
+
+    // Layer 3: External BrowserView / XWayland StandaloneKeyboard (protected by scrub focus shield)
     for (let i = 0; i < count; i++) {
       try {
         binding.manager.HandleVirtualKeyDown(key, shifted);
@@ -561,9 +739,69 @@ export class VoiceAndCursorController {
       right: { x: 0, y: 0 },
     };
 
+    let scrubShieldReleaseTimer: ReturnType<typeof setTimeout> | undefined;
+    const activeShieldSpans = new Set<HTMLElement>();
+
+    const onBoundaryKeyDownCapture = (ev: KeyboardEvent) => {
+      if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+      const target = ev.target;
+      if (!isEditableTextTarget(target)) return;
+      const rec = asRecord(target);
+      if (rec && typeof rec.selectionStart === "number") {
+        const len = typeof rec.value === "string" ? rec.value.length : 0;
+        const s = rec.selectionStart;
+        const e = typeof rec.selectionEnd === "number" ? rec.selectionEnd : s;
+        if ((ev.key === "ArrowLeft" && s <= 0 && e <= 0) || (ev.key === "ArrowRight" && s >= len && e >= len)) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+        }
+      }
+    };
+
+    const releaseScrubFocusShield = () => {
+      if (scrubShieldReleaseTimer !== undefined) {
+        clearTimeout(scrubShieldReleaseTimer);
+        scrubShieldReleaseTimer = undefined;
+      }
+      for (const sp of Array.from(activeShieldSpans)) {
+        sp.ownerDocument?.removeEventListener("keydown", onBoundaryKeyDownCapture, true);
+        sp.remove();
+      }
+      activeShieldSpans.clear();
+    };
+
+    const engageScrubFocusShield = () => {
+      if (scrubShieldReleaseTimer !== undefined) {
+        clearTimeout(scrubShieldReleaseTimer);
+        scrubShieldReleaseTimer = undefined;
+      }
+      const docs = new Set<Document>([doc, ...discoverDocuments()]);
+      const ownerDoc = asRecord(asRecord(binding.manager)?.m_ownerWindow)?.document as Document | undefined;
+      if (ownerDoc?.nodeType === 9) docs.add(ownerDoc);
+      for (const d of docs) {
+        if (d.querySelector('[data-kb-injected="scrub-guard"]')) continue;
+        const guard = d.createElement("span");
+        // Satisfies SteamUI BShouldSwallowEventForTextInputWorkaround: .gpfocus + class containing "virtualkeyboard"
+        guard.className = "gpfocus virtualkeyboard_kb_scrub_guard";
+        guard.setAttribute("data-kb-injected", "scrub-guard");
+        guard.setAttribute("aria-hidden", "true");
+        guard.style.display = "none";
+        const host = d === doc ? panel : (d.body || d.documentElement);
+        host?.appendChild(guard);
+        d.addEventListener("keydown", onBoundaryKeyDownCapture, true);
+        activeShieldSpans.add(guard);
+      }
+    };
+
     const setScrubVisual = (on: boolean) => {
-      if (on) panel.setAttribute("data-kb-cursor-scrub", "1");
-      else panel.removeAttribute("data-kb-cursor-scrub");
+      if (on) {
+        panel.setAttribute("data-kb-cursor-scrub", "1");
+        engageScrubFocusShield();
+      } else {
+        panel.removeAttribute("data-kb-cursor-scrub");
+        if (scrubShieldReleaseTimer !== undefined) clearTimeout(scrubShieldReleaseTimer);
+        scrubShieldReleaseTimer = setTimeout(releaseScrubFocusShield, 220);
+      }
     };
 
     const hasImeCandidates = (): boolean =>
@@ -629,7 +867,7 @@ export class VoiceAndCursorController {
             setScrubVisual(true);
           }
           if (touchSpace.isLatched()) {
-            if (res.steps !== 0) this.dispatchArrowSteps(binding, res.steps);
+            if (res.steps !== 0) this.dispatchArrowSteps(binding, panel, res.steps);
             ev.stopImmediatePropagation();
             ev.preventDefault();
           }
@@ -777,7 +1015,7 @@ export class VoiceAndCursorController {
                 setScrubVisual(true);
               }
               if (padSpace.isLatched() && res.steps !== 0) {
-                this.dispatchArrowSteps(binding, res.steps);
+                this.dispatchArrowSteps(binding, panel, res.steps);
               }
             }
           }),
@@ -862,7 +1100,8 @@ export class VoiceAndCursorController {
       clearTimer(touchVoiceTimer);
       clearTimer(padSpaceTimer);
       clearTimer(padVoiceTimer);
-      setScrubVisual(false);
+      panel.removeAttribute("data-kb-cursor-scrub");
+      releaseScrubFocusShield();
       doc.removeEventListener("touchstart", onTouchStart, true);
       doc.removeEventListener("touchmove", onTouchMove, true);
       doc.removeEventListener("touchend", onTouchEnd, true);

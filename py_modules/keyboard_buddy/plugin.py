@@ -129,6 +129,12 @@ def _normalize_voice_state(paths: KBPaths, state: dict[str, Any]) -> dict[str, A
     if shortcut not in _VALID_VOICE_SHORTCUTS:
         shortcut = "both"
 
+    try:
+        raw_opacity = int(v.get("waveformOpacityPct", 38))
+    except (TypeError, ValueError):
+        raw_opacity = 38
+    waveform_opacity_pct = max(10, min(100, raw_opacity))
+
     has_key, preview = _read_voice_secret_preview(paths)
     return {
         "enabled": bool(v.get("enabled", True)),
@@ -139,6 +145,7 @@ def _normalize_voice_state(paths: KBPaths, state: dict[str, Any]) -> dict[str, A
         "holdKey": hold_key,
         "physicalShortcut": shortcut,
         "waveformEnabled": bool(v.get("waveformEnabled", True)),
+        "waveformOpacityPct": waveform_opacity_pct,
         "spaceCursorEnabled": bool(v.get("spaceCursorEnabled", True)),
         "hasApiKey": has_key,
         "apiKeyPreview": preview,
@@ -1177,6 +1184,11 @@ class Plugin:
             merged["holdKey"] = str(p["holdKey"]).strip()
         if "physicalShortcut" in p and str(p["physicalShortcut"]).strip() in _VALID_VOICE_SHORTCUTS:
             merged["physicalShortcut"] = str(p["physicalShortcut"]).strip()
+        if "waveformOpacityPct" in p and p["waveformOpacityPct"] is not None:
+            try:
+                merged["waveformOpacityPct"] = max(10, min(100, int(p["waveformOpacityPct"])))
+            except (TypeError, ValueError):
+                pass
 
         if "apiKey" in p and p["apiKey"] is not None:
             raw_key = str(p["apiKey"]).strip()

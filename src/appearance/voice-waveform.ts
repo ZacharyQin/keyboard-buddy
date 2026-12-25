@@ -3,6 +3,7 @@ import type { VoiceLivePhase, VoiceStateEvent } from "../types.ts";
 export const VOICE_COMMIT_SWEEP_MS = 520;
 export const VOICE_SWEEP_BAND_TIGHT = 14;
 export const VOICE_SWEEP_ARCH_HEIGHT = 0.075;
+export const DEFAULT_VOICE_WAVEFORM_OPACITY_PCT = 38;
 
 const DEFAULT_SWEEP_BANDS: readonly number[] = [0.62, 0.78, 0.85, 0.71, 0.82, 0.68, 0.58, 0.52];
 
@@ -367,9 +368,22 @@ export class VoiceBorderWaveformRenderer {
   private sweepStartMs = 0;
   private flashUntil = 0;
   private statusText = "";
+  private opacityPct = DEFAULT_VOICE_WAVEFORM_OPACITY_PCT;
   private rafId: number | undefined;
   private win: Window | undefined;
   private panels = new Set<HTMLElement>();
+
+  setOpacityPct(pct: number | undefined): void {
+    if (typeof pct === "number" && Number.isFinite(pct)) {
+      this.opacityPct = Math.max(10, Math.min(100, Math.round(pct)));
+    } else {
+      this.opacityPct = DEFAULT_VOICE_WAVEFORM_OPACITY_PCT;
+    }
+  }
+
+  getOpacityPct(): number {
+    return this.opacityPct;
+  }
 
   attachPanel(panel: HTMLElement): void {
     this.panels.add(panel);
@@ -611,29 +625,32 @@ export class VoiceBorderWaveformRenderer {
     gctx.lineCap = "round";
     gctx.lineJoin = "round";
 
+    const op = Math.max(0.1, Math.min(1, this.opacityPct / 100));
+    const fade = tailFade * op;
+
     // 1. Deep undulating aurora wake
-    gctx.strokeStyle = `rgba(${cWakeFar[0]}, ${cWakeFar[1]}, ${cWakeFar[2]}, ${(0.28 * tailFade).toFixed(3)})`;
-    gctx.lineWidth = Math.max(10, bandH * 0.82);
+    gctx.strokeStyle = `rgba(${cWakeFar[0]}, ${cWakeFar[1]}, ${cWakeFar[2]}, ${(0.22 * fade).toFixed(3)})`;
+    gctx.lineWidth = Math.max(9, bandH * 0.78);
     strokeSmoothWaveCurve(gctx, xs, yPrimary, bandH * 0.44);
 
     // 2. Mid cosine dispersion band
-    gctx.strokeStyle = `rgba(${cWakeMid[0]}, ${cWakeMid[1]}, ${cWakeMid[2]}, ${(0.56 * tailFade).toFixed(3)})`;
-    gctx.lineWidth = Math.max(6, bandH * 0.46);
+    gctx.strokeStyle = `rgba(${cWakeMid[0]}, ${cWakeMid[1]}, ${cWakeMid[2]}, ${(0.44 * fade).toFixed(3)})`;
+    gctx.lineWidth = Math.max(5.5, bandH * 0.44);
     strokeSmoothWaveCurve(gctx, xs, yPrimary, bandH * 0.19);
 
     // 3. Leading iridescent halo
-    gctx.strokeStyle = `rgba(${cCore[0]}, ${cCore[1]}, ${cCore[2]}, ${(0.82 * tailFade).toFixed(3)})`;
-    gctx.lineWidth = Math.max(4, bandH * 0.22);
+    gctx.strokeStyle = `rgba(${cCore[0]}, ${cCore[1]}, ${cCore[2]}, ${(0.64 * fade).toFixed(3)})`;
+    gctx.lineWidth = Math.max(3.5, bandH * 0.20);
     strokeSmoothWaveCurve(gctx, xs, yPrimary, bandH * 0.03);
 
     // 4. Counter-phase secondary acoustic harmonic string
-    gctx.strokeStyle = `rgba(${cLead[0]}, ${cLead[1]}, ${cLead[2]}, ${(0.76 * tailFade).toFixed(3)})`;
-    gctx.lineWidth = Math.max(1.8, gh * 0.018);
+    gctx.strokeStyle = `rgba(${cLead[0]}, ${cLead[1]}, ${cLead[2]}, ${(0.58 * fade).toFixed(3)})`;
+    gctx.lineWidth = Math.max(1.5, gh * 0.016);
     strokeSmoothWaveCurve(gctx, xs, yEcho, 0);
 
     // 5. Primary specular jittering wave crest
-    gctx.strokeStyle = `rgba(${pal.crestRgb[0]}, ${pal.crestRgb[1]}, ${pal.crestRgb[2]}, ${(0.97 * tailFade).toFixed(3)})`;
-    gctx.lineWidth = Math.max(2.6, gh * 0.028);
+    gctx.strokeStyle = `rgba(${pal.crestRgb[0]}, ${pal.crestRgb[1]}, ${pal.crestRgb[2]}, ${(0.82 * fade).toFixed(3)})`;
+    gctx.lineWidth = Math.max(2.1, gh * 0.024);
     strokeSmoothWaveCurve(gctx, xs, yPrimary, 0);
   }
 
@@ -729,16 +746,18 @@ export class VoiceBorderWaveformRenderer {
     const samples = sampleRoundedRectPerimeter(cw, ch, br + 2, bleed, 168);
     if (samples.length < 16) return;
 
+    const op = Math.max(0.1, Math.min(1, this.opacityPct / 100));
+
     if (this.phase === "committed") {
       const elapsed = Math.max(0, nowMs - this.sweepStartMs);
       const progress = Math.max(0, Math.min(1, elapsed / VOICE_COMMIT_SWEEP_MS));
       const pal = deriveVoiceCosinePalette([r, g, b]);
 
-      // 1. Outer rounded border wavefront rising & trembling radially in lockstep with internal wave
+      // 1. Subdued outer rounded border wavefront rising & trembling gently with internal wave
       ctx.lineCap = "round";
       ctx.beginPath();
-      ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${(0.14 * (1 - progress * 0.7)).toFixed(3)})`;
-      ctx.lineWidth = 1.25;
+      ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${(0.09 * op * (1 - progress * 0.7)).toFixed(3)})`;
+      ctx.lineWidth = 1.1;
       for (let i = 0; i <= samples.length; i++) {
         const pt = samples[i % samples.length];
         if (i === 0) ctx.moveTo(pt.x, pt.y);
@@ -761,19 +780,20 @@ export class VoiceBorderWaveformRenderer {
           this.smoothBands,
           1,
         );
-        if (s.intensity < 0.04) continue;
+        if (s.intensity < 0.05) continue;
         const disp0 =
-          computeAcousticBorderDisplacement(p0.u, tSec * 1.4, 0.72 * s.intensity, this.smoothBands, 0) * 0.85;
+          computeAcousticBorderDisplacement(p0.u, tSec * 1.35, 0.55 * s.intensity, this.smoothBands, 0) * 0.65;
         const disp1 =
-          computeAcousticBorderDisplacement(p1.u, tSec * 1.4, 0.72 * s.intensity, this.smoothBands, 0) * 0.85;
+          computeAcousticBorderDisplacement(p1.u, tSec * 1.35, 0.55 * s.intensity, this.smoothBands, 0) * 0.65;
+        const segAlpha = s.intensity * 0.72 * op;
         ctx.beginPath();
         ctx.moveTo(p0.x + p0.nx * disp0, p0.y + p0.ny * disp0);
         ctx.lineTo(p1.x + p1.nx * disp1, p1.y + p1.ny * disp1);
-        ctx.strokeStyle = `rgba(${s.rgb[0]}, ${s.rgb[1]}, ${s.rgb[2]}, ${(s.intensity * 0.96).toFixed(3)})`;
-        ctx.lineWidth = 1.8 + s.intensity * 2.8;
-        if (s.intensity > 0.55) {
-          ctx.shadowColor = `rgba(${pal.crestRgb[0]}, ${pal.crestRgb[1]}, ${pal.crestRgb[2]}, 0.82)`;
-          ctx.shadowBlur = 11;
+        ctx.strokeStyle = `rgba(${s.rgb[0]}, ${s.rgb[1]}, ${s.rgb[2]}, ${segAlpha.toFixed(3)})`;
+        ctx.lineWidth = 1.3 + s.intensity * 1.6;
+        if (s.intensity > 0.6) {
+          ctx.shadowColor = `rgba(${pal.crestRgb[0]}, ${pal.crestRgb[1]}, ${pal.crestRgb[2]}, ${(0.38 * op).toFixed(3)})`;
+          ctx.shadowBlur = 5;
         } else {
           ctx.shadowBlur = 0;
         }
@@ -781,7 +801,7 @@ export class VoiceBorderWaveformRenderer {
       }
       ctx.shadowBlur = 0;
 
-      // 2. Inter-key light-guide stencil (renders beneath keycaps in .kb-osk-layer-voice)
+      // 2. Inter-key light-guide stencil
       if (gapCanvas) {
         const gw = Math.max(96, Math.round(rect.width * 0.7));
         const gh = Math.max(48, Math.round(rect.height * 0.7));
@@ -801,39 +821,44 @@ export class VoiceBorderWaveformRenderer {
       if (gapCanvas) {
         gapCanvas.getContext("2d")?.clearRect(0, 0, gapCanvas.width, gapCanvas.height);
       }
-      const head = (tSec * 1.45) % 1;
+      // Calm, low-glare feathered orbiting shimmer while waiting for ASR (0.58 rev/s, cosine-bell tapered tips)
+      const head = (tSec * 0.58) % 1;
+      const halfSpan = 14;
       ctx.lineCap = "round";
+      ctx.shadowColor = `rgba(${r}, ${g}, ${b}, ${(0.28 * op).toFixed(3)})`;
+      ctx.shadowBlur = 3.5;
       for (let pass = 0; pass < 2; pass++) {
-        const offset = pass * 0.5;
-        const centerU = (head + offset) % 1;
-        ctx.beginPath();
-        let started = false;
-        for (let k = -24; k <= 24; k++) {
-          const idx = (Math.round(centerU * samples.length) + k + samples.length * 2) % samples.length;
-          const pt = samples[idx];
-          if (!started) {
-            ctx.moveTo(pt.x, pt.y);
-            started = true;
-          } else {
-            ctx.lineTo(pt.x, pt.y);
-          }
+        const centerU = (head + pass * 0.5) % 1;
+        const centerIdx = Math.round(centerU * samples.length);
+        for (let k = -halfSpan; k < halfSpan; k++) {
+          const idx0 = (centerIdx + k + samples.length * 2) % samples.length;
+          const idx1 = (idx0 + 1) % samples.length;
+          const p0 = samples[idx0];
+          const p1 = samples[idx1];
+          const normK = (k + 0.5) / (halfSpan + 1);
+          const bell = Math.pow(Math.cos(normK * Math.PI * 0.5), 2.0);
+          const segAlpha = 0.52 * op * bell;
+          if (segAlpha < 0.012) continue;
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          ctx.lineTo(p1.x, p1.y);
+          ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${segAlpha.toFixed(3)})`;
+          ctx.lineWidth = 1.0 + 0.85 * bell;
+          ctx.stroke();
         }
-        ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, 0.88)`;
-        ctx.lineWidth = 3.0;
-        ctx.shadowColor = `rgba(${r}, ${g}, ${b}, 0.75)`;
-        ctx.shadowBlur = 12;
-        ctx.stroke();
       }
       ctx.shadowBlur = 0;
       return;
     }
 
-    // Listening / error: dual-harmonic reactive border soundwave + crisp vibrating inter-key strings
+    // Listening / error: soft ambient reactive border soundwave + understated vibrating inter-key strings
+    const errBoost = this.phase === "error" ? 1.35 : 1.0;
+    const effOp = Math.min(1, op * errBoost);
     const drawWaveLoop = (harmonic: number, alpha: number, lineW: number, glow: number) => {
       ctx.beginPath();
       for (let i = 0; i <= samples.length; i++) {
         const pt = samples[i % samples.length];
-        const disp = computeAcousticBorderDisplacement(pt.u, tSec, this.smoothLevel, this.smoothBands, harmonic);
+        const disp = computeAcousticBorderDisplacement(pt.u, tSec, this.smoothLevel, this.smoothBands, harmonic) * 0.82;
         const px = pt.x + pt.nx * disp;
         const py = pt.y + pt.ny * disp;
         if (i === 0) ctx.moveTo(px, py);
@@ -842,14 +867,14 @@ export class VoiceBorderWaveformRenderer {
       ctx.closePath();
       ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
       ctx.lineWidth = lineW;
-      ctx.shadowColor = `rgba(${r}, ${g}, ${b}, ${(alpha * 0.85).toFixed(3)})`;
+      ctx.shadowColor = `rgba(${r}, ${g}, ${b}, ${(alpha * 0.55).toFixed(3)})`;
       ctx.shadowBlur = glow;
       ctx.stroke();
     };
 
     const lv = Math.min(1, this.smoothLevel);
-    drawWaveLoop(1, 0.34 + lv * 0.32, 1.6 + lv * 1.4, 8 + lv * 10);
-    drawWaveLoop(0, 0.72 + lv * 0.26, 2.2 + lv * 2.1, 12 + lv * 14);
+    drawWaveLoop(1, (0.24 + lv * 0.22) * effOp, 1.1 + lv * 0.8, 3 + lv * 3);
+    drawWaveLoop(0, (0.52 + lv * 0.28) * effOp, 1.5 + lv * 1.2, 4 + lv * 5);
     ctx.shadowBlur = 0;
 
     if (gapCanvas) {
@@ -863,10 +888,10 @@ export class VoiceBorderWaveformRenderer {
       if (gctx) {
         gctx.clearRect(0, 0, gw, gh);
         const pal = deriveVoiceCosinePalette([r, g, b]);
-        const grad = gctx.createLinearGradient(0, gh, 0, gh * 0.15);
-        const baseA = 0.16 + lv * 0.36;
-        grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${Math.min(0.95, baseA * 1.25).toFixed(3)})`);
-        grad.addColorStop(0.55, `rgba(${r}, ${g}, ${b}, ${(baseA * 0.62).toFixed(3)})`);
+        const grad = gctx.createLinearGradient(0, gh, 0, gh * 0.18);
+        const baseA = (0.14 + lv * 0.30) * effOp;
+        grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${Math.min(0.85, baseA * 1.15).toFixed(3)})`);
+        grad.addColorStop(0.55, `rgba(${r}, ${g}, ${b}, ${(baseA * 0.55).toFixed(3)})`);
         grad.addColorStop(1, "rgba(0, 0, 0, 0)");
         gctx.fillStyle = grad;
 
@@ -881,11 +906,11 @@ export class VoiceBorderWaveformRenderer {
           const bIdx = Math.min(7, Math.floor(Math.abs(u - 0.5) * 15));
           const bandEnergy = this.smoothBands[bIdx] ?? lv;
           const jitterA =
-            Math.sin(u * Math.PI * 9 - tSec * 16) * 0.065 +
-            Math.sin(u * Math.PI * 19 + tSec * 25) * 0.038;
-          const jitterB = Math.sin(u * Math.PI * 11 + tSec * 19 + 1.4) * 0.055;
-          const hA = gh * (0.24 + bandEnergy * 0.44 + jitterA * (0.42 + lv));
-          const hB = gh * (0.20 + bandEnergy * 0.40 + jitterB * (0.42 + lv));
+            Math.sin(u * Math.PI * 9 - tSec * 16) * 0.055 +
+            Math.sin(u * Math.PI * 19 + tSec * 25) * 0.032;
+          const jitterB = Math.sin(u * Math.PI * 11 + tSec * 19 + 1.4) * 0.046;
+          const hA = gh * (0.22 + bandEnergy * 0.40 + jitterA * (0.4 + lv));
+          const hB = gh * (0.18 + bandEnergy * 0.36 + jitterB * (0.4 + lv));
           xs[c] = u * gw;
           ysA[c] = gh - hA;
           ysB[c] = gh - hB;
@@ -895,13 +920,13 @@ export class VoiceBorderWaveformRenderer {
         gctx.closePath();
         gctx.fill();
 
-        const cEcho = sampleCosinePaletteRgb(pal, 0.72, 0.7);
-        gctx.strokeStyle = `rgba(${cEcho[0]}, ${cEcho[1]}, ${cEcho[2]}, ${(0.45 + lv * 0.35).toFixed(3)})`;
-        gctx.lineWidth = 1.9;
+        const cEcho = sampleCosinePaletteRgb(pal, 0.72, 0.6);
+        gctx.strokeStyle = `rgba(${cEcho[0]}, ${cEcho[1]}, ${cEcho[2]}, ${((0.36 + lv * 0.26) * effOp).toFixed(3)})`;
+        gctx.lineWidth = 1.6;
         strokeSmoothWaveCurve(gctx, xs, ysB, 0);
 
-        gctx.strokeStyle = `rgba(${pal.crestRgb[0]}, ${pal.crestRgb[1]}, ${pal.crestRgb[2]}, ${(0.72 + lv * 0.25).toFixed(3)})`;
-        gctx.lineWidth = 2.5;
+        gctx.strokeStyle = `rgba(${pal.crestRgb[0]}, ${pal.crestRgb[1]}, ${pal.crestRgb[2]}, ${((0.58 + lv * 0.26) * effOp).toFixed(3)})`;
+        gctx.lineWidth = 2.0;
         strokeSmoothWaveCurve(gctx, xs, ysA, 0);
       }
     }

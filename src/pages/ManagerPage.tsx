@@ -1,6 +1,6 @@
 import { DialogBody, Focusable } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
-import { FaAngleDoubleLeft, FaAngleDoubleRight, FaBook, FaChevronLeft, FaCommentAlt, FaFileAlt, FaHandPointer, FaMicrochip, FaPalette, FaVial } from "react-icons/fa";
+import { FaAngleDoubleLeft, FaAngleDoubleRight, FaBook, FaChevronLeft, FaCommentAlt, FaFileAlt, FaHandPointer, FaMicrochip, FaMicrophone, FaPalette, FaVial } from "react-icons/fa";
 import { ActionButton, ErrorBanner, StatusPill } from "../components";
 import { t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
@@ -16,12 +16,14 @@ import { PreviewPage } from "./PreviewPage";
 import { RepositoriesPage } from "./RepositoriesPage";
 import { RuntimePage } from "./RuntimePage";
 import { SwipePage } from "./SwipePage";
+import { VoicePage } from "./VoicePage";
 
 export const MANAGER_ROUTE = "/keyboard-buddy";
 
 const destinations: Array<{ id: ManagerPageId; label: Parameters<typeof t>[0]; icon: typeof FaBook }> = [
   { id: "repos", label: "navRepos", icon: FaBook },
   { id: "swipe", label: "navSwipe", icon: FaHandPointer },
+  { id: "voice", label: "navVoice", icon: FaMicrophone },
   { id: "appearance", label: "navAppearance", icon: FaPalette },
   { id: "runtime", label: "navRuntime", icon: FaMicrochip },
   { id: "phrases", label: "navPhrases", icon: FaCommentAlt },
@@ -32,6 +34,7 @@ const destinations: Array<{ id: ManagerPageId; label: Parameters<typeof t>[0]; i
 const pageTitle: Record<ManagerPageId, Parameters<typeof t>[0]> = {
   repos: "pageReposTitle",
   swipe: "pageSwipeTitle",
+  voice: "pageVoiceTitle",
   appearance: "pageAppearanceTitle",
   runtime: "pageRuntimeTitle",
   phrases: "pagePhrasesTitle",
@@ -46,6 +49,7 @@ function pageContent(
 ) {
   if (page === "repos") return <RepositoriesPage state={state} runAction={runAction} />;
   if (page === "swipe") return <SwipePage state={state} runAction={runAction} />;
+  if (page === "voice") return <VoicePage state={state} runAction={runAction} />;
   if (page === "appearance") return <AppearancePage state={state} runAction={runAction} />;
   if (page === "runtime") return <RuntimePage state={state} runAction={runAction} />;
   if (page === "phrases") return <PhrasesPage runAction={runAction} />;

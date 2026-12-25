@@ -1,6 +1,6 @@
 import { Focusable } from "@decky/ui";
 import { useState } from "react";
-import { FaBook, FaCommentAlt, FaExpand, FaFileAlt, FaHandPointer, FaMicrochip, FaPalette, FaVial } from "react-icons/fa";
+import { FaBook, FaCommentAlt, FaExpand, FaFileAlt, FaHandPointer, FaMicrochip, FaMicrophone, FaPalette, FaVial } from "react-icons/fa";
 import { kbApp } from "../effect/live.ts";
 import { buildLayoutPresetPatch } from "../appearance/themes";
 import { clearSwipeTraces, setEnabled, setSwipeConfig, setSwipeTraceRecording, setVoiceConfig } from "../backend";
@@ -16,6 +16,7 @@ import { QamDetailSheet } from "./QamDetailSheet";
 const tabs: Array<{ id: ManagerPageId; key: Parameters<typeof t>[0]; icon: typeof FaBook; hint: Parameters<typeof t>[0] }> = [
   { id: "repos", key: "navRepos", icon: FaBook, hint: "qamReposHint" },
   { id: "swipe", key: "navSwipe", icon: FaHandPointer, hint: "qamSwipeHint" },
+  { id: "voice", key: "navVoice", icon: FaMicrophone, hint: "qamVoiceHint" },
   { id: "appearance", key: "navAppearance", icon: FaPalette, hint: "qamAppearanceHint" },
   { id: "runtime", key: "navRuntime", icon: FaMicrochip, hint: "qamRuntimeHint" },
   { id: "phrases", key: "navPhrases", icon: FaCommentAlt, hint: "qamPhrasesHint" },
@@ -72,6 +73,11 @@ export function QuickPanel() {
           disabled={!state}
           onChange={(next) => void runAction(() => setVoiceConfig({ enabled: next }))}
         />
+        <div className="kb-u-mt-5" style={{ display: "flex", justifyContent: "flex-end" }}>
+          <ActionButton variant="ghost" onClick={() => openManager("voice", true)}>
+            <FaMicrophone aria-hidden="true" /> {t("qamVoiceConfigBtn")}
+          </ActionButton>
+        </div>
         <ToggleRow
           title={t("spaceCursorEnable")}
           description={t("spaceCursorTitle")}

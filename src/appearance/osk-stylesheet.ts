@@ -551,7 +551,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   background: transparent !important;
 }
 [data-kb-styled="1"][data-kb-voice-sweep="1"] [data-kb-keycap="1"] {
-  border-color: color-mix(in srgb, var(--kb-voice-wave-color, #62d9f5) 42%, var(--kb-key-border, rgba(255, 255, 255, 0.14))) !important;
+  border-color: color-mix(in srgb, var(--kb-voice-wave-color, #62d9f5) 20%, var(--kb-key-border, rgba(255, 255, 255, 0.14))) !important;
   transition: border-color 140ms ease !important;
 }
 .kb-osk-voice-pill {
@@ -565,7 +565,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   letter-spacing: 0.04em;
   color: #e9f9ff;
   background: rgba(12, 18, 28, 0.88);
-  border: 1px solid rgba(98, 217, 245, 0.55);
+  border: 1px solid rgba(98, 217, 245, 0.26);
   box-shadow: 0 3px 12px rgba(0, 0, 0, 0.45);
   pointer-events: none;
   z-index: 22;
@@ -574,7 +574,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   transition: opacity 140ms ease, transform 140ms ease;
 }
 .kb-osk-voice-pill[data-kb-open="1"] {
-  opacity: 1;
+  opacity: 0.74;
   transform: translateY(0);
 }
 .kb-osk-voice-pill[data-kb-tone="err"] {

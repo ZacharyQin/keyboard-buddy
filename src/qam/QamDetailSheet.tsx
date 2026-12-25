@@ -20,7 +20,9 @@ export function QamDetailSheet({
       ? "pageReposTitle"
       : page === "swipe"
         ? "pageSwipeTitle"
-        : page === "appearance"
+        : page === "voice"
+          ? "pageVoiceTitle"
+          : page === "appearance"
           ? "pageAppearanceTitle"
           : page === "runtime"
             ? "pageRuntimeTitle"
@@ -42,7 +44,29 @@ export function QamDetailSheet({
             { label: t("swipeIpc"), value: state?.swipe?.ipcSocketReady ? t("qamReady") : t("qamNotReady") },
             { label: t("swipeTraceShort"), value: `${state?.swipe?.traceCount ?? 0}/${state?.swipe?.traceMaxCount ?? 5000}` },
           ]
-        : page === "appearance"
+        : page === "voice"
+          ? [
+              {
+                label: t("voiceProviderLabel"),
+                value:
+                  state?.voice?.provider === "openai_compat"
+                    ? "OpenAI"
+                    : state?.voice?.provider === "elevenlabs"
+                      ? "ElevenLabs"
+                      : "OpenAI-Compat",
+              },
+              {
+                label: t("voiceModel"),
+                value: state?.voice?.model || "aic-transcribe-clean",
+              },
+              {
+                label: t("voiceApiKey"),
+                value: state?.voice?.hasApiKey
+                  ? (state.voice.apiKeyPreview || t("qamReady"))
+                  : t("voiceKeyUnset"),
+              },
+            ]
+          : page === "appearance"
           ? [
               {
                 label: t("appearanceFloating"),

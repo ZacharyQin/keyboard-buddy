@@ -4,6 +4,7 @@ import { Effect, Layer } from "effect";
 import {
   computeAcousticBorderDisplacement,
   computeSweepAcousticRipple,
+  DEFAULT_VOICE_WAVEFORM_OPACITY_PCT,
   deriveVoiceCosinePalette,
   easeOutQuart,
   evaluateGlimmSweepSample,
@@ -18,6 +19,7 @@ import {
   PAD_BTN_BUMPER_RIGHT,
   PAD_BTN_RSTICK_CLICK,
   PhysicalVoiceChordTracker,
+  applyClampedDomCursorStep,
   resolveVoiceHoldKeyElement,
   SPACE_CURSOR_HOLD_MS,
   SpacebarCursorScrubber,
@@ -362,6 +364,198 @@ test("VoiceBorderWaveformRenderer drives 480ms inter-key stencil & border sweep 
   assert.equal(panel.getAttribute("data-kb-voice-active"), null);
   assert.equal(panel.getAttribute("data-kb-voice-sweep"), null);
   assert.equal(queuedRaf, null, "rAF loop must halt at 0% idle overhead after 480ms sweep");
+
+  renderer.dispose();
+});
+
+test("applyClampedDomCursorStep clamps caret strictly within [0, value.length] and swallows boundary overshoots without escaping focus", () => {
+  let rangeCalls = 0;
+  const mockInput = {
+    nodeName: "INPUT",
+    type: "text",
+    value: "SteamDeck",
+    selectionStart: 4,
+    selectionEnd: 4,
+    selectionDirection: "none",
+    setSelectionRange(s, e, d) {
+      rangeCalls += 1;
+      this.selectionStart = s;
+      this.selectionEnd = e;
+      this.selectionDirection = d || "none";
+    },
+  };
+
+  // Move left 2 chars -> lands at 2
+  assert.equal(applyClampedDomCursorStep(mockInput, -2, false), "handled");
+  assert.equal(mockInput.selectionStart, 2);
+  assert.equal(mockInput.selectionEnd, 2);
+
+  // Overshoot left by -20 chars past start -> clamps strictly at 0!
+  assert.equal(applyClampedDomCursorStep(mockInput, -20, false), "handled");
+  assert.equal(mockInput.selectionStart, 0);
+  assert.equal(mockInput.selectionEnd, 0);
+
+  // Further leftward slide while already at 0 -> STILL returns "handled" (swallowed, 0 extra setSelectionRange calls, NEVER falls back to ArrowLeft!)
+  const beforeAtZero = rangeCalls;
+  assert.equal(applyClampedDomCursorStep(mockInput, -8, false), "handled");
+  assert.equal(rangeCalls, beforeAtZero, "at-boundary leftward overshoot must be a silent no-op");
+  assert.equal(mockInput.selectionStart, 0);
+
+  // Overshoot right by +50 chars past end (len=9) -> clamps strictly at 9!
+  assert.equal(applyClampedDomCursorStep(mockInput, 50, false), "handled");
+  assert.equal(mockInput.selectionStart, 9);
+  assert.equal(mockInput.selectionEnd, 9);
+
+  // Further rightward slide while already at len=9 -> STILL returns "handled" (never escapes focus!)
+  const beforeAtEnd = rangeCalls;
+  assert.equal(applyClampedDomCursorStep(mockInput, 12, false), "handled");
+  assert.equal(rangeCalls, beforeAtEnd, "at-boundary rightward overshoot must be a silent no-op");
+
+  // ContentEditable fallback uses Selection.modify clamped inside editable host
+  const modifyCalls = [];
+  const mockEditable = {
+    nodeName: "DIV",
+    isContentEditable: true,
+    ownerDocument: {
+      defaultView: {
+        getSelection: () => ({
+          modify(alter, dir, gran) {
+            modifyCalls.push([alter, dir, gran]);
+          },
+        }),
+      },
+    },
+  };
+  assert.equal(applyClampedDomCursorStep(mockEditable, -3, false), "handled");
+  assert.equal(modifyCalls.length, 3);
+  assert.deepEqual(modifyCalls[0], ["move", "backward", "character"]);
+});
+
+test("VoiceBorderWaveformRenderer defaults to subdued 38% opacity and renders low-glare feathered transcribing orbit (peak alpha <= 0.22)", () => {
+  let queuedRaf = null;
+  const recordedAlphas = [];
+
+  const parseAlpha = (rgbaStr) => {
+    const m = String(rgbaStr || "").match(/rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\)/);
+    return m ? Number(m[1]) : 0;
+  };
+
+  const makeCtx = () => {
+    const c = {
+      _stroke: "",
+      clearRect() {},
+      beginPath() {},
+      moveTo() {},
+      lineTo() {},
+      closePath() {},
+      quadraticCurveTo() {},
+      fill() {},
+      set strokeStyle(v) {
+        this._stroke = v;
+      },
+      get strokeStyle() {
+        return this._stroke;
+      },
+      stroke() {
+        recordedAlphas.push(parseAlpha(this._stroke));
+      },
+      createLinearGradient() {
+        return { addColorStop() {} };
+      },
+    };
+    return c;
+  };
+
+  const makeEl = (tag, cls = "") => {
+    const children = [];
+    const attrs = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: cls,
+      width: 0,
+      height: 0,
+      isConnected: true,
+      style: { getPropertyValue: () => "#62d9f5" },
+      ownerDocument: null,
+      get firstChild() {
+        return children[0] ?? null;
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      removeAttribute: (k) => attrs.delete(k),
+      appendChild(c) {
+        c.parentNode = el;
+        children.push(c);
+        return c;
+      },
+      insertBefore(c) {
+        c.parentNode = el;
+        children.unshift(c);
+        return c;
+      },
+      remove() {},
+      closest() {
+        return el;
+      },
+      getBoundingClientRect: () => ({ width: 640, height: 240, left: 0, top: 0, right: 640, bottom: 240 }),
+      getContext: () => makeCtx(),
+      querySelector(sel) {
+        if (sel.includes("kb-osk-voice-border")) return children.find((x) => x.className === "kb-osk-voice-border") ?? null;
+        if (sel.includes("kb-osk-voice-pill")) return children.find((x) => x.className === "kb-osk-voice-pill") ?? null;
+        if (sel.includes("kb-osk-voice-gap-fallback")) return children.find((x) => x.className === "kb-osk-voice-gap-fallback") ?? null;
+        return null;
+      },
+    };
+    return el;
+  };
+
+  const mockWin = {
+    performance: { now: () => 500 },
+    getComputedStyle: () => ({ borderRadius: "14px" }),
+    requestAnimationFrame(cb) {
+      queuedRaf = cb;
+      return 1;
+    },
+    cancelAnimationFrame() {
+      queuedRaf = null;
+    },
+  };
+  const mockDoc = {
+    defaultView: mockWin,
+    createElement(tag) {
+      const e = makeEl(tag);
+      e.ownerDocument = mockDoc;
+      return e;
+    },
+  };
+
+  const panel = makeEl("div", "kb-osk-panel");
+  panel.ownerDocument = mockDoc;
+
+  const renderer = new VoiceBorderWaveformRenderer();
+  assert.equal(renderer.getOpacityPct(), DEFAULT_VOICE_WAVEFORM_OPACITY_PCT);
+  assert.equal(DEFAULT_VOICE_WAVEFORM_OPACITY_PCT, 38);
+
+  renderer.attachPanel(panel);
+  renderer.onVoiceEvent({ phase: "transcribing", sessionId: 3 }, true);
+  const cb = queuedRaf;
+  queuedRaf = null;
+  cb(620);
+
+  const maxTranscribingAlpha = Math.max(...recordedAlphas);
+  assert.ok(
+    maxTranscribingAlpha > 0.05 && maxTranscribingAlpha <= 0.22,
+    `default 38% transcribing orbit peak alpha must stay subtle (<= 0.22), got ${maxTranscribingAlpha}`,
+  );
+
+  // Lowering opacity slider to 20% scales alpha down further
+  recordedAlphas.length = 0;
+  renderer.setOpacityPct(20);
+  const cb2 = queuedRaf;
+  queuedRaf = null;
+  cb2(700);
+  const maxAt20 = Math.max(...recordedAlphas);
+  assert.ok(maxAt20 <= 0.12, `20% opacity slider must dim orbit further (<= 0.12), got ${maxAt20}`);
 
   renderer.dispose();
 });

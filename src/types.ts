@@ -192,6 +192,7 @@ export interface VoiceSettingsState {
   holdKey: VoiceHoldKeyId;
   physicalShortcut: VoicePhysicalShortcutId;
   waveformEnabled: boolean;
+  waveformOpacityPct?: number;
   spaceCursorEnabled: boolean;
   hasApiKey: boolean;
   apiKeyPreview: string;
@@ -207,6 +208,7 @@ export interface VoiceConfigPatch {
   holdKey?: VoiceHoldKeyId;
   physicalShortcut?: VoicePhysicalShortcutId;
   waveformEnabled?: boolean;
+  waveformOpacityPct?: number;
   spaceCursorEnabled?: boolean;
 }
 
@@ -275,4 +277,4 @@ export interface LicenseInfo {
   runtimeFiles: Array<{ name: string; excerpt: string }>;
 }
 
-export type ManagerPageId = "repos" | "swipe" | "appearance" | "runtime" | "phrases" | "preview" | "licenses";
+export type ManagerPageId = "repos" | "swipe" | "voice" | "appearance" | "runtime" | "phrases" | "preview" | "licenses";

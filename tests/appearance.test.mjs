@@ -157,6 +157,7 @@ test("Pstack 2D geometric focus hierarchy & slider non-trap invariants across al
     "src/qam/QuickPanel.tsx",
     "src/pages/RepositoriesPage.tsx",
     "src/pages/SwipePage.tsx",
+    "src/pages/VoicePage.tsx",
     "src/pages/RuntimePage.tsx",
     "src/pages/PhrasesPage.tsx",
     "src/pages/PreviewPage.tsx",
