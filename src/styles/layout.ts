@@ -40,4 +40,230 @@ export const kbLayoutUtilityStyles = `
   border-color: rgba(255, 110, 105, 0.5);
   color: #ffd0ce;
 }
+.kb-fullpage .kb-voice-model-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+}
+.kb-fullpage .kb-voice-model-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-family: var(--kb-mono);
+  font-size: 9.2px;
+  font-weight: 650;
+  color: var(--kb-muted);
+  background: rgba(6, 9, 14, 0.52);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  cursor: pointer;
+  user-select: none;
+  transition: all 130ms ease;
+}
+.kb-fullpage .kb-voice-model-pill.active {
+  color: var(--kb-mint);
+  background: rgba(123, 220, 197, 0.14);
+  border-color: rgba(123, 220, 197, 0.52);
+}
+.kb-fullpage .kb-voice-model-pill:is(:hover, .gpfocus, :focus-visible) {
+  color: #fff;
+  border-color: rgba(123, 220, 197, 0.9);
+  box-shadow: 0 0 0 1.5px rgba(123, 220, 197, 0.42);
+  outline: none;
+}
+.kb-fullpage .kb-voice-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 9.8px;
+  font-weight: 750;
+  letter-spacing: 0.03em;
+  color: var(--kb-muted);
+  padding: 0 2px;
+}
+
+/* Voice & Cursor Studio Stage Choreography (appended outside kbCoreStyles) */
+.kb-fullpage .kb-sim-osk .kb-osk-layer-voice {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease;
+}
+.kb-fullpage .kb-sim-osk[data-kb-voice-active="1"] .kb-osk-layer-voice {
+  opacity: 1;
+}
+.kb-fullpage .kb-sim-osk .kb-osk-voice-border {
+  position: absolute;
+  inset: -8px;
+  width: calc(100% + 16px);
+  height: calc(100% + 16px);
+  pointer-events: none;
+  z-index: 19;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+.kb-fullpage .kb-sim-osk[data-kb-voice-active="1"] .kb-osk-voice-border {
+  opacity: 1;
+}
+.kb-fullpage .kb-sim-osk .kb-osk-voice-pill {
+  position: absolute;
+  top: 5px;
+  right: 8px;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #e9f9ff;
+  background: rgba(12, 18, 28, 0.86);
+  border: 1px solid rgba(98, 217, 245, 0.28);
+  pointer-events: none;
+  z-index: 22;
+  opacity: 0;
+  transform: translateY(-3px);
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+.kb-fullpage .kb-sim-osk .kb-osk-voice-pill[data-kb-open="1"] {
+  opacity: 0.76;
+  transform: translateY(0);
+}
+.kb-fullpage .kb-sim-osk[data-kb-voice-sweep="1"] .kb-sim-keycap {
+  border-color: color-mix(in srgb, var(--kb-voice-wave-color, #62d9f5) 22%, rgba(255, 255, 255, 0.14)) !important;
+}
+.kb-fullpage .kb-sim-keycap.is-sim-voice-armed::after {
+  content: "";
+  position: absolute;
+  top: 3.5px;
+  right: 4px;
+  width: 4.5px;
+  height: 4.5px;
+  border-radius: 999px;
+  background: var(--sim-accent, #62d9f5);
+  box-shadow: 0 0 5px var(--sim-accent, #62d9f5);
+  opacity: 0.82;
+  pointer-events: none;
+}
+@keyframes kbSimVoiceBreathe {
+  0%, 100% {
+    border-color: rgba(98, 217, 245, 0.48);
+    box-shadow: 0 0 0 1px rgba(98, 217, 245, 0.18), inset 0 0 8px rgba(98, 217, 245, 0.14);
+  }
+  50% {
+    border-color: rgba(123, 220, 197, 0.98);
+    box-shadow: 0 0 14px rgba(98, 217, 245, 0.46), inset 0 0 12px rgba(123, 220, 197, 0.34);
+  }
+}
+@keyframes kbSimVoiceRipple {
+  0% {
+    inset: -1px;
+    opacity: 0.76;
+  }
+  100% {
+    inset: -8px;
+    opacity: 0;
+  }
+}
+.kb-fullpage .kb-sim-osk[data-sim-spotlight="hold-key"] .kb-sim-keycap:not(.is-sim-voice-spotlight) {
+  opacity: 0.54;
+  transition: opacity 160ms ease;
+}
+.kb-fullpage .kb-sim-keycap.is-sim-voice-spotlight {
+  z-index: 16;
+  animation: kbSimVoiceBreathe 1.65s ease-in-out infinite;
+  background-color: color-mix(in srgb, var(--sim-accent, #62d9f5) 26%, rgba(28, 38, 54, 0.95)) !important;
+}
+.kb-fullpage .kb-sim-keycap.is-sim-voice-spotlight::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 1.5px solid var(--sim-accent, #62d9f5);
+  pointer-events: none;
+  animation: kbSimVoiceRipple 1.65s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+.kb-fullpage .kb-sim-key-callout {
+  position: absolute;
+  bottom: calc(100% + 7px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2.5px 8px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 750;
+  white-space: nowrap;
+  color: #ebfffb;
+  background: rgba(10, 18, 29, 0.94);
+  border: 1px solid rgba(123, 220, 197, 0.65);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.48);
+  pointer-events: none;
+  z-index: 25;
+}
+.kb-fullpage .kb-sim-key-callout::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  border-width: 4px 4px 0 4px;
+  border-style: solid;
+  border-color: rgba(123, 220, 197, 0.65) transparent transparent transparent;
+}
+.kb-fullpage .kb-sim-phys-callout {
+  position: absolute;
+  top: -28px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 11px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 750;
+  white-space: nowrap;
+  color: #ebfffb;
+  background: rgba(10, 18, 29, 0.93);
+  border: 1px solid rgba(98, 217, 245, 0.56);
+  box-shadow: 0 5px 14px rgba(0, 0, 0, 0.46);
+  pointer-events: none;
+  z-index: 25;
+}
+.kb-fullpage .kb-sim-phys-pill {
+  padding: 0.5px 5px;
+  border-radius: 4px;
+  font-family: var(--kb-mono);
+  font-size: 9px;
+  color: var(--kb-mint);
+  background: rgba(123, 220, 197, 0.16);
+  border: 1px solid rgba(123, 220, 197, 0.45);
+}
+.kb-fullpage .kb-sim-osk[data-sim-spotlight="space-cursor"] .kb-sim-keycap:not(.is-sim-space-spotlight) {
+  opacity: 0.56;
+  transition: opacity 160ms ease;
+}
+.kb-fullpage .kb-sim-osk[data-sim-space-scrub="1"] .kb-sim-keycap:not(.is-sim-space-key) {
+  opacity: 0.28 !important;
+  transition: opacity 110ms ease;
+}
+.kb-fullpage .kb-sim-keycap.is-sim-space-spotlight,
+.kb-fullpage .kb-sim-osk[data-sim-space-scrub="1"] .kb-sim-keycap.is-sim-space-key {
+  animation: kbSimVoiceBreathe 1.8s ease-in-out infinite;
+}
+.kb-fullpage .kb-sim-space-guide {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 9.8px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--kb-cyan);
+  pointer-events: none;
+}
 `;

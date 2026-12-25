@@ -80,7 +80,7 @@ def _fast_trace_stats(paths: KBPaths) -> dict[str, Any]:
 
 
 
-_VALID_VOICE_PROVIDERS = ("gateway_compat", "openai_compat", "elevenlabs")
+_VALID_VOICE_PROVIDERS = ("openai_compat", "elevenlabs")
 _VALID_VOICE_HOLD_KEYS = ("SwitchKeys_Layout", "SwitchKeys_Steam", "off")
 _VALID_VOICE_SHORTCUTS = ("both", "l1_r1", "r3", "off")
 
@@ -109,12 +109,9 @@ def _read_voice_secret_preview(paths: KBPaths) -> tuple[bool, str]:
 def _normalize_voice_state(paths: KBPaths, state: dict[str, Any]) -> dict[str, Any]:
     raw = state.get("voice")
     v = raw if isinstance(raw, dict) else {}
-    provider = str(v.get("provider") or "gateway_compat").strip()
-    if provider not in _VALID_VOICE_PROVIDERS:
-        provider = "gateway_compat"
-    if provider == "gateway_compat":
-        def_url, def_model = "http://100.64.0.42:18080/v1", "acme-speech/transcribe-clean"
-    elif provider == "elevenlabs":
+    raw_provider = str(v.get("provider") or "openai_compat").strip()
+    provider = "elevenlabs" if raw_provider == "elevenlabs" else "openai_compat"
+    if provider == "elevenlabs":
         def_url, def_model = "https://api.elevenlabs.io/v1", "scribe_v2"
     else:
         def_url, def_model = "https://api.openai.com/v1", "gpt-4o-mini-transcribe"
@@ -1164,15 +1161,18 @@ class Plugin:
         cur = st.get("voice") if isinstance(st.get("voice"), dict) else {}
         merged = dict(cur)
 
-        prev_provider = str(merged.get("provider") or "gateway_compat")
-        if "provider" in p and str(p["provider"]).strip() in _VALID_VOICE_PROVIDERS:
-            next_provider = str(p["provider"]).strip()
-            merged["provider"] = next_provider
-            if next_provider != prev_provider:
-                if "baseUrl" not in p:
-                    merged["baseUrl"] = ""
-                if "model" not in p:
-                    merged["model"] = ""
+        prev_raw = str(merged.get("provider") or "openai_compat").strip()
+        prev_provider = "elevenlabs" if prev_raw == "elevenlabs" else "openai_compat"
+        if "provider" in p and p["provider"] is not None:
+            req_p = str(p["provider"]).strip()
+            if req_p in ("openai_compat", "elevenlabs", "gateway_compat"):
+                next_provider = "elevenlabs" if req_p == "elevenlabs" else "openai_compat"
+                merged["provider"] = next_provider
+                if next_provider != prev_provider:
+                    if "baseUrl" not in p:
+                        merged["baseUrl"] = ""
+                    if "model" not in p:
+                        merged["model"] = ""
 
         for bool_k in ("enabled", "waveformEnabled", "spaceCursorEnabled"):
             if bool_k in p:

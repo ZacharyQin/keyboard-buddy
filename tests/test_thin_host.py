@@ -70,13 +70,15 @@ async def exercise_hot_path():
     await p.set_appearance_config({"theme": "kb-slate-glass"})
     await p.set_swipe_config({"enabled": True})
     await p.get_custom_phrases()
-    vst = await p.set_voice_config({'provider': 'gateway_compat', 'apiKey': 'sk-gateway-secret-9876'})
+    vst = await p.set_voice_config({'provider': 'openai_compat', 'baseUrl': 'https://asr.example.com/v1', 'model': 'whisper-large-v3', 'apiKey': 'sk-custom-secret-9876'})
     assert vst['voice']['hasApiKey'] is True
     assert vst['voice']['waveformOpacityPct'] == 38
     vst2 = await p.set_voice_config({'waveformOpacityPct': 25})
     assert vst2['voice']['waveformOpacityPct'] == 25
     vst3 = await p.set_voice_config({'waveformOpacityPct': 2})
     assert vst3['voice']['waveformOpacityPct'] == 10
+    assert vst['voice']['provider'] == 'openai_compat'
+    assert vst['voice']['baseUrl'] == 'https://asr.example.com/v1'
     assert vst['voice']['apiKeyPreview'] == 'sk-••••9876'
     assert '9876' in vst['voice']['apiKeyPreview'] and 'secret' not in json.dumps(vst)
     return vst

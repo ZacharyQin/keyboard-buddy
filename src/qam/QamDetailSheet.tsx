@@ -49,15 +49,13 @@ export function QamDetailSheet({
               {
                 label: t("voiceProviderLabel"),
                 value:
-                  state?.voice?.provider === "openai_compat"
-                    ? "OpenAI"
-                    : state?.voice?.provider === "elevenlabs"
-                      ? "ElevenLabs"
-                      : "OpenAI-Compat",
+                  state?.voice?.provider === "elevenlabs"
+                    ? "ElevenLabs"
+                    : "OpenAI Compat",
               },
               {
                 label: t("voiceModel"),
-                value: state?.voice?.model || "aic-transcribe-clean",
+                value: state?.voice?.model || "gpt-4o-mini-transcribe",
               },
               {
                 label: t("voiceApiKey"),

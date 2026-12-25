@@ -399,6 +399,7 @@ export function KbSliderTile({
   defaultValue,
   disabled = false,
   onChange,
+  onPreviewFocus,
 }: {
   label: string;
   hint?: string;
@@ -411,6 +412,7 @@ export function KbSliderTile({
   defaultValue?: number;
   disabled?: boolean;
   onChange: (next: number) => void;
+  onPreviewFocus?: () => void;
 }) {
   const [draft, setDraft] = useState(value);
   const [adjusting, setAdjusting] = useState(false);
@@ -601,6 +603,8 @@ export function KbSliderTile({
     <Focusable
       noFocusRing
       className={`kb-slider-tile${adjusting ? " adjusting" : ""}`}
+      onFocus={onPreviewFocus ? () => onPreviewFocus() : undefined}
+      onMouseEnter={onPreviewFocus ? () => onPreviewFocus() : undefined}
       onOKActionDescription={adjusting ? t("sliderDoneAdjust") : t("sliderEnterAdjust")}
       onOKButton={(evt) => {
         evt?.stopPropagation?.();
@@ -647,6 +651,7 @@ export function KbSliderTile({
       }}
       onGamepadFocus={(event) => {
         (event.currentTarget as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
+        onPreviewFocus?.();
       }}
       onGamepadBlur={() => {
         setAdjusting(false);

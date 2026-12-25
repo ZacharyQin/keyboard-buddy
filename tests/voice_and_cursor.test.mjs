@@ -559,3 +559,37 @@ test("VoiceBorderWaveformRenderer defaults to subdued 38% opacity and renders lo
 
   renderer.dispose();
 });
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+test("Voice Studio page enforces WYSIWYG live stage, tabbed dockbar, focus-driven spotlights, and 2-protocol OpenAI/ElevenLabs ASR hierarchy without hardcoded OpenAI-Compat preset", () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const voicePageSrc = fs.readFileSync(path.join(rootDir, "src/pages/VoicePage.tsx"), "utf8");
+  const managerSrc = fs.readFileSync(path.join(rootDir, "src/pages/ManagerPage.tsx"), "utf8");
+  const simSrc = fs.readFileSync(path.join(rootDir, "src/appearance/SimulatedOskPreview.tsx"), "utf8");
+  const qamDetailSrc = fs.readFileSync(path.join(rootDir, "src/qam/QamDetailSheet.tsx"), "utf8");
+
+  // 1. ManagerPage enters pinned Studio mode & auto-collapses rail for both appearance and voice
+  assert.match(managerSrc, /isPinnedStudio\s*=\s*page\s*===\s*"appearance"\s*\|\|\s*page\s*===\s*"voice"/);
+
+  // 2. VoicePage uses WYSIWYG Studio frame, SimulatedOskPreview with voiceStudio, and 4-tab FocusGrid dockbar
+  assert.match(voicePageSrc, /<Focusable\s+className="kb-wysiwyg-studio"\s+flow-children="column">/);
+  assert.match(voicePageSrc, /<SimulatedOskPreview[\s\S]*?voiceStudio=\{/);
+  assert.match(voicePageSrc, /<FocusGrid\s+className="kb-studio-dockbar">/);
+  assert.match(voicePageSrc, /onGamepadFocus=/);
+
+  // 3. SimulatedOskPreview mounts real VoiceBorderWaveformRenderer underlay slot, hold-key breathing spotlight callout, and clamped Spacebar cursor scrubbing
+  assert.match(simSrc, /className="kb-osk-layer-voice"\s+data-kb-voice-slot="1"/);
+  assert.match(simSrc, /is-sim-voice-spotlight/);
+  assert.match(simSrc, /kb-sim-key-callout/);
+  assert.match(simSrc, /applyClampedDomCursorStep/);
+
+  // 4. Zero hardcoded OpenAI-Compat preset or private IP/model in frontend UI
+  for (const [name, src] of [["VoicePage.tsx", voicePageSrc], ["QamDetailSheet.tsx", qamDetailSrc]]) {
+    assert.equal(/gateway_compat/i.test(src), false, `${name} must not hardcode OpenAI-Compat as a separate UI provider`);
+    assert.equal(src.includes("100.64.0.42"), false, `${name} must not hardcode private gateway IP`);
+    assert.equal(src.includes("acme-speech"), false, `${name} must not hardcode private model ID`);
+  }
+});

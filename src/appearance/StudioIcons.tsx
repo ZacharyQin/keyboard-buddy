@@ -253,3 +253,206 @@ export function TriggerPullGlyph({ pullPct }: { pullPct: number }) {
     </svg>
   );
 }
+
+
+/** Voice & Cursor Studio Dock & Quick-Chip Vector Icons */
+export function VoiceDockIcon({
+  kind,
+}: {
+  kind: "trigger" | "wave" | "cursor" | "service" | "mic" | "waveform" | "space";
+}): ReactNode {
+  if (kind === "trigger" || kind === "mic") {
+    return (
+      <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <rect x="4.8" y="1.6" width="4.4" height="6.8" rx="2.2" stroke="currentColor" strokeWidth="1.3" />
+        <path d="M2.8 6.6a4.2 4.2 0 0 0 8.4 0M7 10.8v1.8M4.8 12.6h4.4" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (kind === "wave" || kind === "waveform") {
+    return (
+      <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <path d="M1.6 7v0M4.2 4.6v4.8M7 2.4v9.2M9.8 4.2v5.6M12.4 6.2v1.6" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (kind === "cursor" || kind === "space") {
+    return (
+      <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <rect x="1.5" y="7.8" width="11" height="4.2" rx="1.4" stroke="currentColor" strokeWidth="1.25" />
+        <path d="M4.6 4.2L2.6 2.7m0 0l2-1.5m-2 1.5h8.8m0 0l-2-1.5m2 1.5l-2 1.5" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+      <rect x="1.6" y="2.2" width="10.8" height="4" rx="1.4" stroke="currentColor" strokeWidth="1.25" />
+      <rect x="1.6" y="7.8" width="10.8" height="4" rx="1.4" stroke="currentColor" strokeWidth="1.25" />
+      <circle cx="4" cy="4.2" r="0.8" fill="currentColor" />
+      <circle cx="4" cy="9.8" r="0.8" fill="currentColor" />
+    </svg>
+  );
+}
+
+/** Miniature keycap with radiating hold-to-speak wave ring */
+export function VoiceHoldKeyGlyph({ kind }: { kind: "globe" | "emoji" | "off" }) {
+  return (
+    <svg width="32" height="20" viewBox="0 0 32 20" fill="none" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <rect x="1" y="1" width="30" height="18" rx="3.2" stroke="currentColor" strokeOpacity="0.26" strokeWidth="1.1" />
+      {kind === "off" ? (
+        <>
+          <rect x="9" y="4.5" width="14" height="11" rx="2.4" stroke="currentColor" strokeOpacity="0.4" strokeWidth="1.1" />
+          <line x1="7" y1="15.5" x2="25" y2="4.5" stroke="currentColor" strokeOpacity="0.55" strokeWidth="1.3" strokeLinecap="round" />
+        </>
+      ) : (
+        <>
+          <rect x="7.5" y="3.5" width="17" height="13" rx="3.2" stroke="var(--kb-cyan)" strokeOpacity="0.38" strokeWidth="1" strokeDasharray="2 1.5" />
+          <rect x="9.5" y="5" width="13" height="10" rx="2.2" fill="var(--kb-cyan)" fillOpacity="0.2" stroke="var(--kb-mint)" strokeWidth="1.25" />
+          {kind === "globe" ? (
+            <>
+              <circle cx="16" cy="10" r="3" stroke="#ebfffb" strokeWidth="1.05" />
+              <line x1="13" y1="10" x2="19" y2="10" stroke="#ebfffb" strokeWidth="0.9" />
+            </>
+          ) : (
+            <>
+              <circle cx="16" cy="10" r="3" stroke="#ebfffb" strokeWidth="1.05" />
+              <path d="M14.7 10.6c.4.6 2.2.6 2.6 0" stroke="#ebfffb" strokeWidth="0.95" strokeLinecap="round" />
+            </>
+          )}
+        </>
+      )}
+    </svg>
+  );
+}
+
+/** Miniature Steam Deck bumper / R3 stick chord glyph */
+export function GamepadPttGlyph({ kind }: { kind: "both" | "l1_r1" | "r3" | "off" }) {
+  const activeBumpers = kind === "both" || kind === "l1_r1";
+  const activeStick = kind === "both" || kind === "r3";
+  return (
+    <svg width="32" height="20" viewBox="0 0 32 20" fill="none" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <rect x="1" y="1" width="30" height="18" rx="3.2" stroke="currentColor" strokeOpacity="0.25" strokeWidth="1.1" />
+      <rect
+        x="4"
+        y="3.6"
+        width="9.5"
+        height="3.4"
+        rx="1.5"
+        fill={activeBumpers ? "var(--kb-mint)" : "transparent"}
+        fillOpacity={activeBumpers ? "0.35" : "0"}
+        stroke={activeBumpers ? "var(--kb-mint)" : "currentColor"}
+        strokeOpacity={activeBumpers ? "0.95" : "0.34"}
+        strokeWidth="1.1"
+      />
+      <rect
+        x="18.5"
+        y="3.6"
+        width="9.5"
+        height="3.4"
+        rx="1.5"
+        fill={activeBumpers ? "var(--kb-mint)" : "transparent"}
+        fillOpacity={activeBumpers ? "0.35" : "0"}
+        stroke={activeBumpers ? "var(--kb-mint)" : "currentColor"}
+        strokeOpacity={activeBumpers ? "0.95" : "0.34"}
+        strokeWidth="1.1"
+      />
+      <circle
+        cx="21.5"
+        cy="12.6"
+        r="3.2"
+        fill={activeStick ? "var(--kb-cyan)" : "transparent"}
+        fillOpacity={activeStick ? "0.28" : "0"}
+        stroke={activeStick ? "var(--kb-cyan)" : "currentColor"}
+        strokeOpacity={activeStick ? "0.95" : "0.34"}
+        strokeWidth="1.2"
+      />
+      {kind === "off" && (
+        <line x1="6" y1="16" x2="26" y2="4" stroke="currentColor" strokeOpacity="0.55" strokeWidth="1.3" strokeLinecap="round" />
+      )}
+    </svg>
+  );
+}
+
+/** Miniature 3-phase acoustic wave preview glyph */
+export function WaveStageGlyph({ kind }: { kind: "listening" | "transcribing" | "sweep" }) {
+  return (
+    <svg width="34" height="20" viewBox="0 0 34 20" fill="none" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <rect
+        x="1.2"
+        y="1.6"
+        width="31.6"
+        height="16.8"
+        rx="3.6"
+        stroke={kind === "transcribing" ? "var(--kb-cyan)" : "currentColor"}
+        strokeOpacity={kind === "transcribing" ? "0.55" : "0.28"}
+        strokeWidth="1.15"
+        strokeDasharray={kind === "transcribing" ? "8 5" : undefined}
+      />
+      {kind === "listening" && (
+        <path
+          d="M4 14.5 Q 7.5 8.2 11 13.4 T 18 11.2 T 25 13.2 T 30 11.8"
+          stroke="var(--kb-mint)"
+          strokeWidth="1.7"
+          strokeLinecap="round"
+        />
+      )}
+      {kind === "transcribing" && (
+        <path
+          d="M6 18.4 H 1.8 V 5.2 Q 1.8 1.6 5.4 1.6 H 15"
+          stroke="var(--kb-cyan)"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+        />
+      )}
+      {kind === "sweep" && (
+        <>
+          <path d="M4.2 12.6 Q 11 7.8 17.5 9.8 T 29.8 7.6" stroke="var(--kb-cyan)" strokeWidth="1.8" strokeLinecap="round" />
+          <path d="M17 15.2V5.4M14.2 8L17 5.2 19.8 8" stroke="var(--kb-mint)" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+/** Standard ASR Protocol Architecture Glyph (OpenAI Compatible vs ElevenLabs Scribe) */
+export function AsrProtocolGlyph({ kind }: { kind: "openai_compat" | "elevenlabs" }) {
+  return (
+    <svg width="32" height="20" viewBox="0 0 32 20" fill="none" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <rect x="0.8" y="0.8" width="30.4" height="18.4" rx="3.4" stroke="currentColor" strokeOpacity="0.28" strokeWidth="1.1" />
+      {kind === "openai_compat" ? (
+        <>
+          <circle cx="10.5" cy="10" r="4.2" fill="var(--kb-mint)" fillOpacity="0.2" stroke="var(--kb-mint)" strokeWidth="1.25" />
+          <path d="M16.5 7.5h10M16.5 10h7.2M16.5 12.5h8.6" stroke="var(--kb-cyan)" strokeWidth="1.25" strokeLinecap="round" />
+        </>
+      ) : (
+        <>
+          <rect x="7" y="5.2" width="3.2" height="9.6" rx="1.4" fill="var(--kb-cyan)" fillOpacity="0.82" />
+          <rect x="12.2" y="5.2" width="3.2" height="9.6" rx="1.4" fill="var(--kb-mint)" fillOpacity="0.82" />
+          <path d="M18.8 10.5c1.5-3.2 3-3.2 4.5 0s3 3.2 4.5 0" stroke="var(--kb-cyan)" strokeWidth="1.35" strokeLinecap="round" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+/** Spacebar trackpad cursor scrub glyph */
+export function SpaceScrubGlyph({ active }: { active: boolean }) {
+  return (
+    <svg width="34" height="20" viewBox="0 0 34 20" fill="none" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <rect x="1" y="1" width="32" height="18" rx="3.4" stroke="currentColor" strokeOpacity="0.25" strokeWidth="1.1" />
+      <rect
+        x="4.5"
+        y="9.8"
+        width="25"
+        height="5.6"
+        rx="2"
+        fill={active ? "var(--kb-cyan)" : "currentColor"}
+        fillOpacity={active ? "0.22" : "0.1"}
+        stroke={active ? "var(--kb-cyan)" : "currentColor"}
+        strokeOpacity={active ? "0.9" : "0.35"}
+        strokeWidth="1.15"
+      />
+      <path d="M11 6L8.6 4.4 11 2.8M23 2.8L25.4 4.4 23 6M9.5 4.4h15" stroke="var(--kb-mint)" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}

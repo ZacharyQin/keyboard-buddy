@@ -178,7 +178,7 @@ export interface WallpaperDataPayload {
 }
 
 
-export type VoiceProviderId = "gateway_compat" | "openai_compat" | "elevenlabs";
+export type VoiceProviderId = "openai_compat" | "elevenlabs";
 export type VoiceHoldKeyId = "SwitchKeys_Layout" | "SwitchKeys_Steam" | "off";
 export type VoicePhysicalShortcutId = "both" | "l1_r1" | "r3" | "off";
 export type VoiceLivePhase = "idle" | "listening" | "transcribing" | "committed" | "error";

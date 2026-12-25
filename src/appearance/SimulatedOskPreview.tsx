@@ -6,8 +6,20 @@ import { getLocale, t } from "../i18n.ts";
 import { KeyboardFeedback, type FeedbackKey } from "../swipe/feedback.ts";
 import { computeTrackpadSpanRatio } from "../swipe/native-osk.ts";
 import { isSteamVkmShowing } from "../swipe/safety-contract.ts";
-import type { AppearanceConfig, OskAnchorPreset } from "../types.ts";
+import {
+  applyClampedDomCursorStep,
+  SPACE_CURSOR_HOLD_MS,
+  SpacebarCursorScrubber,
+  VOICE_KEY_HOLD_MS,
+} from "../swipe/voice-cursor-controller.ts";
+import type {
+  AppearanceConfig,
+  OskAnchorPreset,
+  VoiceHoldKeyId,
+  VoicePhysicalShortcutId,
+} from "../types.ts";
 import { SimKeyIcon } from "./SimKeyIcon.tsx";
+import { VoiceBorderWaveformRenderer } from "./voice-waveform.ts";
 import {
   appendCommittedWord,
   BOTTOM_ANCHOR_HOTSPOTS,
@@ -24,15 +36,57 @@ import {
 } from "./themes.ts";
 import { useSimulatedTrackpadBridge } from "./useSimulatedTrackpadBridge.ts";
 
+export type VoiceStudioSpotlight =
+  | "none"
+  | "hold_globe"
+  | "hold_emoji"
+  | "phys_both"
+  | "phys_l1_r1"
+  | "phys_r3"
+  | "wave_listening"
+  | "wave_transcribing"
+  | "wave_sweep"
+  | "space_cursor";
+
+export type VoiceStudioDemoMode = "idle" | "listening" | "transcribing" | "sweep" | "cycle";
+
+export interface VoiceStudioStageProps {
+  enabled: boolean;
+  waveformEnabled: boolean;
+  waveformOpacityPct: number;
+  holdKey: VoiceHoldKeyId;
+  physicalShortcut: VoicePhysicalShortcutId;
+  spaceCursorEnabled: boolean;
+  spotlight: VoiceStudioSpotlight;
+  demoMode: VoiceStudioDemoMode;
+  demoNonce: number;
+}
+
+function makeSimSpeechFrame(step: number): { level: number; bands: number[] } {
+  const phase = step * 0.34;
+  const syllable = 0.56 + 0.34 * Math.sin(phase * 0.86) * Math.cos(phase * 0.41);
+  const bands = Array.from({ length: 8 }, (_, idx) => {
+    const formant = Math.sin(phase * (1.24 + idx * 0.21) + idx * 0.77);
+    const harmonic = Math.cos(phase * (0.73 + idx * 0.16) - idx * 0.52);
+    return Number(Math.max(0.14, Math.min(0.95, syllable * (0.64 + 0.23 * formant + 0.14 * harmonic))).toFixed(3));
+  });
+  return {
+    level: Number(Math.max(0.26, Math.min(0.92, syllable)).toFixed(3)),
+    bands,
+  };
+}
+
 export function SimulatedOskPreview({
   cfg,
   trailEnabled = true,
   onLivePatch,
+  voiceStudio,
 }: {
   cfg: AppearanceConfig;
   trailEnabled?: boolean;
   physicalMm?: number;
   onLivePatch: (updates: Partial<AppearanceConfig>, flushImmediate?: boolean) => void;
+  voiceStudio?: VoiceStudioStageProps;
 }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const oskRef = useRef<HTMLDivElement | null>(null);
@@ -67,8 +121,20 @@ export function SimulatedOskPreview({
   const [simPreedit, setSimPreedit] = useState("");
   const [simCands, setSimCands] = useState<string[]>([]);
   const [imeExpanded, setImeExpanded] = useState(false);
-  const [typedText, setTypedText] = useState("");
+  const [typedText, setTypedText] = useState(() => (voiceStudio ? t("voiceStageSampleText") : ""));
   const [pressedTapKey, setPressedTapKey] = useState("");
+  const [isSimSpaceScrubbing, setIsSimSpaceScrubbing] = useState(false);
+  const voiceRendererRef = useRef<VoiceBorderWaveformRenderer | null>(null);
+  const voiceDemoSessionRef = useRef(100);
+  const voiceDemoTimersRef = useRef<{
+    intervalId: ReturnType<typeof setInterval> | null;
+    timeoutIds: Array<ReturnType<typeof setTimeout>>;
+  }>({ intervalId: null, timeoutIds: [] });
+  const simVoiceHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const simVoiceHoldLatchedRef = useRef(false);
+  const simVoiceCommitToggleRef = useRef(false);
+  const simSpaceScrubberRef = useRef(new SpacebarCursorScrubber());
+  const simSpaceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const simImeRowRef = useRef<HTMLDivElement | null>(null);
   const imeScrollDragRef = useRef<{ pointerId: number; startX: number; startScroll: number; moved: boolean } | null>(null);
 
@@ -87,13 +153,139 @@ export function SimulatedOskPreview({
     feedback?: KeyboardFeedback;
   } | null>(null);
 
-  // Dispose any active KeyboardFeedback SVG/style cleanly on unmount
+  const clearVoiceDemoTimers = (resetToIdle = false) => {
+    if (voiceDemoTimersRef.current.intervalId !== null) {
+      clearInterval(voiceDemoTimersRef.current.intervalId);
+      voiceDemoTimersRef.current.intervalId = null;
+    }
+    for (const tid of voiceDemoTimersRef.current.timeoutIds) {
+      clearTimeout(tid);
+    }
+    voiceDemoTimersRef.current.timeoutIds = [];
+    if (resetToIdle && voiceRendererRef.current) {
+      voiceRendererRef.current.onVoiceEvent({ phase: "idle", sessionId: voiceDemoSessionRef.current }, true);
+    }
+  };
+
+  // Dispose any active KeyboardFeedback SVG/style and simulated voice timers cleanly on unmount
   useEffect(() => {
     return () => {
       activeFeedbackRef.current?.dispose();
       activeFeedbackRef.current = null;
+      if (simVoiceHoldTimerRef.current !== null) clearTimeout(simVoiceHoldTimerRef.current);
+      if (simSpaceTimerRef.current !== null) clearTimeout(simSpaceTimerRef.current);
+      clearVoiceDemoTimers(false);
+      voiceRendererRef.current?.dispose();
+      voiceRendererRef.current = null;
     };
   }, []);
+
+  const hasVoiceStudio = Boolean(voiceStudio);
+  useEffect(() => {
+    if (!hasVoiceStudio || !oskRef.current) {
+      clearVoiceDemoTimers(false);
+      voiceRendererRef.current?.dispose();
+      voiceRendererRef.current = null;
+      return;
+    }
+    const renderer = new VoiceBorderWaveformRenderer();
+    renderer.setOpacityPct(voiceStudio?.waveformOpacityPct ?? 38);
+    renderer.attachPanel(oskRef.current);
+    voiceRendererRef.current = renderer;
+    return () => {
+      clearVoiceDemoTimers(false);
+      renderer.dispose();
+      if (voiceRendererRef.current === renderer) {
+        voiceRendererRef.current = null;
+      }
+    };
+  }, [hasVoiceStudio]);
+
+  useEffect(() => {
+    if (voiceStudio && voiceRendererRef.current) {
+      voiceRendererRef.current.setOpacityPct(voiceStudio.waveformOpacityPct);
+    }
+  }, [voiceStudio?.waveformOpacityPct]);
+
+  useEffect(() => {
+    const renderer = voiceRendererRef.current;
+    if (!voiceStudio || !renderer || simVoiceHoldLatchedRef.current) return;
+    clearVoiceDemoTimers(false);
+    const sid = (voiceDemoSessionRef.current += 1);
+
+    if (!voiceStudio.waveformEnabled || voiceStudio.demoMode === "idle") {
+      renderer.onVoiceEvent({ phase: "idle", sessionId: sid }, Boolean(voiceStudio.waveformEnabled));
+      return;
+    }
+
+    const startListeningStream = () => {
+      let step = 0;
+      const first = makeSimSpeechFrame(step++);
+      renderer.onVoiceEvent({ phase: "listening", sessionId: sid, level: first.level, bands: first.bands }, true);
+      voiceDemoTimersRef.current.intervalId = setInterval(() => {
+        const f = makeSimSpeechFrame(step++);
+        renderer.onVoiceEvent({ phase: "listening", sessionId: sid, level: f.level, bands: f.bands }, true);
+      }, 45);
+    };
+
+    if (voiceStudio.demoMode === "listening") {
+      startListeningStream();
+      voiceDemoTimersRef.current.timeoutIds.push(
+        setTimeout(() => {
+          clearVoiceDemoTimers(false);
+          renderer.onVoiceEvent({ phase: "idle", sessionId: sid }, true);
+        }, 2200),
+      );
+      return;
+    }
+
+    if (voiceStudio.demoMode === "transcribing") {
+      renderer.onVoiceEvent({ phase: "transcribing", sessionId: sid }, true);
+      voiceDemoTimersRef.current.timeoutIds.push(
+        setTimeout(() => {
+          renderer.onVoiceEvent({ phase: "idle", sessionId: sid }, true);
+        }, 2000),
+      );
+      return;
+    }
+
+    if (voiceStudio.demoMode === "sweep") {
+      renderer.onVoiceEvent(
+        {
+          phase: "committed",
+          sessionId: sid,
+          text: "demo",
+          bands: [0.68, 0.84, 0.91, 0.76, 0.85, 0.72, 0.61, 0.54],
+        },
+        true,
+      );
+      return;
+    }
+
+    if (voiceStudio.demoMode === "cycle") {
+      startListeningStream();
+      voiceDemoTimersRef.current.timeoutIds.push(
+        setTimeout(() => {
+          if (voiceDemoTimersRef.current.intervalId !== null) {
+            clearInterval(voiceDemoTimersRef.current.intervalId);
+            voiceDemoTimersRef.current.intervalId = null;
+          }
+          renderer.onVoiceEvent({ phase: "transcribing", sessionId: sid }, true);
+        }, 880),
+        setTimeout(() => {
+          renderer.onVoiceEvent(
+            {
+              phase: "committed",
+              sessionId: sid,
+              text: "demo",
+              bands: [0.7, 0.86, 0.92, 0.78, 0.84, 0.7, 0.6, 0.52],
+            },
+            true,
+          );
+        }, 1340),
+      );
+    }
+  }, [voiceStudio?.demoMode, voiceStudio?.demoNonce, voiceStudio?.waveformEnabled]);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -513,6 +705,33 @@ export function SimulatedOskPreview({
     }
   };
 
+  const configuredHoldSimKey =
+    !voiceStudio || !voiceStudio.enabled || voiceStudio.holdKey === "off"
+      ? ""
+      : voiceStudio.holdKey === "SwitchKeys_Steam"
+        ? "Sym"
+        : "Globe";
+  const spotlightHoldSimKey =
+    voiceStudio?.spotlight === "hold_globe"
+      ? "Globe"
+      : voiceStudio?.spotlight === "hold_emoji"
+        ? "Sym"
+        : "";
+  const activeHoldTargetKey = spotlightHoldSimKey || configuredHoldSimKey;
+
+  const latchSimSpaceFocus = () => {
+    setIsSimSpaceScrubbing(true);
+    setPressedTapKey(" ");
+    const inputEl = hudInputWrapRef.current?.querySelector<HTMLInputElement>("input");
+    if (inputEl) {
+      try {
+        inputEl.focus({ preventScroll: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
   const onKeysPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     const panelEl = oskRef.current;
     if (!panelEl) return;
@@ -529,6 +748,56 @@ export function SimulatedOskPreview({
     const now = Math.round(performance.now());
 
     if (k) setPressedTapKey(k);
+
+    if (simVoiceHoldTimerRef.current !== null) {
+      clearTimeout(simVoiceHoldTimerRef.current);
+      simVoiceHoldTimerRef.current = null;
+    }
+    simVoiceHoldLatchedRef.current = false;
+
+    if (voiceStudio && activeHoldTargetKey && k === activeHoldTargetKey) {
+      simVoiceHoldTimerRef.current = setTimeout(() => {
+        simVoiceHoldTimerRef.current = null;
+        if (!swipeSessionRef.current?.active || swipeSessionRef.current.claimed) return;
+        simVoiceHoldLatchedRef.current = true;
+        clearVoiceDemoTimers(false);
+        const renderer = voiceRendererRef.current;
+        if (renderer) {
+          const sid = (voiceDemoSessionRef.current += 1);
+          let step = 0;
+          const first = makeSimSpeechFrame(step++);
+          renderer.onVoiceEvent(
+            { phase: "listening", sessionId: sid, level: first.level, bands: first.bands },
+            Boolean(voiceStudio.waveformEnabled),
+          );
+          voiceDemoTimersRef.current.intervalId = setInterval(() => {
+            const f = makeSimSpeechFrame(step++);
+            renderer.onVoiceEvent(
+              { phase: "listening", sessionId: sid, level: f.level, bands: f.bands },
+              Boolean(voiceStudio.waveformEnabled),
+            );
+          }, 45);
+        }
+      }, VOICE_KEY_HOLD_MS);
+    }
+
+    if (simSpaceTimerRef.current !== null) {
+      clearTimeout(simSpaceTimerRef.current);
+      simSpaceTimerRef.current = null;
+    }
+    if (
+      voiceStudio &&
+      k === " " &&
+      (voiceStudio.spaceCursorEnabled || voiceStudio.spotlight === "space_cursor")
+    ) {
+      simSpaceScrubberRef.current.begin(e.clientX, e.clientY, now, hasActiveIme);
+      simSpaceTimerRef.current = setTimeout(() => {
+        simSpaceTimerRef.current = null;
+        if (simSpaceScrubberRef.current.latchByTimer(Math.round(performance.now()))) {
+          latchSimSpaceFocus();
+        }
+      }, SPACE_CURSOR_HOLD_MS);
+    }
 
     swipeSessionRef.current = {
       active: true,
@@ -560,6 +829,34 @@ export function SimulatedOskPreview({
     const dy0 = e.clientY - sess.startClientY;
     const dist0 = Math.hypot(dx0, dy0);
     if (dist0 > sess.maxDist) sess.maxDist = dist0;
+
+    if (simVoiceHoldTimerRef.current !== null && dist0 > 14) {
+      clearTimeout(simVoiceHoldTimerRef.current);
+      simVoiceHoldTimerRef.current = null;
+    }
+    if (simVoiceHoldLatchedRef.current) {
+      return;
+    }
+
+    if (simSpaceScrubberRef.current.isActive()) {
+      const scrubRes = simSpaceScrubberRef.current.move(e.clientX, e.clientY, Math.round(performance.now()));
+      if (scrubRes.newlyLatched) {
+        if (simSpaceTimerRef.current !== null) {
+          clearTimeout(simSpaceTimerRef.current);
+          simSpaceTimerRef.current = null;
+        }
+        latchSimSpaceFocus();
+      }
+      if (scrubRes.steps !== 0) {
+        const inputEl = hudInputWrapRef.current?.querySelector<HTMLInputElement>("input");
+        if (inputEl) {
+          applyClampedDomCursorStep(inputEl, scrubRes.steps, isUpper);
+        }
+      }
+      if (simSpaceScrubberRef.current.isLatched()) {
+        return;
+      }
+    }
 
     const lastC = sess.clientPts[sess.clientPts.length - 1];
     const now = Math.round(performance.now());
@@ -617,9 +914,56 @@ export function SimulatedOskPreview({
     const sess = swipeSessionRef.current;
     const panelEl = oskRef.current;
     setPressedTapKey("");
+    if (simVoiceHoldTimerRef.current !== null) {
+      clearTimeout(simVoiceHoldTimerRef.current);
+      simVoiceHoldTimerRef.current = null;
+    }
+    if (simSpaceTimerRef.current !== null) {
+      clearTimeout(simSpaceTimerRef.current);
+      simSpaceTimerRef.current = null;
+    }
     if (!sess?.active) return;
     sess.active = false;
     swipeSessionRef.current = null;
+
+    if (simVoiceHoldLatchedRef.current) {
+      simVoiceHoldLatchedRef.current = false;
+      clearVoiceDemoTimers(false);
+      const renderer = voiceRendererRef.current;
+      const sid = voiceDemoSessionRef.current;
+      const samplePhrase = t(
+        simVoiceCommitToggleRef.current ? "voiceStageSampleCommit2" : "voiceStageSampleCommit1",
+      );
+      simVoiceCommitToggleRef.current = !simVoiceCommitToggleRef.current;
+      if (renderer && voiceStudio?.waveformEnabled) {
+        renderer.onVoiceEvent({ phase: "transcribing", sessionId: sid }, true);
+        voiceDemoTimersRef.current.timeoutIds.push(
+          setTimeout(() => {
+            setTypedText((prev) => appendCommittedWord(prev, samplePhrase));
+            renderer.onVoiceEvent(
+              {
+                phase: "committed",
+                sessionId: sid,
+                text: samplePhrase,
+                bands: [0.72, 0.88, 0.94, 0.8, 0.86, 0.72, 0.62, 0.54],
+              },
+              true,
+            );
+          }, 340),
+        );
+      } else {
+        setTypedText((prev) => appendCommittedWord(prev, samplePhrase));
+      }
+      return;
+    }
+
+    if (simSpaceScrubberRef.current.isActive()) {
+      setIsSimSpaceScrubbing(false);
+      const scrubEnd = simSpaceScrubberRef.current.end();
+      if (!scrubEnd.shouldTypeNativeSpace) {
+        return;
+      }
+    }
 
     // Let KeyboardFeedback decay its 320ms comet tail & 100ms key highlights identically to the real OSK!
     if (sess.feedback) {
@@ -958,6 +1302,14 @@ export function SimulatedOskPreview({
           ref={oskRef}
           className={`kb-sim-osk${effFloating ? " floating" : " docked"}${realOskOpen ? " is-yielded" : ""}`}
           data-sim-stock-hover={pureStock || theme.respectNativeColors ? "1" : "0"}
+          data-sim-spotlight={
+            spotlightHoldSimKey
+              ? "hold-key"
+              : voiceStudio?.spotlight === "space_cursor"
+                ? "space-cursor"
+                : undefined
+          }
+          data-sim-space-scrub={isSimSpaceScrubbing ? "1" : undefined}
           style={{
             ...(effFloating
               ? {
@@ -982,6 +1334,7 @@ export function SimulatedOskPreview({
             backdropFilter: "none",
             WebkitBackdropFilter: "none",
             ["--sim-accent" as any]: theme.accentHex,
+            ["--kb-voice-wave-color" as any]: theme.waveformHex,
             ["--kb-trail-touch" as any]: theme.trailTouchHex,
             ["--kb-trail-left" as any]: theme.trailLeftHex,
             ["--kb-trail-right" as any]: theme.trailRightHex,
@@ -1025,7 +1378,27 @@ export function SimulatedOskPreview({
               className="kb-sim-scrim"
               style={{ background: rgbaString(scrimRgb, scrimAlpha) }}
             />
+            {voiceStudio && <canvas className="kb-osk-layer-voice" data-kb-voice-slot="1" />}
           </div>
+          {voiceStudio?.spotlight === "phys_both" && (
+            <div className="kb-sim-phys-callout" aria-hidden="true">
+              <span className="kb-sim-phys-pill">L1 + R1</span>
+              <span className="kb-sim-phys-pill">R3</span>
+              <span>{t("voiceStagePhysBothCallout")}</span>
+            </div>
+          )}
+          {voiceStudio?.spotlight === "phys_l1_r1" && (
+            <div className="kb-sim-phys-callout" aria-hidden="true">
+              <span className="kb-sim-phys-pill">L1 + R1</span>
+              <span>{t("voiceStagePhysChordCallout")}</span>
+            </div>
+          )}
+          {voiceStudio?.spotlight === "phys_r3" && (
+            <div className="kb-sim-phys-callout" aria-hidden="true">
+              <span className="kb-sim-phys-pill">R3</span>
+              <span>{t("voiceStagePhysR3Callout")}</span>
+            </div>
+          )}
 
           {/* Non-Intrusive Auto-Dimming Top Drag Bar */}
           {effFloating && effCfg.dragBarEnabled && (
@@ -1250,20 +1623,31 @@ export function SimulatedOskPreview({
                         : k.label;
                   const displaySub = !shifted && k.subLabel ? k.subLabel : undefined;
 
+                  const isVoiceArmedKey = Boolean(configuredHoldSimKey && k.id === configuredHoldSimKey);
+                  const isVoiceSpotlightKey = Boolean(spotlightHoldSimKey && k.id === spotlightHoldSimKey);
+                  const isSpaceKey = k.id === " ";
+                  const isSpaceSpotlightKey = Boolean(isSpaceKey && voiceStudio?.spotlight === "space_cursor");
+
                   return (
                     <div
                       key={k.id}
                       data-sim-key={k.id}
                       className="kb-sim-key-wrap"
                       style={{
+                        position: "relative",
                         padding: pureStock ? "1px 1px 1.5px 1.5px" : `${simPad}px`,
                         ...(k.widthPct
                           ? { flex: "0 0 auto", width: k.widthPct }
                           : { flex: `${k.grow ?? 1} 1 0` }),
                       }}
                     >
+                      {isVoiceSpotlightKey && (
+                        <div className="kb-sim-key-callout" aria-hidden="true">
+                          {t("voiceStageHoldCallout")}
+                        </div>
+                      )}
                       <div
-                        className="kb-sim-keycap"
+                        className={`kb-sim-keycap${isVoiceArmedKey ? " is-sim-voice-armed" : ""}${isVoiceSpotlightKey ? " is-sim-voice-spotlight" : ""}${isSpaceKey ? " is-sim-space-key" : ""}${isSpaceSpotlightKey ? " is-sim-space-spotlight" : ""}`}
                         style={{
                           position: "relative",
                           borderRadius: `${simRadius}px`,
@@ -1296,6 +1680,8 @@ export function SimulatedOskPreview({
                             size={simIconPx}
                             langBadge={k.icon === "globe" ? (simLang === "zh" ? "中" : "EN") : undefined}
                           />
+                        ) : isSpaceKey && (isSpaceSpotlightKey || isSimSpaceScrubbing) ? (
+                          <span className="kb-sim-space-guide">{t("voiceStageSpaceGuide")}</span>
                         ) : (
                           <span style={displaySub ? { transform: "translateY(1px)" } : undefined}>
                             {displayMain}

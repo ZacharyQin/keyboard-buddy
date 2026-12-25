@@ -178,14 +178,13 @@ impl ResolvedVoiceConfig {
             .or_else(|| vobj.and_then(|o| o.get("enabled")).and_then(Value::as_bool))
             .unwrap_or(true);
 
-        let raw_provider = pick_str("provider", "gateway_compat");
+        let raw_provider = pick_str("provider", "openai_compat");
         let provider = match raw_provider.as_str() {
-            "gateway_compat" | "openai_compat" | "elevenlabs" => raw_provider,
-            _ => "gateway_compat".to_string(),
+            "elevenlabs" => "elevenlabs".to_string(),
+            _ => "openai_compat".to_string(),
         };
 
         let (def_url, def_model) = match provider.as_str() {
-            "gateway_compat" => ("http://100.64.0.42:18080/v1", "acme-speech/transcribe-clean"),
             "elevenlabs" => ("https://api.elevenlabs.io/v1", "scribe_v2"),
             _ => ("https://api.openai.com/v1", "gpt-4o-mini-transcribe"),
         };
@@ -420,7 +419,7 @@ pub fn transcribe_wav_http(
     } else {
         cmd.arg("-F").arg(format!("model={}", cfg.model));
         cmd.arg("-F").arg("response_format=json");
-        if !cfg.language.is_empty() && cfg.provider != "gateway_compat" {
+        if !cfg.language.is_empty() {
             cmd.arg("-F").arg(format!("language={}", cfg.language));
         }
     }

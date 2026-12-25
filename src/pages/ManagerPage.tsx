@@ -65,22 +65,22 @@ export function ManagerPage() {
   const activeRepo = state?.repositories.find((repo) => repo.id === state.activeRepoId);
   const ready = Boolean(state?.enabled && state?.runtime.installed && state?.deployed);
 
-  // Auto-collapse rail when entering Appearance Studio for ~94% 1:1 physical screen preview width, while honoring manual toggle
-  const [navCollapsed, setNavCollapsed] = useState(page === "appearance");
+  const isPinnedStudio = page === "appearance" || page === "voice";
+
+  // Auto-collapse rail when entering Appearance or Voice Studio for ~94% 1:1 physical screen preview width, while honoring manual toggle
+  const [navCollapsed, setNavCollapsed] = useState(isPinnedStudio);
   const manualOverrideRef = useRef(false);
 
   useEffect(() => {
     if (!manualOverrideRef.current) {
-      setNavCollapsed(page === "appearance");
+      setNavCollapsed(isPinnedStudio);
     }
-  }, [page]);
+  }, [isPinnedStudio]);
 
   const toggleRail = () => {
     manualOverrideRef.current = true;
     setNavCollapsed((prev) => !prev);
   };
-
-  const isPinnedStudio = page === "appearance";
 
   return (
     <DialogBody

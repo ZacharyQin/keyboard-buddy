@@ -329,7 +329,7 @@ fn test_voice_spectrum_wav_and_gateway_compat_openai_multipart_pipeline() {
         serde_json::to_string(&serde_json::json!({
             "voice": {
                 "enabled": true,
-                "provider": "gateway_compat",
+                "provider": "openai_compat",
                 "baseUrl": format!("http://127.0.0.1:{port}/v1"),
                 "model": "acme-speech/transcribe-clean"
             }
