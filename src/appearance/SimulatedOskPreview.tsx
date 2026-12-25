@@ -31,6 +31,8 @@ import {
 import {
   computeFloatingPlacement,
   computeSimStageVerticalMetrics,
+  DRAGBAR_TAP_DEADZONE_PX,
+  isGamescopeCursorParkWarp,
   isPureNativeStockConfig,
   resolveOskTheme,
   rgbaString,
@@ -104,6 +106,13 @@ export function SimulatedOskPreview({
 
   const [isDraggingBar, setIsDraggingBar] = useState(false);
   const dragOriginRef = useRef<{
+    modality: "touch" | "mouse";
+    pointerId: number;
+    moved: boolean;
+    latestX: number;
+    latestY: number;
+    vw: number;
+    vh: number;
     startX: number;
     startY: number;
     startLeft: number;
@@ -559,12 +568,39 @@ export function SimulatedOskPreview({
     return { x: nx, y: ny };
   };
 
+  const acceptSimDragPointer = (pointerType: string, pointerId: number, clientX: number, clientY: number) => {
+    const orig = dragOriginRef.current;
+    if (!orig) return false;
+    if (orig.modality === "touch") {
+      if (pointerType === "mouse") return false;
+      if (pointerId !== orig.pointerId) return false;
+      return true;
+    }
+    if (pointerType !== "mouse") return false;
+    if (isGamescopeCursorParkWarp(clientX, clientY, orig.latestX, orig.latestY, orig.vw, orig.vh)) return false;
+    return true;
+  };
+
   const onDragBarDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!effFloating) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
-    try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore synthetic/CEF pointerId */ }
+    const win = e.currentTarget.ownerDocument?.defaultView || (typeof window !== "undefined" ? window : undefined);
+    const vw = win?.innerWidth || 854;
+    const vh = win?.innerHeight || 534;
+    if (e.pointerType === "mouse" && e.clientX >= vw - 3 && e.clientY >= vh - 3) return;
+    if (e.pointerType !== "mouse") {
+      try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore synthetic/CEF pointerId */ }
+    }
     dragOriginRef.current = {
+      modality: e.pointerType === "mouse" ? "mouse" : "touch",
+      pointerId: e.pointerId,
+      moved: false,
+      latestX: e.clientX,
+      latestY: e.clientY,
+      vw,
+      vh,
       startX: e.clientX,
       startY: e.clientY,
       startLeft: simLeft,
@@ -577,19 +613,25 @@ export function SimulatedOskPreview({
     setIsDraggingBar(true);
   };
 
-  const onDragBarMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const next = computeNormFromPointer(e.clientX, e.clientY);
-    if (!next) return;
-    e.preventDefault();
-    e.stopPropagation();
-    onLivePatch({ anchor: "custom", customX: next.x, customY: next.y }, false);
+  const handleSimDragMove = (pointerType: string, pointerId: number, clientX: number, clientY: number) => {
+    const orig = dragOriginRef.current;
+    if (!orig || !acceptSimDragPointer(pointerType, pointerId, clientX, clientY)) return;
+    if (!orig.moved) {
+      if (Math.hypot(clientX - orig.startX, clientY - orig.startY) < DRAGBAR_TAP_DEADZONE_PX) return;
+      orig.moved = true;
+    }
+    orig.latestX = clientX;
+    orig.latestY = clientY;
+    const next = computeNormFromPointer(clientX, clientY);
+    if (next) onLivePatch({ anchor: "custom", customX: next.x, customY: next.y }, false);
   };
 
-  const onDragBarUp = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!dragOriginRef.current) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const finalPos = computeNormFromPointer(e.clientX, e.clientY);
+  const handleSimDragEnd = (pointerType: string, pointerId: number) => {
+    const orig = dragOriginRef.current;
+    if (!orig) return;
+    if (orig.modality === "touch" && (pointerType === "mouse" || pointerId !== orig.pointerId)) return;
+    if (orig.modality === "mouse" && pointerType !== "mouse") return;
+    const finalPos = orig.moved ? computeNormFromPointer(orig.latestX, orig.latestY) : null;
     dragOriginRef.current = null;
     if (finalPos) {
       onLivePatch({ anchor: "custom", customX: finalPos.x, customY: finalPos.y }, true);
@@ -597,23 +639,29 @@ export function SimulatedOskPreview({
     setIsDraggingBar(false);
   };
 
+  const onDragBarMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!dragOriginRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    handleSimDragMove(e.pointerType, e.pointerId, e.clientX, e.clientY);
+  };
+
+  const onDragBarUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!dragOriginRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    handleSimDragEnd(e.pointerType, e.pointerId);
+  };
+
   useEffect(() => {
     if (!isDraggingBar) return;
     const win = stageRef.current?.ownerDocument?.defaultView || (typeof window !== "undefined" ? window : undefined);
     if (!win) return;
     const onWinMove = (ev: PointerEvent) => {
-      const next = computeNormFromPointer(ev.clientX, ev.clientY);
-      if (!next) return;
-      onLivePatch({ anchor: "custom", customX: next.x, customY: next.y }, false);
+      handleSimDragMove(ev.pointerType, ev.pointerId, ev.clientX, ev.clientY);
     };
     const onWinUp = (ev: PointerEvent) => {
-      if (!dragOriginRef.current) return;
-      const finalPos = computeNormFromPointer(ev.clientX, ev.clientY);
-      dragOriginRef.current = null;
-      if (finalPos) {
-        onLivePatch({ anchor: "custom", customX: finalPos.x, customY: finalPos.y }, true);
-      }
-      setIsDraggingBar(false);
+      handleSimDragEnd(ev.pointerType, ev.pointerId);
     };
     win.addEventListener("pointermove", onWinMove, true);
     win.addEventListener("pointerup", onWinUp, true);

@@ -7,6 +7,8 @@ import {
   DEFAULT_APPEARANCE_CONFIG,
   isPureNativeStockConfig,
   resolveOskTheme,
+  DRAGBAR_TAP_DEADZONE_PX,
+  isGamescopeCursorParkWarp,
   SIM_STAGE_TOP_HUD_PX,
 } from "../src/appearance/themes.ts";
 
@@ -288,4 +290,23 @@ test("Real OSK floating stylesheet avoids -valve-app-region: pass-through X11 Sh
   assert.match(oskCss, /\[data-kb-floating="1"\] \.kb-osk-dragbar[\s\S]*?top:\s*-22px;[\s\S]*?height:\s*22px;/);
   assert.match(ctrlSrc, /bar\.addEventListener\("pointerdown",\s*onPointerDown/);
   assert.match(ctrlSrc, /const topFloor = this\.cfg\.dragBarEnabled \? 22 : 4;/);
+});
+
+test("Gamescope (1279,799)->(852.7,532.7) cursor-hide warp and touch/mouse cross-talk never teleport dragbar", () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const ctrlSrc = fs.readFileSync(path.join(rootDir, "src/appearance/OskAppearanceController.ts"), "utf8");
+  const simSrc = fs.readFileSync(path.join(rootDir, "src/appearance/SimulatedOskPreview.tsx"), "utf8");
+
+  // 1. Instantaneous jump from center (427, 220) to Gamescope hidden-cursor corner (852.7, 532.7) is rejected
+  assert.equal(isGamescopeCursorParkWarp(852.7, 532.7, 427, 220, 854, 534), true);
+  // Smooth normal drag into the bottom-right corner (small step <= 96px) is allowed
+  assert.equal(isGamescopeCursorParkWarp(851, 531, 835, 518, 854, 534), false);
+  // Fast drag to middle/top coordinates is never mistaken for cursor parking
+  assert.equal(isGamescopeCursorParkWarp(300, 140, 620, 400, 854, 534), false);
+  assert.equal(DRAGBAR_TAP_DEADZONE_PX, 3);
+
+  // 2. Both Real OSK and Appearance Studio isolate touch drags from mouse warps and skip persistence on pure taps
+  assert.match(ctrlSrc, /if \(dragState\.modality === "touch"\)[\s\S]*?if \(e\.pointerType === "mouse"\) return;/);
+  assert.match(ctrlSrc, /if \(!st\.moved\) \{[\s\S]*?return;\s*\}/);
+  assert.match(simSrc, /if \(orig\.modality === "touch"\)[\s\S]*?if \(pointerType === "mouse"\) return false;/);
 });

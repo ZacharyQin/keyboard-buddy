@@ -404,3 +404,25 @@ export function computeSimStageVerticalMetrics(params: {
     bodyMaxY,
   };
 }
+
+export const DRAGBAR_TAP_DEADZONE_PX = 3;
+
+/**
+ * Gamescope hides the Xwayland hardware cursor on touch/gamepad input by warping the X11 core
+ * pointer in one jump to `(output_w - 1, output_h - 1)` — e.g. `(1279, 799)` physical -> `(852.7, 532.7)` CSS
+ * on an `854x534` (`1.5x` DPI) viewport. Rejects instantaneous (>96px) jumps into the bottom-right 4px
+ * parking corner so clicking or dragging `.kb-osk-dragbar` never teleports the keyboard to `(1.0, 1.0)`.
+ */
+export function isGamescopeCursorParkWarp(
+  clientX: number,
+  clientY: number,
+  prevX: number,
+  prevY: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): boolean {
+  const vw = Math.max(320, viewportWidth || 854);
+  const vh = Math.max(240, viewportHeight || 534);
+  if (clientX < vw - 4 || clientY < vh - 4) return false;
+  return Math.hypot(clientX - prevX, clientY - prevY) > 96;
+}

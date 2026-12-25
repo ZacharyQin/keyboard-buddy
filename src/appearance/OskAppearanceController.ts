@@ -51,6 +51,8 @@ import {
 } from "./softTriggerBridge.ts";
 import {
   computeFloatingPlacement,
+  DRAGBAR_TAP_DEADZONE_PX,
+  isGamescopeCursorParkWarp,
   DEFAULT_APPEARANCE_CONFIG,
   isPureNativeStockConfig,
   resolveOskTheme,
@@ -1624,8 +1626,15 @@ export class OskAppearanceController {
     const win = doc.defaultView;
     if (!win) return;
 
+    let lastTouchEventAt = 0;
     let dragState:
       | {
+          modality: "touch" | "mouse";
+          touchPointerId: number | null;
+          touchIdentifier: number | null;
+          moved: boolean;
+          vw: number;
+          vh: number;
           startClientX: number;
           startClientY: number;
           startLeft: number;
@@ -1663,7 +1672,14 @@ export class OskAppearanceController {
       return { nextLeft, nextTop, normX, normY };
     };
 
-    const beginDrag = (clientX: number, clientY: number, ev: Event) => {
+    const beginDrag = (
+      clientX: number,
+      clientY: number,
+      modality: "touch" | "mouse",
+      touchPointerId: number | null,
+      touchIdentifier: number | null,
+      ev: Event,
+    ) => {
       ev.preventDefault();
       ev.stopPropagation();
       const rect = panel.getBoundingClientRect();
@@ -1689,7 +1705,6 @@ export class OskAppearanceController {
       kbRoot.setAttribute("data-kb-dragging", "1");
       bar.classList.add("is-dragging");
 
-      // Snapshot QAM collision bounds ONCE at drag start so moveDrag runs with 0 DOM reads
       const openSideMenu = inst?.MenuStore?.GetOpenSideMenu?.();
       const qamOpen = openSideMenu === 2;
       const vkm = asRec(inst?.VirtualKeyboardManager);
@@ -1706,6 +1721,12 @@ export class OskAppearanceController {
       const qamHeight = Math.max(200, qamBottom - qamTop);
 
       dragState = {
+        modality,
+        touchPointerId,
+        touchIdentifier,
+        moved: false,
+        vw,
+        vh,
         startClientX: clientX,
         startClientY: clientY,
         startLeft: curLeft,
@@ -1733,7 +1754,7 @@ export class OskAppearanceController {
     };
 
     const flushDragFrame = () => {
-      if (!dragState) return;
+      if (!dragState || !dragState.moved) return;
       dragState.rafId = 0;
       const { nextLeft, nextTop, normX, normY } = computeClampedFromPointer(
         dragState,
@@ -1766,8 +1787,27 @@ export class OskAppearanceController {
 
     const moveDrag = (clientX: number, clientY: number, ev: Event) => {
       if (!dragState) return;
+      if (
+        dragState.modality === "mouse" &&
+        isGamescopeCursorParkWarp(
+          clientX,
+          clientY,
+          dragState.latestClientX,
+          dragState.latestClientY,
+          dragState.vw,
+          dragState.vh,
+        )
+      ) {
+        return;
+      }
       ev.preventDefault();
       ev.stopPropagation();
+      if (!dragState.moved) {
+        if (Math.hypot(clientX - dragState.startClientX, clientY - dragState.startClientY) < DRAGBAR_TAP_DEADZONE_PX) {
+          return;
+        }
+        dragState.moved = true;
+      }
       dragState.latestClientX = clientX;
       dragState.latestClientY = clientY;
       if (!dragState.rafId) {
@@ -1785,14 +1825,16 @@ export class OskAppearanceController {
         win.cancelAnimationFrame(dragState.rafId);
         dragState.rafId = 0;
       }
-      const { nextLeft, nextTop, normX, normY } = computeClampedFromPointer(
-        dragState,
-        dragState.latestClientX,
-        dragState.latestClientY,
-      );
+      const st = dragState;
       dragState = undefined;
-
       kbRoot.removeAttribute("data-kb-dragging");
+
+      if (!st.moved) {
+        panel.style.removeProperty("transform");
+        return;
+      }
+
+      const { nextLeft, nextTop, normX, normY } = computeClampedFromPointer(st, st.latestClientX, st.latestClientY);
       panel.style.setProperty("left", `${nextLeft}px`, "important");
       panel.style.setProperty("top", `${nextTop}px`, "important");
       panel.style.removeProperty("transform");
@@ -1807,61 +1849,119 @@ export class OskAppearanceController {
       this.schedulePersist({ anchor: "custom", customX: normX, customY: normY });
     };
 
-    let activeTouchPointerId: number | null = null;
-
     const onPointerDown = (e: PointerEvent) => {
-      if (e.pointerType === "mouse" && e.button !== 0) return;
+      if (e.pointerType !== "mouse") {
+        lastTouchEventAt = nowMs();
+        try {
+          bar.setPointerCapture?.(e.pointerId);
+        } catch {
+          /* ignore synthetic touch pointerId */
+        }
+        if (dragState) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        beginDrag(e.clientX, e.clientY, "touch", e.pointerId, null, e);
+        return;
+      }
+      if (e.button !== 0 || nowMs() - lastTouchEventAt < 650) return;
+      const vw = win.innerWidth || 854;
+      const vh = win.innerHeight || 534;
+      if (e.clientX >= vw - 3 && e.clientY >= vh - 3) return;
       if (dragState) {
         e.preventDefault();
         e.stopPropagation();
         return;
       }
-      activeTouchPointerId = e.pointerType === "touch" ? e.pointerId : null;
-      beginDrag(e.clientX, e.clientY, e);
+      beginDrag(e.clientX, e.clientY, "mouse", null, null, e);
     };
+
     const onPointerMove = (e: PointerEvent) => {
       if (!dragState) return;
-      if (activeTouchPointerId !== null && e.pointerType === "touch" && e.pointerId !== activeTouchPointerId) return;
+      if (dragState.modality === "touch") {
+        if (e.pointerType === "mouse") return;
+        if (dragState.touchPointerId !== null && e.pointerId !== dragState.touchPointerId) return;
+        lastTouchEventAt = nowMs();
+        moveDrag(e.clientX, e.clientY, e);
+        return;
+      }
+      if (e.pointerType !== "mouse") return;
       moveDrag(e.clientX, e.clientY, e);
     };
+
     const onPointerUp = (e: PointerEvent) => {
       if (!dragState) return;
-      if (activeTouchPointerId !== null && e.pointerType === "touch" && e.pointerId !== activeTouchPointerId) return;
-      activeTouchPointerId = null;
+      if (dragState.modality === "touch") {
+        if (e.pointerType === "mouse") return;
+        if (dragState.touchPointerId !== null && e.pointerId !== dragState.touchPointerId) return;
+        lastTouchEventAt = nowMs();
+        endDrag();
+        return;
+      }
+      if (e.pointerType !== "mouse") return;
       endDrag();
     };
 
     const onTouchStart = (e: TouchEvent) => {
+      lastTouchEventAt = nowMs();
       if (dragState) {
+        if (dragState.modality === "touch" && dragState.touchIdentifier === null && e.touches.length >= 1) {
+          dragState.touchIdentifier = e.touches[0].identifier;
+        }
         e.preventDefault();
         e.stopPropagation();
         return;
       }
-      if (e.touches.length === 1) beginDrag(e.touches[0].clientX, e.touches[0].clientY, e);
+      if (e.touches.length === 1) {
+        const t = e.touches[0];
+        beginDrag(t.clientX, t.clientY, "touch", null, t.identifier, e);
+      }
     };
     const onTouchMove = (e: TouchEvent) => {
-      if (dragState && e.touches.length >= 1) moveDrag(e.touches[0].clientX, e.touches[0].clientY, e);
+      lastTouchEventAt = nowMs();
+      if (!dragState || dragState.modality !== "touch") return;
+      const t =
+        dragState.touchIdentifier !== null
+          ? Array.from(e.touches).find((item) => item.identifier === dragState?.touchIdentifier)
+          : e.touches[0];
+      if (t) moveDrag(t.clientX, t.clientY, e);
     };
-    const onTouchEnd = () => {
-      if (!dragState) return;
-      activeTouchPointerId = null;
-      endDrag();
+    const onTouchEnd = (e: TouchEvent) => {
+      lastTouchEventAt = nowMs();
+      if (!dragState || dragState.modality !== "touch") return;
+      if (
+        dragState.touchIdentifier !== null
+          ? !Array.from(e.touches).some((item) => item.identifier === dragState?.touchIdentifier)
+          : e.touches.length === 0
+      ) {
+        endDrag();
+      }
     };
 
     const onMouseDown = (e: MouseEvent) => {
+      if (nowMs() - lastTouchEventAt < 650) return;
       if (dragState) {
-        e.preventDefault();
-        e.stopPropagation();
+        if (dragState.modality === "mouse") {
+          e.preventDefault();
+          e.stopPropagation();
+        }
         return;
       }
-      if (e.button === 0) beginDrag(e.clientX, e.clientY, e);
+      if (e.button !== 0) return;
+      const vw = win.innerWidth || 854;
+      const vh = win.innerHeight || 534;
+      if (e.clientX >= vw - 3 && e.clientY >= vh - 3) return;
+      beginDrag(e.clientX, e.clientY, "mouse", null, null, e);
     };
     const onMouseMove = (e: MouseEvent) => {
-      if (dragState) moveDrag(e.clientX, e.clientY, e);
+      if (!dragState || dragState.modality !== "mouse") return;
+      if (nowMs() - lastTouchEventAt < 650) return;
+      moveDrag(e.clientX, e.clientY, e);
     };
     const onMouseUp = () => {
-      if (!dragState) return;
-      activeTouchPointerId = null;
+      if (!dragState || dragState.modality !== "mouse") return;
+      if (nowMs() - lastTouchEventAt < 650) return;
       endDrag();
     };
 
@@ -1881,7 +1981,6 @@ export class OskAppearanceController {
       if (dragState?.rafId) {
         win.cancelAnimationFrame(dragState.rafId);
       }
-      activeTouchPointerId = null;
       dragState = undefined;
       kbRoot.removeAttribute("data-kb-dragging");
       bar.removeEventListener("pointerdown", onPointerDown, true);
