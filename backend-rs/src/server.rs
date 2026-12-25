@@ -13,6 +13,7 @@ use crate::trace_recorder::{
     AsyncTraceRecorder, clear_recorded_traces, get_trace_recording_stats,
 };
 use crate::trigger::NeptuneTriggerMonitor;
+use crate::voice::{ResolvedVoiceConfig, VoiceEngine, VoiceWorkerEvent, test_voice_endpoint_http};
 use dbus::arg::messageitem::MessageItem;
 use dbus::channel::{Channel, default_reply};
 use dbus::strings::Path as DbusPath;
@@ -43,6 +44,7 @@ pub struct CoreDaemon {
     pub swipe: SwipeEngine,
     pub recorder: AsyncTraceRecorder,
     pub trigger: NeptuneTriggerMonitor,
+    pub voice: VoiceEngine,
     pinyin_engines: Vec<PinyinEngineInstance>,
     english_engines: Vec<EnglishEngineInstance>,
     focused: FocusedKind,
@@ -101,6 +103,7 @@ impl CoreDaemon {
             swipe,
             recorder: AsyncTraceRecorder::new(),
             trigger: NeptuneTriggerMonitor::new(soft_pull),
+            voice: VoiceEngine::new(),
             pinyin_engines: Vec::new(),
             english_engines: Vec::new(),
             focused: FocusedKind::None,
@@ -174,6 +177,130 @@ impl CoreDaemon {
             }
         }
         chan.flush();
+    }
+
+    fn broadcast_event_json(&mut self, payload: &Value) {
+        if self.subscribers.is_empty() {
+            return;
+        }
+        if let Ok(mut bytes) = serde_json::to_vec(payload) {
+            bytes.push(b'\n');
+            self.subscribers.retain_mut(|stream| stream.write_all(&bytes).is_ok());
+        }
+    }
+
+    fn try_commit_focused_ibus_text(&mut self, text: &str) -> bool {
+        if self.dbus_chan.is_none() || text.is_empty() {
+            return false;
+        }
+        match self.focused {
+            FocusedKind::Pinyin(id) => {
+                if let Some(idx) = self.pinyin_engines.iter().position(|e| e.id == id) {
+                    let mut acts = Vec::new();
+                    if let Some(lib) = self.rime.as_ref() {
+                        let sid = self.pinyin_engines[idx].ensure_session(lib, &mut self.probe_sid);
+                        lib.clear_composition(sid);
+                    }
+                    self.pinyin_engines[idx].clear_swipe_flags();
+                    self.pinyin_engines[idx].last_swipe_committed_ascii = false;
+                    crate::engine_state::hide_all_actions(&mut acts);
+                    acts.push(UiAction::CommitText(text.to_string()));
+                    let ep = self.pinyin_engines[idx].path.clone();
+                    self.emit_ui_actions(&ep, &acts);
+                    return true;
+                }
+                false
+            }
+            FocusedKind::English(id) => {
+                if let Some(idx) = self.english_engines.iter().position(|e| e.id == id) {
+                    let mut acts = Vec::new();
+                    self.english_engines[idx].session.reset();
+                    crate::engine_state::hide_all_actions(&mut acts);
+                    acts.push(UiAction::CommitText(text.to_string()));
+                    let ep = self.english_engines[idx].path.clone();
+                    self.emit_ui_actions(&ep, &acts);
+                    return true;
+                }
+                false
+            }
+            FocusedKind::None => false,
+        }
+    }
+
+    pub fn pump_voice_events(&mut self) {
+        let events = self.voice.drain_events();
+        for ev in events {
+            match ev {
+                VoiceWorkerEvent::Listening {
+                    session_id,
+                    level,
+                    bands,
+                    duration_ms,
+                } => {
+                    self.broadcast_event_json(&json!({
+                        "event": "voice_state",
+                        "phase": "listening",
+                        "sessionId": session_id,
+                        "level": (level * 1000.0).round() / 1000.0,
+                        "bands": bands.map(|b| (b * 1000.0).round() / 1000.0),
+                        "durationMs": duration_ms,
+                    }));
+                }
+                VoiceWorkerEvent::Transcribing {
+                    session_id,
+                    duration_ms,
+                } => {
+                    self.broadcast_event_json(&json!({
+                        "event": "voice_state",
+                        "phase": "transcribing",
+                        "sessionId": session_id,
+                        "durationMs": duration_ms,
+                    }));
+                }
+                VoiceWorkerEvent::Completed {
+                    session_id,
+                    text,
+                    latency_ms,
+                } => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        self.broadcast_event_json(&json!({
+                            "event": "voice_state",
+                            "phase": "idle",
+                            "sessionId": session_id,
+                            "text": "",
+                            "committedViaIbus": false,
+                            "latencyMs": latency_ms,
+                        }));
+                    } else {
+                        let via_ibus = self.try_commit_focused_ibus_text(trimmed);
+                        self.broadcast_event_json(&json!({
+                            "event": "voice_state",
+                            "phase": "committed",
+                            "sessionId": session_id,
+                            "text": trimmed,
+                            "committedViaIbus": via_ibus,
+                            "latencyMs": latency_ms,
+                        }));
+                    }
+                }
+                VoiceWorkerEvent::Error { session_id, error } => {
+                    self.broadcast_event_json(&json!({
+                        "event": "voice_state",
+                        "phase": "error",
+                        "sessionId": session_id,
+                        "error": error,
+                    }));
+                }
+                VoiceWorkerEvent::Idle { session_id } => {
+                    self.broadcast_event_json(&json!({
+                        "event": "voice_state",
+                        "phase": "idle",
+                        "sessionId": session_id,
+                    }));
+                }
+            }
+        }
     }
 
     fn broadcast_trigger_transitions(&mut self, transitions: &[(&'static str, bool)]) {
@@ -1126,6 +1253,39 @@ impl CoreDaemon {
                 json!({"ok": true})
             }
 
+            "voice_start" => {
+                let sensitive = req.get("sensitive").and_then(Value::as_bool).unwrap_or(false);
+                let synth = req
+                    .get("syntheticPcm")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(|v| v.as_i64().map(|n| n as i16)).collect::<Vec<i16>>());
+                self.voice.start_session(&self.paths, sensitive, synth)
+            }
+
+            "voice_stop" => self.voice.stop_session(),
+
+            "voice_cancel" => {
+                let res = self.voice.cancel_session();
+                self.broadcast_event_json(&json!({
+                    "event": "voice_state",
+                    "phase": "idle",
+                    "sessionId": self.voice.current_session_id,
+                }));
+                res
+            }
+
+            "voice_status" => json!({
+                "ok": true,
+                "phase": self.voice.phase,
+                "sessionId": self.voice.current_session_id,
+            }),
+
+            "voice_test" => {
+                let ov = req.get("override").and_then(Value::as_object);
+                let cfg = ResolvedVoiceConfig::load(&self.paths, ov);
+                test_voice_endpoint_http(&cfg)
+            }
+
             "set_trigger_watch" => {
                 let active = req.get("active").and_then(Value::as_bool).unwrap_or(false);
                 let pct = req.get("thresholdPct").and_then(Value::as_i64).map(|v| v as i32);
@@ -1326,6 +1486,18 @@ impl CoreDaemon {
                 None
             };
 
+            let voice_idx = if let Some(vfd) = self.voice.wake_fd() {
+                let idx = pfds.len();
+                pfds.push(libc::pollfd {
+                    fd: vfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                Some(idx)
+            } else {
+                None
+            };
+
             // When trigger lease is active, wake at least every 500ms to check lease timeout; otherwise 30s idle sleep (0% CPU!)
             let timeout_ms = if trig_idx.is_some() { 500 } else { 30_000 };
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
@@ -1337,12 +1509,17 @@ impl CoreDaemon {
                 break;
             }
 
-            // 1. High-priority Neptune soft-trigger hidraw reads
+            // 1. High-priority Neptune soft-trigger hidraw reads & Voice acoustic/transcription events
             if let Some(tidx) = trig_idx
                 && (pfds[tidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
             {
                 let tr = self.trigger.on_readable();
                 self.broadcast_trigger_transitions(&tr);
+            }
+            if let Some(vidx) = voice_idx
+                && (pfds[vidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+            {
+                self.pump_voice_events();
             }
 
             // 2. IBus D-Bus channel pump

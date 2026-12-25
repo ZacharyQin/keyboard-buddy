@@ -17,7 +17,7 @@ from .ibus_service import (
     desired_ibus_engines,
     sync_ibus_assets,
 )
-from .paths import KBPaths, async_run_as_target_user, clean_subprocess_env, load_state, save_state
+from .paths import KBPaths, async_run_as_target_user, atomic_write_json, clean_subprocess_env, load_state, save_state
 from .version import __version__ as PLUGIN_VERSION
 
 _MAX_TRACE_RECORDS = 5000
@@ -76,6 +76,72 @@ def _fast_trace_stats(paths: KBPaths) -> dict[str, Any]:
         "maxBytes": _MAX_TRACE_BYTES,
         "capReached": count >= _MAX_TRACE_RECORDS or size_bytes >= _MAX_TRACE_BYTES,
         "filePath": str(tf),
+    }
+
+
+
+_VALID_VOICE_PROVIDERS = ("gateway_compat", "openai_compat", "elevenlabs")
+_VALID_VOICE_HOLD_KEYS = ("SwitchKeys_Layout", "SwitchKeys_Steam", "off")
+_VALID_VOICE_SHORTCUTS = ("both", "l1_r1", "r3", "off")
+
+
+def _mask_api_key(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 6:
+        return "••••••"
+    return f"{s[:3]}••••{s[-4:]}"
+
+
+def _read_voice_secret_preview(paths: KBPaths) -> tuple[bool, str]:
+    sf = paths.voice_secret_file
+    if not sf.is_file() or sf.is_symlink():
+        return False, ""
+    try:
+        obj = json.loads(sf.read_text(encoding="utf-8"))
+        key = str(obj.get("apiKey") or "").strip() if isinstance(obj, dict) else ""
+        return bool(key), _mask_api_key(key)
+    except Exception:
+        return False, ""
+
+
+def _normalize_voice_state(paths: KBPaths, state: dict[str, Any]) -> dict[str, Any]:
+    raw = state.get("voice")
+    v = raw if isinstance(raw, dict) else {}
+    provider = str(v.get("provider") or "gateway_compat").strip()
+    if provider not in _VALID_VOICE_PROVIDERS:
+        provider = "gateway_compat"
+    if provider == "gateway_compat":
+        def_url, def_model = "http://100.64.0.42:18080/v1", "acme-speech/transcribe-clean"
+    elif provider == "elevenlabs":
+        def_url, def_model = "https://api.elevenlabs.io/v1", "scribe_v2"
+    else:
+        def_url, def_model = "https://api.openai.com/v1", "gpt-4o-mini-transcribe"
+
+    base_url = str(v.get("baseUrl") or "").strip() or def_url
+    model = str(v.get("model") or "").strip() or def_model
+    language = str(v.get("language") or "").strip()[:16]
+    hold_key = str(v.get("holdKey") or "SwitchKeys_Layout").strip()
+    if hold_key not in _VALID_VOICE_HOLD_KEYS:
+        hold_key = "SwitchKeys_Layout"
+    shortcut = str(v.get("physicalShortcut") or "both").strip()
+    if shortcut not in _VALID_VOICE_SHORTCUTS:
+        shortcut = "both"
+
+    has_key, preview = _read_voice_secret_preview(paths)
+    return {
+        "enabled": bool(v.get("enabled", True)),
+        "provider": provider,
+        "baseUrl": base_url,
+        "model": model,
+        "language": language,
+        "holdKey": hold_key,
+        "physicalShortcut": shortcut,
+        "waveformEnabled": bool(v.get("waveformEnabled", True)),
+        "spaceCursorEnabled": bool(v.get("spaceCursorEnabled", True)),
+        "hasApiKey": has_key,
+        "apiKeyPreview": preview,
     }
 
 
@@ -217,6 +283,8 @@ class Plugin:
                         side = str(evt.get("side") or "right")
                         is_down = bool(evt.get("isDown", False))
                         await self._emit_soft_trigger(side, is_down)
+                    elif evt.get("event") == "voice_state":
+                        await self._emit_voice_state(evt)
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -351,6 +419,7 @@ class Plugin:
             "bundles": bundles,
             "swipe": swipe_st,
             "appearance": app_state,
+            "voice": _normalize_voice_state(paths, st),
         }
 
     async def set_cdn_base_url(self, cdn_base_url: str) -> dict[str, Any]:
@@ -1072,3 +1141,80 @@ class Plugin:
 
         paths = self._paths()
         return read_wallpaper_data(paths, wallpaper_id)
+
+    async def _emit_voice_state(self, payload: dict[str, Any]) -> None:
+        try:
+            import decky  # type: ignore
+
+            await decky.emit("kb_voice_state", payload)
+        except Exception:
+            pass
+
+    async def set_voice_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        paths = self._paths()
+        p = patch if isinstance(patch, dict) else {}
+        st = load_state(paths)
+        cur = st.get("voice") if isinstance(st.get("voice"), dict) else {}
+        merged = dict(cur)
+
+        prev_provider = str(merged.get("provider") or "gateway_compat")
+        if "provider" in p and str(p["provider"]).strip() in _VALID_VOICE_PROVIDERS:
+            next_provider = str(p["provider"]).strip()
+            merged["provider"] = next_provider
+            if next_provider != prev_provider:
+                if "baseUrl" not in p:
+                    merged["baseUrl"] = ""
+                if "model" not in p:
+                    merged["model"] = ""
+
+        for bool_k in ("enabled", "waveformEnabled", "spaceCursorEnabled"):
+            if bool_k in p:
+                merged[bool_k] = bool(p[bool_k])
+        for str_k in ("baseUrl", "model", "language"):
+            if str_k in p and p[str_k] is not None:
+                merged[str_k] = str(p[str_k]).strip()[:512]
+        if "holdKey" in p and str(p["holdKey"]).strip() in _VALID_VOICE_HOLD_KEYS:
+            merged["holdKey"] = str(p["holdKey"]).strip()
+        if "physicalShortcut" in p and str(p["physicalShortcut"]).strip() in _VALID_VOICE_SHORTCUTS:
+            merged["physicalShortcut"] = str(p["physicalShortcut"]).strip()
+
+        if "apiKey" in p and p["apiKey"] is not None:
+            raw_key = str(p["apiKey"]).strip()
+            atomic_write_json(paths.voice_secret_file, {"apiKey": raw_key}, paths.user, mode=0o600)
+
+        save_state(paths, {"voice": merged})
+        await self._notify_core_reload(paths)
+        return await self.get_state()
+
+    async def test_voice_connection(self, override: dict[str, Any] | None = None) -> dict[str, Any]:
+        paths = self._paths()
+        if await self._ensure_core_daemon(paths):
+            cmd: dict[str, Any] = {"action": "voice_test"}
+            if isinstance(override, dict) and override:
+                cmd["override"] = override
+            return await async_send_ibus_command(paths.ibus_socket_file, cmd, 9.0)
+        return {"ok": False, "status": 0, "latencyMs": 0, "message": "Native core daemon is not running"}
+
+    async def voice_start(self, source: str = "osk", sensitive: bool = False) -> dict[str, Any]:
+        paths = self._paths()
+        if bool(sensitive):
+            return {"ok": False, "error": "Voice dictation disabled in sensitive fields"}
+        if await self._ensure_core_daemon(paths):
+            return await async_send_ibus_command(
+                paths.ibus_socket_file,
+                {"action": "voice_start", "source": str(source or "osk"), "sensitive": bool(sensitive)},
+                2.0,
+            )
+        return {"ok": False, "error": "Native core daemon is not running"}
+
+    async def voice_stop(self) -> dict[str, Any]:
+        paths = self._paths()
+        if is_ibus_socket_ready(paths.ibus_socket_file):
+            return await async_send_ibus_command(paths.ibus_socket_file, {"action": "voice_stop"}, 2.0)
+        return {"ok": False, "error": "Native core daemon is not running"}
+
+    async def voice_cancel(self) -> dict[str, Any]:
+        paths = self._paths()
+        if is_ibus_socket_ready(paths.ibus_socket_file):
+            return await async_send_ibus_command(paths.ibus_socket_file, {"action": "voice_cancel"}, 1.5)
+        return {"ok": True, "canceled": False}

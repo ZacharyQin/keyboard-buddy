@@ -1,0 +1,912 @@
+use crate::paths::{KBPaths, load_state};
+use serde_json::{Value, json};
+use std::ffi::{CString, c_char, c_int, c_void};
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const VOICE_SAMPLE_RATE: u32 = 16_000;
+pub const VOICE_CHUNK_SAMPLES: usize = 512; // 32ms @ 16kHz
+pub const VOICE_MAX_SECONDS: usize = 60;
+pub const VOICE_MIN_DURATION_MS: u64 = 160;
+
+const PA_STREAM_RECORD: c_int = 2;
+const PA_SAMPLE_S16LE: c_int = 3;
+
+#[repr(C)]
+struct PaSampleSpec {
+    format: c_int,
+    rate: u32,
+    channels: u8,
+}
+
+#[repr(C)]
+struct PaBufferAttr {
+    maxlength: u32,
+    tlength: u32,
+    prebuf: u32,
+    minreq: u32,
+    fragsize: u32,
+}
+
+type PaSimpleNewFn = unsafe extern "C" fn(
+    server: *const c_char,
+    name: *const c_char,
+    dir: c_int,
+    dev: *const c_char,
+    stream_name: *const c_char,
+    ss: *const PaSampleSpec,
+    map: *const c_void,
+    attr: *const PaBufferAttr,
+    error: *mut c_int,
+) -> *mut c_void;
+
+type PaSimpleReadFn =
+    unsafe extern "C" fn(s: *mut c_void, data: *mut c_void, bytes: usize, error: *mut c_int) -> c_int;
+
+type PaSimpleFreeFn = unsafe extern "C" fn(s: *mut c_void);
+
+struct PulseRecorder {
+    lib_handle: *mut c_void,
+    pa_handle: *mut c_void,
+    read_fn: PaSimpleReadFn,
+    free_fn: PaSimpleFreeFn,
+}
+
+impl PulseRecorder {
+    fn open() -> Option<Self> {
+        unsafe {
+            let lib_name = CString::new("libpulse-simple.so.0").ok()?;
+            let handle = libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if handle.is_null() {
+                return None;
+            }
+            let sym_new = CString::new("pa_simple_new").ok()?;
+            let sym_read = CString::new("pa_simple_read").ok()?;
+            let sym_free = CString::new("pa_simple_free").ok()?;
+            let p_new = libc::dlsym(handle, sym_new.as_ptr());
+            let p_read = libc::dlsym(handle, sym_read.as_ptr());
+            let p_free = libc::dlsym(handle, sym_free.as_ptr());
+            if p_new.is_null() || p_read.is_null() || p_free.is_null() {
+                libc::dlclose(handle);
+                return None;
+            }
+            let new_fn: PaSimpleNewFn = std::mem::transmute(p_new);
+            let read_fn: PaSimpleReadFn = std::mem::transmute(p_read);
+            let free_fn: PaSimpleFreeFn = std::mem::transmute(p_free);
+
+            let app_name = CString::new("Keyboard Buddy").ok()?;
+            let stream_name = CString::new("Voice Dictation").ok()?;
+            let spec = PaSampleSpec {
+                format: PA_SAMPLE_S16LE,
+                rate: VOICE_SAMPLE_RATE,
+                channels: 1,
+            };
+            let attr = PaBufferAttr {
+                maxlength: u32::MAX,
+                tlength: u32::MAX,
+                prebuf: u32::MAX,
+                minreq: u32::MAX,
+                fragsize: (VOICE_CHUNK_SAMPLES * 2) as u32,
+            };
+            let mut err: c_int = 0;
+            let pa = new_fn(
+                std::ptr::null(),
+                app_name.as_ptr(),
+                PA_STREAM_RECORD,
+                std::ptr::null(),
+                stream_name.as_ptr(),
+                &spec,
+                std::ptr::null(),
+                &attr,
+                &mut err,
+            );
+            if pa.is_null() {
+                libc::dlclose(handle);
+                return None;
+            }
+            Some(Self {
+                lib_handle: handle,
+                pa_handle: pa,
+                read_fn,
+                free_fn,
+            })
+        }
+    }
+
+    fn read_chunk(&mut self, dst: &mut [i16]) -> bool {
+        let mut err: c_int = 0;
+        let rc = unsafe {
+            (self.read_fn)(
+                self.pa_handle,
+                dst.as_mut_ptr() as *mut c_void,
+                std::mem::size_of_val(dst),
+                &mut err,
+            )
+        };
+        rc >= 0
+    }
+}
+
+impl Drop for PulseRecorder {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.pa_handle.is_null() {
+                (self.free_fn)(self.pa_handle);
+                self.pa_handle = std::ptr::null_mut();
+            }
+            if !self.lib_handle.is_null() {
+                libc::dlclose(self.lib_handle);
+                self.lib_handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedVoiceConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    pub language: String,
+    pub api_key: String,
+}
+
+impl ResolvedVoiceConfig {
+    pub fn load(paths: &KBPaths, override_obj: Option<&serde_json::Map<String, Value>>) -> Self {
+        let st = load_state(paths);
+        let vobj = st.get("voice").and_then(Value::as_object);
+        let pick_str = |key: &str, def: &str| -> String {
+            if let Some(ov) = override_obj.and_then(|o| o.get(key)).and_then(Value::as_str) {
+                return ov.trim().to_string();
+            }
+            if let Some(s) = vobj.and_then(|o| o.get(key)).and_then(Value::as_str) {
+                return s.trim().to_string();
+            }
+            def.to_string()
+        };
+
+        let enabled = override_obj
+            .and_then(|o| o.get("enabled"))
+            .and_then(Value::as_bool)
+            .or_else(|| vobj.and_then(|o| o.get("enabled")).and_then(Value::as_bool))
+            .unwrap_or(true);
+
+        let raw_provider = pick_str("provider", "gateway_compat");
+        let provider = match raw_provider.as_str() {
+            "gateway_compat" | "openai_compat" | "elevenlabs" => raw_provider,
+            _ => "gateway_compat".to_string(),
+        };
+
+        let (def_url, def_model) = match provider.as_str() {
+            "gateway_compat" => ("http://100.64.0.42:18080/v1", "acme-speech/transcribe-clean"),
+            "elevenlabs" => ("https://api.elevenlabs.io/v1", "scribe_v2"),
+            _ => ("https://api.openai.com/v1", "gpt-4o-mini-transcribe"),
+        };
+
+        let mut base_url = pick_str("baseUrl", def_url);
+        if base_url.is_empty() {
+            base_url = def_url.to_string();
+        }
+        let mut model = pick_str("model", def_model);
+        if model.is_empty() {
+            model = def_model.to_string();
+        }
+        let language = pick_str("language", "");
+
+        let mut api_key = if let Some(ov_k) = override_obj.and_then(|o| o.get("apiKey")).and_then(Value::as_str) {
+            ov_k.trim().to_string()
+        } else {
+            String::new()
+        };
+        if api_key.is_empty() {
+            let sec_path = paths.voice_secret_file();
+            if let Ok(raw) = fs::read_to_string(sec_path)
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                && let Some(k) = val.get("apiKey").and_then(Value::as_str)
+            {
+                api_key = k.trim().to_string();
+            }
+        }
+
+        Self {
+            enabled,
+            provider,
+            base_url,
+            model,
+            language,
+            api_key,
+        }
+    }
+}
+
+pub fn mask_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 6 {
+        return "••••••".to_string();
+    }
+    let head: String = chars[..3].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}••••{tail}")
+}
+
+/// Computes perceptual RMS level (0..1) and 8 speech-formant Goertzel band energies (0..1).
+pub fn compute_voice_spectrum(samples: &[i16]) -> (f32, [f32; 8]) {
+    if samples.is_empty() {
+        return (0.0, [0.0; 8]);
+    }
+    let n = samples.len() as f32;
+    let mut sum_sq = 0.0f32;
+    for &s in samples {
+        let x = (s as f32) / 32768.0;
+        sum_sq += x * x;
+    }
+    let rms = (sum_sq / n).sqrt();
+    let noise_floor = 0.0045f32;
+    let gated = ((rms - noise_floor) / (0.22 - noise_floor)).clamp(0.0, 1.0);
+    let level = gated.powf(0.62);
+
+    const BAND_FREQS: [f32; 8] = [140.0, 280.0, 520.0, 900.0, 1500.0, 2400.0, 3600.0, 5200.0];
+    const BAND_GAINS: [f32; 8] = [1.0, 1.15, 1.35, 1.6, 2.0, 2.5, 3.1, 3.8];
+    let mut bands = [0.0f32; 8];
+    let sr = VOICE_SAMPLE_RATE as f32;
+    let win_len = samples.len().min(512);
+    let norm = (win_len as f32) * 0.16;
+
+    for (bi, &freq) in BAND_FREQS.iter().enumerate() {
+        let omega = 2.0 * std::f32::consts::PI * freq / sr;
+        let coeff = 2.0 * omega.cos();
+        let mut s_prev = 0.0f32;
+        let mut s_prev2 = 0.0f32;
+        for (i, &raw) in samples.iter().take(win_len).enumerate() {
+            // Hann window to suppress spectral leakage
+            let w = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * (i as f32) / (win_len as f32)).cos());
+            let x = ((raw as f32) / 32768.0) * w;
+            let s = x + coeff * s_prev - s_prev2;
+            s_prev2 = s_prev;
+            s_prev = s;
+        }
+        let power = (s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2).max(0.0);
+        let mag = (power.sqrt() / norm.max(1.0)) * BAND_GAINS[bi];
+        bands[bi] = ((mag - 0.008).max(0.0) * 1.45).powf(0.68).clamp(0.0, 1.0);
+    }
+    (level, bands)
+}
+
+/// Encodes mono 16-bit signed little-endian PCM samples into a standard 44-byte RIFF/WAVE buffer.
+pub fn encode_wav_s16le_mono(samples: &[i16], sample_rate: u32) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let byte_rate = sample_rate * 2;
+    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // AudioFormat = 1 (PCM)
+    out.extend_from_slice(&1u16.to_le_bytes()); // NumChannels = 1
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes()); // BlockAlign = 2
+    out.extend_from_slice(&16u16.to_le_bytes()); // BitsPerSample = 16
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+fn sanitize_curl_config_val(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect::<String>()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+fn redact_secret(msg: &str, key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.len() >= 4 && msg.contains(trimmed) {
+        msg.replace(trimmed, "***")
+    } else {
+        msg.to_string()
+    }
+}
+
+fn validate_http_base_url(url: &str) -> Result<String, String> {
+    let u = url.trim().trim_end_matches('/').to_string();
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        return Err("Voice baseUrl must start with http:// or https://".to_string());
+    }
+    if u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Voice baseUrl contains invalid whitespace or control characters".to_string());
+    }
+    Ok(u)
+}
+
+struct EphemeralWavFile {
+    path: std::path::PathBuf,
+}
+
+impl EphemeralWavFile {
+    fn create(dir: &Path, session_id: u64, wav_bytes: &[u8]) -> Result<Self, String> {
+        fs::create_dir_all(dir).map_err(|e| format!("Failed to create runtime audio dir: {e}"))?;
+        let pid = unsafe { libc::getpid() };
+        let path = dir.join(format!(".kb-voice-{pid}-{session_id}.wav"));
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|e| format!("Failed to allocate ephemeral WAV buffer: {e}"))?;
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        f.write_all(wav_bytes)
+            .map_err(|e| format!("Failed writing WAV payload: {e}"))?;
+        drop(f);
+        Ok(Self { path })
+    }
+}
+
+impl Drop for EphemeralWavFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub fn transcribe_wav_http(
+    cfg: &ResolvedVoiceConfig,
+    runtime_dir: &Path,
+    session_id: u64,
+    wav_bytes: &[u8],
+) -> Result<String, String> {
+    let base = validate_http_base_url(&cfg.base_url)?;
+    let ephem = EphemeralWavFile::create(runtime_dir, session_id, wav_bytes)?;
+    let wav_arg = format!(
+        "file=@{};filename=speech.wav;type=audio/wav",
+        ephem.path.to_string_lossy()
+    );
+
+    let endpoint = if cfg.provider == "elevenlabs" {
+        format!("{base}/speech-to-text")
+    } else {
+        format!("{base}/audio/transcriptions")
+    };
+
+    // Pass URL and secret auth header via curl --config - over stdin so API keys NEVER appear in ps/cmdline
+    // and NO Origin header is ever emitted (required by OpenAI-Compat / acme-speech CSRF guard).
+    let mut curl_cfg = format!("url = \"{}\"\n", sanitize_curl_config_val(&endpoint));
+    if !cfg.api_key.is_empty() {
+        if cfg.provider == "elevenlabs" {
+            curl_cfg.push_str(&format!(
+                "header = \"xi-api-key: {}\"\n",
+                sanitize_curl_config_val(&cfg.api_key)
+            ));
+        } else {
+            curl_cfg.push_str(&format!(
+                "header = \"Authorization: Bearer {}\"\n",
+                sanitize_curl_config_val(&cfg.api_key)
+            ));
+        }
+    }
+
+    let mut cmd = Command::new("curl");
+    cmd.arg("-sS")
+        .arg("--connect-timeout")
+        .arg("5")
+        .arg("--max-time")
+        .arg("25")
+        .arg("-w")
+        .arg("\n%{http_code}")
+        .arg("-F")
+        .arg(&wav_arg);
+
+    if cfg.provider == "elevenlabs" {
+        cmd.arg("-F").arg(format!("model_id={}", cfg.model));
+        if !cfg.language.is_empty() {
+            cmd.arg("-F").arg(format!("language_code={}", cfg.language));
+        }
+    } else {
+        cmd.arg("-F").arg(format!("model={}", cfg.model));
+        cmd.arg("-F").arg("response_format=json");
+        if !cfg.language.is_empty() && cfg.provider != "gateway_compat" {
+            cmd.arg("-F").arg(format!("language={}", cfg.language));
+        }
+    }
+
+    cmd.arg("--config")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to invoke system curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(curl_cfg.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("curl wait error: {e}"))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(redact_secret(
+            &format!("Network request failed: {}", stderr.trim()),
+            &cfg.api_key,
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (body_str, code_str) = stdout.rsplit_once('\n').unwrap_or((&stdout, "000"));
+    let http_code: u16 = code_str.trim().parse().unwrap_or(0);
+
+    if !(200..300).contains(&http_code) {
+        let err_detail = serde_json::from_str::<Value>(body_str)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message").or(Some(e)))
+                    .and_then(|m| m.as_str().map(String::from))
+                    .or_else(|| v.get("detail").and_then(|d| d.as_str().map(String::from)))
+            })
+            .unwrap_or_else(|| body_str.chars().take(160).collect());
+        return Err(redact_secret(
+            &format!("HTTP {http_code}: {}", err_detail.trim()),
+            &cfg.api_key,
+        ));
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<Value>(body_str)
+        && let Some(txt) = parsed.get("text").and_then(Value::as_str)
+    {
+        return Ok(txt.trim().to_string());
+    }
+    Ok(body_str.trim().to_string())
+}
+
+pub fn test_voice_endpoint_http(cfg: &ResolvedVoiceConfig) -> Value {
+    let base = match validate_http_base_url(&cfg.base_url) {
+        Ok(u) => u,
+        Err(e) => return json!({"ok": false, "status": 0, "latencyMs": 0, "message": e}),
+    };
+    let probe_url = if cfg.provider == "elevenlabs" {
+        format!("{base}/models")
+    } else {
+        format!("{base}/models")
+    };
+    let mut curl_cfg = format!("url = \"{}\"\n", sanitize_curl_config_val(&probe_url));
+    if !cfg.api_key.is_empty() {
+        if cfg.provider == "elevenlabs" {
+            curl_cfg.push_str(&format!(
+                "header = \"xi-api-key: {}\"\n",
+                sanitize_curl_config_val(&cfg.api_key)
+            ));
+        } else {
+            curl_cfg.push_str(&format!(
+                "header = \"Authorization: Bearer {}\"\n",
+                sanitize_curl_config_val(&cfg.api_key)
+            ));
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut child = match Command::new("curl")
+        .arg("-sS")
+        .arg("--connect-timeout")
+        .arg("4")
+        .arg("--max-time")
+        .arg("7")
+        .arg("-w")
+        .arg("\n%{http_code}")
+        .arg("--config")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return json!({"ok": false, "status": 0, "latencyMs": 0, "message": format!("curl unavailable: {e}")}),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(curl_cfg.as_bytes());
+    }
+    let out = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => return json!({"ok": false, "status": 0, "latencyMs": 0, "message": format!("wait failed: {e}")}),
+    };
+    let latency_ms = t0.elapsed().as_millis() as u64;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let clean = redact_secret(stderr.trim(), &cfg.api_key);
+        return json!({
+            "ok": false,
+            "status": 0,
+            "latencyMs": latency_ms,
+            "message": if clean.is_empty() { "Connection failed".to_string() } else { clean },
+        });
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (body_str, code_str) = stdout.rsplit_once('\n').unwrap_or((&stdout, "000"));
+    let http_code: u16 = code_str.trim().parse().unwrap_or(0);
+    let ok = (200..300).contains(&http_code);
+    let msg = if ok {
+        format!("HTTP {http_code} OK ({latency_ms} ms)")
+    } else {
+        let detail = serde_json::from_str::<Value>(body_str)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message").or(Some(e)))
+                    .and_then(|m| m.as_str().map(String::from))
+            })
+            .unwrap_or_else(|| body_str.chars().take(100).collect());
+        redact_secret(&format!("HTTP {http_code}: {}", detail.trim()), &cfg.api_key)
+    };
+    json!({
+        "ok": ok,
+        "status": http_code,
+        "latencyMs": latency_ms,
+        "message": msg,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub enum VoiceWorkerEvent {
+    Listening {
+        session_id: u64,
+        level: f32,
+        bands: [f32; 8],
+        duration_ms: u64,
+    },
+    Transcribing {
+        session_id: u64,
+        duration_ms: u64,
+    },
+    Completed {
+        session_id: u64,
+        text: String,
+        latency_ms: u64,
+    },
+    Error {
+        session_id: u64,
+        error: String,
+    },
+    Idle {
+        session_id: u64,
+    },
+}
+
+struct ActiveSessionControl {
+    session_id: u64,
+    stop_flag: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+pub struct VoiceEngine {
+    wake_read_fd: c_int,
+    wake_write_fd: c_int,
+    queue: Arc<Mutex<Vec<VoiceWorkerEvent>>>,
+    next_session_id: AtomicU64,
+    active: Option<ActiveSessionControl>,
+    pub phase: &'static str,
+    pub current_session_id: u64,
+}
+
+impl Default for VoiceEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VoiceEngine {
+    pub fn new() -> Self {
+        let mut fds = [-1i32; 2];
+        unsafe {
+            if libc::pipe(fds.as_mut_ptr()) == 0 {
+                for &fd in &fds {
+                    let flags = libc::fcntl(fd, libc::F_GETFL);
+                    if flags >= 0 {
+                        let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                    let fdflags = libc::fcntl(fd, libc::F_GETFD);
+                    if fdflags >= 0 {
+                        let _ = libc::fcntl(fd, libc::F_SETFD, fdflags | libc::FD_CLOEXEC);
+                    }
+                }
+            }
+        }
+        Self {
+            wake_read_fd: fds[0],
+            wake_write_fd: fds[1],
+            queue: Arc::new(Mutex::new(Vec::new())),
+            next_session_id: AtomicU64::new(1),
+            active: None,
+            phase: "idle",
+            current_session_id: 0,
+        }
+    }
+
+    pub fn wake_fd(&self) -> Option<c_int> {
+        if self.wake_read_fd >= 0 {
+            Some(self.wake_read_fd)
+        } else {
+            None
+        }
+    }
+
+    pub fn drain_events(&mut self) -> Vec<VoiceWorkerEvent> {
+        if self.wake_read_fd >= 0 {
+            let mut scratch = [0u8; 64];
+            unsafe {
+                while libc::read(
+                    self.wake_read_fd,
+                    scratch.as_mut_ptr() as *mut c_void,
+                    scratch.len(),
+                ) > 0
+                {}
+            }
+        }
+        let events = if let Ok(mut q) = self.queue.lock() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        };
+        for ev in &events {
+            match ev {
+                VoiceWorkerEvent::Listening { session_id, .. } => {
+                    if *session_id >= self.current_session_id {
+                        self.phase = "listening";
+                    }
+                }
+                VoiceWorkerEvent::Transcribing { session_id, .. } => {
+                    if *session_id >= self.current_session_id {
+                        self.phase = "transcribing";
+                    }
+                }
+                VoiceWorkerEvent::Completed { session_id, .. }
+                | VoiceWorkerEvent::Error { session_id, .. }
+                | VoiceWorkerEvent::Idle { session_id } => {
+                    if *session_id >= self.current_session_id {
+                        self.phase = "idle";
+                        if self.active.as_ref().map(|a| a.session_id) == Some(*session_id) {
+                            self.active = None;
+                        }
+                    }
+                }
+            }
+        }
+        events
+    }
+
+    pub fn start_session(
+        &mut self,
+        paths: &KBPaths,
+        sensitive: bool,
+        synthetic_pcm: Option<Vec<i16>>,
+    ) -> Value {
+        if sensitive {
+            return json!({"ok": false, "error": "Voice dictation disabled in password/sensitive fields"});
+        }
+        let cfg = ResolvedVoiceConfig::load(paths, None);
+        if !cfg.enabled {
+            return json!({"ok": false, "error": "Voice input is disabled"});
+        }
+
+        // Cancel any older active capture first
+        if let Some(prev) = self.active.take() {
+            prev.cancel_flag.store(true, Ordering::Relaxed);
+            prev.stop_flag.store(true, Ordering::Relaxed);
+        }
+
+        let sid = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.current_session_id = sid;
+        self.phase = "listening";
+        self.active = Some(ActiveSessionControl {
+            session_id: sid,
+            stop_flag: Arc::clone(&stop_flag),
+            cancel_flag: Arc::clone(&cancel_flag),
+        });
+
+        let queue = Arc::clone(&self.queue);
+        let wake_w = self.wake_write_fd;
+        let runtime_dir = paths.ibus_socket_dir();
+
+        let push_ev = move |ev: VoiceWorkerEvent| {
+            if let Ok(mut q) = queue.lock() {
+                q.push(ev);
+            }
+            if wake_w >= 0 {
+                let b = [1u8; 1];
+                unsafe {
+                    let _ = libc::write(wake_w, b.as_ptr() as *const c_void, 1);
+                }
+            }
+        };
+
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let max_samples = VOICE_SAMPLE_RATE as usize * VOICE_MAX_SECONDS;
+            let mut captured: Vec<i16> = Vec::with_capacity(VOICE_SAMPLE_RATE as usize * 8);
+
+            push_ev(VoiceWorkerEvent::Listening {
+                session_id: sid,
+                level: 0.04,
+                bands: [0.04; 8],
+                duration_ms: 0,
+            });
+
+            if let Some(synth) = synthetic_pcm {
+                for chunk in synth.chunks(VOICE_CHUNK_SAMPLES) {
+                    if stop_flag.load(Ordering::Relaxed) || cancel_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    captured.extend_from_slice(chunk);
+                    let (level, bands) = compute_voice_spectrum(chunk);
+                    push_ev(VoiceWorkerEvent::Listening {
+                        session_id: sid,
+                        level,
+                        bands,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    });
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+                while !stop_flag.load(Ordering::Relaxed)
+                    && !cancel_flag.load(Ordering::Relaxed)
+                    && started.elapsed() < Duration::from_secs(3)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            } else if let Some(mut pulse) = PulseRecorder::open() {
+                let mut chunk = [0i16; VOICE_CHUNK_SAMPLES];
+                while !stop_flag.load(Ordering::Relaxed)
+                    && !cancel_flag.load(Ordering::Relaxed)
+                    && captured.len() < max_samples
+                {
+                    if !pulse.read_chunk(&mut chunk) {
+                        break;
+                    }
+                    captured.extend_from_slice(&chunk);
+                    let (level, bands) = compute_voice_spectrum(&chunk);
+                    push_ev(VoiceWorkerEvent::Listening {
+                        session_id: sid,
+                        level,
+                        bands,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    });
+                }
+                drop(pulse); // Immediately close microphone handle when user releases PTT!
+            } else {
+                // Fallback to pw-record stdout pipe if libpulse-simple.so.0 is unavailable
+                let mut child = match Command::new("pw-record")
+                    .args(["--format=s16", "--rate=16000", "--channels=1", "-"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        push_ev(VoiceWorkerEvent::Error {
+                            session_id: sid,
+                            error: format!("Microphone unavailable: {e}"),
+                        });
+                        return;
+                    }
+                };
+                if let Some(mut out) = child.stdout.take() {
+                    let mut raw_buf = [0u8; VOICE_CHUNK_SAMPLES * 2];
+                    let mut pcm_chunk = [0i16; VOICE_CHUNK_SAMPLES];
+                    while !stop_flag.load(Ordering::Relaxed)
+                        && !cancel_flag.load(Ordering::Relaxed)
+                        && captured.len() < max_samples
+                    {
+                        if out.read_exact(&mut raw_buf).is_err() {
+                            break;
+                        }
+                        for i in 0..VOICE_CHUNK_SAMPLES {
+                            pcm_chunk[i] = i16::from_le_bytes([raw_buf[i * 2], raw_buf[i * 2 + 1]]);
+                        }
+                        captured.extend_from_slice(&pcm_chunk);
+                        let (level, bands) = compute_voice_spectrum(&pcm_chunk);
+                        push_ev(VoiceWorkerEvent::Listening {
+                            session_id: sid,
+                            level,
+                            bands,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                        });
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+
+            let audio_ms = ((captured.len() as u64) * 1000) / (VOICE_SAMPLE_RATE as u64);
+            if cancel_flag.load(Ordering::Relaxed) || audio_ms < VOICE_MIN_DURATION_MS {
+                push_ev(VoiceWorkerEvent::Idle { session_id: sid });
+                return;
+            }
+
+            push_ev(VoiceWorkerEvent::Transcribing {
+                session_id: sid,
+                duration_ms: audio_ms,
+            });
+
+            let t_req = Instant::now();
+            let wav_bytes = encode_wav_s16le_mono(&captured, VOICE_SAMPLE_RATE);
+            drop(captured);
+
+            match transcribe_wav_http(&cfg, &runtime_dir, sid, &wav_bytes) {
+                Ok(text) => {
+                    push_ev(VoiceWorkerEvent::Completed {
+                        session_id: sid,
+                        text,
+                        latency_ms: t_req.elapsed().as_millis() as u64,
+                    });
+                }
+                Err(err) => {
+                    push_ev(VoiceWorkerEvent::Error {
+                        session_id: sid,
+                        error: err,
+                    });
+                }
+            }
+        });
+
+        json!({
+            "ok": true,
+            "sessionId": sid,
+            "phase": "listening",
+        })
+    }
+
+    pub fn stop_session(&mut self) -> Value {
+        if let Some(act) = self.active.as_ref() {
+            act.stop_flag.store(true, Ordering::Relaxed);
+            return json!({"ok": true, "sessionId": act.session_id, "stopping": true});
+        }
+        json!({"ok": true, "sessionId": 0, "stopping": false})
+    }
+
+    pub fn cancel_session(&mut self) -> Value {
+        if let Some(act) = self.active.take() {
+            act.cancel_flag.store(true, Ordering::Relaxed);
+            act.stop_flag.store(true, Ordering::Relaxed);
+            self.phase = "idle";
+            return json!({"ok": true, "sessionId": act.session_id, "canceled": true});
+        }
+        json!({"ok": true, "sessionId": 0, "canceled": false})
+    }
+}
+
+impl Drop for VoiceEngine {
+    fn drop(&mut self) {
+        if let Some(act) = self.active.take() {
+            act.cancel_flag.store(true, Ordering::Relaxed);
+            act.stop_flag.store(true, Ordering::Relaxed);
+        }
+        unsafe {
+            if self.wake_read_fd >= 0 {
+                libc::close(self.wake_read_fd);
+            }
+            if self.wake_write_fd >= 0 {
+                libc::close(self.wake_write_fd);
+            }
+        }
+    }
+}

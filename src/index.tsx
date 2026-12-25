@@ -9,6 +9,7 @@ import { MANAGER_ROUTE } from "./navigation.ts";
 import { ManagerPage } from "./pages/ManagerPage.tsx";
 import { QuickPanel } from "./qam/QuickPanel.tsx";
 import { InputCoordinator, registerInputCoordinator } from "./swipe/InputCoordinator.ts";
+import { VoiceAndCursorController } from "./swipe/voice-cursor-controller.ts";
 
 function FullPageRoute() {
   useEffect(() => {
@@ -40,6 +41,11 @@ export default definePlugin(() => {
     inputCoordinator.dispose();
   });
 
+  const voiceCursorController = new VoiceAndCursorController(kbApp);
+  registerScopeFinalizer(pluginScope, () => {
+    voiceCursorController.dispose();
+  });
+
   const appearanceController = new OskAppearanceController();
   registerAppearanceController(appearanceController);
   registerScopeFinalizer(pluginScope, () => {
@@ -50,6 +56,7 @@ export default definePlugin(() => {
   const unsubState = kbApp.subscribeEffectiveState((state) => {
     inputCoordinator.setState(state);
     appearanceController.setState(state);
+    voiceCursorController.setState(state);
   });
   registerScopeFinalizer(pluginScope, unsubState);
 

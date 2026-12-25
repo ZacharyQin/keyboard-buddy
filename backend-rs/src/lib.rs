@@ -6,6 +6,7 @@ pub mod server;
 pub mod swipe;
 pub mod trace_recorder;
 pub mod trigger;
+pub mod voice;
 
 #[cfg(test)]
 mod native_tests;

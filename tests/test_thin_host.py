@@ -70,7 +70,11 @@ async def exercise_hot_path():
     await p.set_appearance_config({"theme": "kb-slate-glass"})
     await p.set_swipe_config({"enabled": True})
     await p.get_custom_phrases()
-    return st
+    vst = await p.set_voice_config({'provider': 'gateway_compat', 'apiKey': 'sk-gateway-secret-9876'})
+    assert vst['voice']['hasApiKey'] is True
+    assert vst['voice']['apiKeyPreview'] == 'sk-••••9876'
+    assert '9876' in vst['voice']['apiKeyPreview'] and 'secret' not in json.dumps(vst)
+    return vst
 
 st = asyncio.run(exercise_hot_path())
 leaked_after = [m for m in FORBIDDEN if m in sys.modules]

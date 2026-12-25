@@ -68,6 +68,10 @@ class KBPaths:
         return self.data_dir / "state.json"
 
     @property
+    def voice_secret_file(self) -> Path:
+        return self.data_dir / "voice-secret.json"
+
+    @property
     def runtime_dir(self) -> Path:
         return self.data_dir / "runtime"
 
@@ -231,17 +235,17 @@ def ensure_owned_by_target_user(path: Path, user: UserIdentity) -> None:
 _ATOMIC_SEQ = 0
 
 
-def atomic_write_json(path: Path, payload: dict[str, Any], user: UserIdentity | None = None) -> None:
+def atomic_write_json(path: Path, payload: dict[str, Any], user: UserIdentity | None = None, mode: int = 0o644) -> None:
     global _ATOMIC_SEQ
     _ATOMIC_SEQ += 1
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = str(path.parent / f".{path.name}.{os.getpid()}.{_ATOMIC_SEQ}.tmp")
-    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, ensure_ascii=False)
             f.write("\n")
-        os.chmod(tmp_name, 0o644)
+        os.chmod(tmp_name, mode)
         os.replace(tmp_name, path)
     finally:
         if os.path.exists(tmp_name):

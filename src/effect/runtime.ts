@@ -15,6 +15,7 @@ import type {
   PluginState,
   PreviewResult,
   SwipeDecodeResult,
+  VoiceStateEvent,
 } from "../types.ts";
 import { formatKbError, KbRpcError } from "./errors.ts";
 import {
@@ -23,6 +24,7 @@ import {
   type KbRpcService,
   type SoftTriggerListener,
   type SoftTriggerSide,
+  type VoiceStateListener,
 } from "./services.ts";
 
 export interface ViewState {
@@ -135,6 +137,8 @@ export interface KeyboardBuddyApp {
   syncSoftTriggerThreshold(thresholdPct: number): void;
   emitSoftTriggerForTest(side: SoftTriggerSide, isDown: boolean): void;
   teardownSoftTrigger(): Promise<void>;
+  subscribeVoiceState(listener: VoiceStateListener): () => void;
+  emitVoiceStateForTest(event: VoiceStateEvent): void;
 
   createSimulatorController(): SimulatorAsyncController;
   resetForTests(): Promise<void>;
@@ -161,6 +165,8 @@ export function createKeyboardBuddyApp(
   const livePatchListeners = new Set<(patch: Partial<AppearanceConfig>) => void>();
   const viewListeners = new Set<() => void>();
   const softTriggerListeners = new Set<SoftTriggerListener>();
+  const voiceStateListeners = new Set<VoiceStateListener>();
+  let voiceEventScope: Scope.Closeable | null = null;
 
   const activeSessionOwners = new Set<symbol>();
   const activeTriggerLeases = new Set<string>();
@@ -505,6 +511,41 @@ export function createKeyboardBuddyApp(
     }
   };
 
+
+  const dispatchVoiceState = (evt: VoiceStateEvent) => {
+    for (const fn of Array.from(voiceStateListeners)) {
+      try {
+        fn(evt);
+      } catch {
+        /* isolate voice subscriber */
+      }
+    }
+  };
+
+  const subscribeVoiceState = (listener: VoiceStateListener): (() => void) => {
+    voiceStateListeners.add(listener);
+    if (!disposed && voiceEventScope === null) {
+      const scope = Scope.makeUnsafe();
+      voiceEventScope = scope;
+      runtime.runSync(
+        Effect.gen(function* () {
+          const events = yield* KbEvents;
+          if (events.subscribeVoiceState) {
+            yield* events.subscribeVoiceState(dispatchVoiceState);
+          }
+        }).pipe(Scope.provide(scope)),
+      );
+    }
+    return () => {
+      voiceStateListeners.delete(listener);
+      if (voiceEventScope && voiceStateListeners.size === 0) {
+        const s = voiceEventScope;
+        voiceEventScope = null;
+        runtime.runSync(Scope.close(s, Exit.void));
+      }
+    };
+  };
+
   const subscribeSoftTrigger = (listener: SoftTriggerListener): (() => void) => {
     softTriggerListeners.add(listener);
     ensureTriggerEventScope();
@@ -716,6 +757,8 @@ export function createKeyboardBuddyApp(
     syncSoftTriggerThreshold,
     emitSoftTriggerForTest: dispatchSoftTrigger,
     teardownSoftTrigger,
+    subscribeVoiceState,
+    emitVoiceStateForTest: dispatchVoiceState,
     createSimulatorController,
     async resetForTests() {
       activeSessionOwners.clear();

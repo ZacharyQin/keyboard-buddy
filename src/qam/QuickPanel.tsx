@@ -3,7 +3,7 @@ import { useState } from "react";
 import { FaBook, FaCommentAlt, FaExpand, FaFileAlt, FaHandPointer, FaMicrochip, FaPalette, FaVial } from "react-icons/fa";
 import { kbApp } from "../effect/live.ts";
 import { buildLayoutPresetPatch } from "../appearance/themes";
-import { clearSwipeTraces, setEnabled, setSwipeConfig, setSwipeTraceRecording } from "../backend";
+import { clearSwipeTraces, setEnabled, setSwipeConfig, setSwipeTraceRecording, setVoiceConfig } from "../backend";
 import { ActionButton, Card, confirmDestructive, ErrorBanner, FocusGrid, MetricGrid, StatusPill, ToggleRow } from "../components";
 import { t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
@@ -64,6 +64,20 @@ export function QuickPanel() {
           checked={Boolean(state?.swipe?.enabled)}
           disabled={!state}
           onChange={(next) => void runAction(() => setSwipeConfig(next, state?.swipe?.touchEnabled ?? true, state?.swipe?.padsEnabled ?? false, state?.swipe?.trailEnabled ?? true, state?.swipe?.enLexiconEnabled ?? true))}
+        />
+        <ToggleRow
+          title={t("voiceEnable")}
+          description={t("voiceQamDesc")}
+          checked={state?.voice?.enabled ?? true}
+          disabled={!state}
+          onChange={(next) => void runAction(() => setVoiceConfig({ enabled: next }))}
+        />
+        <ToggleRow
+          title={t("spaceCursorEnable")}
+          description={t("spaceCursorTitle")}
+          checked={state?.voice?.spaceCursorEnabled ?? true}
+          disabled={!state}
+          onChange={(next) => void runAction(() => setVoiceConfig({ spaceCursorEnabled: next }))}
         />
         <ToggleRow
           title={t("qamFloatingEnable")}

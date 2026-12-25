@@ -177,6 +177,59 @@ export interface WallpaperDataPayload {
   error?: string;
 }
 
+
+export type VoiceProviderId = "gateway_compat" | "openai_compat" | "elevenlabs";
+export type VoiceHoldKeyId = "SwitchKeys_Layout" | "SwitchKeys_Steam" | "off";
+export type VoicePhysicalShortcutId = "both" | "l1_r1" | "r3" | "off";
+export type VoiceLivePhase = "idle" | "listening" | "transcribing" | "committed" | "error";
+
+export interface VoiceSettingsState {
+  enabled: boolean;
+  provider: VoiceProviderId;
+  baseUrl: string;
+  model: string;
+  language: string;
+  holdKey: VoiceHoldKeyId;
+  physicalShortcut: VoicePhysicalShortcutId;
+  waveformEnabled: boolean;
+  spaceCursorEnabled: boolean;
+  hasApiKey: boolean;
+  apiKeyPreview: string;
+}
+
+export interface VoiceConfigPatch {
+  enabled?: boolean;
+  provider?: VoiceProviderId;
+  baseUrl?: string;
+  model?: string;
+  language?: string;
+  apiKey?: string;
+  holdKey?: VoiceHoldKeyId;
+  physicalShortcut?: VoicePhysicalShortcutId;
+  waveformEnabled?: boolean;
+  spaceCursorEnabled?: boolean;
+}
+
+export interface VoiceTestResult {
+  ok: boolean;
+  status: number;
+  latencyMs: number;
+  message: string;
+}
+
+export interface VoiceStateEvent {
+  event?: "voice_state";
+  phase: VoiceLivePhase;
+  sessionId: number;
+  level?: number;
+  bands?: number[];
+  durationMs?: number;
+  text?: string;
+  committedViaIbus?: boolean;
+  latencyMs?: number;
+  error?: string;
+}
+
 export interface PluginState {
   enabled: boolean;
   activeRepoId: string | null;
@@ -192,6 +245,7 @@ export interface PluginState {
   bundles?: BundleStatus[];
   swipe?: SwipeSettingsState;
   appearance?: AppearanceState;
+  voice?: VoiceSettingsState;
 }
 
 export interface PhraseItem {

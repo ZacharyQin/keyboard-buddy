@@ -3,7 +3,8 @@ import { Effect, Layer } from "effect";
 import * as backend from "../backend.ts";
 import { KbRpcError } from "./errors.ts";
 import { createKeyboardBuddyApp } from "./runtime.ts";
-import { KbEvents, KbRpc, type SoftTriggerListener } from "./services.ts";
+import type { VoiceStateEvent } from "../types.ts";
+import { KbEvents, KbRpc, type SoftTriggerListener, type VoiceStateListener } from "./services.ts";
 
 function wrapRpc<A>(method: string, thunk: () => Promise<A>): Effect.Effect<A, KbRpcError> {
   return Effect.tryPromise({
@@ -51,6 +52,11 @@ export const LiveKbRpcLayer = Layer.succeed(KbRpc, {
   removeKeyboardWallpaper: (id) => wrapRpc("remove_keyboard_wallpaper", () => backend.removeKeyboardWallpaper(id)),
   getKeyboardWallpaperData: (id) => wrapRpc("get_keyboard_wallpaper_data", () => backend.getKeyboardWallpaperData(id)),
   setTriggerWatch: (active, pct) => wrapRpc("set_trigger_watch", () => backend.setTriggerWatch(active, pct)),
+  setVoiceConfig: (patch) => wrapRpc("set_voice_config", () => backend.setVoiceConfig(patch)),
+  testVoiceConnection: (ov) => wrapRpc("test_voice_connection", () => backend.testVoiceConnection(ov)),
+  voiceStart: (src, sens) => wrapRpc("voice_start", () => backend.voiceStart(src, sens)),
+  voiceStop: () => wrapRpc("voice_stop", () => backend.voiceStop()),
+  voiceCancel: () => wrapRpc("voice_cancel", () => backend.voiceCancel()),
 });
 
 export const LiveKbEventsLayer = Layer.succeed(KbEvents, {
@@ -73,6 +79,30 @@ export const LiveKbEventsLayer = Layer.succeed(KbEvents, {
         Effect.sync(() => {
           try {
             removeEventListener<[string, boolean]>("kb_soft_trigger", rawHandler);
+          } catch {
+            /* ignore */
+          }
+        }),
+    ).pipe(Effect.asVoid),
+  subscribeVoiceState: (listener: VoiceStateListener) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        const rawHandler = (payload: unknown) => {
+          if (payload && typeof payload === "object" && "phase" in (payload as Record<string, unknown>)) {
+            listener(payload as VoiceStateEvent);
+          }
+        };
+        try {
+          addEventListener<[unknown]>("kb_voice_state", rawHandler);
+        } catch {
+          /* safe outside Decky runtime */
+        }
+        return rawHandler;
+      }),
+      (rawHandler) =>
+        Effect.sync(() => {
+          try {
+            removeEventListener<[unknown]>("kb_voice_state", rawHandler);
           } catch {
             /* ignore */
           }

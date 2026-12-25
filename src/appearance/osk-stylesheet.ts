@@ -516,6 +516,88 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   background: var(--kb-accent-color, #62d9f5);
   box-shadow: 0 0 10px var(--kb-accent-color, #62d9f5);
 }
+
+/* Voice Acoustic Border Rim, Keycap Mic Badge & iOS Spacebar Full-Surface Trackpad Scrub Mode */
+.kb-osk-voice-border {
+  position: absolute;
+  inset: -8px;
+  width: calc(100% + 16px);
+  height: calc(100% + 16px);
+  pointer-events: none;
+  z-index: 19;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+[data-kb-voice-active="1"] .kb-osk-voice-border {
+  opacity: 1;
+}
+.kb-osk-voice-pill {
+  position: absolute;
+  top: 6px;
+  right: 10px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #e9f9ff;
+  background: rgba(12, 18, 28, 0.88);
+  border: 1px solid rgba(98, 217, 245, 0.55);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  z-index: 22;
+  opacity: 0;
+  transform: translateY(-3px);
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+.kb-osk-voice-pill[data-kb-open="1"] {
+  opacity: 1;
+  transform: translateY(0);
+}
+.kb-osk-voice-pill[data-kb-tone="err"] {
+  color: #ffd8d6;
+  border-color: rgba(255, 110, 105, 0.72);
+}
+[data-kb-voice-key="1"] {
+  position: relative;
+}
+[data-kb-voice-key="1"]::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--kb-voice-wave-color, #62d9f5);
+  opacity: 0.72;
+  box-shadow: 0 0 6px var(--kb-voice-wave-color, #62d9f5);
+  pointer-events: none;
+}
+[data-kb-voice-active="1"] [data-kb-voice-key="1"]::after {
+  opacity: 1;
+  transform: scale(1.35);
+}
+[data-kb-cursor-scrub="1"] [data-kb-key-label="1"],
+[data-kb-cursor-scrub="1"] [data-kb-key-sub="1"],
+[data-kb-cursor-scrub="1"] [data-kb-key-svg="1"],
+[data-kb-cursor-scrub="1"] [data-kb-arrow-span="1"] {
+  opacity: 0.18 !important;
+  transition: opacity 110ms ease !important;
+}
+[data-kb-cursor-scrub="1"] [data-key=" "]::after {
+  content: "◀   ●   ▶";
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--kb-accent-color, #62d9f5);
+  pointer-events: none;
+}
 `;
   }
 

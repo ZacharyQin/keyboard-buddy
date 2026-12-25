@@ -8,6 +8,9 @@ import type {
   SwipeDecodeResult,
   SwipeInjectResult,
   SwipeLexiconPayload,
+  VoiceConfigPatch,
+  VoiceStateEvent,
+  VoiceTestResult,
   WallpaperDataPayload,
 } from "../types.ts";
 import {
@@ -21,6 +24,7 @@ import { KbRpcError } from "./errors.ts";
 
 export type SoftTriggerSide = "left" | "right";
 export type SoftTriggerListener = (side: SoftTriggerSide, isDown: boolean) => void;
+export type VoiceStateListener = (event: VoiceStateEvent) => void;
 
 export interface TriggerWatchStatus {
   readonly ok: boolean;
@@ -77,6 +81,11 @@ export interface KbRpcService {
   readonly removeKeyboardWallpaper: (wallpaperId: string) => Effect.Effect<PluginState, KbRpcError>;
   readonly getKeyboardWallpaperData: (wallpaperId: string) => Effect.Effect<WallpaperDataPayload, KbRpcError>;
   readonly setTriggerWatch: (active: boolean, thresholdPct?: number) => Effect.Effect<TriggerWatchStatus, KbRpcError>;
+  readonly setVoiceConfig?: (patch: VoiceConfigPatch) => Effect.Effect<PluginState, KbRpcError>;
+  readonly testVoiceConnection?: (override?: VoiceConfigPatch) => Effect.Effect<VoiceTestResult, KbRpcError>;
+  readonly voiceStart?: (source?: string, sensitive?: boolean) => Effect.Effect<{ ok: boolean; sessionId?: number; phase?: string; error?: string }, KbRpcError>;
+  readonly voiceStop?: () => Effect.Effect<{ ok: boolean; sessionId?: number; stopping?: boolean; error?: string }, KbRpcError>;
+  readonly voiceCancel?: () => Effect.Effect<{ ok: boolean; sessionId?: number; canceled?: boolean }, KbRpcError>;
 }
 
 export class KbRpc extends Context.Service<KbRpc, KbRpcService>()("KbRpc") {}
@@ -84,6 +93,9 @@ export class KbRpc extends Context.Service<KbRpc, KbRpcService>()("KbRpc") {}
 export interface KbEventsService {
   readonly subscribeSoftTrigger: (
     listener: SoftTriggerListener,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+  readonly subscribeVoiceState?: (
+    listener: VoiceStateListener,
   ) => Effect.Effect<void, never, Scope.Scope>;
 }
 

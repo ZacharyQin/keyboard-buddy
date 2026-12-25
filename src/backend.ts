@@ -8,6 +8,8 @@ import type {
   SwipeInjectResult,
   AppearanceConfig,
   SwipeLexiconPayload,
+  VoiceConfigPatch,
+  VoiceTestResult,
   WallpaperDataPayload,
 } from "./types";
 
@@ -72,3 +74,12 @@ export const setTriggerWatch = callable<
   [active: boolean, threshold_pct?: number],
   { ok: boolean; active: boolean; thresholdPct: number; device: string | null }
 >("set_trigger_watch");
+
+export const setVoiceConfig = callable<[patch: VoiceConfigPatch], PluginState>("set_voice_config");
+export const testVoiceConnection = callable<[override?: VoiceConfigPatch], VoiceTestResult>("test_voice_connection");
+export const voiceStart = callable<
+  [source?: string, sensitive?: boolean],
+  { ok: boolean; sessionId?: number; phase?: string; error?: string }
+>("voice_start");
+export const voiceStop = callable<[], { ok: boolean; sessionId?: number; stopping?: boolean; error?: string }>("voice_stop");
+export const voiceCancel = callable<[], { ok: boolean; sessionId?: number; canceled?: boolean }>("voice_cancel");

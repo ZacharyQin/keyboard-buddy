@@ -16,4 +16,28 @@ export const kbLayoutUtilityStyles = `
 :where(.kb-qam, .kb-fullpage, .kb-modal-shell) .kb-u-mt-6 { margin-top: 6px; }
 :where(.kb-qam, .kb-fullpage, .kb-modal-shell) .kb-u-mt-8 { margin-top: 8px; }
 :where(.kb-qam, .kb-fullpage, .kb-modal-shell) .kb-u-mt-10 { margin-top: 10px; }
+
+.kb-fullpage .kb-voice-chip-row,
+.kb-qam .kb-voice-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.kb-fullpage .kb-voice-test-banner {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 11px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+.kb-fullpage .kb-voice-test-banner.is-ok {
+  border-color: rgba(80, 227, 164, 0.45);
+  color: #b7f8da;
+}
+.kb-fullpage .kb-voice-test-banner.is-err {
+  border-color: rgba(255, 110, 105, 0.5);
+  color: #ffd0ce;
+}
 `;

@@ -242,3 +242,119 @@ fn test_ibus_dbus_variant_marshaling_and_ipc_ping() {
     assert_eq!(pong["backend"], json!("rust"));
     let _ = fs::remove_dir_all(&td);
 }
+
+
+#[test]
+fn test_voice_spectrum_wav_and_gateway_compat_openai_multipart_pipeline() {
+    use crate::paths::{KBPaths, atomic_write_bytes};
+    use crate::voice::{
+        ResolvedVoiceConfig, VOICE_SAMPLE_RATE, VoiceEngine, compute_voice_spectrum,
+        encode_wav_s16le_mono, mask_api_key, transcribe_wav_http,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // 1. API key masking never leaks full token
+    assert_eq!(mask_api_key(""), "");
+    assert_eq!(mask_api_key("sk-1234567890abcdef"), "sk-••••cdef");
+
+    // 2. 8-band Goertzel spectrum distinguishes low-frequency vowel fundamental (280 Hz) from high sibilant (3600 Hz)
+    let low_wave: Vec<i16> = (0..512)
+        .map(|i| {
+            let t = (i as f32) / (VOICE_SAMPLE_RATE as f32);
+            ((2.0 * std::f32::consts::PI * 280.0 * t).sin() * 14000.0) as i16
+        })
+        .collect();
+    let high_wave: Vec<i16> = (0..512)
+        .map(|i| {
+            let t = (i as f32) / (VOICE_SAMPLE_RATE as f32);
+            ((2.0 * std::f32::consts::PI * 3600.0 * t).sin() * 14000.0) as i16
+        })
+        .collect();
+    let (lvl_lo, bands_lo) = compute_voice_spectrum(&low_wave);
+    let (lvl_hi, bands_hi) = compute_voice_spectrum(&high_wave);
+    assert!(lvl_lo > 0.35 && lvl_hi > 0.35);
+    assert!(bands_lo[1] > bands_lo[6] * 3.0, "280Hz must dominate band 1: {:?}", bands_lo);
+    assert!(bands_hi[6] > bands_hi[1] * 3.0, "3600Hz must dominate band 6: {:?}", bands_hi);
+
+    // 3. WAV encoder emits valid 44-byte RIFF/WAVE s16le mono payload
+    let wav = encode_wav_s16le_mono(&low_wave, VOICE_SAMPLE_RATE);
+    assert_eq!(&wav[0..4], b"RIFF");
+    assert_eq!(&wav[8..12], b"WAVE");
+    assert_eq!(wav.len(), 44 + low_wave.len() * 2);
+
+    // 4. Local mock OpenAI-Compat / OpenAI-compatible HTTP server verifies Bearer auth, zero Origin header, and multipart WAV
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ASR server");
+    let port = listener.local_addr().unwrap().port();
+    let server_handle = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept curl");
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match sock.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    let s = String::from_utf8_lossy(&buf);
+                    if s.contains("RIFF") && s.ends_with("--\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let req_str = String::from_utf8_lossy(&buf).to_string();
+        assert!(req_str.starts_with("POST /v1/audio/transcriptions "), "req={req_str}");
+        assert!(req_str.contains("Authorization: Bearer test-gateway-secret-key"));
+        assert!(!req_str.to_ascii_lowercase().contains("\norigin:"), "must never send Origin header to OpenAI-Compat");
+        assert!(req_str.contains("acme-speech/transcribe-clean"));
+
+        let body = r#"{"text":"你好 Steam Deck 语音输入"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = sock.write_all(resp.as_bytes());
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!("kb-voice-test-{}", unsafe { libc::getpid() }));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let paths = KBPaths::resolve(Some(&tmp_dir));
+
+    atomic_write_bytes(
+        &paths.state_file(),
+        serde_json::to_string(&serde_json::json!({
+            "voice": {
+                "enabled": true,
+                "provider": "gateway_compat",
+                "baseUrl": format!("http://127.0.0.1:{port}/v1"),
+                "model": "acme-speech/transcribe-clean"
+            }
+        }))
+        .unwrap()
+        .as_bytes(),
+        0o644,
+    )
+    .unwrap();
+    atomic_write_bytes(
+        &paths.voice_secret_file(),
+        br#"{"apiKey":"test-gateway-secret-key"}"#,
+        0o600,
+    )
+    .unwrap();
+
+    let cfg = ResolvedVoiceConfig::load(&paths, None);
+    let text = transcribe_wav_http(&cfg, &tmp_dir, 42, &wav).expect("transcribe via mock OpenAI-Compat");
+    assert_eq!(text, "你好 Steam Deck 语音输入");
+    server_handle.join().unwrap();
+
+    // 5. Privacy fuse blocks voice_start in sensitive password fields
+    let mut eng = VoiceEngine::new();
+    let blocked = eng.start_session(&paths, true, None);
+    assert_eq!(blocked.get("ok").and_then(|v| v.as_bool()), Some(false));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

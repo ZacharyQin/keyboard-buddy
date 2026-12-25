@@ -42,6 +42,9 @@ impl KBPaths {
     pub fn state_file(&self) -> PathBuf {
         self.data_dir.join("state.json")
     }
+    pub fn voice_secret_file(&self) -> PathBuf {
+        self.data_dir.join("voice-secret.json")
+    }
     pub fn runtime_dir(&self) -> PathBuf {
         self.data_dir.join("runtime")
     }
