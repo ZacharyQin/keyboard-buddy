@@ -43,6 +43,7 @@ import {
 } from "./dom-stamper.ts";
 import { measureOskImeExtraHeight, mountOskImeChrome } from "./ime-chrome.ts";
 import { buildOskStyleSheetText } from "./osk-stylesheet.ts";
+import { computeQamFloatingOverlayPlan, type ApertureBox } from "./qam-aperture.ts";
 import {
   setSoftTriggerLease,
   subscribeSoftTrigger,
@@ -448,7 +449,7 @@ export class OskAppearanceController {
       } else if (!isQam && wasQam) {
         this.qamOpenedAt = 0;
         const qamDoc = this.resolveQamHostInfo(doc).qamWin?.document;
-        qamDoc?.documentElement?.style?.setProperty("--kb-qam-lift", "0px");
+        if (qamDoc) this.clearQamApertureDom(qamDoc);
         doc.documentElement?.style?.setProperty("--kb-qam-lift", "0px");
       }
 
@@ -467,14 +468,69 @@ export class OskAppearanceController {
     });
   }
 
+  private syncQamPassthroughNodes(qamDoc: Document, boxes: ApertureBox[]): void {
+    const body = qamDoc.body;
+    const existing = Array.from(qamDoc.querySelectorAll<HTMLElement>('[data-kb-qam-passthrough="1"]'));
+    while (existing.length > boxes.length) {
+      existing.pop()?.remove();
+    }
+    if (!body || boxes.length === 0) return;
+    for (let i = 0; i < boxes.length; i++) {
+      const b = boxes[i];
+      let node = existing[i];
+      if (!node) {
+        node = qamDoc.createElement("div");
+        node.setAttribute("data-kb-injected", "qam-passthrough");
+        node.setAttribute("data-kb-qam-passthrough", "1");
+        node.setAttribute("aria-hidden", "true");
+        body.appendChild(node);
+      }
+      const w = Math.max(0, b.right - b.left);
+      const h = Math.max(0, b.bottom - b.top);
+      const key = `${b.left},${b.top},${w},${h}`;
+      if (node.getAttribute("data-kb-pt-key") !== key) {
+        node.style.cssText = `position:fixed;left:${b.left}px;top:${b.top}px;width:${w}px;height:${h}px;z-index:2147483647;background:transparent;pointer-events:none;app-region:pass-through;-valve-app-region:pass-through;`;
+        node.setAttribute("data-kb-pt-key", key);
+      }
+    }
+  }
+
+  private clearQamApertureDom(qamDoc: Document): void {
+    qamDoc.documentElement?.style?.setProperty("--kb-qam-lift", "0px");
+    qamDoc.documentElement?.style?.removeProperty("--kb-qam-aperture-clip");
+    this.syncQamPassthroughNodes(qamDoc, []);
+  }
+
   private ensureQamDocLiftStyle(qamDoc: Document, active: boolean): void {
     const existing = qamDoc.querySelector<HTMLStyleElement>('style[data-kb-qam-lift-style="1"]');
     if (!active) {
       existing?.remove();
       qamDoc.documentElement?.style?.removeProperty("--kb-qam-lift");
+      qamDoc.documentElement?.style?.removeProperty("--kb-qam-aperture-clip");
+      for (const el of Array.from(qamDoc.querySelectorAll<HTMLElement>('[data-kb-qam-clip-root="1"]'))) {
+        el.removeAttribute("data-kb-qam-clip-root");
+      }
+      this.syncQamPassthroughNodes(qamDoc, []);
       return;
     }
+
+    const clipCandidate =
+      (qamDoc.getElementById("browserview_target")?.firstElementChild as HTMLElement | null) ??
+      qamDoc.querySelector<HTMLElement>(".BasicUI")?.parentElement ??
+      undefined;
+    if (clipCandidate && clipCandidate !== qamDoc.documentElement) {
+      for (const el of Array.from(qamDoc.querySelectorAll<HTMLElement>('[data-kb-qam-clip-root="1"]'))) {
+        if (el !== clipCandidate) el.removeAttribute("data-kb-qam-clip-root");
+      }
+      if (clipCandidate.getAttribute("data-kb-qam-clip-root") !== "1") {
+        clipCandidate.setAttribute("data-kb-qam-clip-root", "1");
+      }
+    }
+
     const css = `
+[data-kb-qam-clip-root="1"] {
+  clip-path: var(--kb-qam-aperture-clip, none) !important;
+}
 .BasicUI {
   transform: translateY(var(--kb-qam-lift, 0px)) !important;
   transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
@@ -519,7 +575,7 @@ export class OskAppearanceController {
       const { host, qamBrowser, qamWin } = this.resolveQamHostInfo(doc, floatingHere);
       const qamDoc = qamWin?.document;
       if (!floatingHere) {
-        if (qamDoc) this.ensureQamDocLiftStyle(qamDoc, false);
+        if (qamDoc && qamDoc !== doc) this.ensureQamDocLiftStyle(qamDoc, false);
         doc.documentElement?.style?.removeProperty("--kb-qam-lift");
         if (qamBrowser && typeof qamBrowser.SetWindowStackingOrder === "function") {
           qamBrowser.SetWindowStackingOrder(1);
@@ -527,7 +583,7 @@ export class OskAppearanceController {
         return;
       }
 
-      if (qamDoc) this.ensureQamDocLiftStyle(qamDoc, true);
+      if (qamDoc && qamDoc !== doc) this.ensureQamDocLiftStyle(qamDoc, true);
 
       const openSideMenu = inst?.MenuStore?.GetOpenSideMenu?.();
       const qamOpen = openSideMenu === 2;
@@ -540,56 +596,139 @@ export class OskAppearanceController {
       const kbRect = domVisible && panel ? panel.getBoundingClientRect() : undefined;
       const kbVisible = Boolean(kbRect && kbRect.width > 40 && kbRect.height > 40);
       const kbOwnedByQam = Boolean(qamOpen && kbVisible && this.isKeyboardOwnedByQam(vkm, doc, qamDoc, false));
+      const kbRoot = panel?.closest<HTMLElement>('[id="virtual keyboard"]');
+      const dragging = kbRoot?.getAttribute("data-kb-dragging") === "1";
 
-      if (qamBrowser) {
-        if (qamOpen && host) {
-          const hr = host.getBoundingClientRect();
-          if (hr.width > 40 && hr.height > 40 && typeof qamBrowser.SetBounds === "function") {
-            qamBrowser.SetBounds(Math.round(hr.left), Math.round(hr.top), Math.round(hr.width), Math.round(hr.height));
-          }
+      const hr = qamOpen && host ? host.getBoundingClientRect() : undefined;
+      if (qamBrowser && !dragging) {
+        if (hr && hr.width > 40 && hr.height > 40 && typeof qamBrowser.SetBounds === "function") {
+          qamBrowser.SetBounds(Math.round(hr.left), Math.round(hr.top), Math.round(hr.width), Math.round(hr.height));
         }
+        // Steam Deck Gamescope/CEF reports bUnderlaySupported=false and #GamepadUI_Full_Root is opaque:
+        // qamBrowser MUST remain at SetWindowStackingOrder(1) (Top) so Friends Chat & QAM never vanish.
         if (typeof qamBrowser.SetWindowStackingOrder === "function") {
-          qamBrowser.SetWindowStackingOrder(kbOwnedByQam ? 2 : 1);
+          qamBrowser.SetWindowStackingOrder(1);
         }
       }
 
-      let liftPx = 0;
-      if (kbOwnedByQam && kbRect) {
-        // Precision input-level occlusion check: only lift QAM when the floating keyboard's 2D bounding box
-        // ACTUALLY overlaps the focused input/textarea box itself (e.g. Friends Chat message box), never
-        // merely because .QAMFriendExpanded spans 854px or the floating keyboard sits higher/to the side.
+      if (kbOwnedByQam && kbRect && panel) {
+        const qamBounds =
+          hr && hr.width > 40 && hr.height > 40
+            ? { left: hr.left, top: hr.top, width: hr.width, height: hr.height }
+            : { left: 0, top: 40, width: 854, height: 454 };
+        const qamVw = qamWin?.innerWidth || Math.round(qamBounds.width) || 854;
+        const qamVh = qamWin?.innerHeight || Math.round(qamBounds.height) || 454;
+
+        const occlusionBoxesInSp: ApertureBox[] = [
+          {
+            left: kbRect.left,
+            top: kbRect.top,
+            right: kbRect.right,
+            bottom: kbRect.bottom,
+            radiusPx: 15,
+          },
+        ];
+        const dragBar = panel.querySelector<HTMLElement>(':scope > .kb-osk-dragbar[data-kb-injected="dragbar"]');
+        if (dragBar?.isConnected) {
+          const dr = dragBar.getBoundingClientRect();
+          if (dr.width > 12 && dr.height > 8) {
+            occlusionBoxesInSp.push({
+              left: dr.left,
+              top: dr.top,
+              right: dr.right,
+              bottom: dr.bottom,
+              radiusPx: 11,
+            });
+          }
+        }
+
+        const apertureBoxesInSp: ApertureBox[] = [...occlusionBoxesInSp];
+        for (const extRow of Array.from(panel.querySelectorAll<HTMLElement>('[data-kb-ext-row="1"]'))) {
+          const er = extRow.getBoundingClientRect();
+          if (er.width > 12 && er.height > 12) {
+            apertureBoxesInSp.push({
+              left: er.left,
+              top: er.top,
+              right: er.right,
+              bottom: er.bottom,
+              radiusPx: 10,
+            });
+          }
+        }
+
+        let restInputBoxInSp: ApertureBox | undefined;
         const activeInput =
           this.resolveActiveVkmElement(vkm) ??
           (qamDoc && isEditableDomElement(qamDoc.activeElement) ? (qamDoc.activeElement as HTMLElement) : undefined);
         if (activeInput && qamDoc && activeInput.ownerDocument === qamDoc) {
           const ir = activeInput.getBoundingClientRect();
           if (ir.width > 8 && ir.height > 8) {
-            const hr = host?.getBoundingClientRect();
             const qamOffX =
-              qamWin && hr && Math.abs(qamWin.innerWidth - hr.width) <= 8 && hr.width < 846 ? hr.left : 0;
+              qamWin && hr && Math.abs(qamWin.innerWidth - hr.width) <= 8 ? hr.left : 0;
             const qamOffY =
               qamWin && hr && Math.abs(qamWin.innerHeight - hr.height) <= 8 && hr.height < 526 ? hr.top : 0;
-            const curLiftPx =
+            let curLiftPx =
               parseFloat(qamDoc.documentElement?.style?.getPropertyValue("--kb-qam-lift") || "0") || 0;
-
-            const inLeft = (qamDoc === doc ? 0 : qamOffX) + ir.left;
-            const inRight = (qamDoc === doc ? 0 : qamOffX) + ir.right;
-            const inRestTop = (qamDoc === doc ? 0 : qamOffY) + ir.top - curLiftPx;
-            const inRestBottom = (qamDoc === doc ? 0 : qamOffY) + ir.bottom - curLiftPx;
-
-            const xOverlap = kbRect.right > inLeft - 6 && kbRect.left < inRight + 6;
-            const yOverlap = kbRect.bottom > inRestTop - 6 && kbRect.top < inRestBottom + 8;
-            if (xOverlap && yOverlap) {
-              const qamHeight = hr && hr.height > 100 ? hr.height : 454;
-              liftPx = Math.round(Math.min(qamHeight * 0.56, Math.max(0, inRestBottom - kbRect.top + 12)));
+            const basicUi = qamDoc.querySelector<HTMLElement>(".BasicUI");
+            const liveTf = basicUi && qamWin && typeof qamWin.getComputedStyle === "function"
+              ? qamWin.getComputedStyle(basicUi).transform
+              : "";
+            if (liveTf && liveTf !== "none") {
+              const m2d = liveTf.match(/^matrix\(([^)]+)\)$/);
+              if (m2d) {
+                const parts = m2d[1].split(",").map((v) => parseFloat(v.trim()));
+                if (parts.length === 6 && Number.isFinite(parts[5])) {
+                  curLiftPx = parts[5];
+                }
+              } else {
+                const m3d = liveTf.match(/^matrix3d\(([^)]+)\)$/);
+                if (m3d) {
+                  const parts = m3d[1].split(",").map((v) => parseFloat(v.trim()));
+                  if (parts.length === 16 && Number.isFinite(parts[13])) {
+                    curLiftPx = parts[13];
+                  }
+                }
+              }
             }
+            const offX = qamDoc === doc ? 0 : qamOffX;
+            const offY = qamDoc === doc ? 0 : qamOffY;
+            restInputBoxInSp = {
+              left: offX + ir.left,
+              top: offY + ir.top - curLiftPx,
+              right: offX + ir.right,
+              bottom: offY + ir.bottom - curLiftPx,
+            };
           }
         }
-      }
 
-      const liftCss = liftPx > 0 ? `-${liftPx}px` : "0px";
-      qamDoc?.documentElement?.style?.setProperty("--kb-qam-lift", liftCss);
-      doc.documentElement?.style?.setProperty("--kb-qam-lift", liftCss);
+        const plan = computeQamFloatingOverlayPlan({
+          qamBounds,
+          qamViewportWidth: qamVw,
+          qamViewportHeight: qamVh,
+          apertureBoxesInSp,
+          occlusionBoxesInSp,
+          restInputBoxInSp,
+          dragging,
+        });
+
+        qamDoc?.documentElement?.style?.setProperty("--kb-qam-lift", plan.liftCss);
+        doc.documentElement?.style?.setProperty("--kb-qam-lift", plan.liftCss);
+        if (qamDoc && qamDoc !== doc) {
+          if (plan.clipPathCss !== "none") {
+            qamDoc.documentElement?.style?.setProperty("--kb-qam-aperture-clip", plan.clipPathCss);
+          } else {
+            qamDoc.documentElement?.style?.removeProperty("--kb-qam-aperture-clip");
+          }
+          this.syncQamPassthroughNodes(qamDoc, plan.passthroughBoxesInQam);
+        }
+      } else {
+        if (qamDoc && qamDoc !== doc) {
+          this.clearQamApertureDom(qamDoc);
+        } else {
+          qamDoc?.documentElement?.style?.setProperty("--kb-qam-lift", "0px");
+        }
+        doc.documentElement?.style?.setProperty("--kb-qam-lift", "0px");
+      }
     } catch {
       /* resilient across SteamUI updates */
     }
@@ -1025,7 +1164,12 @@ export class OskAppearanceController {
     }
   }
 
-  private reconcileKeyboardStructureAndHooks(kbRoot: HTMLElement, panel: HTMLElement): void {
+  private reconcileKeyboardStructureAndHooks(
+    kbRoot: HTMLElement,
+    panel: HTMLElement,
+    inst?: Record<string, any>,
+    doc?: Document,
+  ): void {
     stampKeyboardStructure(panel);
 
     if (!this.panelObservers.has(panel) && typeof MutationObserver !== "undefined") {
@@ -1097,6 +1241,11 @@ export class OskAppearanceController {
           const liveKb = this.findKeyboardStateNode(kbRoot);
           if (liveKb) {
             this.patchedKbNodes.get(liveKb)?.invalidateAndReprojectPads?.();
+          }
+          const ownerDoc = doc ?? panel.ownerDocument;
+          if (ownerDoc && kbRoot.getAttribute("data-kb-floating") === "1") {
+            const liveInst = inst ?? asRec(liveKb?.props?.VirtualKeyboardManager)?.m_Instance;
+            this.reconcileAdaptiveQamLift(liveInst, ownerDoc, panel, true);
           }
         }
       });
@@ -1666,13 +1815,6 @@ export class OskAppearanceController {
           bodyMinY: number;
           bodyMaxY: number;
           rafId: number;
-          qamActive: boolean;
-          qamLeft: number;
-          qamRight: number;
-          qamTop: number;
-          qamBottom: number;
-          qamHeight: number;
-          qamDoc?: Document;
         }
       | undefined;
 
@@ -1720,21 +1862,6 @@ export class OskAppearanceController {
       kbRoot.setAttribute("data-kb-dragging", "1");
       bar.classList.add("is-dragging");
 
-      const openSideMenu = inst?.MenuStore?.GetOpenSideMenu?.();
-      const qamOpen = openSideMenu === 2;
-      const vkm = asRec(inst?.VirtualKeyboardManager);
-      const { host, qamWin } = qamOpen ? this.resolveQamHostInfo(doc) : {};
-      const qamDoc = qamWin?.document;
-      const qamActive = Boolean(qamOpen && this.isKeyboardOwnedByQam(vkm, doc, qamDoc, false));
-      const hr = qamActive ? host?.getBoundingClientRect() : undefined;
-      const isExpanded =
-        Boolean(hr && hr.width > 500 && hr.left < 120) || Boolean(qamDoc?.querySelector(".QAMFriendExpanded"));
-      const qamLeft = isExpanded ? 0 : 506;
-      const qamRight = hr && hr.right > qamLeft ? hr.right : 854;
-      const qamTop = hr && hr.height > 100 ? hr.top : 40;
-      const qamBottom = hr && hr.height > 100 ? hr.bottom : 494;
-      const qamHeight = Math.max(200, qamBottom - qamTop);
-
       dragState = {
         modality,
         touchPointerId,
@@ -1758,14 +1885,8 @@ export class OskAppearanceController {
         bodyMinY,
         bodyMaxY,
         rafId: 0,
-        qamActive,
-        qamLeft,
-        qamRight,
-        qamTop,
-        qamBottom,
-        qamHeight,
-        qamDoc,
       };
+      this.reconcileAdaptiveQamLift(inst, doc, panel, true);
     };
 
     const flushDragFrame = () => {
@@ -1785,19 +1906,7 @@ export class OskAppearanceController {
       this.cfg.customY = normY;
       this.liveCustomPos = { x: normX, y: normY };
 
-      if (dragState.qamActive) {
-        const kbRight = nextLeft + dragState.sw;
-        const horizOverlap = kbRight > dragState.qamLeft + 14 && nextLeft < dragState.qamRight - 14;
-        const underLowerQam =
-          nextTop >= dragState.qamTop + dragState.qamHeight * 0.34 && nextTop < dragState.qamBottom - 10;
-        const liftPx =
-          horizOverlap && underLowerQam
-            ? Math.round(Math.min(dragState.qamHeight * 0.56, Math.max(0, dragState.qamBottom - nextTop + 8)))
-            : 0;
-        const liftCss = liftPx > 0 ? `-${liftPx}px` : "0px";
-        dragState.qamDoc?.documentElement?.style?.setProperty("--kb-qam-lift", liftCss);
-        doc.documentElement?.style?.setProperty("--kb-qam-lift", liftCss);
-      }
+      this.reconcileAdaptiveQamLift(inst, doc, panel, true);
     };
 
     const moveDrag = (clientX: number, clientY: number, ev: Event) => {
@@ -1846,6 +1955,7 @@ export class OskAppearanceController {
 
       if (!st.moved) {
         panel.style.removeProperty("transform");
+        this.reconcileAdaptiveQamLift(inst, doc, panel, true);
         return;
       }
 
@@ -2137,6 +2247,7 @@ export class OskAppearanceController {
     try {
       setSoftTriggerLease("real-osk", false);
       for (const { instance, doc } of this.discoverSteamWindows()) {
+        this.reconcileAdaptiveQamLift(instance, doc, undefined, false);
         const vkm = asRec(instance?.VirtualKeyboardManager);
         if (vkm) {
           const rec = this.patchedVkms.get(vkm);
@@ -2194,7 +2305,7 @@ export class OskAppearanceController {
         }
         if (!styleActive) {
           if (wantInputHooksOnly && panelForCheck) {
-            this.reconcileKeyboardStructureAndHooks(kbRoot, panelForCheck);
+            this.reconcileKeyboardStructureAndHooks(kbRoot, panelForCheck, instance, doc);
           } else {
             this.cleanupKeyboardDom(instance, doc, kbRoot);
           }
@@ -2294,7 +2405,7 @@ export class OskAppearanceController {
         panel.style.setProperty("--key-pointer-background-color", rgbaString(theme.accentRgb, this.cfg.pointerOpacity));
 
         mountOskImeChrome(doc, panel, this.imeCleanups);
-        this.reconcileKeyboardStructureAndHooks(kbRoot, panel);
+        this.reconcileKeyboardStructureAndHooks(kbRoot, panel, instance, doc);
         this.ensureUnderlayStack(doc, panel);
         this.ensureDragBar(instance, doc, kbRoot, panel, floatingHere && this.cfg.dragBarEnabled);
         this.reconcilePassiveTouchFocus(instance, doc, kbRoot, panel, passiveFocusHere);
@@ -2307,6 +2418,7 @@ export class OskAppearanceController {
               if (this.disposed || !panel.isConnected || kbRoot.getAttribute("data-kb-dragging") === "1") return;
               const liveFloating = kbRoot.getAttribute("data-kb-floating") === "1";
               this.applyPanelFloatingGeometry(win, kbRoot, panel, liveFloating);
+              this.reconcileAdaptiveQamLift(instance, doc, panel, liveFloating);
               const liveKb = this.findKeyboardStateNode(kbRoot);
               if (liveKb) {
                 this.patchedKbNodes.get(liveKb)?.invalidateAndReprojectPads?.();

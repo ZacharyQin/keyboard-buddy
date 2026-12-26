@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  computeQamFloatingOverlayPlan,
+  decomposeDisjointQamSlabs,
+} from "../src/appearance/qam-aperture.ts";
+import {
   buildLayoutPresetPatch,
   computeFloatingPlacement,
   computeSimStageVerticalMetrics,
@@ -514,4 +518,87 @@ test("Scheme A 16:10 virtual Steam Deck screen frame preserves 1:1 isotropic key
       );
     }
   }
+});
+
+
+test("QAM Friends Chat floating keyboard aperture keeps qamBrowser on Top (order 1), carves disjoint CCW slabs, and lifts textarea clear of dragbar & IME", () => {
+  const qamBounds = { left: 0, top: 40, width: 854, height: 454 };
+  const panelBox = { left: 239, top: 346, right: 615, bottom: 525.8, radiusPx: 15 };
+  const dragBarBox = { left: 366.3, top: 324, right: 487.7, bottom: 347.3, radiusPx: 11 };
+  const restTextareaInSp = { left: 298.7, top: 440.7, right: 800.7, bottom: 484.7 };
+
+  // 1. Resting floating keyboard overlapping Friends Chat textarea
+  const basePlan = computeQamFloatingOverlayPlan({
+    qamBounds,
+    qamViewportWidth: 854,
+    qamViewportHeight: 454,
+    apertureBoxesInSp: [panelBox, dragBarBox],
+    occlusionBoxesInSp: [panelBox, dragBarBox],
+    restInputBoxInSp: restTextareaInSp,
+    dragging: false,
+  });
+
+  // Lifts textarea completely clear of .kb-osk-dragbar (top = 324)
+  assert.ok(restTextareaInSp.bottom - basePlan.liftPx <= dragBarBox.top - 8, `liftPx=${basePlan.liftPx}`);
+  assert.equal(basePlan.liftCss, `-${basePlan.liftPx}px`);
+
+  // Two pairwise-disjoint horizontal slabs in qamDoc coordinates (dragbar [284..306] + panel [306..454])
+  assert.equal(basePlan.slabsInQam.length, 2);
+  const [dragSlab, panelSlab] = basePlan.slabsInQam;
+  assert.equal(dragSlab.bottom, panelSlab.top, "touching slabs must share exact horizontal boundary with 0 overlap");
+  assert.equal(dragSlab.rTL, 11);
+  assert.equal(dragSlab.rTR, 11);
+  assert.equal(dragSlab.rBL, 0);
+  assert.equal(dragSlab.rBR, 0);
+  assert.equal(panelSlab.rTL, 15);
+  assert.equal(panelSlab.rTR, 15);
+  assert.equal(panelSlab.rBL, 0, "panel clamped at qam bottom (454) must keep square bottom corners");
+  assert.equal(panelSlab.rBR, 0);
+  assert.match(basePlan.clipPathCss, /^path\("M 0 0 H 854 V 454 H 0 Z M /);
+  assert.equal(basePlan.passthroughBoxesInQam.length, 2);
+
+  // 2. Long-press extended popup overlapping both dragbar and panel Row 0 produces strictly disjoint slabs & stable liftPx
+  const extPopupBox = { left: 235, top: 290, right: 480, bottom: 352, radiusPx: 10 };
+  const extPlan = computeQamFloatingOverlayPlan({
+    qamBounds,
+    qamViewportWidth: 854,
+    qamViewportHeight: 454,
+    apertureBoxesInSp: [panelBox, dragBarBox, extPopupBox],
+    occlusionBoxesInSp: [panelBox, dragBarBox],
+    restInputBoxInSp: restTextareaInSp,
+    dragging: false,
+  });
+  assert.equal(extPlan.liftPx, basePlan.liftPx, "transient long-press popup must not bounce QAM lift");
+  for (let i = 0; i < extPlan.slabsInQam.length; i++) {
+    for (let j = i + 1; j < extPlan.slabsInQam.length; j++) {
+      const a = extPlan.slabsInQam[i];
+      const b = extPlan.slabsInQam[j];
+      const overlapX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+      const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+      assert.ok(!(overlapX > 0 && overlapY > 0), `slabs ${i} and ${j} must have zero interior overlap`);
+    }
+  }
+
+  // 3. Dragging keyboard to top-left over Friends list drops liftPx to 0 and expands drag pass-through to full viewport
+  const topLeftPanel = { left: 12, top: 68, right: 388, bottom: 248, radiusPx: 15 };
+  const topLeftDrag = { left: 139, top: 46, right: 261, bottom: 69, radiusPx: 11 };
+  const dragPlan = computeQamFloatingOverlayPlan({
+    qamBounds,
+    qamViewportWidth: 854,
+    qamViewportHeight: 454,
+    apertureBoxesInSp: [topLeftPanel, topLeftDrag],
+    occlusionBoxesInSp: [topLeftPanel, topLeftDrag],
+    restInputBoxInSp: restTextareaInSp,
+    dragging: true,
+  });
+  assert.equal(dragPlan.liftPx, 0);
+  assert.equal(dragPlan.liftCss, "0px");
+  assert.deepEqual(dragPlan.passthroughBoxesInQam, [{ left: 0, top: 0, right: 854, bottom: 454 }]);
+  assert.equal(dragPlan.slabsInQam[1].rBL, 15, "unclamped floating panel keeps rounded bottom corners");
+  assert.equal(dragPlan.slabsInQam[1].rBR, 15);
+
+  // 4. Hard guard: OskAppearanceController must NEVER put qamBrowser into Underlay (SetWindowStackingOrder(2))
+  const ctrlSrc = fs.readFileSync(new URL("../src/appearance/OskAppearanceController.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(ctrlSrc, /qamBrowser\.SetWindowStackingOrder\(\s*(?:2|kbOwnedByQam)/);
+  assert.match(ctrlSrc, /qamBrowser\.SetWindowStackingOrder\(1\)/);
 });
