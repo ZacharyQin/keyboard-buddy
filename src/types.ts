@@ -70,6 +70,8 @@ export interface SwipeSettingsState {
   trailEnabled: boolean;
   enLexiconInstalled: boolean;
   enLexiconEnabled: boolean;
+  ctcEncoderInstalled?: boolean;
+  ctcEncoderEnabled?: boolean;
   pinyinLexiconReady: boolean;
   pinyinSpellingsCount: number;
   ipcSocketReady: boolean;
@@ -300,4 +302,4 @@ export interface LicenseInfo {
   runtimeFiles: Array<{ name: string; excerpt: string }>;
 }
 
-export type ManagerPageId = "repos" | "swipe" | "voice" | "appearance" | "phrases" | "licenses";
+export type ManagerPageId = "repos" | "swipe" | "voice" | "appearance" | "licenses";

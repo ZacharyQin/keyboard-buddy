@@ -915,8 +915,19 @@ impl SwipeEngine {
         false
     }
 
+    pub fn is_ctc_bundle_enabled(paths: &KBPaths) -> bool {
+        if !paths.state_file().is_file() {
+            return true;
+        }
+        let st = load_state(paths);
+        match st.get("enabledBundles").and_then(Value::as_array) {
+            Some(arr) => arr.iter().any(|x| x.as_str() == Some("swipe-ctc-encoder")),
+            None => true,
+        }
+    }
+
     pub fn encoder_name(&mut self, paths: &KBPaths) -> &'static str {
-        if self.ensure_neural_weights(paths) {
+        if Self::is_ctc_bundle_enabled(paths) && self.ensure_neural_weights(paths) {
             "native-so-ctc-d-v1"
         } else {
             "native-kinematic-c-v2"
@@ -1031,7 +1042,7 @@ impl SwipeEngine {
 
     fn score_frames(&mut self, paths: &KBPaths, frames: &[f32], n_frames: usize, keys_buf: &[f32; 104]) -> Option<Vec<f32>> {
         let mut lp = vec![0.0f32; 27 * n_frames];
-        let rc = if self.ensure_neural_weights(paths) {
+        let rc = if Self::is_ctc_bundle_enabled(paths) && self.ensure_neural_weights(paths) {
             unsafe {
                 kb_swipe_ctc_score_stream(
                     frames.as_ptr(),

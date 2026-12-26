@@ -401,6 +401,7 @@ class Plugin:
 
     async def _swipe_state(self, paths: KBPaths, state: dict[str, Any], bundles: list[dict[str, Any]]) -> dict[str, Any]:
         installed = any(item.get("id") == "swipe-en-lexicon" and item.get("installed") for item in bundles)
+        ctc_installed = any(item.get("id") == "swipe-ctc-encoder" and item.get("installed") for item in bundles)
         enabled_bundles = {str(item) for item in (state.get("enabledBundles") or []) if isinstance(item, str)}
         spellings_count = _read_ptrie_cached_count(paths)
         sock_ready = is_ibus_socket_ready(paths.ibus_socket_file)
@@ -419,6 +420,8 @@ class Plugin:
             "trailEnabled": bool(state.get("swipeTrailEnabled", True)),
             "enLexiconInstalled": installed,
             "enLexiconEnabled": "swipe-en-lexicon" in enabled_bundles,
+            "ctcEncoderInstalled": ctc_installed,
+            "ctcEncoderEnabled": ctc_installed and ("swipe-ctc-encoder" in enabled_bundles),
             "pinyinLexiconReady": spellings_count > 0,
             "pinyinSpellingsCount": spellings_count,
             "ipcSocketReady": sock_ready,
@@ -583,17 +586,21 @@ class Plugin:
 
         async with self._lock():
             paths = self._paths()
-            is_voice_pkg = bundle_id == "voice-zh-offline"
-            pkg_label = "本地离线语音工作流" if is_voice_pkg else f"可选扩展包 {bundle_id}"
+            pkg_labels = {
+                "voice-zh-offline": "本地离线语音工作流",
+                "swipe-ctc-encoder": "神经网络滑行编码器",
+                "swipe-en-lexicon": "英文滑行词库",
+            }
+            pkg_label = pkg_labels.get(bundle_id, f"可选扩展包 {bundle_id}")
             self._set_task("running", "downloading", f"正在安装{pkg_label}...", 5)
 
             def _progress(done: int, total: int) -> None:
                 pct = int(done * 90 / total) if total > 0 else 50
-                if is_voice_pkg and total >= 1024 * 1024:
+                if total >= 1024 * 1024:
                     self._set_task(
                         "running",
                         "downloading",
-                        f"正在下载{pkg_label} ({done // (1024 * 1024)} / {total // (1024 * 1024)} MiB)...",
+                        f"正在下载{pkg_label} ({done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MiB)...",
                         pct,
                     )
                 else:
@@ -610,6 +617,8 @@ class Plugin:
                     _progress,
                 )
                 self._enable_bundle_flag(paths, bundle_id)
+                if bundle_id in ("swipe-en-lexicon", "swipe-ctc-encoder") and not load_state(paths).get("swipeEnabled"):
+                    save_state(paths, {"swipeEnabled": True})
                 await self._reconcile_ibus(
                     paths,
                     force_restart=bundle_id in ("voice-zh-offline", "swipe-ctc-encoder"),
@@ -650,7 +659,10 @@ class Plugin:
         state = load_state(paths)
         enabled_bundles = [item for item in (state.get("enabledBundles") or []) if item != bundle_id]
         save_state(paths, {"enabledBundles": enabled_bundles})
-        await self._reconcile_ibus(paths, force_restart=False)
+        await self._reconcile_ibus(
+            paths,
+            force_restart=bundle_id in ("voice-zh-offline", "swipe-ctc-encoder"),
+        )
         return await self.get_state()
 
     async def get_swipe_lexicon(self, language: str) -> dict[str, Any]:
@@ -934,15 +946,13 @@ class Plugin:
         return await self.get_state()
 
     async def bootstrap_core_engine(self, repo_id: str = "rime-ice") -> dict[str, Any]:
-        """1-click minimal-friction onboarding: install librime runtime + neural swipe encoder + main Rime schema, deploy, and auto-enable."""
-        from .bundles import download_and_install_bundle
+        """1-click pure Lexicon setup: install librime runtime + main Rime schema, deploy, and auto-enable lexicon enhancement."""
         from .repos import assemble_rime_workspace, download_repo, load_recommended_repos, run_rime_deploy_subprocess
         from .runtime import download_and_install_runtime, get_runtime_status
 
         target_repo = (repo_id or "rime-ice").strip() or "rime-ice"
         async with self._lock():
             paths = self._paths()
-            was_uninitialized = not bool(load_state(paths).get("activeRepoId"))
             catalog = {r["id"]: r for r in load_recommended_repos(self._plugin_dir)}
             if target_repo not in catalog or catalog[target_repo].get("kind") != "schema-pack":
                 raise ValueError(f"未知主力词库方案：{target_repo}")
@@ -951,13 +961,13 @@ class Plugin:
             try:
                 rt_st = get_runtime_status(self._plugin_dir, paths)
                 if not rt_st["installed"] or rt_st["needsUpdate"]:
-                    self._set_task("running", "downloading", "正在下载 librime 核心运行时...", 3)
+                    self._set_task("running", "downloading", "正在下载 librime 运行时...", 4)
 
                     def _rt_prog(done: int, total: int) -> None:
-                        pct = 3 + (int(done * 23 / total) if total > 0 else 12)
+                        pct = 4 + (int(done * 28 / total) if total > 0 else 14)
                         mb = done / (1024 * 1024)
-                        tmb = total / (1024 * 1024) if total > 0 else 6.0
-                        self._set_task("running", "downloading", f"正在下载核心运行时 ({mb:.1f} / {tmb:.1f} MiB)...", pct)
+                        tmb = total / (1024 * 1024) if total > 0 else 4.5
+                        self._set_task("running", "downloading", f"正在下载 librime 运行时 ({mb:.1f} / {tmb:.1f} MiB)...", pct)
 
                     await _run_ephemeral_worker(
                         download_and_install_runtime,
@@ -968,37 +978,11 @@ class Plugin:
                         None,
                     )
 
-                ctc_so = paths.bundles_dir / "swipe-ctc-encoder" / "libkb_swipe_ctc.so"
-                if not ctc_so.is_file():
-                    self._set_task("running", "downloading", "正在下载神经网络滑行编码器...", 27)
-
-                    def _ctc_prog(done: int, total: int) -> None:
-                        pct = 27 + (int(done * 12 / total) if total > 0 else 6)
-                        mb = done / (1024 * 1024)
-                        tmb = total / (1024 * 1024) if total > 0 else 1.7
-                        self._set_task("running", "downloading", f"正在下载滑行编码器 ({mb:.1f} / {tmb:.1f} MiB)...", pct)
-
-                    try:
-                        await _run_ephemeral_worker(
-                            download_and_install_bundle,
-                            self._plugin_dir,
-                            paths,
-                            "swipe-ctc-encoder",
-                            "",
-                            "",
-                            _ctc_prog,
-                        )
-                        self._enable_bundle_flag(paths, "swipe-ctc-encoder")
-                    except Exception:
-                        pass
-                else:
-                    self._enable_bundle_flag(paths, "swipe-ctc-encoder")
-
                 if not (paths.repos_dir / target_repo).is_dir():
-                    self._set_task("running", "downloading", f"正在下载 {meta['name']}...", 40)
+                    self._set_task("running", "downloading", f"正在下载 {meta['name']}...", 34)
 
                     def _repo_prog(done: int, total: int) -> None:
-                        pct = 40 + (int(done * 36 / total) if total > 0 else 18)
+                        pct = 34 + (int(done * 44 / total) if total > 0 else 22)
                         mb = done / (1024 * 1024)
                         if total > 0:
                             tmb = total / (1024 * 1024)
@@ -1016,20 +1000,11 @@ class Plugin:
                     },
                 )
 
-                self._set_task("running", "deploying", f"正在编译部署 {meta['name']} 与索引缓存...", 80)
+                self._set_task("running", "deploying", f"正在编译部署 {meta['name']}...", 80)
                 await self._pause_core_before_rime_deploy(paths)
                 await _run_ephemeral_worker(assemble_rime_workspace, self._plugin_dir, paths)
                 await _run_ephemeral_worker(run_rime_deploy_subprocess, self._plugin_dir, paths)
-                enable_patch: dict[str, Any] = {"enabled": True}
-                if was_uninitialized:
-                    enable_patch.update(
-                        {
-                            "swipeEnabled": True,
-                            "swipeTouchEnabled": True,
-                            "swipePadsEnabled": True,
-                        }
-                    )
-                save_state(paths, enable_patch)
+                save_state(paths, {"enabled": True})
                 await self._reconcile_ibus(paths, force_restart=True)
                 self._set_task("idle", "done", f"{meta['name']} 已就绪并自动启用", 100)
             except Exception as e:

@@ -27,7 +27,17 @@ export const kbLayoutUtilityStyles = `
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
-.kb-qam .kb-toggle-row + .kb-toggle-row {
+.kb-qam .kb-qam-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  background: rgba(6, 9, 14, 0.32);
+}
+.kb-qam :is(.kb-toggle-row, .kb-qam-action-row) + :is(.kb-toggle-row, .kb-qam-action-row) {
   margin-top: 6px;
 }
 .kb-qam .kb-row {

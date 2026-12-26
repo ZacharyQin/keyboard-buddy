@@ -5,7 +5,6 @@ import {
   FaAngleDoubleRight,
   FaBook,
   FaChevronLeft,
-  FaCommentAlt,
   FaFileAlt,
   FaHandPointer,
   FaMicrophone,
@@ -17,12 +16,11 @@ import { t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
 import { closeManager } from "../navigation";
 import { KeyboardBuddyStyles } from "../styles";
-import type { ManagerPageId } from "../types";
+import type { ManagerPageId, PluginState } from "../types";
 import { useManagerState } from "../useManagerState";
 import { getView, updateView, useView } from "../viewState";
 import { AppearancePage } from "./AppearancePage";
 import { LicensesPage } from "./LicensesPage";
-import { PhrasesPage } from "./PhrasesPage";
 import { RepositoriesPage } from "./RepositoriesPage";
 import { SwipePage } from "./SwipePage";
 import { VoicePage } from "./VoicePage";
@@ -34,7 +32,6 @@ const destinations: Array<{ id: ManagerPageId; label: Parameters<typeof t>[0]; i
   { id: "swipe", label: "navSwipe", icon: FaHandPointer },
   { id: "voice", label: "navVoice", icon: FaMicrophone },
   { id: "appearance", label: "navAppearance", icon: FaPalette },
-  { id: "phrases", label: "navPhrases", icon: FaCommentAlt },
   { id: "licenses", label: "navLicenses", icon: FaFileAlt },
 ];
 
@@ -43,15 +40,44 @@ const pageTitle: Record<ManagerPageId, Parameters<typeof t>[0]> = {
   swipe: "pageSwipeTitle",
   voice: "pageVoiceTitle",
   appearance: "pageAppearanceTitle",
-  phrases: "pagePhrasesTitle",
   licenses: "pageLicensesTitle",
 };
 
-function normalizePageId(raw: string | undefined): ManagerPageId {
+export function normalizePageId(raw: string | undefined): ManagerPageId {
   if (raw && destinations.some((d) => d.id === raw)) {
     return raw as ManagerPageId;
   }
   return "repos";
+}
+
+function summarizeActiveModules(state: PluginState): string {
+  const tags: string[] = [];
+  const coreReady = Boolean(state.runtime.installed && state.activeRepoId && state.deployed);
+  if (coreReady && state.enabled) {
+    const activeRepo = state.repositories.find((repo) => repo.id === state.activeRepoId);
+    tags.push(activeRepo?.name || t("navRepos"));
+  }
+  const enReady = Boolean(state.swipe?.enLexiconInstalled && state.swipe?.enLexiconEnabled);
+  if (state.swipe?.enabled && (enReady || (coreReady && state.enabled))) {
+    tags.push(t("railTagSwipe"));
+  }
+  const voiceMode = state.voice?.mode || (state.voice?.offlineInstalled ? "local" : "online");
+  const onlineConfigured = Boolean(
+    state.voice?.hasApiKey ||
+      (state.voice?.baseUrl &&
+        !state.voice.baseUrl.includes("api.openai.com") &&
+        !state.voice.baseUrl.includes("api.elevenlabs.io")),
+  );
+  const voiceReady = Boolean(state.voice && (voiceMode === "local" ? state.voice.offlineInstalled : onlineConfigured));
+  if (voiceReady && (state.voice?.enabled ?? true)) {
+    tags.push(t("railTagVoice"));
+  }
+  if (state.appearance?.enabled !== false && state.appearance?.floating) {
+    tags.push(t("railTagFloat"));
+  }
+  if (tags.length > 0) return tags.join(" · ");
+  if (state.voice?.spaceCursorEnabled ?? true) return t("railTagCursor");
+  return t("railModeStock");
 }
 
 function pageContent(
@@ -65,7 +91,6 @@ function pageContent(
   if (page === "swipe") return <SwipePage state={state} runAction={runAction} />;
   if (page === "voice") return <VoicePage state={state} runAction={runAction} />;
   if (page === "appearance") return <AppearancePage state={state} runAction={runAction} />;
-  if (page === "phrases") return <PhrasesPage runAction={runAction} />;
   return <LicensesPage state={state} runAction={runAction} />;
 }
 
@@ -73,28 +98,20 @@ export function ManagerPage() {
   useLocale();
   const view = useView();
   const { state, error, loading, refresh, runAction } = useManagerState();
-  const page = normalizePageId(view.page || getView().page);
-  const activeRepo = state?.repositories.find((repo) => repo.id === state.activeRepoId);
-  const coreInitialized = Boolean(state?.runtime.installed && state?.activeRepoId && state?.deployed);
-  const ready = Boolean(state?.enabled && coreInitialized);
+  const page = normalizePageId((view.page || getView().page) as string | undefined);
+  const connected = Boolean(state);
 
   const railStatusLabel = !state
     ? loading
       ? t("statusConnecting")
       : t("statusDisconnected")
-    : !coreInitialized
-      ? t("statusNeedSetup")
-      : state.enabled
-        ? t("commonEnabled")
-        : t("commonDisabled");
+    : t("statusRunning");
 
   const railSubLabel = !state
     ? loading
       ? t("commonLoading")
       : t("statusReconnect")
-    : !coreInitialized
-      ? t("qamNeedSetup")
-      : `${activeRepo?.name || t("commonNone")}${state.runtime.librimeVersion ? ` · ${state.runtime.librimeVersion}` : ""}`;
+    : summarizeActiveModules(state);
 
   const isPinnedStudio = page === "appearance" || page === "voice";
   const [navCollapsed, setNavCollapsed] = useState(isPinnedStudio);
@@ -136,7 +153,7 @@ export function ManagerPage() {
               {!navCollapsed && (
                 <div className="kb-u-minw0">
                   <h1 className="kb-rail-title">{t("appName")}</h1>
-                  <span className={`kb-rail-rec${ready ? "" : " warn"}`}>
+                  <span className={`kb-rail-rec${connected ? "" : " warn"}`}>
                     <i />
                     {railStatusLabel}
                   </span>
@@ -201,10 +218,19 @@ export function ManagerPage() {
                       </ActionButton>
                     )}
                   </>
+                ) : page === "swipe" ? (
+                  <>
+                    <StatusPill ok={Boolean(state.swipe?.ctcEncoderEnabled)}>
+                      {state.swipe?.ctcEncoderEnabled ? t("swipeCtcActiveBadge") : t("swipeCtcFallbackBadge")}
+                    </StatusPill>
+                    <StatusPill ok={Boolean(state.swipe?.ipcSocketReady)}>
+                      {t("swipeIpc")} {state.swipe?.ipcSocketReady ? t("qamReady") : t("qamNotReady")}
+                    </StatusPill>
+                  </>
                 ) : (
                   <>
                     <StatusPill ok={Boolean(state.runtime.installed)}>
-                      {state.runtime.librimeVersion ? `librime ${state.runtime.librimeVersion}` : t("statusNeedSetup")}
+                      {state.runtime.librimeVersion ? `librime ${state.runtime.librimeVersion}` : t("engineBootstrapRequiredTag")}
                     </StatusPill>
                     <StatusPill ok={Boolean(state.ibus.serviceActive)}>
                       IBus {state.ibus.serviceActive ? t("qamReady") : t("qamNotReady")}

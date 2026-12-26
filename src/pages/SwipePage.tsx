@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { FaBolt, FaDownload, FaGamepad, FaHandPointer, FaMagic, FaTrashAlt } from "react-icons/fa";
 import { installBundle, removeBundle, setBundleEnabled, setSwipeConfig } from "../backend";
 import { ActionButton, Card, confirmDestructive, FocusGrid, StatusPill, ToggleRow } from "../components";
@@ -5,7 +6,8 @@ import { t } from "../i18n";
 import { formatBytes } from "../oskState";
 import type { PluginState } from "../types";
 
-const BUNDLE_ID = "swipe-en-lexicon";
+const EN_BUNDLE_ID = "swipe-en-lexicon";
+const CTC_BUNDLE_ID = "swipe-ctc-encoder";
 
 export function SwipePage({
   state,
@@ -14,30 +16,72 @@ export function SwipePage({
   state: PluginState | null;
   runAction: (action: () => Promise<PluginState | void>) => Promise<void>;
 }) {
+  const [pendingBundle, setPendingBundle] = useState<string>("");
   const swipe = state?.swipe;
-  const bundle = state?.bundles?.find((item) => item.id === BUNDLE_ID);
+  const enBundle = state?.bundles?.find((item) => item.id === EN_BUNDLE_ID);
+  const ctcBundle = state?.bundles?.find((item) => item.id === CTC_BUNDLE_ID);
   const taskRunning = state?.task?.status === "running";
-  const enInstalled = Boolean(bundle?.installed ?? swipe?.enLexiconInstalled);
-  const enEnabled = Boolean(bundle?.enabled && (swipe?.enLexiconEnabled ?? true));
+
+  const enInstalled = Boolean(enBundle?.installed ?? swipe?.enLexiconInstalled);
+  const enEnabled = Boolean(enInstalled && (enBundle?.enabled ?? swipe?.enLexiconEnabled ?? false));
+
+  const ctcInstalled = Boolean(ctcBundle?.installed ?? swipe?.ctcEncoderInstalled);
+  const ctcEnabled = Boolean(ctcInstalled && (ctcBundle?.enabled ?? swipe?.ctcEncoderEnabled ?? false));
+
+  const rimeActive = Boolean(state?.enabled && state?.runtime.installed && state?.activeRepoId && state?.deployed);
+
+  const runBundle = (targetId: string, fn: () => Promise<PluginState | void>) => {
+    setPendingBundle(targetId);
+    void runAction(fn).finally(() => setPendingBundle(""));
+  };
 
   const update = (
     enabled: boolean,
     touch = swipe?.touchEnabled ?? true,
     pads = swipe?.padsEnabled ?? false,
     trail = swipe?.trailEnabled ?? true,
-    en = swipe?.enLexiconEnabled ?? true,
+    en = swipe?.enLexiconEnabled ?? enEnabled,
   ) => void runAction(() => setSwipeConfig(enabled, touch, pads, trail, en));
 
-  const remove = () =>
+  const removeEn = () =>
     confirmDestructive({
       title: t("swipeRemoveTitle"),
       description: t("swipeRemoveDesc"),
       okText: t("commonDelete"),
       cancelText: t("commonCancel"),
-      onConfirm: () => void runAction(() => removeBundle(BUNDLE_ID)),
+      onConfirm: () => runBundle(EN_BUNDLE_ID, () => removeBundle(EN_BUNDLE_ID)),
     });
 
-  const sizeLabel = formatBytes(bundle?.expectedSize || 93857);
+  const removeCtc = () =>
+    confirmDestructive({
+      title: t("swipeCtcRemoveTitle"),
+      description: t("swipeCtcRemoveDesc"),
+      okText: t("commonDelete"),
+      cancelText: t("commonCancel"),
+      onConfirm: () => runBundle(CTC_BUNDLE_ID, () => removeBundle(CTC_BUNDLE_ID)),
+    });
+
+  const enSizeLabel = formatBytes(enBundle?.expectedSize || 78401);
+  const ctcSizeLabel = formatBytes(ctcBundle?.expectedSize || 1735153);
+
+  const renderProgress = () => {
+    if (!taskRunning) return null;
+    const pct = Math.max(4, Math.min(100, state?.task.progress || 10));
+    return (
+      <div style={{ marginTop: 8 }}>
+        <div className="kb-progress">
+          <span style={{ width: `${pct}%` }} />
+        </div>
+        <div className="kb-muted" style={{ marginTop: 4, display: "flex", justifyContent: "space-between", gap: 8 }}>
+          <span>{state?.task.message || t("assetDownloading")}</span>
+          <span>{pct}%</span>
+        </div>
+      </div>
+    );
+  };
+
+  const isEnBusy = taskRunning && (pendingBundle === EN_BUNDLE_ID || Boolean(state?.task.message.includes("英文")));
+  const isCtcBusy = taskRunning && (pendingBundle === CTC_BUNDLE_ID || Boolean(state?.task.message.includes("编码器")));
 
   return (
     <>
@@ -45,11 +89,11 @@ export function SwipePage({
         title={t("swipeMaster")}
         right={
           <div className="kb-u-row kb-u-wrap kb-u-gap-6">
-            <StatusPill ok={Boolean(swipe?.pinyinLexiconReady)}>
-              {t("swipePinyinIndex")} · {swipe?.pinyinSpellingsCount || 0}
+            <StatusPill ok={enEnabled}>
+              {enEnabled ? t("swipeEnglishReadyPill") : t("swipeEnglishOffPill")}
             </StatusPill>
-            <StatusPill ok={Boolean(swipe?.ipcSocketReady)}>
-              {t("swipeIpc")} · {swipe?.ipcSocketReady ? t("qamReady") : t("qamNotReady")}
+            <StatusPill ok={rimeActive}>
+              {rimeActive ? t("swipePinyinLinked") : t("swipePinyinUnlinked")}
             </StatusPill>
           </div>
         }
@@ -91,9 +135,60 @@ export function SwipePage({
       </Card>
 
       <Card
+        title={t("swipeCtcTitle")}
+        right={
+          <StatusPill ok={ctcEnabled}>
+            {ctcEnabled ? t("swipeCtcActiveBadge") : t("swipeCtcFallbackBadge")}
+          </StatusPill>
+        }
+      >
+        {!ctcInstalled ? (
+          <div className="kb-bento-tile">
+            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <div className="kb-u-minw0" style={{ flex: 1 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <span className="kb-list-title">{t("swipeCtcName")}</span>
+                  <span className="kb-mono-tag">{ctcBundle?.license || "BSD-3-Clause AND MIT"}</span>
+                </div>
+                <div className="kb-list-desc" style={{ marginTop: 3 }}>
+                  {t("swipeCtcDesc")}
+                </div>
+              </div>
+              <ActionButton
+                variant="primary"
+                disabled={!state || taskRunning}
+                onClick={() => runBundle(CTC_BUNDLE_ID, () => installBundle(CTC_BUNDLE_ID))}
+              >
+                <FaDownload aria-hidden="true" />{" "}
+                {isCtcBusy ? t("assetDownloading") : t("assetDownloadBtn", { size: ctcSizeLabel })}
+              </ActionButton>
+            </FocusGrid>
+            {isCtcBusy && renderProgress()}
+          </div>
+        ) : (
+          <div className={`kb-bento-tile${ctcEnabled ? " highlight" : ""}`}>
+            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <ToggleRow
+                  title={t("swipeCtcEnabled")}
+                  description={t("swipeCtcDesc")}
+                  checked={ctcEnabled}
+                  disabled={!state || taskRunning}
+                  onChange={(next) => runBundle(CTC_BUNDLE_ID, () => setBundleEnabled(CTC_BUNDLE_ID, next))}
+                />
+              </div>
+              <ActionButton variant="danger" disabled={taskRunning} onClick={removeCtc}>
+                <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
+              </ActionButton>
+            </FocusGrid>
+          </div>
+        )}
+      </Card>
+
+      <Card
         title={t("swipeEnglishTitle")}
         right={
-          <StatusPill ok={enInstalled}>
+          <StatusPill ok={enEnabled}>
             {enInstalled ? (enEnabled ? t("commonEnabled") : t("commonDisabled")) : t("swipeBundleMissing")}
           </StatusPill>
         }
@@ -103,33 +198,23 @@ export function SwipePage({
             <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
               <div className="kb-u-minw0" style={{ flex: 1 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <span className="kb-list-title">{bundle?.name || t("swipeEnglishTitle")}</span>
+                  <span className="kb-list-title">{enBundle?.name || t("swipeEnglishTitle")}</span>
                   <span className="kb-mono-tag">CC-BY-SA-4.0</span>
                 </div>
                 <div className="kb-list-desc" style={{ marginTop: 3 }}>
-                  {t("swipeEnglishDesc")}
+                  {t("swipeStandaloneDesc")}
                 </div>
               </div>
               <ActionButton
                 variant="primary"
                 disabled={!state || taskRunning}
-                onClick={() => void runAction(() => installBundle(BUNDLE_ID))}
+                onClick={() => runBundle(EN_BUNDLE_ID, () => installBundle(EN_BUNDLE_ID))}
               >
                 <FaDownload aria-hidden="true" />{" "}
-                {taskRunning ? t("assetDownloading") : t("assetDownloadBtn", { size: sizeLabel })}
+                {isEnBusy ? t("assetDownloading") : t("assetDownloadBtn", { size: enSizeLabel })}
               </ActionButton>
             </FocusGrid>
-            {taskRunning && (
-              <div style={{ marginTop: 8 }}>
-                <div className="kb-progress">
-                  <span style={{ width: `${Math.max(4, Math.min(100, state?.task.progress || 10))}%` }} />
-                </div>
-                <div className="kb-muted" style={{ marginTop: 4, display: "flex", justifyContent: "space-between" }}>
-                  <span>{state?.task.message || t("assetDownloading")}</span>
-                  <span>{Math.max(4, Math.min(100, state?.task.progress || 10))}%</span>
-                </div>
-              </div>
-            )}
+            {isEnBusy && renderProgress()}
           </div>
         ) : (
           <div className={`kb-bento-tile${enEnabled ? " highlight" : ""}`}>
@@ -137,12 +222,12 @@ export function SwipePage({
               <div style={{ flex: 1, minWidth: 0 }}>
                 <ToggleRow
                   title={t("swipeEnglishEnabled")}
-                  description={t("swipeEnglishDesc")}
+                  description={t("swipeStandaloneDesc")}
                   checked={enEnabled}
                   disabled={!state || taskRunning}
                   onChange={(next) =>
-                    void runAction(async () => {
-                      await setBundleEnabled(BUNDLE_ID, next);
+                    runBundle(EN_BUNDLE_ID, async () => {
+                      await setBundleEnabled(EN_BUNDLE_ID, next);
                       return setSwipeConfig(
                         Boolean(swipe?.enabled ?? true),
                         swipe?.touchEnabled ?? true,
@@ -154,7 +239,7 @@ export function SwipePage({
                   }
                 />
               </div>
-              <ActionButton variant="danger" disabled={taskRunning} onClick={remove}>
+              <ActionButton variant="danger" disabled={taskRunning} onClick={removeEn}>
                 <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
               </ActionButton>
             </FocusGrid>

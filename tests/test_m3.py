@@ -303,5 +303,155 @@ class TestM3(unittest.TestCase):
             self.assertTrue((paths.repos_dir / "mw2fcitx-moegirl" / "moegirl.dict.yaml").is_file())
 
 
+
+    def test_orthogonal_lexicon_bootstrap_and_swipe_bundle_decoupling(self):
+        from unittest import mock
+        import keyboard_buddy.repos as repos_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            plugin_dir = tdir / "plugin"
+            (plugin_dir / "config").mkdir(parents=True)
+            (plugin_dir / "ibus").mkdir(parents=True)
+            for fn in ("component.xml.in", "launcher.py", "engine.py"):
+                src_f = REPO_ROOT / "ibus" / fn
+                if src_f.is_file():
+                    (plugin_dir / "ibus" / fn).write_bytes(src_f.read_bytes())
+
+            cdn_dir = tdir / "local-cdn"
+            cdn_dir.mkdir()
+
+            # Synthetic librime archive
+            rt_tar = cdn_dir / "librime-test.tar.gz"
+            rt_payload = b"\x7fELF-synthetic-librime"
+            with tarfile.open(rt_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo("lib/librime.so")
+                ti.size = len(rt_payload)
+                tf.addfile(ti, fileobj=__import__("io").BytesIO(rt_payload))
+            rt_sha = hashlib.sha256(rt_tar.read_bytes()).hexdigest()
+
+            # Synthetic rime-ice archive
+            ice_tar = cdn_dir / "rime-ice-snapshot.tar.gz"
+            schema_bytes = b"schema:\n  schema_id: rime_ice\ntranslator:\n  dictionary: rime_ice\n"
+            dict_bytes = b"---\nname: rime_ice\nversion: '1'\n...\n\xe6\xb5\x8b\xe8\xaf\x95\tce shi\t100\n"
+            with tarfile.open(ice_tar, "w:gz") as tf:
+                for name, data in (("rime_ice.schema.yaml", schema_bytes), ("rime_ice.dict.yaml", dict_bytes)):
+                    ti = tarfile.TarInfo(name)
+                    ti.size = len(data)
+                    tf.addfile(ti, fileobj=__import__("io").BytesIO(data))
+            ice_sha = hashlib.sha256(ice_tar.read_bytes()).hexdigest()
+
+            # Synthetic swipe-en-lexicon archive
+            en_tar = cdn_dir / "swipe-en-lexicon-v1.tar.gz"
+            en_bytes = json.dumps({"version": "v1", "entries": [["hello", 1000], ["steam", 900]]}).encode("utf-8")
+            with tarfile.open(en_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo("en.json")
+                ti.size = len(en_bytes)
+                tf.addfile(ti, fileobj=__import__("io").BytesIO(en_bytes))
+            en_sha = hashlib.sha256(en_tar.read_bytes()).hexdigest()
+
+            (plugin_dir / "config" / "runtime-manifest.json").write_text(
+                json.dumps({
+                    "cdnBaseUrl": cdn_dir.as_uri(),
+                    "artifacts": {
+                        current_arch_key(): {
+                            "version": "1.19.0-test",
+                            "librimeVersion": "1.19.0",
+                            "filename": rt_tar.name,
+                            "sha256": rt_sha,
+                            "size": rt_tar.stat().st_size,
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            (plugin_dir / "config" / "recommended-repos.json").write_text(
+                json.dumps({
+                    "repositories": [
+                        {
+                            "id": "rime-ice",
+                            "name": "雾凇拼音",
+                            "repository": "iDvel/rime-ice",
+                            "url": "https://github.com/iDvel/rime-ice",
+                            "kind": "schema-pack",
+                            "recommended": True,
+                            "defaultSchema": "rime_ice",
+                            "license": "GPL-3.0",
+                            "description": "test",
+                            "cdnFilename": ice_tar.name,
+                            "cdnSha256": ice_sha,
+                            "estimatedSize": ice_tar.stat().st_size,
+                        }
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            (plugin_dir / "config" / "bundles-manifest.json").write_text(
+                json.dumps({
+                    "schemaVersion": 1,
+                    "cdnBaseUrl": cdn_dir.as_uri(),
+                    "bundles": {
+                        "swipe-en-lexicon": {
+                            "id": "swipe-en-lexicon",
+                            "kind": "lexicon-bundle",
+                            "name": "English Swipe",
+                            "description": "test",
+                            "license": "CC-BY-SA-4.0",
+                            "source": "https://example.com",
+                            "version": "v1",
+                            "filename": en_tar.name,
+                            "sha256": en_sha,
+                            "size": en_tar.stat().st_size,
+                            "wordCount": 2,
+                        },
+                        "swipe-ctc-encoder": {
+                            "id": "swipe-ctc-encoder",
+                            "kind": "ctc-encoder-bundle",
+                            "name": "Neural CTC",
+                            "description": "test",
+                            "license": "MIT",
+                            "source": "https://example.com",
+                            "version": "v1",
+                            "filename": "missing-ctc.tar.gz",
+                            "sha256": "a" * 64,
+                            "size": 1234,
+                            "wordCount": 0,
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            # A) Standalone English swipe without Rime lexicon initialized
+            en_only_dir = tdir / "data-en-only"
+            save_state(KBPaths.resolve(en_only_dir), {"cdnBaseUrl": cdn_dir.as_uri()})
+            p_en = Plugin(plugin_dir=plugin_dir, data_dir=en_only_dir)
+            st_en = asyncio.run(p_en.install_bundle("swipe-en-lexicon"))
+            self.assertFalse(st_en["enabled"])
+            self.assertFalse(st_en["runtime"]["installed"])
+            self.assertTrue(st_en["swipe"]["enLexiconInstalled"])
+            self.assertTrue(st_en["swipe"]["enLexiconEnabled"])
+            self.assertTrue(st_en["swipe"]["enabled"])
+
+            # B) Pure Lexicon bootstrap must NOT download swipe-ctc-encoder or force swipeEnabled
+            lex_only_dir = tdir / "data-lex-only"
+            save_state(KBPaths.resolve(lex_only_dir), {"cdnBaseUrl": cdn_dir.as_uri(), "enabledBundles": []})
+            p_lex = Plugin(plugin_dir=plugin_dir, data_dir=lex_only_dir)
+
+            def _fake_deploy(_pdir: Path, paths: KBPaths) -> None:
+                bdir = paths.rime_user_dir / "build"
+                bdir.mkdir(parents=True, exist_ok=True)
+                (bdir / "default.yaml").write_text("schema_list: [{schema: rime_ice}]\n", encoding="utf-8")
+
+            with mock.patch.object(repos_mod, "run_rime_deploy_subprocess", side_effect=_fake_deploy):
+                st_lex = asyncio.run(p_lex.bootstrap_core_engine("rime-ice"))
+
+            self.assertTrue(st_lex["enabled"])
+            self.assertTrue(st_lex["runtime"]["installed"])
+            self.assertTrue(st_lex["deployed"])
+            self.assertFalse(st_lex["swipe"]["ctcEncoderInstalled"])
+            self.assertFalse(st_lex["swipe"]["enabled"])
+
+
 if __name__ == "__main__":
     unittest.main()

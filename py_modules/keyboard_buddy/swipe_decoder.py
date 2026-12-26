@@ -2176,8 +2176,15 @@ class SwipeDecoder:
     def for_paths(cls, paths: KBPaths, preload_mandarin: bool = True) -> "SwipeDecoder":
         kinematic = KinematicStrokeEncoder()
         opt_so = paths.bundles_dir / "swipe-ctc-encoder" / ("libkb_swipe_ctc" + ".so")
+        ctc_enabled = True
+        if paths.state_file.is_file():
+            from .paths import load_state
+
+            st = load_state(paths)
+            if isinstance(st.get("enabledBundles"), list):
+                ctc_enabled = "swipe-ctc-encoder" in st["enabledBundles"]
         dec = cls(encoder=kinematic)
-        if opt_so.is_file():
+        if opt_so.is_file() and ctc_enabled:
             ctc = OptionalNativeSoCtcEncoder(opt_so, fallback=kinematic)
             if ctc.available:
                 dec = cls(encoder=ctc)
