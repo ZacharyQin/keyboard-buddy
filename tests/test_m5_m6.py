@@ -803,5 +803,84 @@ class TestM5M6(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+    def test_voice_offline_bundle_validation_and_dual_mode_state(self):
+        import asyncio
+        import gzip
+        import hashlib
+        import io
+        import tarfile
+        from keyboard_buddy.bundles import (
+            download_and_install_bundle,
+            get_bundle_statuses,
+            install_bundle_archive,
+            is_voice_offline_bundle_ready,
+            remove_bundle,
+        )
+        from keyboard_buddy.paths import KBPaths
+        from keyboard_buddy.plugin import Plugin
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            plugin_copy = root / "plugin"
+            shutil.copytree(REPO_ROOT / "config", plugin_copy / "config")
+            shutil.copytree(REPO_ROOT / "ibus", plugin_copy / "ibus")
+            paths = KBPaths.resolve(data_dir)
+
+            # Build a minimal valid ELF64 synthetic voice-zh-offline bundle archive
+            elf64_stub = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56
+            members = {
+                "libkb_voice_offline.so": elf64_stub,
+                "libsherpa-onnx-c-api.so": elf64_stub,
+                "libonnxruntime.so": elf64_stub,
+                "firered_stream_vad.aicv": b"AICV\x01\x00\x00\x00",
+                "lexicon.aicl": b"AICL\x01\x00\x00\x00",
+                "bert_mlm.aicb": b"AICB\x01\x00\x00\x00",
+                "firered_punc.aicb": b"AICB\x01\x00\x00\x00",
+                "paraformer/model.int8.onnx": b"ONNX",
+                "paraformer/tokens.txt": b"<blk> 0\n",
+                "THIRD_PARTY_NOTICES.txt": b"Apache-2.0 AND MIT\n",
+            }
+            arc_buf = io.BytesIO()
+            with gzip.GzipFile(filename="", mode="wb", fileobj=arc_buf, mtime=0) as gz:
+                with tarfile.open(mode="w", fileobj=gz) as tf:
+                    for rel, body in members.items():
+                        ti = tarfile.TarInfo(name=rel)
+                        ti.size = len(body)
+                        ti.mode = 0o755 if rel.endswith(".so") else 0o644
+                        tf.addfile(ti, io.BytesIO(body))
+            arc_bytes = arc_buf.getvalue()
+            arc_sha = hashlib.sha256(arc_bytes).hexdigest()
+
+            manifest = json.loads((REPO_ROOT / "config/bundles-manifest.json").read_text(encoding="utf-8"))
+            manifest["bundles"]["voice-zh-offline"]["sha256"] = arc_sha
+            manifest["bundles"]["voice-zh-offline"]["size"] = len(arc_bytes)
+            (plugin_copy / "config/bundles-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            # Stage archive in cache_dir so download_and_install_bundle installs offline without network/CDN
+            paths.cache_dir.mkdir(parents=True, exist_ok=True)
+            cached_tar = paths.cache_dir / manifest["bundles"]["voice-zh-offline"]["filename"]
+            cached_tar.write_bytes(arc_bytes)
+
+            plug = Plugin(plugin_dir=plugin_copy, data_dir=data_dir)
+            st0 = asyncio.run(plug.get_state())
+            self.assertEqual(st0["voice"]["offlineInstalled"], False)
+            self.assertEqual(st0["voice"]["mode"], "local")
+
+            download_and_install_bundle(plugin_copy, paths, "voice-zh-offline")
+            self.assertTrue(is_voice_offline_bundle_ready(paths.bundles_dir / "voice-zh-offline"))
+            statuses = {b["id"]: b for b in get_bundle_statuses(plugin_copy, paths)}
+            self.assertTrue(statuses["voice-zh-offline"]["installed"])
+
+            st1 = asyncio.run(plug.set_voice_config({"mode": "online", "provider": "openai_compat"}))
+            self.assertEqual(st1["voice"]["mode"], "online")
+            self.assertEqual(st1["voice"]["offlineInstalled"], True)
+
+            st2 = asyncio.run(plug.set_voice_config({"mode": "local"}))
+            self.assertEqual(st2["voice"]["mode"], "local")
+
+            remove_bundle(paths, "voice-zh-offline")
+            self.assertFalse(is_voice_offline_bundle_ready(paths.bundles_dir / "voice-zh-offline"))
+
 if __name__ == "__main__":
     unittest.main()

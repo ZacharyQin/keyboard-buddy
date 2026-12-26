@@ -45,25 +45,36 @@ export function QamDetailSheet({
             { label: t("swipeTraceShort"), value: `${state?.swipe?.traceCount ?? 0}/${state?.swipe?.traceMaxCount ?? 5000}` },
           ]
         : page === "voice"
-          ? [
-              {
-                label: t("voiceProviderLabel"),
-                value:
-                  state?.voice?.provider === "elevenlabs"
-                    ? "ElevenLabs"
-                    : "OpenAI Compat",
-              },
-              {
-                label: t("voiceModel"),
-                value: state?.voice?.model || "gpt-4o-mini-transcribe",
-              },
-              {
-                label: t("voiceApiKey"),
-                value: state?.voice?.hasApiKey
-                  ? (state.voice.apiKeyPreview || t("qamReady"))
-                  : t("voiceKeyUnset"),
-              },
-            ]
+          ? state?.voice?.mode === "local"
+            ? [
+                {
+                  label: t("voiceModeLabel"),
+                  value: t("voiceModeLocalShort"),
+                },
+                {
+                  label: t("qamReady"),
+                  value: state?.voice?.offlineInstalled ? t("qamReady") : t("qamNotReady"),
+                },
+              ]
+            : [
+                {
+                  label: t("voiceModeLabel"),
+                  value:
+                    state?.voice?.provider === "elevenlabs"
+                      ? "ElevenLabs"
+                      : "OpenAI Compat",
+                },
+                {
+                  label: t("voiceModel"),
+                  value: state?.voice?.model || "gpt-4o-mini-transcribe",
+                },
+                {
+                  label: t("voiceApiKey"),
+                  value: state?.voice?.hasApiKey
+                    ? (state.voice.apiKeyPreview || t("qamReady"))
+                    : t("voiceKeyUnset"),
+                },
+              ]
           : page === "appearance"
           ? [
               {

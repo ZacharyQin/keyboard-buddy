@@ -399,3 +399,59 @@ fn test_voice_spectrum_wav_and_gateway_compat_openai_multipart_pipeline() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+
+#[test]
+fn test_offline_voice_dual_mode_guard_and_live_bundle_if_present() {
+    use crate::voice::{
+        ResolvedVoiceConfig, VoiceEngine, is_offline_voice_bundle_ready,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("kb-offline-voice-test-{}", unsafe { libc::getpid() }));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let paths = KBPaths::resolve(Some(&tmp_dir));
+
+    // Without bundle or API key, mode defaults to "local" and blocks start_session cleanly
+    let cfg_def = ResolvedVoiceConfig::load(&paths, None);
+    assert_eq!(cfg_def.mode, "local");
+    assert!(!is_offline_voice_bundle_ready(&paths));
+
+    let mut eng = VoiceEngine::new();
+    let missing_res = eng.start_session(&paths, false, Some(vec![0i16; 3200]));
+    assert_eq!(missing_res.get("ok").and_then(|v| v.as_bool()), Some(false));
+    let st_err = eng.test_offline_workflow(&paths);
+    assert_eq!(st_err.get("ok").and_then(|v| v.as_bool()), Some(false));
+
+    // If staged bundle exists in /tmp/kb-voice-offline-bundle, copy/hardlink and verify full 5-stage self-test!
+    let staged = std::path::Path::new("/tmp/kb-voice-offline-bundle");
+    if staged.join("libkb_voice_offline.so").is_file() {
+        let dst = paths.bundles_dir().join("voice-zh-offline");
+        std::fs::create_dir_all(dst.join("paraformer")).unwrap();
+        for rel in [
+            "libkb_voice_offline.so",
+            "libsherpa-onnx-c-api.so",
+            "libonnxruntime.so",
+            "firered_stream_vad.aicv",
+            "lexicon.aicl",
+            "bert_mlm.aicb",
+            "firered_punc.aicb",
+            "paraformer/model.int8.onnx",
+            "paraformer/tokens.txt",
+        ] {
+            let s = staged.join(rel);
+            let d = dst.join(rel);
+            if std::fs::hard_link(&s, &d).is_err() {
+                std::fs::copy(&s, &d).unwrap();
+            }
+        }
+        assert!(is_offline_voice_bundle_ready(&paths));
+        let st_ok = eng.test_offline_workflow(&paths);
+        assert_eq!(st_ok.get("ok").and_then(|v| v.as_bool()), Some(true), "self_test={st_ok}");
+        let sample = st_ok.get("sampleOut").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(sample.contains("Steam Deck") && sample.contains("转写") && sample.contains("推理") && sample.contains("WiFi"), "sample={sample}");
+        eng.on_reload_state(&paths);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

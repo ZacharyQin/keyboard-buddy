@@ -9,10 +9,12 @@ import {
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   FaCheckCircle,
+  FaDownload,
   FaExclamationTriangle,
   FaKey,
   FaPlay,
   FaSyncAlt,
+  FaTrashAlt,
 } from "react-icons/fa";
 import {
   SimulatedOskPreview,
@@ -30,7 +32,9 @@ import {
 import { DEFAULT_APPEARANCE_CONFIG } from "../appearance/themes";
 import { DEFAULT_VOICE_WAVEFORM_OPACITY_PCT } from "../appearance/voice-waveform";
 import {
+  installBundle,
   listVoiceModels,
+  removeBundle,
   setVoiceConfig,
   testVoiceConnection,
 } from "../backend";
@@ -48,6 +52,7 @@ import type {
   AppearanceState,
   PluginState,
   VoiceHoldKeyId,
+  VoiceModeId,
   VoicePhysicalShortcutId,
   VoiceProviderId,
   VoiceRemoteModelItem,
@@ -98,7 +103,18 @@ export function VoicePage({
   const holdKey: VoiceHoldKeyId = voice?.holdKey ?? "SwitchKeys_Layout";
   const physicalShortcut: VoicePhysicalShortcutId = voice?.physicalShortcut ?? "both";
   const spaceCursorEnabled = voice?.spaceCursorEnabled ?? true;
+  const offlineBundle = state?.bundles?.find((b) => b.id === "voice-zh-offline");
+  const offlineInstalled = Boolean(voice?.offlineInstalled ?? offlineBundle?.installed);
+  const voiceMode: VoiceModeId =
+    voice?.mode === "online"
+      ? "online"
+      : voice?.mode === "local"
+        ? "local"
+        : offlineInstalled || !voice?.hasApiKey
+          ? "local"
+          : "online";
   const provider: VoiceProviderId = voice?.provider === "elevenlabs" ? "elevenlabs" : "openai_compat";
+  const taskRunning = state?.task?.status === "running";
 
   const [dock, setDock] = useState<VoiceStudioDockId>("trigger");
   const [spotlight, setSpotlight] = useState<VoiceStudioSpotlight>(() =>
@@ -265,9 +281,9 @@ export function VoicePage({
     }
   };
 
-  // Auto-discover speech models when entering the Service dock if a key or local HTTP gateway is configured
+  // Auto-discover speech models only in Online mode when entering the Service dock
   useEffect(() => {
-    if (dock !== "service") return;
+    if (dock !== "service" || voiceMode !== "online") return;
     const cleanUrl = baseUrl.trim();
     const canProbeWithoutNewKey =
       Boolean(voice?.hasApiKey) ||
@@ -282,7 +298,7 @@ export function VoicePage({
     if (autoFetchedKeyRef.current === sig) return;
     autoFetchedKeyRef.current = sig;
     void fetchSpeechModels(provider, cleanUrl, true);
-  }, [dock, provider, baseUrl, voice?.hasApiKey]);
+  }, [dock, voiceMode, provider, baseUrl, voice?.hasApiKey]);
 
   const switchDock = (nextDock: VoiceStudioDockId) => {
     setDock(nextDock);
@@ -307,6 +323,43 @@ export function VoicePage({
       opacityCommitTimerRef.current = null;
       void runAction(() => setVoiceConfig({ waveformOpacityPct: nextPct }));
     }, 170);
+  };
+
+  const selectVoiceMode = (nextMode: VoiceModeId) => {
+    if (nextMode === voiceMode) return;
+    setTestResult(null);
+    void runAction(() => setVoiceConfig({ mode: nextMode }));
+  };
+
+  const handleInstallOfflineWorkflow = () => {
+    setTestResult(null);
+    void runAction(async () => {
+      await installBundle("voice-zh-offline");
+      return setVoiceConfig({ mode: "local" });
+    });
+  };
+
+  const handleRemoveOfflineWorkflow = () => {
+    setTestResult(null);
+    void runAction(() => removeBundle("voice-zh-offline"));
+  };
+
+  const handleOfflineSelfTest = async () => {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const res = await testVoiceConnection({ mode: "local" });
+      setTestResult(res);
+    } catch (e) {
+      setTestResult({
+        ok: false,
+        status: 0,
+        latencyMs: 0,
+        message: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setTesting(false);
+    }
   };
 
   const selectProtocol = (next: VoiceProviderId) => {
@@ -348,6 +401,7 @@ export function VoicePage({
       savedOpenaiEndpointRef.current = { baseUrl: cleanUrl, model: cleanModel };
     }
     const patch: Record<string, unknown> = {
+      mode: "online",
       provider,
       baseUrl: cleanUrl,
       model: cleanModel,
@@ -372,6 +426,7 @@ export function VoicePage({
     setTestResult(null);
     try {
       const ov: Record<string, unknown> = {
+        mode: "online",
         provider,
         baseUrl: baseUrl.trim(),
         model: model.trim(),
@@ -564,6 +619,18 @@ export function VoicePage({
     { mode: "listening", titleKey: "voiceWavePhaseListen" },
     { mode: "transcribing", titleKey: "voiceWavePhaseOrbit" },
     { mode: "sweep", titleKey: "voiceWavePhaseSweep" },
+  ];
+
+  const offlineStages: Array<{
+    num: string;
+    titleKey: Parameters<typeof t>[0];
+    descKey: Parameters<typeof t>[0];
+  }> = [
+    { num: "01", titleKey: "voiceStage1Title", descKey: "voiceStage1Desc" },
+    { num: "02", titleKey: "voiceStage2Title", descKey: "voiceStage2Desc" },
+    { num: "03", titleKey: "voiceStage3Title", descKey: "voiceStage3Desc" },
+    { num: "04", titleKey: "voiceStage4Title", descKey: "voiceStage4Desc" },
+    { num: "05", titleKey: "voiceStage5Title", descKey: "voiceStage5Desc" },
   ];
 
   const endpointRoutePreview = useMemo(() => {
@@ -871,39 +938,51 @@ export function VoicePage({
 
         {dock === "service" && (
           <div className="kb-voice-service-shell">
-            {/* Top Connected Protocol Sub-Tabs + Key Warning/Saved Status Badge */}
+            {/* Top Dual-Scheme Folder Tabs (Local Offline Workflow vs Online Service) + Dynamic Status Badge */}
             <div className="kb-voice-proto-header">
               <FocusGrid className="kb-voice-proto-tabs" focusable={Boolean(state)}>
                 <Focusable
                   noFocusRing
-                  className={`kb-voice-proto-tab${provider === "openai_compat" ? " active" : ""}`}
-                  onActivate={() => selectProtocol("openai_compat")}
-                  onOKButton={() => selectProtocol("openai_compat")}
-                  onClick={() => selectProtocol("openai_compat")}
-                  onOKActionDescription={t("voiceProviderOpenai")}
+                  className={`kb-voice-proto-tab${voiceMode === "local" ? " active" : ""}`}
+                  onActivate={() => selectVoiceMode("local")}
+                  onOKButton={() => selectVoiceMode("local")}
+                  onClick={() => selectVoiceMode("local")}
+                  onOKActionDescription={t("voiceModeLocalTab")}
                   role="tab"
-                  aria-selected={provider === "openai_compat"}
+                  aria-selected={voiceMode === "local"}
                 >
-                  <AsrProtocolGlyph kind="openai_compat" />
-                  <span>{t("voiceProviderOpenai")}</span>
+                  <AsrProtocolGlyph kind="local_workflow" />
+                  <span>{t("voiceModeLocalTab")}</span>
                 </Focusable>
 
                 <Focusable
                   noFocusRing
-                  className={`kb-voice-proto-tab${provider === "elevenlabs" ? " active" : ""}`}
-                  onActivate={() => selectProtocol("elevenlabs")}
-                  onOKButton={() => selectProtocol("elevenlabs")}
-                  onClick={() => selectProtocol("elevenlabs")}
-                  onOKActionDescription={t("voiceProviderEleven")}
+                  className={`kb-voice-proto-tab${voiceMode === "online" ? " active" : ""}`}
+                  onActivate={() => selectVoiceMode("online")}
+                  onOKButton={() => selectVoiceMode("online")}
+                  onClick={() => selectVoiceMode("online")}
+                  onOKActionDescription={t("voiceModeOnlineTab")}
                   role="tab"
-                  aria-selected={provider === "elevenlabs"}
+                  aria-selected={voiceMode === "online"}
                 >
-                  <AsrProtocolGlyph kind="elevenlabs" />
-                  <span>{t("voiceProviderEleven")}</span>
+                  <AsrProtocolGlyph kind="online_cloud" />
+                  <span>{t("voiceModeOnlineTab")}</span>
                 </Focusable>
               </FocusGrid>
 
-              {voice?.hasApiKey ? (
+              {voiceMode === "local" ? (
+                offlineInstalled ? (
+                  <span className="kb-key-status-badge is-ok">
+                    <FaCheckCircle aria-hidden="true" />
+                    <span>{t("voiceLocalReadyBadge")}</span>
+                  </span>
+                ) : (
+                  <span className="kb-key-status-badge is-warn">
+                    <FaExclamationTriangle aria-hidden="true" />
+                    <span>{t("voiceLocalMissingBadge")}</span>
+                  </span>
+                )
+              ) : voice?.hasApiKey ? (
                 <span className="kb-key-status-badge is-ok">
                   <FaCheckCircle aria-hidden="true" />
                   <span>{t("voiceKeySaved", { preview: voice.apiKeyPreview })}</span>
@@ -916,167 +995,294 @@ export function VoicePage({
               )}
             </div>
 
-            {/* Unified Form Panel Directly Belonging to the Active Protocol Tab */}
-            <div className="kb-voice-proto-body">
-              <div className="kb-voice-proto-route">
-                <code>{endpointRoutePreview}</code>
-                <span>
-                  {provider === "elevenlabs"
-                    ? t("voiceProtoElevenBadge")
-                    : t("voiceProtoOpenaiBadge")}
-                </span>
-              </div>
+            {voiceMode === "local" ? (
+              <div className="kb-voice-proto-body">
+                <div className="kb-voice-subhead">
+                  <span>{t("voiceLocalPipelineLabel")}</span>
+                </div>
 
-              <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "start" }} focusable={Boolean(state)}>
-                <TextInputField
-                  label={t("voiceBaseUrl")}
-                  prefix="URL"
-                  mono
-                  value={baseUrl}
-                  placeholder={
-                    provider === "elevenlabs"
-                      ? "https://api.elevenlabs.io/v1"
-                      : "https://api.openai.com/v1"
-                  }
-                  onChange={setBaseUrl}
-                />
-
-                <TextInputField
-                  label={t("voiceApiKey")}
-                  prefix="KEY"
-                  mono
-                  value={apiKeyInput}
-                  placeholder={
-                    voice?.hasApiKey
-                      ? t("voiceApiKeyPlaceholder", { preview: voice.apiKeyPreview })
-                      : t("voiceApiKeyEmptyPlaceholder")
-                  }
-                  onChange={setApiKeyInput}
-                />
-
-                {/* Speech Model Field: Dropdown First (from /models audio filter), Manual Input Fallback Second */}
-                {manualModelMode ? (
-                  <TextInputField
-                    label={t("voiceModel")}
-                    hint={
-                      remoteModels.length > 0
-                        ? t("voiceModelsDiscovered", { count: remoteModels.length })
-                        : undefined
-                    }
-                    prefix="MDL"
-                    mono
-                    value={model}
-                    placeholder={provider === "elevenlabs" ? "scribe_v2" : "gpt-4o-mini-transcribe"}
-                    onChange={setModel}
-                    trailing={
-                      <Focusable
-                        noFocusRing
-                        className="kb-field-mini-btn"
-                        onActivate={(ev) => openModelDropdownMenu(ev?.currentTarget)}
-                        onOKButton={(ev) => openModelDropdownMenu(ev?.currentTarget)}
-                        onClick={(ev) => openModelDropdownMenu(ev.currentTarget)}
-                        onOKActionDescription={t("voiceModelBackToList")}
-                        role="button"
-                      >
-                        <span>{t("voiceModelBackToList")} ▾</span>
-                      </Focusable>
-                    }
-                  />
-                ) : (
-                  <div className="kb-field-tile">
-                    <div className="kb-field-top">
-                      <span className="kb-field-label">{t("voiceModel")}</span>
-                      {remoteModels.length > 0 && (
-                        <span className="kb-field-hint" style={{ color: "var(--kb-mint)" }}>
-                          {t("voiceModelsDiscovered", { count: remoteModels.length })}
-                        </span>
-                      )}
-                    </div>
-                    <Focusable
-                      className="kb-field-row"
-                      flow-children="row"
-                      navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
+                <div className="kb-offline-pipeline">
+                  {offlineStages.map((stg) => (
+                    <div
+                      key={stg.num}
+                      className={`kb-offline-node${offlineInstalled ? " is-ready" : ""}`}
                     >
-                      <div className="kb-field-box is-select-box">
-                        <span className="kb-field-prefix">MDL</span>
+                      <span className="kb-offline-step-num">{stg.num}</span>
+                      <span className="kb-offline-step-title">{t(stg.titleKey)}</span>
+                      <span className="kb-offline-step-desc">{t(stg.descKey)}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className={`kb-offline-status-card${offlineInstalled ? " is-ready" : ""}`}>
+                  <div className="kb-u-minw0" style={{ flex: "1 1 240px" }}>
+                    <div className="kb-list-title" style={{ fontSize: "11px" }}>
+                      {offlineInstalled
+                        ? t("voiceLocalReadyTitle")
+                        : t("voiceLocalUninstalledTitle")}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: "10px",
+                        color: "var(--kb-muted)",
+                        marginTop: 3,
+                        lineHeight: 1.38,
+                      }}
+                    >
+                      {offlineInstalled
+                        ? t("voiceLocalReadyDesc")
+                        : t("voiceLocalUninstalledDesc")}
+                    </div>
+                    {taskRunning && (
+                      <div style={{ marginTop: 5 }}>
+                        <div style={{ fontSize: "9.8px", color: "var(--kb-cyan)" }}>
+                          {state?.task?.message || t("voiceLocalDownloading")}
+                        </div>
+                        <div className="kb-offline-prog-track">
+                          <div
+                            className="kb-offline-prog-fill"
+                            style={{ width: `${Math.max(5, state?.task?.progress ?? 10)}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <FocusGrid
+                    className="kb-voice-chip-row"
+                    style={{ justifyContent: "flex-end" }}
+                    focusable={Boolean(state)}
+                  >
+                    {offlineInstalled ? (
+                      <>
+                        <ActionButton
+                          variant="ghost"
+                          disabled={testing || taskRunning}
+                          onClick={() => void handleOfflineSelfTest()}
+                        >
+                          <FaPlay aria-hidden="true" />{" "}
+                          {testing ? t("voiceTesting") : t("voiceLocalSelfTestBtn")}
+                        </ActionButton>
+                        <ActionButton
+                          variant="danger"
+                          disabled={taskRunning}
+                          onClick={handleRemoveOfflineWorkflow}
+                        >
+                          <FaTrashAlt aria-hidden="true" /> {t("voiceLocalRemoveBtn")}
+                        </ActionButton>
+                      </>
+                    ) : (
+                      <ActionButton
+                        variant="primary"
+                        disabled={taskRunning}
+                        onClick={handleInstallOfflineWorkflow}
+                      >
+                        <FaDownload aria-hidden="true" />{" "}
+                        {taskRunning ? t("voiceLocalDownloading") : t("voiceLocalDownloadBtn")}
+                      </ActionButton>
+                    )}
+                  </FocusGrid>
+                </div>
+
+                {testResult && (
+                  <div
+                    className={`kb-voice-test-banner ${testResult.ok ? "is-ok" : "is-err"}`}
+                    style={{ marginTop: 2 }}
+                  >
+                    {testResult.message}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="kb-voice-proto-body">
+                {/* Online Sub-Protocol Selector + Route Preview */}
+                <div className="kb-voice-subproto-bar">
+                  <FocusGrid className="kb-voice-subproto-pills" focusable={Boolean(state)}>
+                    <Focusable
+                      noFocusRing
+                      className={`kb-voice-subproto-pill${provider === "openai_compat" ? " active" : ""}`}
+                      onActivate={() => selectProtocol("openai_compat")}
+                      onOKButton={() => selectProtocol("openai_compat")}
+                      onClick={() => selectProtocol("openai_compat")}
+                      onOKActionDescription={t("voiceProviderOpenai")}
+                      role="tab"
+                      aria-selected={provider === "openai_compat"}
+                    >
+                      <AsrProtocolGlyph kind="openai_compat" />
+                      <span>{t("voiceProviderOpenai")}</span>
+                    </Focusable>
+
+                    <Focusable
+                      noFocusRing
+                      className={`kb-voice-subproto-pill${provider === "elevenlabs" ? " active" : ""}`}
+                      onActivate={() => selectProtocol("elevenlabs")}
+                      onOKButton={() => selectProtocol("elevenlabs")}
+                      onClick={() => selectProtocol("elevenlabs")}
+                      onOKActionDescription={t("voiceProviderEleven")}
+                      role="tab"
+                      aria-selected={provider === "elevenlabs"}
+                    >
+                      <AsrProtocolGlyph kind="elevenlabs" />
+                      <span>{t("voiceProviderEleven")}</span>
+                    </Focusable>
+                  </FocusGrid>
+
+                  <div className="kb-voice-proto-route">
+                    <code>{endpointRoutePreview}</code>
+                  </div>
+                </div>
+
+                <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "start" }} focusable={Boolean(state)}>
+                  <TextInputField
+                    label={t("voiceBaseUrl")}
+                    prefix="URL"
+                    mono
+                    value={baseUrl}
+                    placeholder={
+                      provider === "elevenlabs"
+                        ? "https://api.elevenlabs.io/v1"
+                        : "https://api.openai.com/v1"
+                    }
+                    onChange={setBaseUrl}
+                  />
+
+                  <TextInputField
+                    label={t("voiceApiKey")}
+                    prefix="KEY"
+                    mono
+                    value={apiKeyInput}
+                    placeholder={
+                      voice?.hasApiKey
+                        ? t("voiceApiKeyPlaceholder", { preview: voice.apiKeyPreview })
+                        : t("voiceApiKeyEmptyPlaceholder")
+                    }
+                    onChange={setApiKeyInput}
+                  />
+
+                  {/* Speech Model Field: Dropdown First (from /models audio filter), Manual Input Fallback Second */}
+                  {manualModelMode ? (
+                    <TextInputField
+                      label={t("voiceModel")}
+                      hint={
+                        remoteModels.length > 0
+                          ? t("voiceModelsDiscovered", { count: remoteModels.length })
+                          : undefined
+                      }
+                      prefix="MDL"
+                      mono
+                      value={model}
+                      placeholder={provider === "elevenlabs" ? "scribe_v2" : "gpt-4o-mini-transcribe"}
+                      onChange={setModel}
+                      trailing={
                         <Focusable
-                          ref={selectTriggerRef}
                           noFocusRing
-                          className="kb-select-trigger"
+                          className="kb-field-mini-btn"
                           onActivate={(ev) => openModelDropdownMenu(ev?.currentTarget)}
                           onOKButton={(ev) => openModelDropdownMenu(ev?.currentTarget)}
                           onClick={(ev) => openModelDropdownMenu(ev.currentTarget)}
-                          onOKActionDescription={t("voiceModel")}
+                          onOKActionDescription={t("voiceModelBackToList")}
                           role="button"
-                          aria-haspopup="listbox"
                         >
-                          <span className="kb-select-val">{selectedModelMeta?.label || model || "—"}</span>
-                          {selectedModelMeta?.audioTagged && (
-                            <span className="kb-select-audio-tag">{t("voiceModelAudioTag")}</span>
-                          )}
-                          <span aria-hidden="true" style={{ fontSize: "10px", opacity: 0.72 }}>▾</span>
+                          <span>{t("voiceModelBackToList")} ▾</span>
                         </Focusable>
+                      }
+                    />
+                  ) : (
+                    <div className="kb-field-tile">
+                      <div className="kb-field-top">
+                        <span className="kb-field-label">{t("voiceModel")}</span>
+                        {remoteModels.length > 0 && (
+                          <span className="kb-field-hint" style={{ color: "var(--kb-mint)" }}>
+                            {t("voiceModelsDiscovered", { count: remoteModels.length })}
+                          </span>
+                        )}
                       </div>
                       <Focusable
-                        noFocusRing
-                        className="kb-field-mini-btn"
-                        onActivate={() => void fetchSpeechModels(provider, baseUrl, false)}
-                        onOKButton={() => void fetchSpeechModels(provider, baseUrl, false)}
-                        onClick={() => void fetchSpeechModels(provider, baseUrl, false)}
-                        onOKActionDescription={t("voiceFetchModelsBtn")}
-                        role="button"
+                        className="kb-field-row"
+                        flow-children="row"
+                        navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
                       >
-                        <FaSyncAlt aria-hidden="true" style={{ fontSize: "9px" }} />
-                        <span>{fetchingModels ? t("voiceFetchingModels") : t("voiceFetchModelsBtn")}</span>
+                        <div className="kb-field-box is-select-box">
+                          <span className="kb-field-prefix">MDL</span>
+                          <Focusable
+                            ref={selectTriggerRef}
+                            noFocusRing
+                            className="kb-select-trigger"
+                            onActivate={(ev) => openModelDropdownMenu(ev?.currentTarget)}
+                            onOKButton={(ev) => openModelDropdownMenu(ev?.currentTarget)}
+                            onClick={(ev) => openModelDropdownMenu(ev.currentTarget)}
+                            onOKActionDescription={t("voiceModel")}
+                            role="button"
+                            aria-haspopup="listbox"
+                          >
+                            <span className="kb-select-val">{selectedModelMeta?.label || model || "—"}</span>
+                            {selectedModelMeta?.audioTagged && (
+                              <span className="kb-select-audio-tag">{t("voiceModelAudioTag")}</span>
+                            )}
+                            <span aria-hidden="true" style={{ fontSize: "10px", opacity: 0.72 }}>▾</span>
+                          </Focusable>
+                        </div>
+                        <Focusable
+                          noFocusRing
+                          className="kb-field-mini-btn"
+                          onActivate={() => void fetchSpeechModels(provider, baseUrl, false)}
+                          onOKButton={() => void fetchSpeechModels(provider, baseUrl, false)}
+                          onClick={() => void fetchSpeechModels(provider, baseUrl, false)}
+                          onOKActionDescription={t("voiceFetchModelsBtn")}
+                          role="button"
+                        >
+                          <FaSyncAlt aria-hidden="true" style={{ fontSize: "9px" }} />
+                          <span>{fetchingModels ? t("voiceFetchingModels") : t("voiceFetchModelsBtn")}</span>
+                        </Focusable>
                       </Focusable>
-                    </Focusable>
-                  </div>
-                )}
-
-                <TextInputField
-                  label={t("voiceLanguage")}
-                  prefix="LNG"
-                  mono
-                  value={language}
-                  placeholder="zh / en"
-                  onChange={setLanguage}
-                />
-              </FocusGrid>
-
-              <div className="kb-u-between kb-u-wrap kb-u-gap-8" style={{ marginTop: 2 }}>
-                <div className="kb-u-minw0" style={{ flex: 1 }}>
-                  {testResult && (
-                    <div
-                      className={`kb-voice-test-banner ${testResult.ok ? "is-ok" : "is-err"}`}
-                      style={{ marginTop: 0 }}
-                    >
-                      {testResult.message}
                     </div>
                   )}
-                </div>
 
-                <FocusGrid className="kb-voice-chip-row" style={{ justifyContent: "flex-end" }} focusable={Boolean(state)}>
-                  {voice?.hasApiKey && (
-                    <ActionButton
-                      variant="danger"
-                      onClick={() => {
-                        setApiKeyInput("");
-                        setTestResult(null);
-                        void runAction(() => setVoiceConfig({ apiKey: "" }));
-                      }}
-                    >
-                      {t("voiceClearKey")}
-                    </ActionButton>
-                  )}
-                  <ActionButton variant="ghost" disabled={testing} onClick={() => void handleTest()}>
-                    <FaKey aria-hidden="true" /> {testing ? t("voiceTesting") : t("voiceTestBtn")}
-                  </ActionButton>
-                  <ActionButton variant="primary" onClick={saveEndpointAndKey}>
-                    {t("voiceSaveEndpoint")}
-                  </ActionButton>
+                  <TextInputField
+                    label={t("voiceLanguage")}
+                    prefix="LNG"
+                    mono
+                    value={language}
+                    placeholder="zh / en"
+                    onChange={setLanguage}
+                  />
                 </FocusGrid>
+
+                <div className="kb-u-between kb-u-wrap kb-u-gap-8" style={{ marginTop: 2 }}>
+                  <div className="kb-u-minw0" style={{ flex: 1 }}>
+                    {testResult && (
+                      <div
+                        className={`kb-voice-test-banner ${testResult.ok ? "is-ok" : "is-err"}`}
+                        style={{ marginTop: 0 }}
+                      >
+                        {testResult.message}
+                      </div>
+                    )}
+                  </div>
+
+                  <FocusGrid className="kb-voice-chip-row" style={{ justifyContent: "flex-end" }} focusable={Boolean(state)}>
+                    {voice?.hasApiKey && (
+                      <ActionButton
+                        variant="danger"
+                        onClick={() => {
+                          setApiKeyInput("");
+                          setTestResult(null);
+                          void runAction(() => setVoiceConfig({ apiKey: "" }));
+                        }}
+                      >
+                        {t("voiceClearKey")}
+                      </ActionButton>
+                    )}
+                    <ActionButton variant="ghost" disabled={testing} onClick={() => void handleTest()}>
+                      <FaKey aria-hidden="true" /> {testing ? t("voiceTesting") : t("voiceTestBtn")}
+                    </ActionButton>
+                    <ActionButton variant="primary" onClick={saveEndpointAndKey}>
+                      {t("voiceSaveEndpoint")}
+                    </ActionButton>
+                  </FocusGrid>
+                </div>
               </div>
-            </div>
+            )}
           </div>
         )}
       </div>

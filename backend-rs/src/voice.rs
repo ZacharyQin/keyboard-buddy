@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -148,9 +148,266 @@ impl Drop for PulseRecorder {
     }
 }
 
+
+const OFFLINE_REQUIRED_FILES: [&str; 7] = [
+    "libkb_voice_offline.so",
+    "libsherpa-onnx-c-api.so",
+    "libonnxruntime.so",
+    "firered_stream_vad.aicv",
+    "lexicon.aicl",
+    "bert_mlm.aicb",
+    "firered_punc.aicb",
+];
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+pub fn offline_voice_bundle_dir(paths: &KBPaths) -> PathBuf {
+    paths.bundles_dir().join("voice-zh-offline")
+}
+
+pub fn is_offline_voice_bundle_ready(paths: &KBPaths) -> bool {
+    let dir = offline_voice_bundle_dir(paths);
+    let Ok(dmeta) = fs::symlink_metadata(&dir) else {
+        return false;
+    };
+    if !dmeta.file_type().is_dir() || dmeta.file_type().is_symlink() {
+        return false;
+    }
+    for name in OFFLINE_REQUIRED_FILES {
+        if !is_regular_non_symlink(&dir.join(name)) {
+            return false;
+        }
+    }
+    let para_sub = dir.join("paraformer");
+    if fs::symlink_metadata(&para_sub)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let model_ok = is_regular_non_symlink(&para_sub.join("model.int8.onnx"))
+        || is_regular_non_symlink(&dir.join("model.int8.onnx"));
+    let tokens_ok =
+        is_regular_non_symlink(&para_sub.join("tokens.txt")) || is_regular_non_symlink(&dir.join("tokens.txt"));
+    model_ok && tokens_ok
+}
+
+type OfflineCreateFn = unsafe extern "C" fn(*const u8, usize, usize) -> *mut c_void;
+type OfflineDestroyFn = unsafe extern "C" fn(*mut c_void);
+type OfflineTranscribeFn = unsafe extern "C" fn(*const c_void, *const i16, usize, *mut u8, usize) -> isize;
+type OfflineSelfTestFn = unsafe extern "C" fn(*const c_void, *mut u8, usize) -> isize;
+
+struct OfflineVoiceRuntime {
+    bundle_dir: PathBuf,
+    so_stamp: (i64, i64),
+    lib_handle: *mut c_void,
+    engine_handle: *mut c_void,
+    destroy_fn: OfflineDestroyFn,
+    transcribe_fn: OfflineTranscribeFn,
+    self_test_fn: OfflineSelfTestFn,
+}
+
+unsafe impl Send for OfflineVoiceRuntime {}
+
+impl Drop for OfflineVoiceRuntime {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.engine_handle.is_null() {
+                (self.destroy_fn)(self.engine_handle);
+                self.engine_handle = std::ptr::null_mut();
+            }
+            if !self.lib_handle.is_null() {
+                libc::dlclose(self.lib_handle);
+                self.lib_handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl OfflineVoiceRuntime {
+    fn load(bundle_dir: &Path) -> Result<Self, String> {
+        let so_path = bundle_dir.join("libkb_voice_offline.so");
+        let meta = fs::metadata(&so_path)
+            .map_err(|e| format!("无法读取离线语音引擎 {}: {e}", so_path.display()))?;
+        let so_stamp = (meta.mtime(), meta.mtime_nsec());
+        let c_so = CString::new(so_path.to_string_lossy().as_bytes())
+            .map_err(|_| "离线语音库路径含非法字符".to_string())?;
+
+        unsafe {
+            let lib = libc::dlopen(c_so.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if lib.is_null() {
+                let err_ptr = libc::dlerror();
+                let detail = if err_ptr.is_null() {
+                    "dlopen returned null".to_string()
+                } else {
+                    std::ffi::CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+                };
+                return Err(format!("加载离线语音引擎失败: {detail}"));
+            }
+
+            let load_sym = |sym_name: &str| -> Result<*mut c_void, String> {
+                let cs = CString::new(sym_name).unwrap();
+                let p = libc::dlsym(lib, cs.as_ptr());
+                if p.is_null() {
+                    Err(format!("离线语音引擎缺少符号 {sym_name}"))
+                } else {
+                    Ok(p)
+                }
+            };
+
+            let create_p = match load_sym("kb_offline_voice_create") {
+                Ok(p) => p,
+                Err(e) => {
+                    libc::dlclose(lib);
+                    return Err(e);
+                }
+            };
+            let destroy_p = match load_sym("kb_offline_voice_destroy") {
+                Ok(p) => p,
+                Err(e) => {
+                    libc::dlclose(lib);
+                    return Err(e);
+                }
+            };
+            let transcribe_p = match load_sym("kb_offline_voice_transcribe_pcm16") {
+                Ok(p) => p,
+                Err(e) => {
+                    libc::dlclose(lib);
+                    return Err(e);
+                }
+            };
+            let self_test_p = match load_sym("kb_offline_voice_self_test") {
+                Ok(p) => p,
+                Err(e) => {
+                    libc::dlclose(lib);
+                    return Err(e);
+                }
+            };
+
+            let create_fn: OfflineCreateFn = std::mem::transmute(create_p);
+            let destroy_fn: OfflineDestroyFn = std::mem::transmute(destroy_p);
+            let transcribe_fn: OfflineTranscribeFn = std::mem::transmute(transcribe_p);
+            let self_test_fn: OfflineSelfTestFn = std::mem::transmute(self_test_p);
+
+            let dir_str = bundle_dir.to_string_lossy();
+            let eng = create_fn(dir_str.as_bytes().as_ptr(), dir_str.len(), 2);
+            if eng.is_null() {
+                libc::dlclose(lib);
+                return Err("初始化本地离线五级语音流水线失败，请检查离线资产包完整性".to_string());
+            }
+
+            Ok(Self {
+                bundle_dir: bundle_dir.to_path_buf(),
+                so_stamp,
+                lib_handle: lib,
+                engine_handle: eng,
+                destroy_fn,
+                transcribe_fn,
+                self_test_fn,
+            })
+        }
+    }
+
+    fn matches(&self, bundle_dir: &Path) -> bool {
+        if self.bundle_dir != bundle_dir {
+            return false;
+        }
+        let Ok(meta) = fs::metadata(bundle_dir.join("libkb_voice_offline.so")) else {
+            return false;
+        };
+        (meta.mtime(), meta.mtime_nsec()) == self.so_stamp
+    }
+
+    fn transcribe_pcm16(&self, samples: &[i16]) -> Result<String, String> {
+        let mut buf = vec![0u8; 32768];
+        let n = unsafe {
+            (self.transcribe_fn)(
+                self.engine_handle,
+                samples.as_ptr(),
+                samples.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        if n == -2 {
+            let needed = unsafe {
+                (self.transcribe_fn)(
+                    self.engine_handle,
+                    samples.as_ptr(),
+                    samples.len(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if needed <= 0 {
+                return Ok(String::new());
+            }
+            let mut big = vec![0u8; (needed as usize) + 16];
+            let n2 = unsafe {
+                (self.transcribe_fn)(
+                    self.engine_handle,
+                    samples.as_ptr(),
+                    samples.len(),
+                    big.as_mut_ptr(),
+                    big.len(),
+                )
+            };
+            if n2 < 0 {
+                return Err("本地离线语音识别执行失败".to_string());
+            }
+            return Ok(String::from_utf8_lossy(&big[..n2 as usize]).trim().to_string());
+        }
+        if n < 0 {
+            return Err("本地离线语音识别执行失败".to_string());
+        }
+        Ok(String::from_utf8_lossy(&buf[..n as usize]).trim().to_string())
+    }
+
+    fn run_self_test(&self) -> Result<Value, String> {
+        let mut buf = vec![0u8; 16384];
+        let n = unsafe { (self.self_test_fn)(self.engine_handle, buf.as_mut_ptr(), buf.len()) };
+        if n <= 0 {
+            return Err("本地离线语音自检未返回有效结果".to_string());
+        }
+        let s = String::from_utf8_lossy(&buf[..n as usize]);
+        serde_json::from_str::<Value>(&s).map_err(|e| format!("解析离线自检响应失败: {e}"))
+    }
+}
+
+fn with_offline_runtime<T, F>(
+    slot: &Mutex<Option<OfflineVoiceRuntime>>,
+    paths: &KBPaths,
+    f: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&OfflineVoiceRuntime) -> Result<T, String>,
+{
+    if !is_offline_voice_bundle_ready(paths) {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+        return Err("本地离线语音工作流尚未下载安装".to_string());
+    }
+    let bundle_dir = offline_voice_bundle_dir(paths);
+    let mut guard = slot.lock().map_err(|_| "离线语音引擎锁异常".to_string())?;
+    let need_reload = guard.as_ref().map(|rt| !rt.matches(&bundle_dir)).unwrap_or(true);
+    if need_reload {
+        *guard = None;
+        let loaded = OfflineVoiceRuntime::load(&bundle_dir)?;
+        *guard = Some(loaded);
+    }
+    let rt = guard.as_ref().ok_or_else(|| "离线语音引擎未就绪".to_string())?;
+    f(rt)
+}
+
 #[derive(Clone, Debug)]
 pub struct ResolvedVoiceConfig {
     pub enabled: bool,
+    pub mode: String,
     pub provider: String,
     pub base_url: String,
     pub model: String,
@@ -214,8 +471,24 @@ impl ResolvedVoiceConfig {
             }
         }
 
+        let raw_mode = pick_str("mode", "");
+        let mode = match raw_mode.as_str() {
+            "local" => "local".to_string(),
+            "online" => "online".to_string(),
+            _ => {
+                if is_offline_voice_bundle_ready(paths) {
+                    "local".to_string()
+                } else if !api_key.is_empty() {
+                    "online".to_string()
+                } else {
+                    "local".to_string()
+                }
+            }
+        };
+
         Self {
             enabled,
+            mode,
             provider,
             base_url,
             model,
@@ -853,6 +1126,7 @@ pub struct VoiceEngine {
     wake_read_fd: c_int,
     wake_write_fd: c_int,
     queue: Arc<Mutex<Vec<VoiceWorkerEvent>>>,
+    offline_rt: Arc<Mutex<Option<OfflineVoiceRuntime>>>,
     next_session_id: AtomicU64,
     active: Option<ActiveSessionControl>,
     pub phase: &'static str,
@@ -886,6 +1160,7 @@ impl VoiceEngine {
             wake_read_fd: fds[0],
             wake_write_fd: fds[1],
             queue: Arc::new(Mutex::new(Vec::new())),
+            offline_rt: Arc::new(Mutex::new(None)),
             next_session_id: AtomicU64::new(1),
             active: None,
             phase: "idle",
@@ -958,6 +1233,9 @@ impl VoiceEngine {
         if !cfg.enabled {
             return json!({"ok": false, "error": "Voice input is disabled"});
         }
+        if cfg.mode == "local" && !is_offline_voice_bundle_ready(paths) {
+            return json!({"ok": false, "error": "本地离线语音工作流尚未下载安装"});
+        }
 
         // Cancel any older active capture first
         if let Some(prev) = self.active.take() {
@@ -977,6 +1255,8 @@ impl VoiceEngine {
         });
 
         let queue = Arc::clone(&self.queue);
+        let offline_slot = Arc::clone(&self.offline_rt);
+        let paths_clone = paths.clone();
         let wake_w = self.wake_write_fd;
         let runtime_dir = paths.ibus_socket_dir();
 
@@ -1101,10 +1381,20 @@ impl VoiceEngine {
             });
 
             let t_req = Instant::now();
-            let wav_bytes = encode_wav_s16le_mono(&captured, VOICE_SAMPLE_RATE);
-            drop(captured);
+            let result = if cfg.mode == "local" {
+                unsafe {
+                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+                }
+                let res = with_offline_runtime(&offline_slot, &paths_clone, |rt| rt.transcribe_pcm16(&captured));
+                drop(captured);
+                res
+            } else {
+                let wav_bytes = encode_wav_s16le_mono(&captured, VOICE_SAMPLE_RATE);
+                drop(captured);
+                transcribe_wav_http(&cfg, &runtime_dir, sid, &wav_bytes)
+            };
 
-            match transcribe_wav_http(&cfg, &runtime_dir, sid, &wav_bytes) {
+            match result {
                 Ok(text) => {
                     push_ev(VoiceWorkerEvent::Completed {
                         session_id: sid,
@@ -1126,6 +1416,34 @@ impl VoiceEngine {
             "sessionId": sid,
             "phase": "listening",
         })
+    }
+
+    pub fn on_reload_state(&self, paths: &KBPaths) {
+        let cfg = ResolvedVoiceConfig::load(paths, None);
+        let ready = is_offline_voice_bundle_ready(paths);
+        let bdir = offline_voice_bundle_dir(paths);
+        if let Ok(mut guard) = self.offline_rt.try_lock() {
+            let should_drop = cfg.mode != "local"
+                || !ready
+                || guard.as_ref().map(|rt| !rt.matches(&bdir)).unwrap_or(false);
+            if should_drop {
+                *guard = None;
+            }
+        }
+    }
+
+    pub fn test_offline_workflow(&self, paths: &KBPaths) -> Value {
+        let t0 = Instant::now();
+        match with_offline_runtime(&self.offline_rt, paths, |rt| rt.run_self_test()) {
+            Ok(val) => val,
+            Err(err) => json!({
+                "ok": false,
+                "status": 0,
+                "latencyMs": t0.elapsed().as_millis() as u64,
+                "message": err,
+                "models": [],
+            }),
+        }
     }
 
     pub fn stop_session(&mut self) -> Value {

@@ -415,11 +415,35 @@ export function WaveStageGlyph({ kind }: { kind: "listening" | "transcribing" | 
 }
 
 /** Standard ASR Protocol Architecture Glyph (OpenAI Compatible vs ElevenLabs Scribe) */
-export function AsrProtocolGlyph({ kind }: { kind: "openai_compat" | "elevenlabs" }) {
+export function AsrProtocolGlyph({
+  kind,
+}: {
+  kind: "local_workflow" | "online_cloud" | "openai_compat" | "elevenlabs";
+}) {
   return (
     <svg width="32" height="20" viewBox="0 0 32 20" fill="none" aria-hidden="true" style={{ flexShrink: 0 }}>
       <rect x="0.8" y="0.8" width="30.4" height="18.4" rx="3.4" stroke="currentColor" strokeOpacity="0.28" strokeWidth="1.1" />
-      {kind === "openai_compat" ? (
+      {kind === "local_workflow" ? (
+        <>
+          <circle cx="6.5" cy="10" r="2.1" fill="var(--kb-mint)" />
+          <circle cx="13" cy="6.8" r="2.1" fill="var(--kb-cyan)" />
+          <circle cx="19.5" cy="13.2" r="2.1" fill="var(--kb-mint)" />
+          <circle cx="25.8" cy="10" r="2.1" fill="var(--kb-cyan)" />
+          <path d="M8.4 9.1L11.2 7.6M14.8 8L17.8 12M21.4 12.2L24 10.9" stroke="var(--kb-mint)" strokeWidth="1.2" strokeLinecap="round" />
+        </>
+      ) : kind === "online_cloud" ? (
+        <>
+          <path
+            d="M10.2 14.2h11.3a3.1 3.1 0 0 0 .3-6.2 4.4 4.4 0 0 0-8.5-1.1 3.4 3.4 0 0 0-3.1 7.3Z"
+            fill="var(--kb-cyan)"
+            fillOpacity="0.18"
+            stroke="var(--kb-cyan)"
+            strokeWidth="1.25"
+            strokeLinejoin="round"
+          />
+          <path d="M16 12.6V9.2M14.3 10.8L16 9.1l1.7 1.7" stroke="var(--kb-mint)" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+        </>
+      ) : kind === "openai_compat" ? (
         <>
           <circle cx="10.5" cy="10" r="4.2" fill="var(--kb-mint)" fillOpacity="0.2" stroke="var(--kb-mint)" strokeWidth="1.25" />
           <path d="M16.5 7.5h10M16.5 10h7.2M16.5 12.5h8.6" stroke="var(--kb-cyan)" strokeWidth="1.25" strokeLinecap="round" />

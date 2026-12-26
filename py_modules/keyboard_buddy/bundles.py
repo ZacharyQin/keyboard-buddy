@@ -87,6 +87,42 @@ def _bundle_entry(plugin_dir: Path, bundle_id: str) -> dict[str, Any]:
     return entry
 
 
+
+_VOICE_OFFLINE_REQUIRED_FILES = (
+    "libkb_voice_offline.so",
+    "libsherpa-onnx-c-api.so",
+    "libonnxruntime.so",
+    "firered_stream_vad.aicv",
+    "lexicon.aicl",
+    "bert_mlm.aicb",
+    "firered_punc.aicb",
+)
+
+
+def is_voice_offline_bundle_ready(bundle_dir: Path) -> bool:
+    """Return True when all 5-stage offline voice workflow assets exist without symlinks."""
+    if not bundle_dir.is_dir() or bundle_dir.is_symlink():
+        return False
+    for rel in _VOICE_OFFLINE_REQUIRED_FILES:
+        fp = bundle_dir / rel
+        if not fp.is_file() or fp.is_symlink():
+            return False
+    para_dir = bundle_dir / "paraformer"
+    if para_dir.is_symlink():
+        return False
+    model_ok = (
+        (para_dir / "model.int8.onnx").is_file() and not (para_dir / "model.int8.onnx").is_symlink()
+    ) or (
+        (bundle_dir / "model.int8.onnx").is_file() and not (bundle_dir / "model.int8.onnx").is_symlink()
+    )
+    tokens_ok = (
+        (para_dir / "tokens.txt").is_file() and not (para_dir / "tokens.txt").is_symlink()
+    ) or (
+        (bundle_dir / "tokens.txt").is_file() and not (bundle_dir / "tokens.txt").is_symlink()
+    )
+    return bool(model_ok and tokens_ok)
+
+
 def _read_receipt(bundle_dir: Path) -> dict[str, Any]:
     receipt_path = bundle_dir / ".installed.json"
     if not receipt_path.is_file():
@@ -110,9 +146,12 @@ def get_bundle_statuses(plugin_dir: Path, paths: KBPaths) -> list[dict[str, Any]
         # A payload on disk is the installation signal. The receipt enriches
         # status and update checks but does not hide a payload when it is
         # damaged or absent.
-        payload_name = "libkb_swipe_ctc.so" if bundle_id == "swipe-ctc-encoder" else "en.json"
-        payload_path = bundle_dir / payload_name
-        installed = bool(bundle_dir.is_dir() and payload_path.is_file() and not payload_path.is_symlink())
+        if bundle_id == "voice-zh-offline":
+            installed = is_voice_offline_bundle_ready(bundle_dir)
+        else:
+            payload_name = "libkb_swipe_ctc.so" if bundle_id == "swipe-ctc-encoder" else "en.json"
+            payload_path = bundle_dir / payload_name
+            installed = bool(bundle_dir.is_dir() and payload_path.is_file() and not payload_path.is_symlink())
         installed_sha = str(receipt.get("sha256") or "").strip().lower() if installed else ""
         expected_sha = str(entry.get("sha256") or "").strip().lower()
         statuses.append(
@@ -154,6 +193,15 @@ def _validate_archive_contents(staging: Path, bundle_id: str) -> tuple[int, dict
         if len(head) < 16 or not head.startswith(b"\x7fELF"):
             raise ValueError("Invalid swipe-ctc-encoder bundle: libkb_swipe_ctc.so is not an ELF shared object")
         return 0, {}
+    if safe_id == "voice-zh-offline":
+        if not is_voice_offline_bundle_ready(staging):
+            raise ValueError("Invalid voice-zh-offline bundle: missing required 5-stage offline voice assets")
+        for so_name in ("libkb_voice_offline.so", "libsherpa-onnx-c-api.so", "libonnxruntime.so"):
+            so_fp = staging / so_name
+            head = so_fp.read_bytes()[:16]
+            if len(head) < 16 or not head.startswith(b"\x7fELF\x02"):
+                raise ValueError(f"Invalid voice-zh-offline bundle: {so_name} is not an ELF64 shared object")
+        return 295392, {}
     if safe_id != "swipe-en-lexicon":
         raise ValueError(f"Unsupported bundle kind: {safe_id}")
     payload_path = staging / "en.json"
@@ -278,21 +326,41 @@ def download_and_install_bundle(
     manifest = load_bundles_manifest(Path(plugin_dir))
     cdn_base = str(state.get("cdnBaseUrl") or manifest.get("cdnBaseUrl") or "").strip()
     filename = str(entry.get("filename") or "")
+    direct_url = str(entry.get("downloadUrl") or "").strip()
     url = str(custom_url or "").strip()
+    if not url and filename:
+        cached_archive = paths.cache_dir / filename
+        if cached_archive.is_file() and not cached_archive.is_symlink():
+            from .runtime import sha256_file
+            if sha256_file(cached_archive).lower() == expected:
+                sz = cached_archive.stat().st_size
+                if on_progress:
+                    on_progress(sz, sz)
+                return install_bundle_archive(
+                    cached_archive,
+                    paths,
+                    bundle_id,
+                    expected_sha256=expected,
+                    version=str(entry.get("version") or "local"),
+                )
     if not url:
-        if not cdn_base:
-            raise ValueError("尚未配置 CDN 基础地址（cdnBaseUrl），请先填写 CDN URL 或导入本地离线包")
-        if not filename:
-            raise ValueError(f"Bundle manifest is missing filename: {bundle_id}")
-        url = f"{cdn_base.rstrip('/')}/{filename}"
+        if direct_url:
+            url = direct_url
+        else:
+            if not cdn_base:
+                raise ValueError("尚未配置 CDN 基础地址（cdnBaseUrl），请先填写 CDN URL 或导入本地离线包")
+            if not filename:
+                raise ValueError(f"Bundle manifest is missing filename: {bundle_id}")
+            url = f"{cdn_base.rstrip('/')}/{filename}"
 
     paths.data_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".bundle-dl-", suffix=".tar.gz", dir=str(paths.data_dir))
     os.close(fd)
     temp_path = Path(tmp_name)
+    req_timeout = 300 if int(entry.get("size") or 0) > 50_000_000 else 60
     try:
         request = urllib.request.Request(url, headers={"User-Agent": "KeyboardBuddy/0.1"})
-        with urllib.request.urlopen(request, timeout=60, context=create_ssl_context()) as response, temp_path.open("wb") as output:
+        with urllib.request.urlopen(request, timeout=req_timeout, context=create_ssl_context()) as response, temp_path.open("wb") as output:
             total = int(response.headers.get("Content-Length") or entry.get("size") or 0)
             downloaded = 0
             while True:
@@ -380,6 +448,17 @@ def list_installed_bundle_licenses(paths: KBPaths) -> list[dict[str, str]]:
     for bundle_dir in sorted(root.iterdir(), key=lambda path: path.name):
         if not bundle_dir.is_dir() or bundle_dir.is_symlink():
             continue
+        top_notice = bundle_dir / "THIRD_PARTY_NOTICES.txt"
+        if top_notice.is_file() and not top_notice.is_symlink():
+            try:
+                result.append(
+                    {
+                        "name": f"{bundle_dir.name}/THIRD_PARTY_NOTICES.txt",
+                        "excerpt": top_notice.read_text(encoding="utf-8", errors="replace")[:2400],
+                    }
+                )
+            except OSError:
+                pass
         licenses_dir = bundle_dir / "licenses"
         if not licenses_dir.is_dir() or licenses_dir.is_symlink():
             continue
@@ -409,6 +488,7 @@ __all__ = [
     "import_local_bundle",
     "install_bundle",
     "install_bundle_archive",
+    "is_voice_offline_bundle_ready",
     "list_bundle_statuses",
     "list_installed_bundle_licenses",
     "load_bundles_manifest",

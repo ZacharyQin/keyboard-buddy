@@ -1280,7 +1280,17 @@ impl CoreDaemon {
                 "sessionId": self.voice.current_session_id,
             }),
 
-            "voice_test" | "voice_models" => {
+            "voice_test" => {
+                let ov = req.get("override").and_then(Value::as_object);
+                let cfg = ResolvedVoiceConfig::load(&self.paths, ov);
+                if cfg.mode == "local" {
+                    self.voice.test_offline_workflow(&self.paths)
+                } else {
+                    test_voice_endpoint_http(&cfg)
+                }
+            }
+
+            "voice_models" => {
                 let ov = req.get("override").and_then(Value::as_object);
                 let cfg = ResolvedVoiceConfig::load(&self.paths, ov);
                 test_voice_endpoint_http(&cfg)
@@ -1301,6 +1311,7 @@ impl CoreDaemon {
             }
 
             "reload_state" => {
+                self.voice.on_reload_state(&self.paths);
                 let st = load_state(&self.paths);
                 if let Some(pct) = st
                     .get("appearance")

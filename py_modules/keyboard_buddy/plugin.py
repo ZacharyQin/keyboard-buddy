@@ -80,6 +80,7 @@ def _fast_trace_stats(paths: KBPaths) -> dict[str, Any]:
 
 
 
+_VALID_VOICE_MODES = ("local", "online")
 _VALID_VOICE_PROVIDERS = ("openai_compat", "elevenlabs")
 _VALID_VOICE_HOLD_KEYS = ("SwitchKeys_Layout", "SwitchKeys_Steam", "off")
 _VALID_VOICE_SHORTCUTS = ("both", "l1_r1", "r3", "off")
@@ -132,9 +133,23 @@ def _normalize_voice_state(paths: KBPaths, state: dict[str, Any]) -> dict[str, A
         raw_opacity = 38
     waveform_opacity_pct = max(10, min(100, raw_opacity))
 
+    from .bundles import is_voice_offline_bundle_ready
+
     has_key, preview = _read_voice_secret_preview(paths)
+    offline_installed = is_voice_offline_bundle_ready(paths.bundles_dir / "voice-zh-offline")
+    raw_mode = str(v.get("mode") or "").strip()
+    if raw_mode in _VALID_VOICE_MODES:
+        mode = raw_mode
+    elif offline_installed:
+        mode = "local"
+    elif has_key:
+        mode = "online"
+    else:
+        mode = "local"
     return {
         "enabled": bool(v.get("enabled", True)),
+        "mode": mode,
+        "offlineInstalled": offline_installed,
         "provider": provider,
         "baseUrl": base_url,
         "model": model,
@@ -499,11 +514,21 @@ class Plugin:
 
         async with self._lock():
             paths = self._paths()
-            self._set_task("running", "downloading", f"正在安装可选词库 {bundle_id}...", 5)
+            is_voice_pkg = bundle_id == "voice-zh-offline"
+            pkg_label = "本地离线语音工作流" if is_voice_pkg else f"可选扩展包 {bundle_id}"
+            self._set_task("running", "downloading", f"正在安装{pkg_label}...", 5)
 
             def _progress(done: int, total: int) -> None:
                 pct = int(done * 90 / total) if total > 0 else 50
-                self._set_task("running", "downloading", f"正在下载可选词库 ({done // 1024} KiB)...", pct)
+                if is_voice_pkg and total >= 1024 * 1024:
+                    self._set_task(
+                        "running",
+                        "downloading",
+                        f"正在下载{pkg_label} ({done // (1024 * 1024)} / {total // (1024 * 1024)} MiB)...",
+                        pct,
+                    )
+                else:
+                    self._set_task("running", "downloading", f"正在下载{pkg_label} ({done // 1024} KiB)...", pct)
 
             try:
                 await _run_ephemeral_worker(
@@ -517,7 +542,7 @@ class Plugin:
                 )
                 self._enable_bundle_flag(paths, bundle_id)
                 await self._reconcile_ibus(paths, force_restart=False)
-                self._set_task("idle", "done", "可选词库安装完成", 100)
+                self._set_task("idle", "done", f"{pkg_label}安装完成", 100)
             except Exception as exc:
                 self._set_task("error", "error", str(exc), 0)
                 raise
@@ -1160,6 +1185,11 @@ class Plugin:
         st = load_state(paths)
         cur = st.get("voice") if isinstance(st.get("voice"), dict) else {}
         merged = dict(cur)
+
+        if "mode" in p and p["mode"] is not None:
+            req_mode = str(p["mode"]).strip()
+            if req_mode in _VALID_VOICE_MODES:
+                merged["mode"] = req_mode
 
         prev_raw = str(merged.get("provider") or "openai_compat").strip()
         prev_provider = "elevenlabs" if prev_raw == "elevenlabs" else "openai_compat"

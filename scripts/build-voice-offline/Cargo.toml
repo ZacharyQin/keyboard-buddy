@@ -1,0 +1,22 @@
+[package]
+name = "kb_voice_offline"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+
+[lib]
+name = "kb_voice_offline"
+crate-type = ["cdylib"]
+
+[dependencies]
+memmap2 = "0.9"
+rayon = "1.10"
+
+[build-dependencies]
+cc = "1.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

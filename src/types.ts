@@ -8,6 +8,7 @@ export interface RuntimeStatus {
   expectedVersion: string;
   expectedSha256: string;
   expectedSize: number;
+  unpackedSize?: number;
   filename: string;
   cdnBaseUrl: string;
   needsUpdate: boolean;
@@ -178,6 +179,7 @@ export interface WallpaperDataPayload {
 }
 
 
+export type VoiceModeId = "local" | "online";
 export type VoiceProviderId = "openai_compat" | "elevenlabs";
 export type VoiceHoldKeyId = "SwitchKeys_Layout" | "SwitchKeys_Steam" | "off";
 export type VoicePhysicalShortcutId = "both" | "l1_r1" | "r3" | "off";
@@ -185,6 +187,8 @@ export type VoiceLivePhase = "idle" | "listening" | "transcribing" | "committed"
 
 export interface VoiceSettingsState {
   enabled: boolean;
+  mode?: VoiceModeId;
+  offlineInstalled?: boolean;
   provider: VoiceProviderId;
   baseUrl: string;
   model: string;
@@ -200,6 +204,7 @@ export interface VoiceSettingsState {
 
 export interface VoiceConfigPatch {
   enabled?: boolean;
+  mode?: VoiceModeId;
   provider?: VoiceProviderId;
   baseUrl?: string;
   model?: string;
@@ -225,6 +230,7 @@ export interface VoiceTestResult {
   message: string;
   models?: VoiceRemoteModelItem[];
   totalRemoteModels?: number;
+  sampleOut?: string;
 }
 
 export interface VoiceStateEvent {
