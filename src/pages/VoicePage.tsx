@@ -45,9 +45,12 @@ import {
   confirmDestructive,
   FocusGrid,
   KbSliderTile,
+  LockableFocusable,
+  LockedSection,
   TextInputField,
   ToggleRow,
 } from "../components";
+import { isVoiceEffectivelyActive, isVoiceEngineReady, resolveVoiceMode } from "../oskState";
 import { kbApp } from "../effect/live.ts";
 import { OfflineStageGlyph, OfflineVoiceEngineIcon } from "../FeatureIcons";
 import { t } from "../i18n";
@@ -103,25 +106,30 @@ export function VoicePage({
     wallpapers: [],
   };
   const voice = state?.voice;
-  const voiceEnabled = voice?.enabled ?? true;
+  const voiceReady = isVoiceEngineReady(state);
+  const voiceEnabled = isVoiceEffectivelyActive(state);
   const waveformEnabled = voice?.waveformEnabled ?? true;
   const holdKey: VoiceHoldKeyId = voice?.holdKey ?? "SwitchKeys_Layout";
   const physicalShortcut: VoicePhysicalShortcutId = voice?.physicalShortcut ?? "both";
   const spaceCursorEnabled = state?.cursor?.spaceCursorEnabled ?? true;
   const offlineBundle = state?.bundles?.find((b) => b.id === "voice-zh-offline");
   const offlineInstalled = Boolean(voice?.offlineInstalled ?? offlineBundle?.installed);
-  const voiceMode: VoiceModeId =
-    voice?.mode === "online"
-      ? "online"
-      : voice?.mode === "local"
-        ? "local"
-        : offlineInstalled || !voice?.hasApiKey
-          ? "local"
-          : "online";
+  const voiceMode: VoiceModeId = resolveVoiceMode(state);
   const provider: VoiceProviderId = voice?.provider === "elevenlabs" ? "elevenlabs" : "openai_compat";
   const taskRunning = state?.task?.status === "running";
 
-  const [dock, setDock] = useState<VoiceStudioDockId>("trigger");
+  const [dock, setDock] = useState<VoiceStudioDockId>(() =>
+    !state || isVoiceEngineReady(state) ? "trigger" : "service",
+  );
+  const initialDockSyncedRef = useRef(Boolean(state));
+  useEffect(() => {
+    if (!initialDockSyncedRef.current && state) {
+      initialDockSyncedRef.current = true;
+      if (!isVoiceEngineReady(state)) {
+        setDock("service");
+      }
+    }
+  }, [state]);
   const [spotlight, setSpotlight] = useState<VoiceStudioSpotlight>(() =>
     defaultSpotlightForHoldKey(holdKey),
   );
@@ -553,10 +561,11 @@ export function VoicePage({
       id: "master",
       labelKey: "voiceChipMaster",
       active: voiceEnabled,
-      disabled: !state,
+      disabled: !state || !voiceReady,
       icon: <VoiceDockIcon kind="mic" />,
       onFocusPreview: () => triggerStageDemo("listening", defaultSpotlightForHoldKey(holdKey), 500),
       onToggle: () => {
+        if (!voiceReady) return;
         const next = !voiceEnabled;
         if (next) triggerStageDemo("listening", defaultSpotlightForHoldKey(holdKey));
         else triggerStageDemo("idle", "none");
@@ -566,7 +575,7 @@ export function VoicePage({
     {
       id: "wave",
       labelKey: "voiceChipWave",
-      active: waveformEnabled,
+      active: Boolean(voiceEnabled && waveformEnabled),
       disabled: !state || !voiceEnabled,
       icon: <VoiceDockIcon kind="waveform" />,
       onFocusPreview: () => {
@@ -747,200 +756,196 @@ export function VoicePage({
       {/* Lower Active Control Dock */}
       <div className="kb-studio-dock-pane">
         {dock === "trigger" && (
-          <div className="kb-u-col kb-u-gap-6">
-            <div className="kb-voice-subhead">
-              <span>{t("voiceHoldKeyLabel")}</span>
-            </div>
-            <FocusGrid className="kb-studio-grid-3" focusable={Boolean(state && voiceEnabled)}>
-              {holdCards.map((item) => {
-                const isAct = holdKey === item.id;
-                const previewThis = () => {
-                  triggerStageDemo(item.id === "off" ? "idle" : "listening", item.spot, 380);
-                };
-                const selectThis = () => {
-                  triggerStageDemo(item.id === "off" ? "idle" : "listening", item.spot);
-                  void runAction(() => setVoiceConfig({ holdKey: item.id }));
-                };
-                return (
-                  <Focusable
-                    key={item.id}
-                    noFocusRing
-                    className={`kb-iconic-card${isAct ? " active" : ""}`}
-                    onGamepadFocus={previewThis}
-                    onFocus={previewThis}
-                    onMouseEnter={previewThis}
-                    onActivate={selectThis}
-                    onOKButton={selectThis}
-                    onClick={selectThis}
-                    onOKActionDescription={t(item.titleKey)}
-                  >
-                    <VoiceHoldKeyGlyph kind={item.glyph} />
-                    <div className="kb-u-minw0" style={{ flex: 1 }}>
-                      <div className="kb-list-title" style={{ fontSize: "11px" }}>
-                        {t(item.titleKey)}
+          <LockedSection
+            locked={!voiceEnabled}
+            reason={voiceReady ? t("lockNeedVoiceOn") : t("lockNeedVoiceEngine")}
+          >
+            <div className="kb-u-col kb-u-gap-6">
+              <div className="kb-voice-subhead">
+                <span>{t("voiceHoldKeyLabel")}</span>
+              </div>
+              <FocusGrid className="kb-studio-grid-3" focusable={Boolean(state && voiceEnabled)}>
+                {holdCards.map((item) => {
+                  const isAct = holdKey === item.id;
+                  const previewThis = () => {
+                    triggerStageDemo(item.id === "off" ? "idle" : "listening", item.spot, 380);
+                  };
+                  const selectThis = () => {
+                    triggerStageDemo(item.id === "off" ? "idle" : "listening", item.spot);
+                    void runAction(() => setVoiceConfig({ holdKey: item.id }));
+                  };
+                  return (
+                    <LockableFocusable
+                      key={item.id}
+                      noFocusRing
+                      className={`kb-iconic-card${isAct ? " active" : ""}`}
+                      onGamepadFocus={previewThis}
+                      onFocus={previewThis}
+                      onMouseEnter={previewThis}
+                      onActivate={selectThis}
+                      onOKButton={selectThis}
+                      onClick={selectThis}
+                      onOKActionDescription={t(item.titleKey)}
+                    >
+                      <VoiceHoldKeyGlyph kind={item.glyph} />
+                      <div className="kb-u-minw0" style={{ flex: 1 }}>
+                        <div className="kb-list-title" style={{ fontSize: "11px" }}>
+                          {t(item.titleKey)}
+                        </div>
+                        <span className="kb-preset-badge" style={{ marginTop: 2, display: "inline-block" }}>
+                          {t(item.badgeKey)}
+                        </span>
                       </div>
-                      <span className="kb-preset-badge" style={{ marginTop: 2, display: "inline-block" }}>
-                        {t(item.badgeKey)}
-                      </span>
-                    </div>
-                  </Focusable>
-                );
-              })}
-            </FocusGrid>
+                    </LockableFocusable>
+                  );
+                })}
+              </FocusGrid>
 
-            <div className="kb-voice-subhead">
-              <span>{t("voicePhysicalLabel")}</span>
-            </div>
-            <FocusGrid className="kb-studio-grid-4" focusable={Boolean(state && voiceEnabled)}>
-              {physCards.map((item) => {
-                const isAct = physicalShortcut === item.id;
-                const previewThis = () => {
-                  triggerStageDemo(item.id === "off" ? "idle" : "listening", item.spot, 380);
-                };
-                const selectThis = () => {
-                  triggerStageDemo(item.id === "off" ? "idle" : "listening", item.spot);
-                  void runAction(() => setVoiceConfig({ physicalShortcut: item.id }));
-                };
-                return (
-                  <Focusable
-                    key={item.id}
-                    noFocusRing
-                    className={`kb-iconic-card${isAct ? " active" : ""}`}
-                    onGamepadFocus={previewThis}
-                    onFocus={previewThis}
-                    onMouseEnter={previewThis}
-                    onActivate={selectThis}
-                    onOKButton={selectThis}
-                    onClick={selectThis}
-                    onOKActionDescription={t(item.titleKey)}
-                  >
-                    <GamepadPttGlyph kind={item.id} />
-                    <div className="kb-u-minw0" style={{ flex: 1 }}>
-                      <div className="kb-list-title" style={{ fontSize: "10.5px" }}>
-                        {t(item.titleKey)}
+              <div className="kb-voice-subhead">
+                <span>{t("voicePhysicalLabel")}</span>
+              </div>
+              <FocusGrid className="kb-studio-grid-4" focusable={Boolean(state && voiceEnabled)}>
+                {physCards.map((item) => {
+                  const isAct = physicalShortcut === item.id;
+                  const previewThis = () => {
+                    triggerStageDemo(item.id === "off" ? "idle" : "listening", item.spot, 380);
+                  };
+                  const selectThis = () => {
+                    triggerStageDemo(item.id === "off" ? "idle" : "listening", item.spot);
+                    void runAction(() => setVoiceConfig({ physicalShortcut: item.id }));
+                  };
+                  return (
+                    <LockableFocusable
+                      key={item.id}
+                      noFocusRing
+                      className={`kb-iconic-card${isAct ? " active" : ""}`}
+                      onGamepadFocus={previewThis}
+                      onFocus={previewThis}
+                      onMouseEnter={previewThis}
+                      onActivate={selectThis}
+                      onOKButton={selectThis}
+                      onClick={selectThis}
+                      onOKActionDescription={t(item.titleKey)}
+                    >
+                      <GamepadPttGlyph kind={item.id} />
+                      <div className="kb-u-minw0" style={{ flex: 1 }}>
+                        <div className="kb-list-title" style={{ fontSize: "10.5px" }}>
+                          {t(item.titleKey)}
+                        </div>
+                        <span className="kb-preset-badge" style={{ marginTop: 2, display: "inline-block" }}>
+                          {t(item.badgeKey)}
+                        </span>
                       </div>
-                      <span className="kb-preset-badge" style={{ marginTop: 2, display: "inline-block" }}>
-                        {t(item.badgeKey)}
-                      </span>
-                    </div>
-                  </Focusable>
-                );
-              })}
-            </FocusGrid>
-          </div>
+                    </LockableFocusable>
+                  );
+                })}
+              </FocusGrid>
+            </div>
+          </LockedSection>
         )}
 
         {dock === "wave" && (
-          <div className="kb-u-col kb-u-gap-6">
-            {/* Primary Settings: Real Switch + Live Opacity Slider */}
-            <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "stretch" }} focusable={Boolean(state)}>
-              <ToggleRow
-                icon={<VoiceDockIcon kind="waveform" />}
-                title={t("voiceWaveform")}
-                description={t("voiceWaveShortDesc")}
-                checked={waveformEnabled}
-                disabled={!state || !voiceEnabled}
-                onPreviewFocus={() => {
-                  if (waveformEnabled) triggerStageDemo("listening", "wave_listening", 400);
-                }}
-                onChange={(next) => {
-                  if (next) triggerStageDemo("cycle", "wave_listening", 0, true);
-                  else triggerStageDemo("idle", "none");
-                  void runAction(() => setVoiceConfig({ waveformEnabled: next }));
-                }}
-              />
+          <LockedSection
+            locked={!voiceEnabled}
+            reason={voiceReady ? t("lockNeedVoiceOn") : t("lockNeedVoiceEngine")}
+          >
+            <div className="kb-u-col kb-u-gap-6">
+              <FocusGrid focusable={Boolean(state && voiceEnabled)}>
+                <ToggleRow
+                  icon={<VoiceDockIcon kind="waveform" />}
+                  title={t("voiceWaveform")}
+                  description={t("voiceWaveShortDesc")}
+                  checked={waveformEnabled}
+                  disabled={!state}
+                  onPreviewFocus={() => {
+                    if (waveformEnabled) triggerStageDemo("listening", "wave_listening", 400);
+                  }}
+                  onChange={(next) => {
+                    if (next) triggerStageDemo("cycle", "wave_listening", 0, true);
+                    else triggerStageDemo("idle", "none");
+                    void runAction(() => setVoiceConfig({ waveformEnabled: next }));
+                  }}
+                />
+              </FocusGrid>
 
-              <KbSliderTile
-                icon={<OpacityGlyph alpha={liveOpacityPct / 100} />}
-                label={t("voiceWaveformOpacity")}
-                hint={t("voiceWaveformOpacityHint")}
-                value={liveOpacityPct}
-                min={10}
-                max={100}
-                step={5}
-                unit="%"
-                defaultValue={DEFAULT_VOICE_WAVEFORM_OPACITY_PCT}
-                disabled={!state || !voiceEnabled || !waveformEnabled}
-                onPreviewFocus={() => {
-                  triggerStageDemo("listening", "wave_listening", 360);
-                }}
-                onChange={handleOpacityScrub}
-              />
-            </FocusGrid>
+              <LockedSection locked={!waveformEnabled} reason={t("lockNeedWaveformOn")}>
+                <div className="kb-u-col kb-u-gap-6">
+                  <FocusGrid focusable={Boolean(state && voiceEnabled && waveformEnabled)}>
+                    <KbSliderTile
+                      icon={<OpacityGlyph alpha={liveOpacityPct / 100} />}
+                      label={t("voiceWaveformOpacity")}
+                      hint={t("voiceWaveformOpacityHint")}
+                      value={liveOpacityPct}
+                      min={10}
+                      max={100}
+                      step={5}
+                      unit="%"
+                      defaultValue={DEFAULT_VOICE_WAVEFORM_OPACITY_PCT}
+                      disabled={!state}
+                      onPreviewFocus={() => {
+                        triggerStageDemo("listening", "wave_listening", 360);
+                      }}
+                      onChange={handleOpacityScrub}
+                    />
+                  </FocusGrid>
 
-            {/* Non-Selectable Stage Audition Player Strip (clearly separated from switches/presets) */}
-            <div className="kb-wave-audition-bar">
-              <span className="kb-wave-audition-label">
-                <FaPlay aria-hidden="true" style={{ fontSize: "8.5px", color: "var(--kb-cyan)" }} />
-                <span>{t("voiceWaveAuditionLabel")}</span>
-              </span>
+                  <div className="kb-wave-audition-bar">
+                    <span className="kb-wave-audition-label">
+                      <FaPlay aria-hidden="true" style={{ fontSize: "8.5px", color: "var(--kb-cyan)" }} />
+                      <span>{t("voiceWaveAuditionLabel")}</span>
+                    </span>
 
-              <FocusGrid className="kb-wave-audition-steps" focusable={Boolean(state)}>
-                {auditionPhases.map((step, idx) => {
-                  const isPlayingNow = playingAudition === step.mode;
-                  const audition = (throttle = 0) => {
-                    if (!waveformEnabled) {
-                      void runAction(() => setVoiceConfig({ waveformEnabled: true }));
-                    }
-                    triggerStageDemo(step.mode, "wave_listening", throttle, true);
-                  };
-                  return (
-                    <div key={step.mode} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                      {idx > 0 && <span className="kb-wave-step-arrow" aria-hidden="true">→</span>}
-                      <Focusable
+                    <FocusGrid className="kb-wave-audition-steps" focusable={Boolean(state && voiceEnabled && waveformEnabled)}>
+                      {auditionPhases.map((step, idx) => {
+                        const isPlayingNow = playingAudition === step.mode;
+                        const audition = (throttle = 0) => {
+                          triggerStageDemo(step.mode, "wave_listening", throttle, true);
+                        };
+                        return (
+                          <div key={step.mode} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                            {idx > 0 && <span className="kb-wave-step-arrow" aria-hidden="true">→</span>}
+                            <LockableFocusable
+                              noFocusRing
+                              className={`kb-wave-play-pill${isPlayingNow ? " is-playing" : ""}`}
+                              onGamepadFocus={() => {
+                                if (waveformEnabled) triggerStageDemo(step.mode, "wave_listening", 260, true);
+                              }}
+                              onFocus={() => {
+                                if (waveformEnabled) triggerStageDemo(step.mode, "wave_listening", 260, true);
+                              }}
+                              onActivate={() => audition(0)}
+                              onOKButton={() => audition(0)}
+                              onClick={() => audition(0)}
+                              onOKActionDescription={t(step.titleKey)}
+                              role="button"
+                            >
+                              <FaPlay aria-hidden="true" style={{ fontSize: "7.5px" }} />
+                              <span>{t(step.titleKey)}</span>
+                            </LockableFocusable>
+                          </div>
+                        );
+                      })}
+
+                      <span className="kb-wave-step-sep" aria-hidden="true" />
+
+                      <LockableFocusable
                         noFocusRing
-                        className={`kb-wave-play-pill${isPlayingNow ? " is-playing" : ""}`}
-                        onGamepadFocus={() => {
-                          if (waveformEnabled) triggerStageDemo(step.mode, "wave_listening", 260, true);
-                        }}
-                        onFocus={() => {
-                          if (waveformEnabled) triggerStageDemo(step.mode, "wave_listening", 260, true);
-                        }}
-                        onActivate={() => audition(0)}
-                        onOKButton={() => audition(0)}
-                        onClick={() => audition(0)}
-                        onOKActionDescription={t(step.titleKey)}
+                        className={`kb-wave-play-pill${playingAudition === "cycle" ? " is-playing" : ""}`}
+                        onActivate={() => triggerStageDemo("cycle", "wave_listening", 0, true)}
+                        onOKButton={() => triggerStageDemo("cycle", "wave_listening", 0, true)}
+                        onClick={() => triggerStageDemo("cycle", "wave_listening", 0, true)}
+                        onOKActionDescription={t("voiceWaveReplayFull")}
                         role="button"
                       >
-                        <FaPlay aria-hidden="true" style={{ fontSize: "7.5px" }} />
-                        <span>{t(step.titleKey)}</span>
-                      </Focusable>
-                    </div>
-                  );
-                })}
-
-                <span className="kb-wave-step-sep" aria-hidden="true" />
-
-                <Focusable
-                  noFocusRing
-                  className={`kb-wave-play-pill${playingAudition === "cycle" ? " is-playing" : ""}`}
-                  onActivate={() => {
-                    if (!waveformEnabled) {
-                      void runAction(() => setVoiceConfig({ waveformEnabled: true }));
-                    }
-                    triggerStageDemo("cycle", "wave_listening", 0, true);
-                  }}
-                  onOKButton={() => {
-                    if (!waveformEnabled) {
-                      void runAction(() => setVoiceConfig({ waveformEnabled: true }));
-                    }
-                    triggerStageDemo("cycle", "wave_listening", 0, true);
-                  }}
-                  onClick={() => {
-                    if (!waveformEnabled) {
-                      void runAction(() => setVoiceConfig({ waveformEnabled: true }));
-                    }
-                    triggerStageDemo("cycle", "wave_listening", 0, true);
-                  }}
-                  onOKActionDescription={t("voiceWaveReplayFull")}
-                  role="button"
-                >
-                  <FaPlay aria-hidden="true" style={{ fontSize: "7.5px", color: "var(--kb-mint)" }} />
-                  <span>{t("voiceWaveReplayFull")}</span>
-                </Focusable>
-              </FocusGrid>
+                        <FaPlay aria-hidden="true" style={{ fontSize: "7.5px", color: "var(--kb-mint)" }} />
+                        <span>{t("voiceWaveReplayFull")}</span>
+                      </LockableFocusable>
+                    </FocusGrid>
+                  </div>
+                </div>
+              </LockedSection>
             </div>
-          </div>
+          </LockedSection>
         )}
 
         {dock === "cursor" && (

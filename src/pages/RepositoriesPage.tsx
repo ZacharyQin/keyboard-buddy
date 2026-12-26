@@ -33,7 +33,7 @@ import {
   RimeWorkspaceIcon,
 } from "../FeatureIcons";
 import { t } from "../i18n";
-import { formatCompactSize } from "../oskState";
+import { canConfigureLexiconAssets, formatCompactSize, isCoreEngineReady } from "../oskState";
 import type { PhraseItem, PluginState, RepoItem } from "../types";
 
 export function RepositoriesPage({
@@ -66,7 +66,8 @@ export function RepositoriesPage({
   );
 
   const taskRunning = state?.task?.status === "running";
-  const coreReady = Boolean(state?.runtime.installed && state?.activeRepoId && state?.deployed);
+  const coreReady = isCoreEngineReady(state);
+  const lexiconAssetsUnlocked = canConfigureLexiconAssets(state);
 
   const runTracked = (targetId: string, fn: () => Promise<unknown>) => {
     setPendingTarget(targetId);
@@ -324,7 +325,7 @@ export function RepositoriesPage({
         </Card>
       )}
 
-      <Card title={t("engineSchemasTitle")}>
+      <Card title={t("engineSchemasTitle")} locked={!lexiconAssetsUnlocked} lockedReason={t("lockNeedCoreInit")}>
         {schemaPacks.length ? (
           <FocusGrid style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             {schemaPacks.map(renderSchema)}
@@ -334,7 +335,7 @@ export function RepositoriesPage({
         )}
       </Card>
 
-      <Card title={t("engineEnhancementsTitle")}>
+      <Card title={t("engineEnhancementsTitle")} locked={!lexiconAssetsUnlocked} lockedReason={t("lockNeedCoreInit")}>
         {addons.length ? (
           <FocusGrid style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             {addons.map(renderAddon)}
@@ -346,6 +347,8 @@ export function RepositoriesPage({
 
       <Card
         title={t("phraseSectionTitle")}
+        locked={!lexiconAssetsUnlocked}
+        lockedReason={t("lockNeedCoreInit")}
         right={
           <FocusGrid style={{ display: "flex", gap: 7, alignItems: "center", flexWrap: "wrap" }}>
             <StatusPill ok={phrases.length > 0}>{t("phraseSaved", { count: phrases.length })}</StatusPill>
@@ -383,7 +386,7 @@ export function RepositoriesPage({
           />
         </FocusGrid>
 
-        {(!coreReady || !state.enabled) && (
+        {coreReady && !state.enabled && (
           <div className="kb-muted" style={{ marginTop: 8 }}>
             {t("phraseInactiveHint")}
           </div>

@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from typing import Any
     from .rpc_host import HostContext
 
+from .feature_gates import is_core_assets_configurable
 from .ibus_ipc import async_send_ibus_command
 from .paths import async_run_as_target_user, load_state, save_state
 from .rpc_host import run_ephemeral_worker
@@ -180,7 +181,10 @@ async def install_and_activate_repo(host: HostContext, repo_id: str) -> None:
         if repo_id not in catalog:
             raise ValueError(f"未知词库方案：{repo_id}")
         meta = catalog[repo_id]
-        was_uninitialized = not bool(load_state(paths).get("activeRepoId"))
+        cur_st = load_state(paths)
+        if meta["kind"] != "schema-pack" and not is_core_assets_configurable(paths, cur_st):
+            raise ValueError("请先初始化核心词库引擎")
+        was_uninitialized = not bool(cur_st.get("activeRepoId"))
 
         try:
             if not paths.librime_so.is_file():
@@ -241,6 +245,8 @@ async def activate_repo(host: HostContext, repo_id: str, enabled: bool = True) -
             raise ValueError(f"未知词库方案：{repo_id}")
         meta = catalog[repo_id]
         st = load_state(paths)
+        if meta["kind"] != "schema-pack" and not is_core_assets_configurable(paths, st):
+            raise ValueError("请先初始化核心词库引擎")
         if meta["kind"] == "schema-pack":
             save_state(
                 paths,
@@ -301,6 +307,8 @@ async def save_custom_phrase(host: HostContext, word: str, code: str, weight: in
     from .custom_phrase import upsert_phrase
 
     paths = host.paths()
+    if not is_core_assets_configurable(paths, load_state(paths)):
+        raise ValueError("请先初始化核心词库引擎")
     items = upsert_phrase(paths, word, code, weight)
     st = load_state(paths)
     save_state(paths, {"reloadEpoch": int(st.get("reloadEpoch") or 0) + 1})
@@ -312,6 +320,8 @@ async def remove_custom_phrase(host: HostContext, word: str, code: str) -> list[
     from .custom_phrase import delete_phrase
 
     paths = host.paths()
+    if not is_core_assets_configurable(paths, load_state(paths)):
+        raise ValueError("请先初始化核心词库引擎")
     items = delete_phrase(paths, word, code)
     st = load_state(paths)
     save_state(paths, {"reloadEpoch": int(st.get("reloadEpoch") or 0) + 1})

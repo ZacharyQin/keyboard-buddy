@@ -329,12 +329,10 @@ pub fn read_safe_remote_config(paths: &KBPaths) -> Value {
                 .and_then(Value::as_bool)
         })
         .unwrap_or(true);
-    let voice_enabled = st
-        .get("voice")
-        .and_then(Value::as_object)
-        .and_then(|v| v.get("enabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let voice_cfg = crate::voice::ResolvedVoiceConfig::load(paths, None);
+    let voice_can_enable = voice_cfg.is_engine_ready(paths);
+    let voice_enabled = voice_can_enable && voice_cfg.enabled;
+    let swipe_effective = swipe_can_enable && swipe_enabled;
 
     json!({
         "appearance": {
@@ -351,10 +349,11 @@ pub fn read_safe_remote_config(paths: &KBPaths) -> Value {
             "customY": custom_y,
         },
         "pillars": {
-            "swipeEnabled": swipe_enabled,
+            "swipeEnabled": swipe_effective,
             "swipeCanEnable": swipe_can_enable,
             "spaceCursorEnabled": space_cursor_enabled,
             "voiceEnabled": voice_enabled,
+            "voiceCanEnable": voice_can_enable,
         }
     })
 }
@@ -517,8 +516,19 @@ pub fn apply_safe_remote_config_patch(paths: &KBPaths, body: &Value) -> Result<V
 
     if let Some(pil) = obj.get("pillars").and_then(Value::as_object) {
         if let Some(sw) = pil.get("swipeEnabled").and_then(Value::as_bool) {
-            st.insert("swipeEnabled".into(), json!(sw));
-            changed = true;
+            let rime_active = st.get("enabled").and_then(Value::as_bool).unwrap_or(false)
+                && paths.librime_so().is_file()
+                && paths.rime_user_dir().join("build/default.yaml").is_file();
+            let en_active = st
+                .get("enabledBundles")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().any(|v| v.as_str() == Some("swipe-en-lexicon")))
+                .unwrap_or(false)
+                && paths.bundles_dir().join("swipe-en-lexicon/en.json").is_file();
+            if !sw || rime_active || en_active {
+                st.insert("swipeEnabled".into(), json!(sw));
+                changed = true;
+            }
         }
         if let Some(sc) = pil.get("spaceCursorEnabled").and_then(Value::as_bool) {
             let mut cur_map = st
@@ -534,14 +544,17 @@ pub fn apply_safe_remote_config_patch(paths: &KBPaths, body: &Value) -> Result<V
             changed = true;
         }
         if let Some(ve) = pil.get("voiceEnabled").and_then(Value::as_bool) {
-            let mut v_map = st
-                .get("voice")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            v_map.insert("enabled".into(), json!(ve));
-            st.insert("voice".into(), Value::Object(v_map));
-            changed = true;
+            let voice_ready = crate::voice::ResolvedVoiceConfig::load(paths, None).is_engine_ready(paths);
+            if !ve || voice_ready {
+                let mut v_map = st
+                    .get("voice")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                v_map.insert("enabled".into(), json!(ve));
+                st.insert("voice".into(), Value::Object(v_map));
+                changed = true;
+            }
         }
     }
 

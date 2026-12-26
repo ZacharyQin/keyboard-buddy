@@ -869,6 +869,13 @@ fn lan_input_v2_pin_pairing_lockdown_and_safe_config_isolation() {
     assert!(!b_cfg0.contains("sk-super-secret"));
     assert!(!b_cfg0.contains("private-asr.internal"));
     assert!(!b_cfg0.contains("private-cdn.internal"));
+    let v_cfg0: Value = serde_json::from_str(&b_cfg0).unwrap();
+    assert_eq!(v_cfg0["config"]["pillars"]["swipeCanEnable"], false);
+    assert_eq!(v_cfg0["config"]["pillars"]["voiceCanEnable"], true);
+
+    let en_dir = paths.bundles_dir().join("swipe-en-lexicon");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(en_dir.join("en.json"), r#"{"version":"v1","entries":[["deck",10]]}"#).unwrap();
 
     let (h_cfg1, b_cfg1) = http_call(
         "POST",

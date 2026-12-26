@@ -1006,4 +1006,33 @@ export const kbLayoutUtilityStyles = `
     animation: none !important;
   }
 }
+
+/* Unified block-level dependency lock: whole-block grey-out without piecemeal child dimming */
+.kb-section-locked {
+  opacity: 0.42;
+  filter: saturate(0.28);
+  pointer-events: none;
+  user-select: none;
+  transition: opacity 0.16s ease, filter 0.16s ease;
+}
+.kb-section-lock-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-bottom: 5px;
+}
+.kb-lock-reason-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  line-height: 14px;
+  font-weight: 600;
+  color: #b4c2d1;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  white-space: nowrap;
+}
 `;

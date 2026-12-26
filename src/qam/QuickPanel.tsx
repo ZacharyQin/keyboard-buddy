@@ -25,7 +25,16 @@ import {
 import { getLocale, t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
 import { openManager } from "../navigation";
-import { canEnableSwipeInput, isCoreLexiconActive, isEnglishSwipeLexiconActive, isSwipeEffectivelyActive } from "../oskState";
+import {
+  canEnableSwipeInput,
+  isCoreEngineReady,
+  isCoreLexiconActive,
+  isEnglishSwipeLexiconActive,
+  isSwipeEffectivelyActive,
+  isVoiceEffectivelyActive,
+  isVoiceEngineReady,
+  resolveVoiceMode,
+} from "../oskState";
 import { normalizePageId } from "../pages/ManagerPage";
 import { encodeQrMatrix, qrToSvgPath } from "../qr/qrCode";
 import { KeyboardBuddyStyles } from "../styles";
@@ -80,26 +89,20 @@ export function QuickPanel() {
   }, [lanSession?.active, lanSession?.url]);
 
   const active = state?.repositories.find((repo) => repo.id === state.activeRepoId);
-  const coreReady = Boolean(state?.runtime.installed && state?.activeRepoId && state?.deployed);
+  const coreReady = isCoreEngineReady(state);
   const enActive = isEnglishSwipeLexiconActive(state);
   const coreActive = isCoreLexiconActive(state);
   const swipeUnlockable = canEnableSwipeInput(state);
 
-  const voiceMode = state?.voice?.mode || (state?.voice?.offlineInstalled ? "local" : "online");
-  const onlineConfigured = Boolean(
-    state?.voice?.hasApiKey ||
-      (state?.voice?.baseUrl &&
-        !state.voice.baseUrl.includes("api.openai.com") &&
-        !state.voice.baseUrl.includes("api.elevenlabs.io")),
-  );
-  const voiceReady = Boolean(state?.voice && (voiceMode === "local" ? state.voice.offlineInstalled : onlineConfigured));
+  const voiceMode = resolveVoiceMode(state);
+  const voiceReady = isVoiceEngineReady(state);
   const taskRunning = state?.task?.status === "running";
 
   const isFloating = Boolean(state?.appearance?.floating);
   const isSpaceCursor = state?.cursor?.spaceCursorEnabled ?? true;
-  const isVoiceOn = Boolean(voiceReady && (state?.voice?.enabled ?? true));
+  const isVoiceOn = isVoiceEffectivelyActive(state);
   const isSwipeOn = isSwipeEffectivelyActive(state);
-  const isLexiconOn = Boolean(coreReady && state?.enabled);
+  const isLexiconOn = coreActive;
   const isQrActive = Boolean(lanSession?.active);
   const isQrConnected = Boolean(lanSession?.active && lanSession?.peerConnected);
 

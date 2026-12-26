@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from .paths import KBPaths
     from .rpc_host import HostContext
 
+from .feature_gates import is_voice_engine_ready
 from .ibus_ipc import async_send_ibus_command, is_ibus_socket_ready
 from .paths import atomic_write_json, load_state, save_state
 
@@ -94,8 +95,10 @@ def normalize_voice_state(paths: KBPaths, state: dict[str, Any]) -> dict[str, An
         mode = "online"
     else:
         mode = "local"
+    ready = is_voice_engine_ready(mode, offline_installed, has_key, base_url)
     return {
         "enabled": bool(v.get("enabled", True)),
+        "ready": ready,
         "mode": mode,
         "offlineInstalled": offline_installed,
         "provider": provider,
@@ -160,6 +163,11 @@ async def set_voice_config(host: HostContext, patch: dict[str, Any]) -> None:
     if "apiKey" in p and p["apiKey"] is not None:
         raw_key = str(p["apiKey"]).strip()
         atomic_write_json(paths.voice_secret_file, {"apiKey": raw_key}, paths.user, mode=0o600)
+
+    if "enabled" in p and bool(p["enabled"]) and set(p.keys()) == {"enabled"}:
+        cand = normalize_voice_state(paths, {**st, "voice": merged})
+        if not cand.get("ready"):
+            raise ValueError("请先下载本地离线语音包或配置在线识别服务")
 
     updates: dict[str, Any] = {"voice": merged}
     if "spaceCursorEnabled" in p:

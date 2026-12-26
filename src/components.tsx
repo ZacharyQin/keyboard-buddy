@@ -1,7 +1,103 @@
 import { Focusable, GamepadButton, ModalRoot, NavEntryPositionPreferences, TextField, showModal } from "@decky/ui";
-import { useEffect, useRef, useState, type CSSProperties, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type CSSProperties,
+  type ChangeEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import { t } from "./i18n";
 import { KeyboardBuddyStyles } from "./styles";
+
+const SectionLockContext = createContext<boolean>(false);
+
+export function useSectionLocked(): boolean {
+  return useContext(SectionLockContext);
+}
+
+export function LockReasonPill({ children }: { children: ReactNode }) {
+  return (
+    <span className="kb-lock-reason-pill">
+      <svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <rect x="2.2" y="5.3" width="7.6" height="5.4" rx="1.4" stroke="currentColor" strokeWidth="1.2" />
+        <path d="M3.9 5.3V3.8C3.9 2.64 4.84 1.7 6 1.7C7.16 1.7 8.1 2.64 8.1 3.8V5.3" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+      </svg>
+      <span>{children}</span>
+    </span>
+  );
+}
+
+export function LockedSection({
+  locked,
+  reason,
+  inline = false,
+  className = "",
+  style,
+  children,
+}: {
+  locked: boolean;
+  reason?: ReactNode;
+  inline?: boolean;
+  className?: string;
+  style?: CSSProperties;
+  children: ReactNode;
+}) {
+  const parentLocked = useSectionLocked();
+  const effectiveLocked = locked || parentLocked;
+  if (!effectiveLocked) {
+    if (className || style) {
+      return (
+        <div className={className || undefined} style={style}>
+          {children}
+        </div>
+      );
+    }
+    return <>{children}</>;
+  }
+  return (
+    <SectionLockContext.Provider value={true}>
+      {reason && !inline && !parentLocked && (
+        <div className="kb-section-lock-bar">
+          <LockReasonPill>{reason}</LockReasonPill>
+        </div>
+      )}
+      <div
+        className={`kb-section-locked ${className}`.trim()}
+        style={style}
+        data-kb-locked="1"
+        aria-disabled="true"
+      >
+        {children}
+      </div>
+    </SectionLockContext.Provider>
+  );
+}
+
+export function LockableFocusable({
+  children,
+  className,
+  style,
+  ...rest
+}: ComponentProps<typeof Focusable>) {
+  const sectionLocked = useSectionLocked();
+  if (sectionLocked) {
+    return (
+      <div className={className} style={style} aria-disabled="true">
+        {children}
+      </div>
+    );
+  }
+  return (
+    <Focusable className={className} style={style} {...rest}>
+      {children}
+    </Focusable>
+  );
+}
 
 export function FocusGrid({
   children,
@@ -14,7 +110,8 @@ export function FocusGrid({
   style?: CSSProperties;
   focusable?: boolean;
 }) {
-  if (!focusable) {
+  const sectionLocked = useSectionLocked();
+  if (!focusable || sectionLocked) {
     return (
       <div className={className || undefined} style={style}>
         {children}
@@ -33,16 +130,39 @@ export function FocusGrid({
   );
 }
 
-export function Card({ title, right, children, className = "" }: { title?: ReactNode; right?: ReactNode; children: ReactNode; className?: string }) {
+export function Card({
+  title,
+  right,
+  children,
+  className = "",
+  locked = false,
+  lockedReason,
+}: {
+  title?: ReactNode;
+  right?: ReactNode;
+  children: ReactNode;
+  className?: string;
+  locked?: boolean;
+  lockedReason?: ReactNode;
+}) {
+  const headerRight = locked && lockedReason ? <LockReasonPill>{lockedReason}</LockReasonPill> : right;
   return (
-    <section className={`kb-card ${className}`.trim()}>
-      {(title || right) && (
+    <section className={`kb-card ${className}`.trim()} data-kb-card-locked={locked ? "1" : undefined}>
+      {(title || headerRight) && (
         <div className="kb-card-head">
           {title && <div className="kb-card-title">{title}</div>}
-          {right}
+          {headerRight}
         </div>
       )}
-      {children}
+      {locked ? (
+        <SectionLockContext.Provider value={true}>
+          <div className="kb-section-locked" data-kb-locked="1" aria-disabled="true">
+            {children}
+          </div>
+        </SectionLockContext.Provider>
+      ) : (
+        children
+      )}
     </section>
   );
 }
@@ -103,8 +223,9 @@ export function ActionButton({
   variant?: ButtonVariant;
   className?: string;
 }) {
-  const cls = `kb-compact-button kb-btn-${variant}${disabled ? " disabled" : ""} ${className}`.trim();
-  if (disabled) {
+  const sectionLocked = useSectionLocked();
+  const cls = `kb-compact-button kb-btn-${variant}${disabled && !sectionLocked ? " disabled" : ""} ${className}`.trim();
+  if (disabled || sectionLocked) {
     return (
       <div className={cls} aria-label={ariaLabel} aria-disabled="true" role="button">
         {children}
@@ -145,9 +266,14 @@ export function SegmentedSwitch<T extends string>({
   disabled?: boolean;
   onChange: (next: T) => void;
 }) {
-  if (disabled) {
+  const sectionLocked = useSectionLocked();
+  if (disabled || sectionLocked) {
     return (
-      <div className="kb-seg-switch disabled" aria-disabled="true" style={{ opacity: 0.45, pointerEvents: "none" }}>
+      <div
+        className={`kb-seg-switch${disabled && !sectionLocked ? " disabled" : ""}`}
+        aria-disabled="true"
+        style={disabled && !sectionLocked ? { opacity: 0.45, pointerEvents: "none" } : undefined}
+      >
         {options.map((opt) => (
           <span key={opt.id} className={`kb-seg-pill${opt.id === value ? " active" : ""}`}>
             {opt.label}
@@ -205,6 +331,7 @@ export function ToggleRow({
   onChange: (next: boolean) => void;
   onPreviewFocus?: () => void;
 }) {
+  const sectionLocked = useSectionLocked();
   const inner = (
     <>
       <div style={{ minWidth: 0, display: "flex", alignItems: "center", gap: 9 }}>
@@ -222,9 +349,9 @@ export function ToggleRow({
       </span>
     </>
   );
-  if (disabled) {
+  if (disabled || sectionLocked) {
     return (
-      <div className="kb-toggle-row disabled" aria-label={title} aria-disabled="true">
+      <div className={`kb-toggle-row${disabled && !sectionLocked ? " disabled" : ""}`} aria-label={title} aria-disabled="true">
         {inner}
       </div>
     );
@@ -282,53 +409,65 @@ export function TextInputField({
   onChange: (next: string) => void;
   onEnter?: () => void;
 }) {
+  const sectionLocked = useSectionLocked();
+  const effDisabled = disabled || sectionLocked;
+  const fieldRowBody = (
+    <>
+      <div className="kb-field-box">
+        {prefix && <span className="kb-field-prefix">{prefix}</span>}
+        <div className={`kb-field-core${mono ? " mono" : ""}`}>
+          <TextField
+            value={value}
+            disabled={effDisabled}
+            mustBeNumeric={mustBeNumeric}
+            {...(placeholder ? ({ placeholder } as Record<string, unknown>) : {})}
+            onChange={(event: ChangeEvent<HTMLInputElement>) => onChange(event.target.value)}
+            onKeyDown={(event: KeyboardEvent<HTMLInputElement>) => {
+              if (event.key === "Enter") onEnter?.();
+            }}
+          />
+        </div>
+        {clearable && Boolean(value) && !effDisabled && (
+          <Focusable
+            noFocusRing
+            className="kb-field-clear"
+            onActivate={() => onChange("")}
+            onOKButton={() => onChange("")}
+            onOKActionDescription={t("commonClear")}
+            onClick={(e) => {
+              e.stopPropagation();
+              onChange("");
+            }}
+            aria-label={t("commonClear")}
+            role="button"
+          >
+            ×
+          </Focusable>
+        )}
+      </div>
+      {trailing}
+    </>
+  );
+
   return (
-    <div className={`kb-field-tile${invalid ? " invalid" : ""}${disabled ? " disabled" : ""}`}>
+    <div className={`kb-field-tile${invalid ? " invalid" : ""}${disabled && !sectionLocked ? " disabled" : ""}`}>
       {(label || hint) && (
         <div className="kb-field-top">
           {label && <span className="kb-field-label">{label}</span>}
           {hint && <span className="kb-field-hint">{hint}</span>}
         </div>
       )}
-      <Focusable
-        className="kb-field-row"
-        flow-children="row"
-        navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
-      >
-        <div className="kb-field-box">
-          {prefix && <span className="kb-field-prefix">{prefix}</span>}
-          <div className={`kb-field-core${mono ? " mono" : ""}`}>
-            <TextField
-              value={value}
-              disabled={disabled}
-              mustBeNumeric={mustBeNumeric}
-              {...(placeholder ? ({ placeholder } as Record<string, unknown>) : {})}
-              onChange={(event: ChangeEvent<HTMLInputElement>) => onChange(event.target.value)}
-              onKeyDown={(event: KeyboardEvent<HTMLInputElement>) => {
-                if (event.key === "Enter") onEnter?.();
-              }}
-            />
-          </div>
-          {clearable && Boolean(value) && !disabled && (
-            <Focusable
-              noFocusRing
-              className="kb-field-clear"
-              onActivate={() => onChange("")}
-              onOKButton={() => onChange("")}
-              onOKActionDescription={t("commonClear")}
-              onClick={(e) => {
-                e.stopPropagation();
-                onChange("");
-              }}
-              aria-label={t("commonClear")}
-              role="button"
-            >
-              ×
-            </Focusable>
-          )}
-        </div>
-        {trailing}
-      </Focusable>
+      {sectionLocked ? (
+        <div className="kb-field-row">{fieldRowBody}</div>
+      ) : (
+        <Focusable
+          className="kb-field-row"
+          flow-children="row"
+          navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
+        >
+          {fieldRowBody}
+        </Focusable>
+      )}
     </div>
   );
 }
@@ -424,6 +563,8 @@ export function KbSliderTile({
   onChange: (next: number) => void;
   onPreviewFocus?: () => void;
 }) {
+  const sectionLocked = useSectionLocked();
+  const effDisabled = disabled || sectionLocked;
   const [draft, setDraft] = useState(value);
   const [adjusting, setAdjusting] = useState(false);
   const dragging = useRef(false);
@@ -445,10 +586,10 @@ export function KbSliderTile({
   }, [value]);
 
   useEffect(() => {
-    if (disabled && adjusting) {
+    if (effDisabled && adjusting) {
       setAdjusting(false);
     }
-  }, [disabled, adjusting]);
+  }, [effDisabled, adjusting]);
 
   const snap = (raw: number) => {
     const clamped = Math.max(min, Math.min(max, raw));
@@ -469,7 +610,7 @@ export function KbSliderTile({
 
   const updateFromClientX = (clientX: number, forceCommit: boolean) => {
     const el = railRef.current;
-    if (!el || disabled) return;
+    if (!el || effDisabled) return;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0) return;
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
@@ -492,7 +633,7 @@ export function KbSliderTile({
           className="kb-slider-val"
           onClick={(e) => {
             e.stopPropagation();
-            if (!disabled && defaultValue !== undefined) commit(defaultValue);
+            if (!effDisabled && defaultValue !== undefined) commit(defaultValue);
           }}
         >
           {adjusting ? `◀ ${draft}${unit} ▶` : `${draft}${unit}`}
@@ -501,7 +642,7 @@ export function KbSliderTile({
       <div
         className="kb-slider-ctrl"
         onPointerDown={(e) => {
-          if (disabled) return;
+          if (effDisabled) return;
           e.stopPropagation();
           try { (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId); } catch { /* ignore synthetic/CEF pointerId */ }
           const stepEl = (e.target as HTMLElement | null)?.closest?.("[data-step-dir]") as HTMLElement | null;
@@ -528,7 +669,7 @@ export function KbSliderTile({
         }}
         onPointerMove={(e) => {
           const g = gestureRef.current;
-          if (!g || g.pointerId !== e.pointerId || disabled) return;
+          if (!g || g.pointerId !== e.pointerId || effDisabled) return;
           if (g.mode === "step") {
             if (Math.abs(e.clientX - g.startX) >= 5) {
               g.mode = "track";
@@ -545,7 +686,7 @@ export function KbSliderTile({
           if (!g || g.pointerId !== e.pointerId) return;
           gestureRef.current = null;
           if (g.mode === "step" && !g.moved) {
-            if (!disabled) commit(draft + g.stepDelta);
+            if (!effDisabled) commit(draft + g.stepDelta);
             return;
           }
           dragging.current = false;
@@ -595,9 +736,9 @@ export function KbSliderTile({
     </>
   );
 
-  if (disabled) {
+  if (effDisabled) {
     return (
-      <div className="kb-slider-tile disabled" aria-label={label} aria-disabled="true">
+      <div className={`kb-slider-tile${disabled && !sectionLocked ? " disabled" : ""}`} aria-label={label} aria-disabled="true">
         {body}
       </div>
     );

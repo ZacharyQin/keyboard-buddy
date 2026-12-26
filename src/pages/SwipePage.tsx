@@ -2,9 +2,17 @@ import { useState } from "react";
 import { FaDownload, FaTrashAlt } from "react-icons/fa";
 import { DualPadIcon, EnglishLexiconIcon, NeuralEncoderIcon, SwipeTrailIcon, TouchGlideIcon, TrailGlowIcon } from "../FeatureIcons";
 import { installBundle, removeBundle, setBundleEnabled, setSwipeConfig } from "../backend";
-import { ActionButton, Card, confirmDestructive, FocusGrid, StatusPill, ToggleRow } from "../components";
+import { ActionButton, Card, confirmDestructive, FocusGrid, LockedSection, StatusPill, ToggleRow } from "../components";
 import { t } from "../i18n";
-import { canEnableSwipeInput, formatCompactSize, isCoreLexiconActive, isEnglishSwipeLexiconActive, isSwipeEffectivelyActive } from "../oskState";
+import {
+  canConfigureSwipeCtc,
+  canEnableSwipeInput,
+  formatCompactSize,
+  isCoreLexiconActive,
+  isEnglishSwipeLexiconActive,
+  isSwipeCtcEffectivelyActive,
+  isSwipeEffectivelyActive,
+} from "../oskState";
 import type { PluginState } from "../types";
 
 const EN_BUNDLE_ID = "swipe-en-lexicon";
@@ -27,7 +35,8 @@ export function SwipePage({
   const enEnabled = isEnglishSwipeLexiconActive(state);
 
   const ctcInstalled = Boolean(ctcBundle?.installed ?? swipe?.ctcEncoderInstalled);
-  const ctcEnabled = Boolean(ctcInstalled && (ctcBundle?.enabled ?? swipe?.ctcEncoderEnabled ?? false));
+  const ctcUnlockable = canConfigureSwipeCtc(state);
+  const ctcEnabled = isSwipeCtcEffectivelyActive(state);
 
   const rimeActive = isCoreLexiconActive(state);
   const swipeUnlockable = canEnableSwipeInput(state);
@@ -101,7 +110,7 @@ export function SwipePage({
           </div>
         }
       >
-        <FocusGrid className="kb-studio-grid-2" focusable={Boolean(state)}>
+        <FocusGrid focusable={Boolean(state)}>
           <ToggleRow
             icon={<SwipeTrailIcon active={effectiveSwipeOn} />}
             title={t("swipeMaster")}
@@ -114,35 +123,42 @@ export function SwipePage({
               update(next);
             }}
           />
-          <ToggleRow
-            icon={<TouchGlideIcon active={Boolean(effectiveSwipeOn && swipe?.touchEnabled)} />}
-            title={t("swipeTouch")}
-            description={t("swipeTouchDesc")}
-            checked={Boolean(effectiveSwipeOn && swipe?.touchEnabled)}
-            disabled={!state || !effectiveSwipeOn || taskRunning}
-            onChange={(next) => update(effectiveSwipeOn, next)}
-          />
-          <ToggleRow
-            icon={<DualPadIcon active={Boolean(effectiveSwipeOn && swipe?.padsEnabled)} />}
-            title={t("swipePads")}
-            description={t("swipePadsDesc")}
-            checked={Boolean(effectiveSwipeOn && swipe?.padsEnabled)}
-            disabled={!state || !effectiveSwipeOn || taskRunning}
-            onChange={(next) => update(effectiveSwipeOn, undefined, next)}
-          />
-          <ToggleRow
-            icon={<TrailGlowIcon active={Boolean(effectiveSwipeOn && swipe?.trailEnabled)} />}
-            title={t("swipeTrail")}
-            description={t("swipeTrailDesc")}
-            checked={Boolean(effectiveSwipeOn && swipe?.trailEnabled)}
-            disabled={!state || !effectiveSwipeOn || taskRunning}
-            onChange={(next) => update(effectiveSwipeOn, undefined, undefined, next)}
-          />
         </FocusGrid>
+
+        <LockedSection locked={!effectiveSwipeOn} style={{ marginTop: 8 }}>
+          <FocusGrid className="kb-studio-grid-3" focusable={Boolean(state && effectiveSwipeOn)}>
+            <ToggleRow
+              icon={<TouchGlideIcon active={Boolean(effectiveSwipeOn && (swipe?.touchEnabled ?? true))} />}
+              title={t("swipeTouch")}
+              description={t("swipeTouchDesc")}
+              checked={Boolean(effectiveSwipeOn && (swipe?.touchEnabled ?? true))}
+              disabled={!state || taskRunning}
+              onChange={(next) => update(effectiveSwipeOn, next)}
+            />
+            <ToggleRow
+              icon={<DualPadIcon active={Boolean(effectiveSwipeOn && swipe?.padsEnabled)} />}
+              title={t("swipePads")}
+              description={t("swipePadsDesc")}
+              checked={Boolean(effectiveSwipeOn && swipe?.padsEnabled)}
+              disabled={!state || taskRunning}
+              onChange={(next) => update(effectiveSwipeOn, undefined, next)}
+            />
+            <ToggleRow
+              icon={<TrailGlowIcon active={Boolean(effectiveSwipeOn && (swipe?.trailEnabled ?? true))} />}
+              title={t("swipeTrail")}
+              description={t("swipeTrailDesc")}
+              checked={Boolean(effectiveSwipeOn && (swipe?.trailEnabled ?? true))}
+              disabled={!state || taskRunning}
+              onChange={(next) => update(effectiveSwipeOn, undefined, undefined, next)}
+            />
+          </FocusGrid>
+        </LockedSection>
       </Card>
 
       <Card
         title={t("swipeCtcTitle")}
+        locked={!ctcUnlockable}
+        lockedReason={t("lockNeedPinyinAndSwipe")}
         right={
           <StatusPill ok={ctcEnabled}>
             {ctcEnabled ? t("swipeCtcActiveBadge") : t("swipeCtcFallbackBadge")}

@@ -1,4 +1,4 @@
-import type { PluginState } from "./types";
+import type { AppearanceConfig, PluginState, VoiceModeId } from "./types";
 
 export interface CandidateWindow {
   entries: string[];
@@ -48,14 +48,27 @@ export function runtimeNeedsUpdate(installedOrRuntime: boolean | { installed: bo
   return !installedOrRuntime || Boolean(expectedSha256 && installedSha256.toLowerCase() !== expectedSha256.toLowerCase());
 }
 
-/** True iff the Rime Chinese/bilingual IBus engine (`pinyin`) is installed, deployed, and enabled. */
-export function isCoreLexiconActive(state?: PluginState | null): boolean {
+/** True iff librime runtime + primary schema are installed and deployed. */
+export function isCoreEngineReady(state?: PluginState | null): boolean {
   return Boolean(
-    state?.enabled &&
-      state?.runtime?.installed &&
+    state?.runtime?.installed &&
       state?.activeRepoId &&
       state?.deployed,
   );
+}
+
+/**
+ * True iff primary Pinyin schemas, dictionary add-ons, and custom phrases can be configured.
+ * Remains true after initialization even when the master Lexicon toggle (`state.enabled`) is temporarily OFF,
+ * allowing offline schema switching that takes effect on the next re-enable.
+ */
+export function canConfigureLexiconAssets(state?: PluginState | null): boolean {
+  return isCoreEngineReady(state);
+}
+
+/** True iff the Rime Chinese/bilingual IBus engine (`pinyin`) is installed, deployed, and enabled. */
+export function isCoreLexiconActive(state?: PluginState | null): boolean {
+  return Boolean(state?.enabled && isCoreEngineReady(state));
 }
 
 /** True iff the standalone English 10k swipe lexicon (`xkb:us::eng`) is installed and enabled. */
@@ -78,4 +91,73 @@ export function canEnableSwipeInput(state?: PluginState | null): boolean {
 /** True iff swipe decoding + `.Row_IME` candidate bar is effectively active right now. */
 export function isSwipeEffectivelyActive(state?: PluginState | null): boolean {
   return Boolean(state?.swipe?.enabled && canEnableSwipeInput(state));
+}
+
+/** True iff the Chinese-only TCN-CTC neural trajectory encoder can be installed or toggled. */
+export function canConfigureSwipeCtc(state?: PluginState | null): boolean {
+  return isCoreLexiconActive(state) && isSwipeEffectivelyActive(state);
+}
+
+/** True iff the TCN-CTC neural trajectory encoder is currently active for Pinyin swiping. */
+export function isSwipeCtcEffectivelyActive(state?: PluginState | null): boolean {
+  if (!state || !canConfigureSwipeCtc(state)) return false;
+  const bundle = state.bundles?.find((b) => b.id === "swipe-ctc-encoder");
+  const installed = Boolean(bundle?.installed ?? state.swipe?.ctcEncoderInstalled);
+  const enabled = Boolean(bundle?.enabled ?? state.swipe?.ctcEncoderEnabled ?? false);
+  return installed && enabled;
+}
+
+/** Resolves effective Voice ASR mode (`local` vs `online`) across partial/fresh states. */
+export function resolveVoiceMode(state?: PluginState | null): VoiceModeId {
+  const voice = state?.voice;
+  const offlineBundle = state?.bundles?.find((b) => b.id === "voice-zh-offline");
+  const offlineInstalled = Boolean(voice?.offlineInstalled ?? offlineBundle?.installed);
+  if (voice?.mode === "online") return "online";
+  if (voice?.mode === "local") return "local";
+  return offlineInstalled || !voice?.hasApiKey ? "local" : "online";
+}
+
+/** True iff online ASR has either an API key or a non-default custom/self-hosted endpoint URL. */
+export function isOnlineVoiceConfigured(state?: PluginState | null): boolean {
+  const voice = state?.voice;
+  if (!voice) return false;
+  const base = (voice.baseUrl || "").trim().toLowerCase();
+  return Boolean(
+    voice.hasApiKey ||
+      (base && !base.includes("api.openai.com") && !base.includes("api.elevenlabs.io")),
+  );
+}
+
+/** True iff the active Voice ASR backend (local 5-stage bundle or online endpoint) is ready to transcribe. */
+export function isVoiceEngineReady(state?: PluginState | null): boolean {
+  if (!state?.voice) return false;
+  const offlineBundle = state.bundles?.find((b) => b.id === "voice-zh-offline");
+  const offlineInstalled = Boolean(state.voice.offlineInstalled ?? offlineBundle?.installed);
+  return resolveVoiceMode(state) === "local" ? offlineInstalled : isOnlineVoiceConfigured(state);
+}
+
+/** True iff Voice ASR is both engine-ready and enabled (prevents phantom-ON hooks on unconfigured installs). */
+export function isVoiceEffectivelyActive(state?: PluginState | null): boolean {
+  return Boolean(isVoiceEngineReady(state) && (state?.voice?.enabled ?? true));
+}
+
+export interface AppearanceBlockLocks {
+  masterLocked: boolean;
+  floatingGroupLocked: boolean;
+  directTrackpadGroupLocked: boolean;
+  wallpaperGroupLocked: boolean;
+}
+
+/** Computes whole-block lock flags for Appearance & Trackpad Studio sub-trees. */
+export function resolveAppearanceLocks(cfg?: Partial<AppearanceConfig> | null): AppearanceBlockLocks {
+  const enabled = cfg?.enabled !== false;
+  const floating = Boolean(cfg?.floating);
+  const directPad = cfg?.trackpadDirectEnabled ?? true;
+  const hasWallpaper = Boolean(cfg?.wallpaperId);
+  return {
+    masterLocked: !enabled,
+    floatingGroupLocked: !enabled || !floating,
+    directTrackpadGroupLocked: !enabled || !directPad,
+    wallpaperGroupLocked: !enabled || !hasWallpaper,
+  };
 }

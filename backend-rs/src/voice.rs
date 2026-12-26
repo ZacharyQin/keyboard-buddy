@@ -718,6 +718,18 @@ impl ResolvedVoiceConfig {
             api_key,
         }
     }
+
+    pub fn is_engine_ready(&self, paths: &KBPaths) -> bool {
+        if self.mode == "local" {
+            is_offline_voice_bundle_ready(paths)
+        } else {
+            let lower = self.base_url.trim().to_ascii_lowercase();
+            !self.api_key.is_empty()
+                || (!lower.is_empty()
+                    && !lower.contains("api.openai.com")
+                    && !lower.contains("api.elevenlabs.io"))
+        }
+    }
 }
 
 pub fn mask_api_key(key: &str) -> String {

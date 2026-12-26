@@ -1,0 +1,139 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import urllib.request
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+import sys
+
+if str(REPO_ROOT / "py_modules") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "py_modules"))
+
+from keyboard_buddy.feature_gates import (  # noqa: E402
+    can_configure_swipe_ctc,
+    can_enable_swipe_input,
+    is_core_assets_configurable,
+    is_core_engine_ready,
+    is_core_lexicon_active,
+    is_en_swipe_lexicon_active,
+    is_swipe_effectively_active,
+    is_voice_engine_ready,
+)
+from keyboard_buddy.paths import KBPaths, load_state, save_state  # noqa: E402
+from keyboard_buddy.plugin import Plugin  # noqa: E402
+
+
+class FeatureGateStateMachineTests(unittest.TestCase):
+    def test_backend_rpc_enforces_preinit_locks_and_preserves_postinit_offline_schema_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "kb-data"
+            paths = KBPaths.resolve(data_dir)
+            plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+            try:
+                # 1. Fresh uninitialized state: addon install/activate, custom phrase, CTC encoder, and voice enable must reject
+                self.assertFalse(is_core_assets_configurable(paths, load_state(paths)))
+                with self.assertRaisesRegex(ValueError, "初始化核心词库"):
+                    asyncio.run(plugin.install_and_activate_repo("mw2fcitx-moegirl"))
+                with self.assertRaisesRegex(ValueError, "初始化核心词库"):
+                    asyncio.run(plugin.activate_repo("mw2fcitx-moegirl", True))
+                with self.assertRaisesRegex(ValueError, "初始化核心词库"):
+                    asyncio.run(plugin.save_custom_phrase("测试词", "csc", 100000))
+                with self.assertRaisesRegex(ValueError, "词库与滑动输入"):
+                    asyncio.run(plugin.install_bundle("swipe-ctc-encoder"))
+                with self.assertRaisesRegex(ValueError, "词库与滑动输入"):
+                    asyncio.run(plugin.set_bundle_enabled("swipe-ctc-encoder", True))
+                with self.assertRaisesRegex(ValueError, "离线语音包或配置在线识别"):
+                    asyncio.run(plugin.set_voice_config({"enabled": True}))
+
+                # 2. Simulate initialized core engine, then user turns master Lexicon switch OFF (enabled=False)
+                paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                paths.librime_so.write_bytes(b"\x7fELF\x02mock")
+                (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
+                (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list:\n  - schema: rime_ice\n", encoding="utf-8")
+                save_state(paths, {"activeRepoId": "rime-ice", "activeSchema": "rime_ice", "enabled": False})
+
+                st_paused = load_state(paths)
+                self.assertTrue(is_core_engine_ready(paths, st_paused))
+                self.assertTrue(is_core_assets_configurable(paths, st_paused))
+                self.assertFalse(is_core_lexicon_active(paths, st_paused))
+
+                # Custom phrase editing MUST remain allowed while paused (enabled=False)!
+                phrases = asyncio.run(plugin.save_custom_phrase("离线预配短语", "lxypsy", 200000))
+                self.assertEqual(len(phrases), 1)
+                self.assertEqual(phrases[0]["word"], "离线预配短语")
+                self.assertFalse(load_state(paths)["enabled"])
+
+                # CTC encoder still requires BOTH Chinese Lexicon ON and Swipe ON
+                self.assertFalse(can_configure_swipe_ctc(paths, load_state(paths)))
+                with self.assertRaisesRegex(ValueError, "词库与滑动输入"):
+                    asyncio.run(plugin.set_bundle_enabled("swipe-ctc-encoder", True))
+
+                # Turn both Chinese Lexicon and Swipe ON -> CTC gate unlocks!
+                save_state(paths, {"enabled": True, "swipeEnabled": True})
+                st_active = load_state(paths)
+                self.assertTrue(is_core_lexicon_active(paths, st_active))
+                self.assertTrue(can_enable_swipe_input(paths, st_active))
+                self.assertTrue(is_swipe_effectively_active(paths, st_active))
+                self.assertTrue(can_configure_swipe_ctc(paths, st_active))
+                asyncio.run(plugin.set_bundle_enabled("swipe-ctc-encoder", True))
+                self.assertIn("swipe-ctc-encoder", load_state(paths)["enabledBundles"])
+
+                # English lexicon alone unlocks Swipe, but NOT Chinese-only CTC
+                save_state(paths, {"enabled": False, "swipeEnabled": True, "enabledBundles": ["swipe-en-lexicon"]})
+                en_dir = paths.bundles_dir / "swipe-en-lexicon"
+                en_dir.mkdir(parents=True, exist_ok=True)
+                (en_dir / "en.json").write_text("{\"version\":\"v1\",\"entries\":[[\"deck\",10]]}", encoding="utf-8")
+                st_en = load_state(paths)
+                self.assertTrue(is_en_swipe_lexicon_active(paths, st_en))
+                self.assertTrue(can_enable_swipe_input(paths, st_en))
+                self.assertFalse(can_configure_swipe_ctc(paths, st_en))
+
+                # Voice readiness matrix
+                self.assertFalse(is_voice_engine_ready("local", False, False, "https://api.openai.com/v1"))
+                self.assertTrue(is_voice_engine_ready("local", True, False, "https://api.openai.com/v1"))
+                self.assertFalse(is_voice_engine_ready("online", False, False, "https://api.openai.com/v1"))
+                self.assertFalse(is_voice_engine_ready("online", False, False, "https://api.elevenlabs.io/v1"))
+                self.assertTrue(is_voice_engine_ready("online", False, True, "https://api.openai.com/v1"))
+                self.assertTrue(is_voice_engine_ready("online", False, False, "http://192.168.1.50:8000/v1"))
+            finally:
+                asyncio.run(plugin._unload())
+
+    def test_remote_tuner_http_enforces_swipe_and_voice_can_enable_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "kb-lan"
+            plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+            try:
+                sess = asyncio.run(plugin.lan_input_start(120, "zh-cn", True))
+                self.assertTrue(sess["ok"], sess)
+                url = sess["url"]
+
+                cfg0 = json.loads(urllib.request.urlopen(url + "/config", timeout=3).read().decode("utf-8"))
+                self.assertTrue(cfg0["ok"])
+                p0 = cfg0["config"]["pillars"]
+                self.assertFalse(p0["swipeCanEnable"])
+                self.assertFalse(p0["swipeEnabled"])
+                self.assertFalse(p0["voiceCanEnable"])
+                self.assertFalse(p0["voiceEnabled"])
+
+                # Attempt to force swipeEnabled=True and voiceEnabled=True via POST /config while unready
+                req = urllib.request.Request(
+                    url + "/config",
+                    data=json.dumps({"pillars": {"swipeEnabled": True, "voiceEnabled": True, "spaceCursorEnabled": False}}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                cfg1 = json.loads(urllib.request.urlopen(req, timeout=3).read().decode("utf-8"))
+                p1 = cfg1["config"]["pillars"]
+                self.assertFalse(p1["swipeEnabled"], "Remote Tuner must block swipeEnabled=True when swipeCanEnable is False")
+                self.assertFalse(p1["voiceEnabled"], "Remote Tuner must block voiceEnabled=True when voiceCanEnable is False")
+                self.assertFalse(p1["spaceCursorEnabled"], "Space cursor remains independently toggleable")
+            finally:
+                asyncio.run(plugin._unload())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from .paths import KBPaths
     from .rpc_host import HostContext
 
+from .feature_gates import can_configure_swipe_ctc, can_enable_swipe_input
 from .ibus_ipc import async_send_ibus_command, is_ibus_socket_ready
 from .paths import load_state, save_state
 from .rpc_host import run_ephemeral_worker
@@ -79,6 +80,8 @@ async def build_swipe_state(paths: KBPaths, state: dict[str, Any], bundles: list
         trace_stats = fast_trace_stats(paths)
     return {
         "enabled": bool(state.get("swipeEnabled", False)),
+        "canEnable": can_enable_swipe_input(paths, state),
+        "canConfigureCtc": can_configure_swipe_ctc(paths, state),
         "touchEnabled": bool(state.get("swipeTouchEnabled", True)),
         "padsEnabled": bool(state.get("swipePadsEnabled", False)),
         "trailEnabled": bool(state.get("swipeTrailEnabled", True)),
@@ -112,9 +115,11 @@ async def set_bundle_enabled(host: HostContext, bundle_id: str, enabled: bool = 
     paths = host.paths()
     _bundle_entry(host.plugin_dir, bundle_id)
     st = load_state(paths)
+    want = bool(enabled)
+    if bundle_id == "swipe-ctc-encoder" and want and not can_configure_swipe_ctc(paths, st):
+        raise ValueError("请先启用词库与滑动输入")
     cur = [str(item) for item in (st.get("enabledBundles") or []) if isinstance(item, str)]
     cur = list(dict.fromkeys(cur))
-    want = bool(enabled)
     if want and bundle_id not in cur:
         cur.append(bundle_id)
     elif not want:
@@ -141,6 +146,8 @@ async def install_bundle(host: HostContext, bundle_id: str, custom_url: str = ""
 
     async with host.lock():
         paths = host.paths()
+        if bundle_id == "swipe-ctc-encoder" and not can_configure_swipe_ctc(paths, load_state(paths)):
+            raise ValueError("请先启用词库与滑动输入")
         pkg_labels = {
             "voice-zh-offline": "本地离线语音工作流",
             "swipe-ctc-encoder": "神经网络滑行编码器",

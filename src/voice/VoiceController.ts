@@ -1,5 +1,6 @@
 import { Effect } from "effect";
 import type { KeyboardBuddyApp } from "../effect/runtime.ts";
+import { isVoiceEffectivelyActive } from "../oskState.ts";
 import {
   asRecord,
   isSensitiveInputContext,
@@ -155,7 +156,7 @@ export class VoiceController {
     if (this.disposed) return;
     this.state = state;
     this.waveform.setOpacityPct(state?.voice?.waveformOpacityPct);
-    if (state?.voice && !state.voice.enabled) {
+    if (state && !isVoiceEffectivelyActive(state)) {
       if (this.pttHeld) this.cancelVoicePtt();
       this.teardown();
       return;
@@ -190,11 +191,11 @@ export class VoiceController {
   }
 
   private get voiceEnabled(): boolean {
-    return this.state?.voice?.enabled ?? true;
+    return this.state ? isVoiceEffectivelyActive(this.state) : false;
   }
 
   private get waveformEnabled(): boolean {
-    return (this.state?.voice?.enabled ?? true) && (this.state?.voice?.waveformEnabled ?? true);
+    return this.voiceEnabled && (this.state?.voice?.waveformEnabled ?? true);
   }
 
   private get holdKeyPref(): VoiceHoldKeyId {

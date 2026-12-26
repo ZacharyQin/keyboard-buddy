@@ -478,6 +478,16 @@ export const en = {
   qamShortQr: "Phone QR Input",
   qamQrLive: "LIVE",
   qamQrScan: "SCAN",
+  lockNeedCoreInit: "Init Core Engine First",
+  lockNeedSwipeOn: "Turn On Swipe First",
+  lockNeedPinyinAndSwipe: "Requires Lexicon & Swipe",
+  lockNeedVoiceEngine: "Configure ASR First",
+  lockNeedVoiceOn: "Turn On Voice First",
+  lockNeedWaveformOn: "Turn On Waveform First",
+  lockNeedAppearanceOn: "Turn On Appearance First",
+  lockNeedFloatingMode: "Floating Mode Only",
+  lockNeedDirectTrackpad: "Direct Curve Only",
+  lockNeedWallpaperSelected: "Select Wallpaper First",
 } as const;
 
 export type MessageKey = keyof typeof en;

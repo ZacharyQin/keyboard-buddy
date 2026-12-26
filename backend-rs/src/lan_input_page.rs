@@ -118,6 +118,7 @@ pub fn render_companion_html(token: &str, locale: &str) -> String {
     let p_bal = if is_en { "Balanced" } else { "均衡悬浮" };
     let p_dock = if is_en { "Docked" } else { "原生停靠" };
     let need_lex_lbl = if is_en { "Need Lexicon" } else { "需开词库" };
+    let need_voice_lbl = if is_en { "Need ASR" } else { "需配语音" };
     let t_native = if is_en { "Native" } else { "原生暗色" };
     let t_slate = if is_en { "Slate Glass" } else { "毛玻璃" };
     let t_custom = if is_en { "Custom" } else { "自定义" };
@@ -371,7 +372,7 @@ body{{margin:0;min-height:100dvh;background:var(--kb-bg);color:var(--kb-txt);fon
       </div>
       <div class="kb-trow" data-toggle="voiceEnabled">
         <div class="kb-trow-l"><span class="kb-tile-icon" data-ico="voiceEnabled"></span><span class="kb-trow-title">{f_voice}</span></div>
-        <div class="kb-trow-r"><span class="kb-switch"></span></div>
+        <div class="kb-trow-r"><span id="voiceLockBadge" class="kb-mono-tag" style="display:none">{need_voice_lbl}</span><span class="kb-switch"></span></div>
       </div>
     </div>
   </div>
@@ -780,10 +781,15 @@ fn render_companion_script(token: &str, ph_live: &str, ph_draft: &str) -> String
     const swBadge=document.getElementById("swipeLockBadge");
     if(swRow)swRow.classList.toggle("is-disabled",!swipeOk);
     if(swBadge)swBadge.style.display=swipeOk?"none":"inline-block";
+    const voiceOk=pi.voiceCanEnable!==false;
+    const vcRow=document.querySelector('[data-toggle="voiceEnabled"]');
+    const vcBadge=document.getElementById("voiceLockBadge");
+    if(vcRow)vcRow.classList.toggle("is-disabled",!voiceOk);
+    if(vcBadge)vcBadge.style.display=voiceOk?"none":"inline-block";
     setToggleIcon("floating",!!ap.floating);
     setToggleIcon("spaceCursorEnabled",!!pi.spaceCursorEnabled);
     setToggleIcon("swipeEnabled",swipeOk&&!!pi.swipeEnabled);
-    setToggleIcon("voiceEnabled",!!pi.voiceEnabled);
+    setToggleIcon("voiceEnabled",voiceOk&&!!pi.voiceEnabled);
     renderStageGeometry(ap);
   }}
 
@@ -849,6 +855,7 @@ fn render_companion_script(token: &str, ph_live: &str, ph_draft: &str) -> String
       }}
     }}else{{
       if(k==="swipeEnabled"&&curCfg.pillars&&curCfg.pillars.swipeCanEnable===false)return;
+      if(k==="voiceEnabled"&&curCfg.pillars&&curCfg.pillars.voiceCanEnable===false)return;
       const next=!(curCfg.pillars&&curCfg.pillars[k]);
       postCfg({{pillars:{{[k]:next}}}});
     }}

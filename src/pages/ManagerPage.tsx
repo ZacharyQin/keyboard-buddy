@@ -13,6 +13,7 @@ import {
 } from "react-icons/fa";
 import { ActionButton, ErrorBanner, StatusPill } from "../components";
 import { t, useLocale } from "../i18n";
+import { isCoreLexiconActive, isSwipeEffectivelyActive, isVoiceEffectivelyActive } from "../oskState";
 import { LocaleSwitcher } from "../LocaleSwitcher";
 import { closeManager } from "../navigation";
 import { KeyboardBuddyStyles } from "../styles";
@@ -52,24 +53,14 @@ export function normalizePageId(raw: string | undefined): ManagerPageId {
 
 function summarizeActiveModules(state: PluginState): string {
   const tags: string[] = [];
-  const coreReady = Boolean(state.runtime.installed && state.activeRepoId && state.deployed);
-  if (coreReady && state.enabled) {
+  if (isCoreLexiconActive(state)) {
     const activeRepo = state.repositories.find((repo) => repo.id === state.activeRepoId);
     tags.push(activeRepo?.name || t("navRepos"));
   }
-  const enReady = Boolean(state.swipe?.enLexiconInstalled && state.swipe?.enLexiconEnabled);
-  if (state.swipe?.enabled && (enReady || (coreReady && state.enabled))) {
+  if (isSwipeEffectivelyActive(state)) {
     tags.push(t("railTagSwipe"));
   }
-  const voiceMode = state.voice?.mode || (state.voice?.offlineInstalled ? "local" : "online");
-  const onlineConfigured = Boolean(
-    state.voice?.hasApiKey ||
-      (state.voice?.baseUrl &&
-        !state.voice.baseUrl.includes("api.openai.com") &&
-        !state.voice.baseUrl.includes("api.elevenlabs.io")),
-  );
-  const voiceReady = Boolean(state.voice && (voiceMode === "local" ? state.voice.offlineInstalled : onlineConfigured));
-  if (voiceReady && (state.voice?.enabled ?? true)) {
+  if (isVoiceEffectivelyActive(state)) {
     tags.push(t("railTagVoice"));
   }
   if (state.appearance?.enabled !== false && state.appearance?.floating) {
