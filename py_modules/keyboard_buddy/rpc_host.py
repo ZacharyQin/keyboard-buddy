@@ -46,7 +46,25 @@ class HostContext:
         self.fallback_trigger: Any = None
         self._daemon_proc: asyncio.subprocess.Process | None = None
         self._event_task: asyncio.Task[None] | None = None
+        self._subscriber_ready: asyncio.Event | None = None
+        self._subscriber_loop: asyncio.AbstractEventLoop | None = None
         self.stopping: bool = False
+
+    def _sub_event(self) -> asyncio.Event:
+        loop = asyncio.get_running_loop()
+        if self._subscriber_ready is None or self._subscriber_loop is not loop:
+            self._subscriber_ready = asyncio.Event()
+            self._subscriber_loop = loop
+        return self._subscriber_ready
+
+    async def _await_event_subscriber_ready(self) -> None:
+        self.ensure_event_subscriber()
+        ev = self._sub_event()
+        if not ev.is_set():
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=0.25)
+            except Exception:
+                pass
 
     def lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -84,7 +102,7 @@ class HostContext:
     async def ensure_core_daemon_impl(self, paths: KBPaths) -> bool:
         sock = paths.ibus_socket_file
         if is_ibus_socket_ready(sock):
-            self.ensure_event_subscriber()
+            await self._await_event_subscriber_ready()
             return True
         core_bin = self.core_binary_path()
         if not core_bin.is_file() or not os.access(core_bin, os.X_OK):
@@ -92,12 +110,12 @@ class HostContext:
         if self._daemon_proc is not None and self._daemon_proc.returncode is None:
             for _ in range(10):
                 if is_ibus_socket_ready(sock):
-                    self.ensure_event_subscriber()
+                    await self._await_event_subscriber_ready()
                     return True
                 await asyncio.sleep(0.025)
             ok = is_ibus_socket_ready(sock)
             if ok:
-                self.ensure_event_subscriber()
+                await self._await_event_subscriber_ready()
             return ok
 
         extra_env: dict[str, str] = {
@@ -133,14 +151,14 @@ class HostContext:
 
         for _ in range(18):
             if is_ibus_socket_ready(sock):
-                self.ensure_event_subscriber()
+                await self._await_event_subscriber_ready()
                 return True
             if self._daemon_proc.returncode is not None:
                 break
             await asyncio.sleep(0.025)
         ok = is_ibus_socket_ready(sock)
         if ok:
-            self.ensure_event_subscriber()
+            await self._await_event_subscriber_ready()
         return ok
 
     def ensure_event_subscriber(self) -> None:
@@ -170,6 +188,7 @@ class HostContext:
                 if not ack_line:
                     await asyncio.sleep(0.3)
                     continue
+                self._sub_event().set()
                 while not self.stopping:
                     raw = await reader.readline()
                     if not raw:
@@ -197,6 +216,8 @@ class HostContext:
             except Exception:
                 await asyncio.sleep(0.3)
             finally:
+                if self._subscriber_ready is not None:
+                    self._subscriber_ready.clear()
                 if writer is not None:
                     try:
                         writer.close()

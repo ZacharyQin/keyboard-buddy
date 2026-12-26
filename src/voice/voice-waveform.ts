@@ -4,6 +4,14 @@ export const VOICE_COMMIT_SWEEP_MS = 520;
 export const VOICE_SWEEP_BAND_TIGHT = 14;
 export const VOICE_SWEEP_ARCH_HEIGHT = 0.075;
 export const DEFAULT_VOICE_WAVEFORM_OPACITY_PCT = 38;
+export const DEFAULT_VOICE_WAVEFORM_SCALE_PCT = 100;
+export const DEFAULT_VOICE_WAVEFORM_COLOR = "theme";
+
+export function normalizeVoiceWaveformColor(raw: string | undefined): string {
+  const s = (raw || "").trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/.test(s)) return s;
+  return DEFAULT_VOICE_WAVEFORM_COLOR;
+}
 
 const DEFAULT_SWEEP_BANDS: readonly number[] = [0.62, 0.78, 0.85, 0.71, 0.82, 0.68, 0.58, 0.52];
 
@@ -297,24 +305,28 @@ export function computeAcousticBorderDisplacement(
   level: number,
   bands: readonly number[],
   harmonic = 0,
+  scale = 1,
 ): number {
-  const b0 = bands[0] ?? level;
-  const b2 = bands[2] ?? level;
-  const b4 = bands[4] ?? level;
-  const b6 = bands[6] ?? level;
-  const b7 = bands[7] ?? level;
+  const ampScale = Math.max(0.4, Math.min(2.2, Number.isFinite(scale) ? scale : 1));
+  const lv = Math.max(0, Math.min(1, Number.isFinite(level) ? level : 0));
+  const b0 = bands[0] ?? lv;
+  const b2 = bands[2] ?? lv;
+  const b4 = bands[4] ?? lv;
+  const b6 = bands[6] ?? lv;
+  const b7 = bands[7] ?? lv;
 
   const sym = 1 - Math.abs(2 * u - 1);
   const env = 0.45 + 0.55 * Math.sin(Math.PI * Math.min(1, Math.max(0.06, sym)));
   const phaseShift = harmonic * 1.35;
 
+  const voiceCarrier = Math.sin(u * Math.PI * 8 - timeSec * 5.4 + phaseShift) * lv * 0.42;
   const bassWave = Math.sin(u * Math.PI * 6 - timeSec * 4.2 + phaseShift) * (0.35 * b0 + 0.65 * b2);
   const formantWave = Math.sin(u * Math.PI * 14 + timeSec * 7.6 - phaseShift) * b4 * 0.72;
   const sibilantRipple = Math.sin(u * Math.PI * 26 - timeSec * 12.4 + phaseShift) * (0.5 * b6 + 0.5 * b7) * 0.42;
 
-  const idleBreath = Math.sin(u * Math.PI * 4 - timeSec * 2.4 + phaseShift) * 0.65;
-  const activeAmp = (1.1 + level * 5.6) * env;
-  return idleBreath * 0.55 + (bassWave + formantWave + sibilantRipple) * activeAmp;
+  const idleBreath = Math.sin(u * Math.PI * 4 - timeSec * 2.2 + phaseShift) * 0.36;
+  const activeAmp = (0.95 + lv * 6.0) * env * ampScale;
+  return idleBreath * (0.4 + 0.22 * ampScale) + (voiceCarrier + bassWave + formantWave + sibilantRipple) * activeAmp;
 }
 
 function parseHexToRgb(hex: string): [number, number, number] {
@@ -364,11 +376,13 @@ export class VoiceBorderWaveformRenderer {
   private targetLevel = 0;
   private smoothLevel = 0;
   private targetBands = [0, 0, 0, 0, 0, 0, 0, 0];
-  private smoothBands = [0.62, 0.78, 0.85, 0.71, 0.82, 0.68, 0.58, 0.52];
+  private smoothBands = [0, 0, 0, 0, 0, 0, 0, 0];
   private sweepStartMs = 0;
   private flashUntil = 0;
   private statusText = "";
   private opacityPct = DEFAULT_VOICE_WAVEFORM_OPACITY_PCT;
+  private scalePct = DEFAULT_VOICE_WAVEFORM_SCALE_PCT;
+  private colorPref = DEFAULT_VOICE_WAVEFORM_COLOR;
   private rafId: number | undefined;
   private win: Window | undefined;
   private panels = new Set<HTMLElement>();
@@ -383,6 +397,26 @@ export class VoiceBorderWaveformRenderer {
 
   getOpacityPct(): number {
     return this.opacityPct;
+  }
+
+  setScalePct(pct: number | undefined): void {
+    if (typeof pct === "number" && Number.isFinite(pct)) {
+      this.scalePct = Math.max(40, Math.min(200, Math.round(pct)));
+    } else {
+      this.scalePct = DEFAULT_VOICE_WAVEFORM_SCALE_PCT;
+    }
+  }
+
+  getScalePct(): number {
+    return this.scalePct;
+  }
+
+  setColorHex(raw: string | undefined): void {
+    this.colorPref = normalizeVoiceWaveformColor(raw);
+  }
+
+  getColorHex(): string {
+    return this.colorPref;
   }
 
   attachPanel(panel: HTMLElement): void {
@@ -419,10 +453,16 @@ export class VoiceBorderWaveformRenderer {
           : Date.now();
     this.phase = evt.phase;
     if (evt.phase === "listening") {
-      this.targetLevel = Math.max(0.05, Math.min(1, Number(evt.level ?? 0.08)));
+      const lv = Math.max(0, Math.min(1, Number.isFinite(Number(evt.level)) ? Number(evt.level) : 0));
+      this.targetLevel = lv;
       if (Array.isArray(evt.bands) && evt.bands.length > 0) {
         for (let i = 0; i < 8; i++) {
-          this.targetBands[i] = Math.max(0.03, Math.min(1, Number(evt.bands[i] ?? this.targetLevel)));
+          const bi = Number(evt.bands[i]);
+          this.targetBands[i] = Number.isFinite(bi) ? Math.max(0, Math.min(1, bi)) : lv;
+        }
+      } else {
+        for (let i = 0; i < 8; i++) {
+          this.targetBands[i] = lv;
         }
       }
       this.statusText = "listening";
@@ -476,6 +516,10 @@ export class VoiceBorderWaveformRenderer {
     this.phase = "idle";
     this.targetLevel = 0;
     this.smoothLevel = 0;
+    for (let i = 0; i < 8; i++) {
+      this.targetBands[i] = 0;
+      this.smoothBands[i] = 0;
+    }
     this.sweepStartMs = 0;
     this.flashUntil = 0;
     this.statusText = "";
@@ -604,6 +648,7 @@ export class VoiceBorderWaveformRenderer {
     const tailFade = pc >= 1 ? 0 : (pc > 0.82 ? Math.max(0, (1 - pc) / 0.18) : 1);
     if (tailFade <= 0.002) return;
 
+    const ampScale = Math.max(0.4, Math.min(2.0, this.scalePct / 100));
     const segs = 48;
     const xs = new Float32Array(segs + 1);
     const yPrimary = new Float32Array(segs + 1);
@@ -611,12 +656,12 @@ export class VoiceBorderWaveformRenderer {
     for (let i = 0; i <= segs; i++) {
       const u = i / segs;
       xs[i] = u * gw;
-      yPrimary[i] = computeSweepFrontY(u, pc, tSec, this.smoothBands, 0, 1) * gh;
-      yEcho[i] = (computeSweepFrontY(u, pc, tSec, this.smoothBands, 1, 0.88) + 0.032) * gh;
+      yPrimary[i] = computeSweepFrontY(u, pc, tSec, this.smoothBands, 0, ampScale) * gh;
+      yEcho[i] = (computeSweepFrontY(u, pc, tSec, this.smoothBands, 1, 0.88 * ampScale) + 0.032) * gh;
     }
 
     const tightScale = VOICE_SWEEP_BAND_TIGHT / 14;
-    const bandH = (0.44 / tightScale) * gh;
+    const bandH = (0.44 / tightScale) * gh * (0.62 + 0.38 * ampScale);
     const cWakeFar = sampleCosinePaletteRgb(pal, 0.86, 0.30);
     const cWakeMid = sampleCosinePaletteRgb(pal, 0.68, 0.66);
     const cCore = sampleCosinePaletteRgb(pal, 0.45, 0.95);
@@ -689,9 +734,11 @@ export class VoiceBorderWaveformRenderer {
         return;
       }
 
-      this.smoothLevel += (this.targetLevel - this.smoothLevel) * 0.28;
+      const alphaL = this.targetLevel > this.smoothLevel ? 0.54 : 0.20;
+      this.smoothLevel += (this.targetLevel - this.smoothLevel) * alphaL;
       for (let i = 0; i < 8; i++) {
-        this.smoothBands[i] += (this.targetBands[i] - this.smoothBands[i]) * 0.3;
+        const alphaB = this.targetBands[i] > this.smoothBands[i] ? 0.56 : 0.22;
+        this.smoothBands[i] += (this.targetBands[i] - this.smoothBands[i]) * alphaB;
       }
 
       const tSec = ts * 0.001;
@@ -722,20 +769,28 @@ export class VoiceBorderWaveformRenderer {
     const rect = panel.getBoundingClientRect();
     if (rect.width < 40 || rect.height < 40) return;
 
+    const ampScale = Math.max(0.4, Math.min(2.0, this.scalePct / 100));
     const { borderCanvas, gapCanvas } = this.ensurePanelDom(panel);
     const root = panel.closest<HTMLElement>('[id="virtual keyboard"]') ?? panel;
+    const customHex = this.colorPref !== DEFAULT_VOICE_WAVEFORM_COLOR ? this.colorPref : "";
     const rawHex =
-      root.style.getPropertyValue("--kb-voice-wave-color") ||
-      root.style.getPropertyValue("--kb-accent-color") ||
+      customHex ||
+      root.style?.getPropertyValue?.("--kb-voice-wave-color") ||
+      root.style?.getPropertyValue?.("--kb-accent-color") ||
       "#62d9f5";
     const [r, g, b] = this.phase === "error" ? [255, 110, 105] : parseHexToRgb(rawHex);
 
-    const bleed = 8;
+    const bleed = Math.max(8, Math.ceil(11 * ampScale));
     const cw = Math.round(rect.width + bleed * 2);
     const ch = Math.round(rect.height + bleed * 2);
     if (borderCanvas.width !== cw || borderCanvas.height !== ch) {
       borderCanvas.width = cw;
       borderCanvas.height = ch;
+      if (borderCanvas.style) {
+        borderCanvas.style.inset = `-${bleed}px`;
+        borderCanvas.style.width = `calc(100% + ${bleed * 2}px)`;
+        borderCanvas.style.height = `calc(100% + ${bleed * 2}px)`;
+      }
     }
 
     const ctx = borderCanvas.getContext("2d");
@@ -782,9 +837,9 @@ export class VoiceBorderWaveformRenderer {
         );
         if (s.intensity < 0.05) continue;
         const disp0 =
-          computeAcousticBorderDisplacement(p0.u, tSec * 1.35, 0.55 * s.intensity, this.smoothBands, 0) * 0.65;
+          computeAcousticBorderDisplacement(p0.u, tSec * 1.35, 0.55 * s.intensity, this.smoothBands, 0, ampScale) * 0.65;
         const disp1 =
-          computeAcousticBorderDisplacement(p1.u, tSec * 1.35, 0.55 * s.intensity, this.smoothBands, 0) * 0.65;
+          computeAcousticBorderDisplacement(p1.u, tSec * 1.35, 0.55 * s.intensity, this.smoothBands, 0, ampScale) * 0.65;
         const segAlpha = s.intensity * 0.72 * op;
         ctx.beginPath();
         ctx.moveTo(p0.x + p0.nx * disp0, p0.y + p0.ny * disp0);
@@ -858,7 +913,8 @@ export class VoiceBorderWaveformRenderer {
       ctx.beginPath();
       for (let i = 0; i <= samples.length; i++) {
         const pt = samples[i % samples.length];
-        const disp = computeAcousticBorderDisplacement(pt.u, tSec, this.smoothLevel, this.smoothBands, harmonic) * 0.82;
+        const disp =
+          computeAcousticBorderDisplacement(pt.u, tSec, this.smoothLevel, this.smoothBands, harmonic, ampScale) * 0.84;
         const px = pt.x + pt.nx * disp;
         const py = pt.y + pt.ny * disp;
         if (i === 0) ctx.moveTo(px, py);
@@ -873,8 +929,8 @@ export class VoiceBorderWaveformRenderer {
     };
 
     const lv = Math.min(1, this.smoothLevel);
-    drawWaveLoop(1, (0.24 + lv * 0.22) * effOp, 1.1 + lv * 0.8, 3 + lv * 3);
-    drawWaveLoop(0, (0.52 + lv * 0.28) * effOp, 1.5 + lv * 1.2, 4 + lv * 5);
+    drawWaveLoop(1, (0.18 + lv * 0.30) * effOp, 1.0 + lv * 1.1 * ampScale, 2.5 + lv * 4);
+    drawWaveLoop(0, (0.42 + lv * 0.42) * effOp, 1.35 + lv * 1.5 * ampScale, 3.5 + lv * 6);
     ctx.shadowBlur = 0;
 
     if (gapCanvas) {
@@ -888,10 +944,10 @@ export class VoiceBorderWaveformRenderer {
       if (gctx) {
         gctx.clearRect(0, 0, gw, gh);
         const pal = deriveVoiceCosinePalette([r, g, b]);
-        const grad = gctx.createLinearGradient(0, gh, 0, gh * 0.18);
-        const baseA = (0.14 + lv * 0.30) * effOp;
-        grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${Math.min(0.85, baseA * 1.15).toFixed(3)})`);
-        grad.addColorStop(0.55, `rgba(${r}, ${g}, ${b}, ${(baseA * 0.55).toFixed(3)})`);
+        const grad = gctx.createLinearGradient(0, gh, 0, gh * Math.max(0.06, 0.72 - lv * 0.58 * ampScale));
+        const baseA = (0.08 + lv * 0.42) * effOp;
+        grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${Math.min(0.90, baseA * 1.18).toFixed(3)})`);
+        grad.addColorStop(0.58, `rgba(${r}, ${g}, ${b}, ${(baseA * 0.52).toFixed(3)})`);
         grad.addColorStop(1, "rgba(0, 0, 0, 0)");
         gctx.fillStyle = grad;
 
@@ -899,18 +955,22 @@ export class VoiceBorderWaveformRenderer {
         const xs = new Float32Array(segs + 1);
         const ysA = new Float32Array(segs + 1);
         const ysB = new Float32Array(segs + 1);
+        const vibScale = (0.04 + lv * 0.96) * ampScale;
         gctx.beginPath();
         gctx.moveTo(0, gh);
         for (let c = 0; c <= segs; c++) {
           const u = c / segs;
           const bIdx = Math.min(7, Math.floor(Math.abs(u - 0.5) * 15));
           const bandEnergy = this.smoothBands[bIdx] ?? lv;
+          const centerArch = 0.55 + 0.45 * Math.sin(Math.PI * u);
           const jitterA =
             Math.sin(u * Math.PI * 9 - tSec * 16) * 0.055 +
             Math.sin(u * Math.PI * 19 + tSec * 25) * 0.032;
           const jitterB = Math.sin(u * Math.PI * 11 + tSec * 19 + 1.4) * 0.046;
-          const hA = gh * (0.22 + bandEnergy * 0.40 + jitterA * (0.4 + lv));
-          const hB = gh * (0.18 + bandEnergy * 0.36 + jitterB * (0.4 + lv));
+          const riseA = (bandEnergy * 0.48 + lv * 0.16) * centerArch * ampScale;
+          const riseB = (bandEnergy * 0.40 + lv * 0.13) * centerArch * ampScale;
+          const hA = gh * Math.min(0.95, Math.max(0.025, 0.042 + riseA + jitterA * vibScale));
+          const hB = gh * Math.min(0.90, Math.max(0.018, 0.030 + riseB + jitterB * vibScale));
           xs[c] = u * gw;
           ysA[c] = gh - hA;
           ysB[c] = gh - hB;
@@ -921,12 +981,12 @@ export class VoiceBorderWaveformRenderer {
         gctx.fill();
 
         const cEcho = sampleCosinePaletteRgb(pal, 0.72, 0.6);
-        gctx.strokeStyle = `rgba(${cEcho[0]}, ${cEcho[1]}, ${cEcho[2]}, ${((0.36 + lv * 0.26) * effOp).toFixed(3)})`;
-        gctx.lineWidth = 1.6;
+        gctx.strokeStyle = `rgba(${cEcho[0]}, ${cEcho[1]}, ${cEcho[2]}, ${((0.24 + lv * 0.38) * effOp).toFixed(3)})`;
+        gctx.lineWidth = 1.4 + lv * 0.6 * ampScale;
         strokeSmoothWaveCurve(gctx, xs, ysB, 0);
 
-        gctx.strokeStyle = `rgba(${pal.crestRgb[0]}, ${pal.crestRgb[1]}, ${pal.crestRgb[2]}, ${((0.58 + lv * 0.26) * effOp).toFixed(3)})`;
-        gctx.lineWidth = 2.0;
+        gctx.strokeStyle = `rgba(${pal.crestRgb[0]}, ${pal.crestRgb[1]}, ${pal.crestRgb[2]}, ${((0.44 + lv * 0.42) * effOp).toFixed(3)})`;
+        gctx.lineWidth = 1.8 + lv * 0.8 * ampScale;
         strokeSmoothWaveCurve(gctx, xs, ysA, 0);
       }
     }

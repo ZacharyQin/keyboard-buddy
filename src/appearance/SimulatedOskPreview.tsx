@@ -61,6 +61,8 @@ export interface VoiceStudioStageProps {
   enabled: boolean;
   waveformEnabled: boolean;
   waveformOpacityPct: number;
+  waveformScalePct?: number;
+  waveformColor?: string;
   holdKey: VoiceHoldKeyId;
   physicalShortcut: VoicePhysicalShortcutId;
   spaceCursorEnabled: boolean;
@@ -70,15 +72,18 @@ export interface VoiceStudioStageProps {
 }
 
 function makeSimSpeechFrame(step: number): { level: number; bands: number[] } {
-  const phase = step * 0.34;
-  const syllable = 0.56 + 0.34 * Math.sin(phase * 0.86) * Math.cos(phase * 0.41);
+  const phase = step * 0.32;
+  // Realistic conversational speech cadence: silent pause (0.00) -> soft onset -> accented syllable peak (0.94)
+  const rawEnv = Math.sin(phase * 0.92) * 0.62 + Math.sin(phase * 1.95 + 0.6) * 0.38;
+  const syllable = rawEnv <= -0.18 ? 0 : Math.min(0.96, Math.pow((rawEnv + 0.18) / 1.12, 1.15));
   const bands = Array.from({ length: 8 }, (_, idx) => {
+    if (syllable <= 0.005) return 0;
     const formant = Math.sin(phase * (1.24 + idx * 0.21) + idx * 0.77);
     const harmonic = Math.cos(phase * (0.73 + idx * 0.16) - idx * 0.52);
-    return Number(Math.max(0.14, Math.min(0.95, syllable * (0.64 + 0.23 * formant + 0.14 * harmonic))).toFixed(3));
+    return Number(Math.max(0, Math.min(0.98, syllable * (0.62 + 0.24 * formant + 0.14 * harmonic))).toFixed(3));
   });
   return {
-    level: Number(Math.max(0.26, Math.min(0.92, syllable)).toFixed(3)),
+    level: Number(Math.max(0, Math.min(0.96, syllable)).toFixed(3)),
     bands,
   };
 }
@@ -226,6 +231,8 @@ export function SimulatedOskPreview({
     }
     const renderer = new VoiceBorderWaveformRenderer();
     renderer.setOpacityPct(voiceStudio?.waveformOpacityPct ?? 38);
+    renderer.setScalePct(voiceStudio?.waveformScalePct ?? 100);
+    renderer.setColorHex(voiceStudio?.waveformColor);
     renderer.attachPanel(oskRef.current);
     voiceRendererRef.current = renderer;
     return () => {
@@ -240,8 +247,10 @@ export function SimulatedOskPreview({
   useEffect(() => {
     if (voiceStudio && voiceRendererRef.current) {
       voiceRendererRef.current.setOpacityPct(voiceStudio.waveformOpacityPct);
+      voiceRendererRef.current.setScalePct(voiceStudio.waveformScalePct);
+      voiceRendererRef.current.setColorHex(voiceStudio.waveformColor);
     }
-  }, [voiceStudio?.waveformOpacityPct]);
+  }, [voiceStudio?.waveformOpacityPct, voiceStudio?.waveformScalePct, voiceStudio?.waveformColor]);
 
   useEffect(() => {
     const renderer = voiceRendererRef.current;

@@ -3,6 +3,7 @@ import test from "node:test";
 import { Effect, Layer } from "effect";
 import {
   computeAcousticBorderDisplacement,
+  normalizeVoiceWaveformColor,
   computeSweepAcousticRipple,
   DEFAULT_VOICE_WAVEFORM_OPACITY_PCT,
   deriveVoiceCosinePalette,
@@ -747,4 +748,155 @@ test("detectVoiceInputContext classifies Steam Native Search, Library Filter, UR
 
   // 7. STEAM + X raw X11 in-game overlay (no editable DOM, no BrowserView) -> "prose"
   assert.equal(detectVoiceInputContext(makeBinding({})), "prose");
+});
+
+test("VoiceBorderWaveformRenderer tracks live microphone loudness (0 silence -> loud speech) and honors waveformScalePct (40..200%) & custom waveformColor", () => {
+  assert.equal(normalizeVoiceWaveformColor(undefined), "theme");
+  assert.equal(normalizeVoiceWaveformColor("THEME"), "theme");
+  assert.equal(normalizeVoiceWaveformColor("#C2A5FF"), "#c2a5ff");
+  assert.equal(normalizeVoiceWaveformColor("not-a-hex"), "theme");
+
+  // 1. Border displacement scales with both voice loudness AND user waveformScalePct (50% vs 180%)
+  const bandsMid = [0.45, 0.52, 0.48, 0.40, 0.44, 0.35, 0.28, 0.22];
+  const peakSilence = Math.max(
+    ...Array.from({ length: 32 }, (_, i) =>
+      Math.abs(computeAcousticBorderDisplacement(i / 32, 0.8, 0, [0, 0, 0, 0, 0, 0, 0, 0], 0, 1.0)),
+    ),
+  );
+  const peakMidScale50 = Math.max(
+    ...Array.from({ length: 32 }, (_, i) =>
+      Math.abs(computeAcousticBorderDisplacement(i / 32, 0.8, 0.55, bandsMid, 0, 0.5)),
+    ),
+  );
+  const peakMidScale180 = Math.max(
+    ...Array.from({ length: 32 }, (_, i) =>
+      Math.abs(computeAcousticBorderDisplacement(i / 32, 0.8, 0.55, bandsMid, 0, 1.8)),
+    ),
+  );
+  assert.ok(peakSilence < 0.4, `silence border breath must stay calm (<0.4px), got ${peakSilence}`);
+  assert.ok(
+    peakMidScale180 > peakMidScale50 * 2.5,
+    `180% waveform scale must amplify wave displacement vs 50% (${peakMidScale180} vs ${peakMidScale50})`,
+  );
+
+  // 2. Renderer inter-key wave height tracks silence vs loud speech and applies custom #c2a5ff violet color
+  let queuedRaf = null;
+  let lastGapMinY = 9999;
+  const borderStrokes = [];
+
+  const makeCtx = (kind) => ({
+    _stroke: "",
+    clearRect() {},
+    beginPath() {
+      if (kind === "gap") lastGapMinY = 9999;
+    },
+    moveTo() {},
+    lineTo(_x, y) {
+      if (kind === "gap" && y < lastGapMinY) lastGapMinY = y;
+    },
+    closePath() {},
+    quadraticCurveTo(_cx, cy, _mx, my) {
+      if (kind === "gap") {
+        if (cy < lastGapMinY) lastGapMinY = cy;
+        if (my < lastGapMinY) lastGapMinY = my;
+      }
+    },
+    fill() {},
+    stroke() {
+      if (kind === "border") borderStrokes.push(this._stroke);
+    },
+    createLinearGradient() {
+      return { addColorStop() {} };
+    },
+    set strokeStyle(v) {
+      this._stroke = v;
+    },
+    get strokeStyle() {
+      return this._stroke;
+    },
+  });
+
+  const makeEl = (tag, cls = "") => {
+    const attrs = new Map();
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: cls,
+      width: 0,
+      height: 0,
+      isConnected: true,
+      style: { getPropertyValue: () => "#62d9f5" },
+      ownerDocument: null,
+      get firstChild() { return children[0] ?? null; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(c) { c.parentNode = el; children.push(c); return c; },
+      insertBefore(c, ref) {
+        c.parentNode = el;
+        const idx = children.indexOf(ref);
+        if (idx >= 0) children.splice(idx, 0, c);
+        else children.unshift(c);
+        return c;
+      },
+      remove() {},
+      closest() { return el; },
+      getBoundingClientRect() { return { width: 640, height: 240, left: 0, top: 0, right: 640, bottom: 240 }; },
+      getContext() {
+        if (el.className.includes("voice-border")) return makeCtx("border");
+        return makeCtx("gap");
+      },
+      querySelector(sel) {
+        if (sel.includes("kb-osk-layer-voice")) return children.find((c) => c.className === "kb-osk-layer-voice") ?? null;
+        if (sel.includes("kb-osk-voice-border")) return children.find((c) => c.className === "kb-osk-voice-border") ?? null;
+        if (sel.includes("kb-osk-voice-pill")) return children.find((c) => c.className === "kb-osk-voice-pill") ?? null;
+        if (sel.includes("kb-osk-voice-gap-fallback")) return children.find((c) => c.className === "kb-osk-voice-gap-fallback") ?? null;
+        return null;
+      },
+    };
+    return el;
+  };
+
+  const mockWin = {
+    performance: { now: () => 2000 },
+    getComputedStyle: () => ({ borderRadius: "12px" }),
+    requestAnimationFrame(cb) { queuedRaf = cb; return 1; },
+    cancelAnimationFrame() { queuedRaf = null; },
+  };
+  const mockDoc = {
+    defaultView: mockWin,
+    createElement(t) { const e = makeEl(t); e.ownerDocument = mockDoc; return e; },
+  };
+  const panel = makeEl("div", "kb-osk-panel");
+  panel.ownerDocument = mockDoc;
+
+  const renderer = new VoiceBorderWaveformRenderer();
+  renderer.setScalePct(150);
+  renderer.setColorHex("#c2a5ff"); // 194, 165, 255
+  renderer.attachPanel(panel);
+
+  // Silence frame: wave crest stays near bottom of gapCanvas (gh = round(240 * 0.7) = 168)
+  renderer.onVoiceEvent({ phase: "listening", sessionId: 1, level: 0, bands: [0, 0, 0, 0, 0, 0, 0, 0] }, true);
+  for (let f = 0; f < 4; f++) { const cb = queuedRaf; queuedRaf = null; cb(2000 + f * 16); }
+  const silentCrestHeight = 168 - lastGapMinY;
+
+  // Loud speech frame: wave crest surges dramatically upward and strokes in custom violet RGB (194, 165, 255)
+  borderStrokes.length = 0;
+  renderer.onVoiceEvent(
+    { phase: "listening", sessionId: 1, level: 0.9, bands: [0.85, 0.9, 0.88, 0.82, 0.86, 0.74, 0.65, 0.58] },
+    true,
+  );
+  for (let f = 0; f < 5; f++) { const cb = queuedRaf; queuedRaf = null; cb(2100 + f * 16); }
+  const loudCrestHeight = 168 - lastGapMinY;
+
+  assert.ok(silentCrestHeight < 20, `silent inter-key wave must rest low (<20px), got ${silentCrestHeight}`);
+  assert.ok(
+    loudCrestHeight > silentCrestHeight * 4,
+    `loud speech must raise inter-key wave >4x above silence (${loudCrestHeight} vs ${silentCrestHeight})`,
+  );
+  assert.ok(
+    borderStrokes.some((s) => String(s).startsWith("rgba(194, 165, 255,")),
+    `custom waveformColor #c2a5ff must drive border strokes, got ${borderStrokes[0]}`,
+  );
+  renderer.dispose();
 });

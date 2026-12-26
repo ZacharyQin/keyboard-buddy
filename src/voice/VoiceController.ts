@@ -110,9 +110,9 @@ const VOICE_DOC_CSS = `
   width: 5px;
   height: 5px;
   border-radius: 999px;
-  background: var(--kb-voice-wave-color, #62d9f5);
+  background: var(--kb-voice-dot-color, var(--kb-voice-wave-color, #62d9f5));
   opacity: 0.72;
-  box-shadow: 0 0 6px var(--kb-voice-wave-color, #62d9f5);
+  box-shadow: 0 0 6px var(--kb-voice-dot-color, var(--kb-voice-wave-color, #62d9f5));
   pointer-events: none;
 }
 [data-kb-voice-active="1"] [data-kb-voice-key="1"]::after {
@@ -155,6 +155,8 @@ export class VoiceController {
     if (this.disposed) return;
     this.state = state;
     this.waveform.setOpacityPct(state?.voice?.waveformOpacityPct);
+    this.waveform.setScalePct(state?.voice?.waveformScalePct);
+    this.waveform.setColorHex(state?.voice?.waveformColor);
     if (!isVoiceEffectivelyActive(state)) {
       if (this.pttHeld) this.cancelVoicePtt();
       this.teardown();
@@ -226,7 +228,7 @@ export class VoiceController {
     this.pttHeld = true;
     this.activeVoiceBinding = binding;
     if (this.waveformEnabled) {
-      this.waveform.onVoiceEvent({ phase: "listening", sessionId: 0, level: 0.08 }, true);
+      this.waveform.onVoiceEvent({ phase: "listening", sessionId: 0, level: 0, bands: [0, 0, 0, 0, 0, 0, 0, 0] }, true);
     }
     void this.app
       .runRpc((rpc) =>
@@ -263,6 +265,11 @@ export class VoiceController {
   private stampVoiceHoldKey(panel: HTMLElement): void {
     for (const old of Array.from(panel.querySelectorAll<HTMLElement>('[data-kb-voice-key="1"]'))) {
       old.removeAttribute("data-kb-voice-key");
+    }
+    const customWaveColor = this.waveform.getColorHex();
+    if (panel.style?.setProperty && panel.style?.removeProperty) {
+      if (customWaveColor !== "theme") panel.style.setProperty("--kb-voice-dot-color", customWaveColor);
+      else panel.style.removeProperty("--kb-voice-dot-color");
     }
     if (!this.voiceEnabled) return;
     const target = resolveVoiceHoldKeyElement(panel, this.holdKeyPref);

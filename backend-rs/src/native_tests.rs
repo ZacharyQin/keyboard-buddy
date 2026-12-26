@@ -318,6 +318,36 @@ fn test_voice_spectrum_wav_and_gateway_compat_openai_multipart_pipeline() {
     assert!(bands_lo[1] > bands_lo[6] * 3.0, "280Hz must dominate band 1: {:?}", bands_lo);
     assert!(bands_hi[6] > bands_hi[1] * 3.0, "3600Hz must dominate band 6: {:?}", bands_hi);
 
+    // 2b. Real human speech dynamic range: silence -> whisper -> normal -> loud scales level & bands monotonically
+    let make_speech = |amp: f32| -> Vec<i16> {
+        (0..512)
+            .map(|i| {
+                let t = (i as f32) / (VOICE_SAMPLE_RATE as f32);
+                let v = 0.50 * (2.0 * std::f32::consts::PI * 195.0 * t).sin()
+                    + 0.32 * (2.0 * std::f32::consts::PI * 585.0 * t).sin()
+                    + 0.18 * (2.0 * std::f32::consts::PI * 1560.0 * t).sin();
+                (v * amp * 32767.0).clamp(-32767.0, 32767.0) as i16
+            })
+            .collect()
+    };
+    let (lvl_sil, bands_sil) = compute_voice_spectrum(&make_speech(0.0004));
+    let (lvl_whisp, bands_whisp) = compute_voice_spectrum(&make_speech(0.012));
+    let (lvl_norm, bands_norm) = compute_voice_spectrum(&make_speech(0.045));
+    let (lvl_loud, bands_loud) = compute_voice_spectrum(&make_speech(0.160));
+    assert_eq!(lvl_sil, 0.0);
+    assert_eq!(bands_sil, [0.0; 8]);
+    assert!(
+        lvl_whisp > 0.10 && lvl_norm > lvl_whisp + 0.18 && lvl_loud > lvl_norm + 0.22,
+        "speech RMS must scale level monotonically: whisp={lvl_whisp}, norm={lvl_norm}, loud={lvl_loud}",
+    );
+    let peak_whisp = bands_whisp.into_iter().fold(0.0f32, f32::max);
+    let peak_norm = bands_norm.into_iter().fold(0.0f32, f32::max);
+    let peak_loud = bands_loud.into_iter().fold(0.0f32, f32::max);
+    assert!(
+        peak_whisp > 0.08 && peak_norm > peak_whisp + 0.15 && peak_loud > peak_norm + 0.20,
+        "formant bands must scale with speech volume instead of collapsing to 0: {peak_whisp} -> {peak_norm} -> {peak_loud}",
+    );
+
     // 3. WAV encoder emits valid 44-byte RIFF/WAVE s16le mono payload
     let wav = encode_wav_s16le_mono(&low_wave, VOICE_SAMPLE_RATE);
     assert_eq!(&wav[0..4], b"RIFF");

@@ -746,45 +746,82 @@ pub fn mask_api_key(key: &str) -> String {
     format!("{head}••••{tail}")
 }
 
-/// Computes perceptual RMS level (0..1) and 8 speech-formant Goertzel band energies (0..1).
+/// Computes DC-removed perceptual speech RMS level (0..1) and 8 multi-bin speech-formant
+/// Goertzel band energies (0..1) calibrated to Steam Deck PipeWire internal microphone levels.
 pub fn compute_voice_spectrum(samples: &[i16]) -> (f32, [f32; 8]) {
     if samples.is_empty() {
         return (0.0, [0.0; 8]);
     }
     let n = samples.len() as f32;
+    let mut sum = 0.0f32;
+    for &s in samples {
+        sum += (s as f32) / 32768.0;
+    }
+    let mean = sum / n;
     let mut sum_sq = 0.0f32;
     for &s in samples {
-        let x = (s as f32) / 32768.0;
+        let x = (s as f32) / 32768.0 - mean;
         sum_sq += x * x;
     }
     let rms = (sum_sq / n).sqrt();
-    let noise_floor = 0.0045f32;
-    let gated = ((rms - noise_floor) / (0.22 - noise_floor)).clamp(0.0, 1.0);
-    let level = gated.powf(0.62);
+    // SteamOS PipeWire RNNoise silence floor is ~0.0002; soft whisper ~0.005; normal-to-loud speech ~0.015..0.11.
+    let noise_floor = 0.0018f32;
+    let full_speech_rms = 0.110f32;
+    if rms <= noise_floor {
+        return (0.0, [0.0; 8]);
+    }
+    let gated = ((rms - noise_floor) / (full_speech_rms - noise_floor)).clamp(0.0, 1.0);
+    let level = gated.powf(0.56);
 
     const BAND_FREQS: [f32; 8] = [140.0, 280.0, 520.0, 900.0, 1500.0, 2400.0, 3600.0, 5200.0];
-    const BAND_GAINS: [f32; 8] = [1.0, 1.15, 1.35, 1.6, 2.0, 2.5, 3.1, 3.8];
-    let mut bands = [0.0f32; 8];
+    const BAND_GAINS: [f32; 8] = [1.0, 1.12, 1.28, 1.48, 1.78, 2.15, 2.60, 3.10];
+    const SUB_RATIOS: [f32; 3] = [0.85, 1.0, 1.15];
     let sr = VOICE_SAMPLE_RATE as f32;
     let win_len = samples.len().min(512);
-    let norm = (win_len as f32) * 0.16;
+    let win_f = win_len as f32;
 
-    for (bi, &freq) in BAND_FREQS.iter().enumerate() {
-        let omega = 2.0 * std::f32::consts::PI * freq / sr;
-        let coeff = 2.0 * omega.cos();
-        let mut s_prev = 0.0f32;
-        let mut s_prev2 = 0.0f32;
-        for (i, &raw) in samples.iter().take(win_len).enumerate() {
-            // Hann window to suppress spectral leakage
-            let w = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * (i as f32) / (win_len as f32)).cos());
-            let x = ((raw as f32) / 32768.0) * w;
-            let s = x + coeff * s_prev - s_prev2;
-            s_prev2 = s_prev;
-            s_prev = s;
+    let mut raw_mags = [0.0f32; 8];
+    let mut max_mag = 0.0f32;
+    for (bi, &center_freq) in BAND_FREQS.iter().enumerate() {
+        let mut band_peak = 0.0f32;
+        for &ratio in &SUB_RATIOS {
+            let freq = (center_freq * ratio).min(7600.0);
+            let omega = 2.0 * std::f32::consts::PI * freq / sr;
+            let coeff = 2.0 * omega.cos();
+            let mut s_prev = 0.0f32;
+            let mut s_prev2 = 0.0f32;
+            for (i, &raw) in samples.iter().take(win_len).enumerate() {
+                let w = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * (i as f32) / win_f).cos());
+                let x = ((raw as f32) / 32768.0 - mean) * w;
+                let s = x + coeff * s_prev - s_prev2;
+                s_prev2 = s_prev;
+                s_prev = s;
+            }
+            let power = (s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2).max(0.0);
+            let mag = (power.sqrt() / win_f.max(1.0)) * BAND_GAINS[bi];
+            if mag > band_peak {
+                band_peak = mag;
+            }
         }
-        let power = (s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2).max(0.0);
-        let mag = (power.sqrt() / norm.max(1.0)) * BAND_GAINS[bi];
-        bands[bi] = ((mag - 0.008).max(0.0) * 1.45).powf(0.68).clamp(0.0, 1.0);
+        raw_mags[bi] = band_peak;
+        if band_peak > max_mag {
+            max_mag = band_peak;
+        }
+    }
+
+    let mut bands = [0.0f32; 8];
+    if max_mag > 1e-6 {
+        let sidelobe_gate = max_mag * 0.06;
+        for bi in 0..8 {
+            let rel = (raw_mags[bi] / max_mag).clamp(0.0, 1.0);
+            let sidelobe_atten = if raw_mags[bi] < sidelobe_gate {
+                (raw_mags[bi] / (sidelobe_gate + 1e-8)).powi(2)
+            } else {
+                1.0
+            };
+            let shape = (0.16 + 0.84 * rel.powf(0.72)) * sidelobe_atten;
+            bands[bi] = (level * shape).clamp(0.0, 1.0);
+        }
     }
     (level, bands)
 }
@@ -1701,8 +1738,8 @@ impl VoiceEngine {
 
             push_ev(VoiceWorkerEvent::Listening {
                 session_id: sid,
-                level: 0.04,
-                bands: [0.04; 8],
+                level: 0.0,
+                bands: [0.0; 8],
                 duration_ms: 0,
             });
 

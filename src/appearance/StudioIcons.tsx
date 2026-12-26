@@ -73,6 +73,21 @@ export function BlurGlyph({ blurPx }: { blurPx: number }) {
 }
 
 /** Reactive opacity checkerboard glyph: foreground glass sheet responds live to alpha (0..1) */
+/** Reactive acoustic amplitude glyph: peak bars expand dynamically with scalePct (40..200%) */
+export function WaveScaleGlyph({ scalePct, accent = "var(--kb-cyan)" }: { scalePct: number; accent?: string }) {
+  const norm = Math.max(0, Math.min(1, (scalePct - 40) / 160));
+  const midH = Number((4.2 + norm * 8.6).toFixed(2));
+  const sideH = Number((2.6 + norm * 5.2).toFixed(2));
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="kb-glyph">
+      <line x1="2" y1="8" x2="14" y2="8" stroke="currentColor" strokeOpacity="0.24" strokeWidth="1" />
+      <line x1="4" y1={8 - sideH * 0.5} x2="4" y2={8 + sideH * 0.5} stroke={accent} strokeWidth="1.6" strokeLinecap="round" />
+      <line x1="8" y1={8 - midH * 0.5} x2="8" y2={8 + midH * 0.5} stroke={accent} strokeWidth="1.8" strokeLinecap="round" />
+      <line x1="12" y1={8 - sideH * 0.5} x2="12" y2={8 + sideH * 0.5} stroke={accent} strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 export function OpacityGlyph({ alpha, accent = "var(--kb-mint)" }: { alpha: number; accent?: string }) {
   const a = Math.max(0.08, Math.min(0.95, alpha));
   return (

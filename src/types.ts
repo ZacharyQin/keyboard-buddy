@@ -193,6 +193,8 @@ export interface VoiceSettingsState {
   physicalShortcut: VoicePhysicalShortcutId;
   waveformEnabled: boolean;
   waveformOpacityPct?: number;
+  waveformScalePct?: number;
+  waveformColor?: string;
   hasApiKey: boolean;
   apiKeyPreview: string;
   devRecordingEnabled?: boolean;
@@ -213,6 +215,8 @@ export interface VoiceConfigPatch {
   physicalShortcut?: VoicePhysicalShortcutId;
   waveformEnabled?: boolean;
   waveformOpacityPct?: number;
+  waveformScalePct?: number;
+  waveformColor?: string;
   devRecordingEnabled?: boolean;
 }
 

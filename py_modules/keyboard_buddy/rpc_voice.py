@@ -81,6 +81,18 @@ def normalize_voice_state(paths: KBPaths, state: dict[str, Any]) -> dict[str, An
         raw_opacity = 38
     waveform_opacity_pct = max(10, min(100, raw_opacity))
 
+    try:
+        raw_scale = int(v.get("waveformScalePct", 100))
+    except (TypeError, ValueError):
+        raw_scale = 100
+    waveform_scale_pct = max(40, min(200, raw_scale))
+
+    raw_color = str(v.get("waveformColor") or "theme").strip().lower()
+    if raw_color != "theme" and not (len(raw_color) == 7 and raw_color.startswith("#") and all(c in "0123456789abcdef" for c in raw_color[1:])):
+        waveform_color = "theme"
+    else:
+        waveform_color = raw_color
+
     from .bundles import is_voice_offline_bundle_ready
 
     has_key, preview = _read_voice_secret_preview(paths)
@@ -109,6 +121,8 @@ def normalize_voice_state(paths: KBPaths, state: dict[str, Any]) -> dict[str, An
         "physicalShortcut": shortcut,
         "waveformEnabled": bool(v.get("waveformEnabled", True)),
         "waveformOpacityPct": waveform_opacity_pct,
+        "waveformScalePct": waveform_scale_pct,
+        "waveformColor": waveform_color,
         "hasApiKey": has_key,
         "apiKeyPreview": preview,
         "devRecordingEnabled": bool(v.get("devRecordingEnabled", False)),
@@ -159,6 +173,15 @@ async def set_voice_config(host: HostContext, patch: dict[str, Any]) -> None:
             merged["waveformOpacityPct"] = max(10, min(100, int(p["waveformOpacityPct"])))
         except (TypeError, ValueError):
             pass
+    if "waveformScalePct" in p and p["waveformScalePct"] is not None:
+        try:
+            merged["waveformScalePct"] = max(40, min(200, int(p["waveformScalePct"])))
+        except (TypeError, ValueError):
+            pass
+    if "waveformColor" in p and p["waveformColor"] is not None:
+        rc = str(p["waveformColor"]).strip().lower()
+        if rc == "theme" or (len(rc) == 7 and rc.startswith("#") and all(c in "0123456789abcdef" for c in rc[1:])):
+            merged["waveformColor"] = rc
 
     if "apiKey" in p and p["apiKey"] is not None:
         raw_key = str(p["apiKey"]).strip()

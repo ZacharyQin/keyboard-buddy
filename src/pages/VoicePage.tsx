@@ -28,9 +28,15 @@ import {
   SpaceScrubGlyph,
   VoiceDockIcon,
   VoiceHoldKeyGlyph,
+  WaveScaleGlyph,
 } from "../appearance/StudioIcons";
-import { DEFAULT_APPEARANCE_CONFIG } from "../appearance/themes";
-import { DEFAULT_VOICE_WAVEFORM_OPACITY_PCT } from "../voice/voice-waveform";
+import { DEFAULT_APPEARANCE_CONFIG, resolveOskTheme } from "../appearance/themes";
+import {
+  DEFAULT_VOICE_WAVEFORM_COLOR,
+  DEFAULT_VOICE_WAVEFORM_OPACITY_PCT,
+  DEFAULT_VOICE_WAVEFORM_SCALE_PCT,
+  normalizeVoiceWaveformColor,
+} from "../voice/voice-waveform";
 import {
   installBundle,
   listVoiceModels,
@@ -80,6 +86,20 @@ const FALLBACK_SPEECH_MODELS: Record<VoiceProviderId, VoiceRemoteModelItem[]> = 
   ],
 };
 
+
+const VOICE_WAVE_COLOR_SWATCHES: Array<{
+  id: string;
+  hex?: string;
+  labelKey: Parameters<typeof t>[0];
+}> = [
+  { id: "theme", labelKey: "voiceWaveColorTheme" },
+  { id: "#62d9f5", hex: "#62d9f5", labelKey: "voiceWaveColorCyan" },
+  { id: "#52e5a8", hex: "#52e5a8", labelKey: "voiceWaveColorMint" },
+  { id: "#c2a5ff", hex: "#c2a5ff", labelKey: "voiceWaveColorViolet" },
+  { id: "#f4b266", hex: "#f4b266", labelKey: "voiceWaveColorAmber" },
+  { id: "#ff7a8a", hex: "#ff7a8a", labelKey: "voiceWaveColorCoral" },
+  { id: "#eef6ff", hex: "#eef6ff", labelKey: "voiceWaveColorIce" },
+];
 
 const DEMO_DURATION_MS: Record<Exclude<VoiceStudioDemoMode, "idle">, number> = {
   listening: 2200,
@@ -132,8 +152,17 @@ export function VoicePage({
   const [liveOpacityPct, setLiveOpacityPct] = useState(
     voice?.waveformOpacityPct ?? DEFAULT_VOICE_WAVEFORM_OPACITY_PCT,
   );
+  const [liveScalePct, setLiveScalePct] = useState(
+    voice?.waveformScalePct ?? DEFAULT_VOICE_WAVEFORM_SCALE_PCT,
+  );
+  const [liveWaveColor, setLiveWaveColor] = useState(() =>
+    normalizeVoiceWaveformColor(voice?.waveformColor),
+  );
   const opacityCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scaleCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastWavePreviewAtRef = useRef(0);
+  const resolvedThemeWaveHex = useMemo(() => resolveOskTheme(draftAppearance).waveformHex, [draftAppearance]);
+  const effectiveWaveAccentHex = liveWaveColor !== DEFAULT_VOICE_WAVEFORM_COLOR ? liveWaveColor : resolvedThemeWaveHex;
 
   const [baseUrl, setBaseUrl] = useState(voice?.baseUrl ?? "https://api.openai.com/v1");
   const [model, setModel] = useState(voice?.model ?? "gpt-4o-mini-transcribe");
@@ -168,6 +197,9 @@ export function VoicePage({
       if (opacityCommitTimerRef.current !== null) {
         clearTimeout(opacityCommitTimerRef.current);
       }
+      if (scaleCommitTimerRef.current !== null) {
+        clearTimeout(scaleCommitTimerRef.current);
+      }
       if (playingResetTimerRef.current !== null) {
         clearTimeout(playingResetTimerRef.current);
       }
@@ -180,6 +212,18 @@ export function VoicePage({
       setLiveOpacityPct(voice.waveformOpacityPct);
     }
   }, [voice?.waveformOpacityPct]);
+
+  useEffect(() => {
+    if (voice?.waveformScalePct !== undefined) {
+      setLiveScalePct(voice.waveformScalePct);
+    }
+  }, [voice?.waveformScalePct]);
+
+  useEffect(() => {
+    if (voice?.waveformColor !== undefined) {
+      setLiveWaveColor(normalizeVoiceWaveformColor(voice.waveformColor));
+    }
+  }, [voice?.waveformColor]);
 
   useEffect(() => {
     if (voice?.baseUrl !== undefined) setBaseUrl(voice.baseUrl);
@@ -332,6 +376,25 @@ export function VoicePage({
       opacityCommitTimerRef.current = null;
       void runAction(() => setVoiceConfig({ waveformOpacityPct: nextPct }));
     }, 170);
+  };
+
+  const handleScaleScrub = (nextPct: number) => {
+    setLiveScalePct(nextPct);
+    triggerStageDemo("listening", "wave_listening", 420);
+    if (scaleCommitTimerRef.current !== null) {
+      clearTimeout(scaleCommitTimerRef.current);
+    }
+    scaleCommitTimerRef.current = setTimeout(() => {
+      scaleCommitTimerRef.current = null;
+      void runAction(() => setVoiceConfig({ waveformScalePct: nextPct }));
+    }, 170);
+  };
+
+  const handleSelectWaveColor = (nextColor: string) => {
+    const clean = normalizeVoiceWaveformColor(nextColor);
+    setLiveWaveColor(clean);
+    triggerStageDemo("listening", "wave_listening", 0, true);
+    void runAction(() => setVoiceConfig({ waveformColor: clean }));
   };
 
   const selectVoiceMode = (nextMode: VoiceModeId) => {
@@ -673,6 +736,8 @@ export function VoicePage({
           enabled: voiceEnabled,
           waveformEnabled,
           waveformOpacityPct: liveOpacityPct,
+          waveformScalePct: liveScalePct,
+          waveformColor: liveWaveColor,
           holdKey,
           physicalShortcut,
           spaceCursorEnabled,
@@ -859,9 +924,25 @@ export function VoicePage({
 
               <LockedSection locked={!waveformEnabled} reason={t("lockNeedWaveformOn")}>
                 <div className="kb-u-col kb-u-gap-6">
-                  <FocusGrid focusable={Boolean(state && voiceEnabled && waveformEnabled)}>
+                  <FocusGrid className="kb-studio-grid-2" focusable={Boolean(state && voiceEnabled && waveformEnabled)}>
                     <KbSliderTile
-                      icon={<OpacityGlyph alpha={liveOpacityPct / 100} />}
+                      icon={<WaveScaleGlyph scalePct={liveScalePct} accent={effectiveWaveAccentHex} />}
+                      label={t("voiceWaveformScale")}
+                      hint={t("voiceWaveformScaleHint")}
+                      value={liveScalePct}
+                      min={40}
+                      max={200}
+                      step={10}
+                      unit="%"
+                      defaultValue={DEFAULT_VOICE_WAVEFORM_SCALE_PCT}
+                      disabled={!state}
+                      onPreviewFocus={() => {
+                        triggerStageDemo("listening", "wave_listening", 360);
+                      }}
+                      onChange={handleScaleScrub}
+                    />
+                    <KbSliderTile
+                      icon={<OpacityGlyph alpha={liveOpacityPct / 100} accent={effectiveWaveAccentHex} />}
                       label={t("voiceWaveformOpacity")}
                       hint={t("voiceWaveformOpacityHint")}
                       value={liveOpacityPct}
@@ -877,6 +958,45 @@ export function VoicePage({
                       onChange={handleOpacityScrub}
                     />
                   </FocusGrid>
+
+                  <div className="kb-wave-audition-bar" style={{ flexWrap: "wrap" }}>
+                    <span className="kb-wave-audition-label">
+                      <i className="kb-swatch-dot" style={{ background: effectiveWaveAccentHex }} />
+                      <span>{t("voiceWaveformColorLabel")}</span>
+                    </span>
+                    <FocusGrid
+                      style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}
+                      focusable={Boolean(state && voiceEnabled && waveformEnabled)}
+                    >
+                      {VOICE_WAVE_COLOR_SWATCHES.map((sw) => {
+                        const isAct = liveWaveColor === sw.id;
+                        const dotBg =
+                          sw.id === "theme"
+                            ? `linear-gradient(135deg, ${resolvedThemeWaveHex} 0%, #52e5a8 100%)`
+                            : sw.hex!;
+                        return (
+                          <LockableFocusable
+                            key={sw.id}
+                            noFocusRing
+                            className={`kb-color-chip${isAct ? " active" : ""}`}
+                            onGamepadFocus={() => {
+                              if (waveformEnabled) triggerStageDemo("listening", "wave_listening", 320);
+                            }}
+                            onFocus={() => {
+                              if (waveformEnabled) triggerStageDemo("listening", "wave_listening", 320);
+                            }}
+                            onActivate={() => handleSelectWaveColor(sw.id)}
+                            onOKButton={() => handleSelectWaveColor(sw.id)}
+                            onClick={() => handleSelectWaveColor(sw.id)}
+                            onOKActionDescription={t(sw.labelKey)}
+                          >
+                            <i className="kb-swatch-dot" style={{ background: dotBg }} />
+                            {t(sw.labelKey)}
+                          </LockableFocusable>
+                        );
+                      })}
+                    </FocusGrid>
+                  </div>
 
                   <div className="kb-wave-audition-bar">
                     <span className="kb-wave-audition-label">
