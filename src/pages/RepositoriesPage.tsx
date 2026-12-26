@@ -23,6 +23,7 @@ import {
   TextInputField,
   ToggleRow,
 } from "../components";
+import { LexiconSparkIcon } from "../FeatureIcons";
 import { t } from "../i18n";
 import { formatBytes } from "../oskState";
 import type { PhraseItem, PluginState, RepoItem } from "../types";
@@ -287,6 +288,7 @@ export function RepositoriesPage({
           }
         >
           <ToggleRow
+            icon={<LexiconSparkIcon active={Boolean(state.enabled)} />}
             title={t("repoEnabled")}
             description={t("repoEnabledDesc")}
             checked={Boolean(state.enabled)}

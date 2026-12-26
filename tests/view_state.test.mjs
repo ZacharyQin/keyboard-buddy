@@ -49,14 +49,18 @@ test("v2.7 orthogonal 4-pillar & 5-tab Lexicon UI invariants", () => {
   assert.match(layoutCss, /\.kb-qam \.kb-qam-action-row/);
 
   const qam = fs.readFileSync(path.join(rootDir, "src/qam/QuickPanel.tsx"), "utf8");
-  assert.match(qam, /qamFloatingEnable/);
-  assert.match(qam, /spaceCursorEnable/);
-  assert.match(qam, /voiceEnable/);
-  assert.match(qam, /qamSwipeEnable/);
+  assert.match(qam, /FloatingOskIcon/);
+  assert.match(qam, /SpaceCursorIcon/);
+  assert.match(qam, /VoiceWaveIcon/);
+  assert.match(qam, /SwipeTrailIcon/);
+  assert.match(qam, /LexiconSparkIcon/);
   assert.match(qam, /bootstrapCoreEngine/);
-  assert.doesNotMatch(qam, /QamDetailSheet|swipeTraceEnable|kb-nav-pills/);
-  assert.match(qam, /state && coreReady &&[\s\S]*?title=\{t\("qamDetails"\)\}/);
+  assert.doesNotMatch(qam, /QamDetailSheet|swipeTraceEnable|kb-nav-pills|qamDetails/);
   assert.match(qam, /t\("qamSettingsBtn"\)/);
+
+  const icons = fs.readFileSync(path.join(rootDir, "src/FeatureIcons.tsx"), "utf8");
+  assert.match(icons, /kb-ficon is-on/);
+  assert.match(icons, /kb-ficon is-off/);
 
   const swipe = fs.readFileSync(path.join(rootDir, "src/pages/SwipePage.tsx"), "utf8");
   assert.match(swipe, /swipe-ctc-encoder/);

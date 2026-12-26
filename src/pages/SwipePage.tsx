@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { FaBolt, FaDownload, FaGamepad, FaHandPointer, FaMagic, FaTrashAlt } from "react-icons/fa";
+import { FaDownload, FaMagic, FaTrashAlt } from "react-icons/fa";
+import { DualPadIcon, EnglishLexiconIcon, NeuralEncoderIcon, SwipeTrailIcon, TouchGlideIcon } from "../FeatureIcons";
 import { installBundle, removeBundle, setBundleEnabled, setSwipeConfig } from "../backend";
 import { ActionButton, Card, confirmDestructive, FocusGrid, StatusPill, ToggleRow } from "../components";
 import { t } from "../i18n";
@@ -100,7 +101,7 @@ export function SwipePage({
       >
         <FocusGrid className="kb-studio-grid-2" focusable={Boolean(state)}>
           <ToggleRow
-            icon={<FaBolt />}
+            icon={<SwipeTrailIcon active={Boolean(swipe?.enabled)} />}
             title={t("swipeMaster")}
             description={t("swipeMasterDesc")}
             checked={Boolean(swipe?.enabled)}
@@ -108,7 +109,7 @@ export function SwipePage({
             onChange={(next) => update(next)}
           />
           <ToggleRow
-            icon={<FaHandPointer />}
+            icon={<TouchGlideIcon active={Boolean(swipe?.enabled && swipe?.touchEnabled)} />}
             title={t("swipeTouch")}
             description={t("swipeTouchDesc")}
             checked={Boolean(swipe?.touchEnabled)}
@@ -116,7 +117,7 @@ export function SwipePage({
             onChange={(next) => update(Boolean(swipe?.enabled), next)}
           />
           <ToggleRow
-            icon={<FaGamepad />}
+            icon={<DualPadIcon active={Boolean(swipe?.enabled && swipe?.padsEnabled)} />}
             title={t("swipePads")}
             description={t("swipePadsDesc")}
             checked={Boolean(swipe?.padsEnabled)}
@@ -170,6 +171,7 @@ export function SwipePage({
             <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <ToggleRow
+                  icon={<NeuralEncoderIcon active={ctcEnabled} />}
                   title={t("swipeCtcEnabled")}
                   description={t("swipeCtcDesc")}
                   checked={ctcEnabled}
@@ -221,6 +223,7 @@ export function SwipePage({
             <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <ToggleRow
+                  icon={<EnglishLexiconIcon active={enEnabled} />}
                   title={t("swipeEnglishEnabled")}
                   description={t("swipeStandaloneDesc")}
                   checked={enEnabled}

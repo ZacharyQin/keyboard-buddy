@@ -774,4 +774,76 @@ export const kbLayoutUtilityStyles = `
   pointer-events: none;
   user-select: none;
 }
+
+/* Dual-State & Micro-Animated Feature Icons (zero CPU when QAM/Manager unmounted) */
+.kb-qam .kb-tile-icon,
+.kb-fullpage .kb-tile-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  transition: background 160ms ease, border-color 160ms ease, color 160ms ease, box-shadow 160ms ease;
+}
+.kb-qam .kb-tile-icon.is-on,
+.kb-fullpage .kb-tile-icon.is-on {
+  background: linear-gradient(135deg, rgba(123, 220, 197, 0.2), rgba(98, 217, 245, 0.12));
+  border-color: rgba(123, 220, 197, 0.48);
+  color: var(--kb-mint);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 0 10px rgba(98, 217, 245, 0.12);
+}
+.kb-qam .kb-tile-icon.is-off,
+.kb-fullpage .kb-tile-icon.is-off {
+  background: rgba(255, 255, 255, 0.038);
+  border-color: rgba(255, 255, 255, 0.09);
+  color: rgba(149, 165, 186, 0.72);
+  box-shadow: none;
+}
+@keyframes kbIcoFloat {
+  0%, 100% { transform: translateY(0.7px); }
+  50% { transform: translateY(-1.2px); }
+}
+@keyframes kbIcoCaret {
+  0%, 100% { transform: translateX(-2.6px); }
+  50% { transform: translateX(2.6px); }
+}
+@keyframes kbIcoWave {
+  0%, 100% { opacity: 0.34; transform: scaleY(0.86); }
+  50% { opacity: 1; transform: scaleY(1.06); }
+}
+@keyframes kbIcoTrail {
+  0% { stroke-dashoffset: 24; }
+  100% { stroke-dashoffset: 0; }
+}
+@keyframes kbIcoSparkle {
+  0%, 100% { opacity: 0.48; transform: scale(0.84); }
+  50% { opacity: 1; transform: scale(1.12); }
+}
+.kb-ficon.is-on .kb-ico-float-card {
+  animation: kbIcoFloat 2.4s ease-in-out infinite;
+}
+.kb-ficon.is-on .kb-ico-caret {
+  animation: kbIcoCaret 2.1s ease-in-out infinite;
+}
+.kb-ficon.is-on .kb-ico-wave-l {
+  transform-origin: center;
+  animation: kbIcoWave 1.45s ease-in-out infinite;
+}
+.kb-ficon.is-on .kb-ico-wave-r {
+  transform-origin: center;
+  animation: kbIcoWave 1.45s ease-in-out 0.22s infinite;
+}
+.kb-ficon.is-on .kb-ico-trail-flow {
+  stroke-dasharray: 10 14;
+  animation: kbIcoTrail 1.75s linear infinite;
+}
+.kb-ficon.is-on .kb-ico-trail-tip,
+.kb-ficon.is-on .kb-ico-sparkle {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: kbIcoSparkle 2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .kb-ficon.is-on * {
+    animation: none !important;
+  }
+}
 `;

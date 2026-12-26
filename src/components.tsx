@@ -188,6 +188,7 @@ export function SegmentedSwitch<T extends string>({
 
 export function ToggleRow({
   title,
+  badge,
   description,
   icon,
   checked,
@@ -196,6 +197,7 @@ export function ToggleRow({
   onPreviewFocus,
 }: {
   title: string;
+  badge?: ReactNode;
   description?: string;
   icon?: ReactNode;
   checked: boolean;
@@ -205,10 +207,13 @@ export function ToggleRow({
 }) {
   const inner = (
     <>
-      <div style={{ minWidth: 0, display: "flex", alignItems: "center", gap: 8 }}>
-        {icon && <span className="kb-tile-icon">{icon}</span>}
+      <div style={{ minWidth: 0, display: "flex", alignItems: "center", gap: 9 }}>
+        {icon && <span className={`kb-tile-icon${checked ? " is-on" : " is-off"}`}>{icon}</span>}
         <div style={{ minWidth: 0 }}>
-          <div className="kb-list-title">{title}</div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span className="kb-list-title">{title}</span>
+            {badge}
+          </div>
           {description && <div className="kb-muted">{description}</div>}
         </div>
       </div>

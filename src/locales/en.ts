@@ -462,6 +462,17 @@ export const en = {
   swipeStandaloneDesc: "10,003-word CC-BY-SA-4.0 English vocabulary; works standalone on English OSK without Rime, and enables bilingual swiping when Lexicon is active",
   phraseSectionTitle: "Personal Phrases",
   phraseInactiveHint: "Saved independently; takes effect once Lexicon is enabled",
+  qamShortFloat: "Floating OSK",
+  qamShortCursor: "Space Cursor",
+  qamShortVoice: "Voice Input",
+  qamShortSwipe: "Swipe Input",
+  qamShortLexicon: "Lexicon",
+  qamTagLocal: "Offline",
+  qamTagOnline: "Online",
+  qamTagUnset: "Unset",
+  qamTagNoDict: "No dict",
+  qamTagBilingual: "ZH/EN",
+  qamTagPinyin: "Pinyin",
 } as const;
 
 export type MessageKey = keyof typeof en;
