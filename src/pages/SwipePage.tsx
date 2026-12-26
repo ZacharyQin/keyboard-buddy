@@ -101,9 +101,9 @@ export function SwipePage({
         title={t("swipeMaster")}
         right={
           <div className="kb-u-row kb-u-wrap kb-u-gap-6">
-            <StatusPill ok={enEnabled}>
-              {enEnabled ? t("swipeEnglishReadyPill") : t("swipeEnglishOffPill")}
-            </StatusPill>
+            {enEnabled && (
+              <StatusPill ok>{t("swipeEnglishReadyPill")}</StatusPill>
+            )}
             <StatusPill ok={rimeActive}>
               {rimeActive ? t("swipePinyinLinked") : t("swipePinyinUnlinked")}
             </StatusPill>

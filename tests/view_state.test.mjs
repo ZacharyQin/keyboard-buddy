@@ -286,4 +286,8 @@ test("input engine rename, QAM ordering, repo update wiring, and 5-stage offline
   assert.match(voicePage, /OfflineSelfTestIcon/);
   assert.match(voicePage, /is-active-stage/);
   assert.match(voicePage, /is-stage-released/);
+
+  // SwipePage top-right omits redundant '英文词库 · 未启用' pill when English lexicon is off
+  const swipePage = fs.readFileSync(new URL("../src/pages/SwipePage.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(swipePage, /swipeEnglishOffPill/);
 });
