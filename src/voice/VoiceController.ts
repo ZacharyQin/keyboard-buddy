@@ -208,7 +208,7 @@ export class VoiceController {
   }
 
   private handleVoiceEvent(evt: VoiceStateEvent): void {
-    if (this.disposed) return;
+    if (this.disposed || evt.stageOnly) return;
     this.waveform.onVoiceEvent(evt, this.waveformEnabled);
     if (evt.phase === "committed" && evt.text && !evt.committedViaIbus) {
       const targetBinding = this.activeVoiceBinding ?? Array.from(this.attached.values())[0]?.binding;

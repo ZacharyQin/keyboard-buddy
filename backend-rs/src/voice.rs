@@ -1589,6 +1589,7 @@ pub struct VoiceEngine {
     active: Option<ActiveSessionControl>,
     pub phase: &'static str,
     pub current_session_id: u64,
+    last_stage_session_id: u64,
 }
 
 impl Default for VoiceEngine {
@@ -1623,6 +1624,7 @@ impl VoiceEngine {
             active: None,
             phase: "idle",
             current_session_id: 0,
+            last_stage_session_id: 0,
         }
     }
 
@@ -1678,12 +1680,27 @@ impl VoiceEngine {
         events
     }
 
+    pub fn is_stage_session(&self, session_id: u64) -> bool {
+        session_id != 0 && self.last_stage_session_id == session_id
+    }
+
     pub fn start_session(
         &mut self,
         paths: &KBPaths,
         sensitive: bool,
         input_ctx: VoiceInputContext,
         synthetic_pcm: Option<Vec<i16>>,
+    ) -> Value {
+        self.start_session_for_source(paths, sensitive, input_ctx, synthetic_pcm, false)
+    }
+
+    pub fn start_session_for_source(
+        &mut self,
+        paths: &KBPaths,
+        sensitive: bool,
+        input_ctx: VoiceInputContext,
+        synthetic_pcm: Option<Vec<i16>>,
+        stage_only: bool,
     ) -> Value {
         if sensitive {
             return json!({"ok": false, "error": "Voice dictation disabled in password/sensitive fields"});
@@ -1703,6 +1720,9 @@ impl VoiceEngine {
         }
 
         let sid = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        if stage_only {
+            self.last_stage_session_id = sid;
+        }
         let stop_flag = Arc::new(AtomicBool::new(false));
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.current_session_id = sid;
@@ -1784,9 +1804,9 @@ impl VoiceEngine {
                 }
                 drop(pulse); // Immediately close microphone handle when user releases PTT!
             } else {
-                // Fallback to pw-record stdout pipe if libpulse-simple.so.0 is unavailable
-                let mut child = match Command::new("pw-record")
-                    .args(["--format=s16", "--rate=16000", "--channels=1", "-"])
+                // Fallback to parecord raw stdout pipe if libpulse-simple.so.0 is unavailable
+                let mut child = match Command::new("parecord")
+                    .args(["--raw", "--format=s16le", "--rate=16000", "--channels=1"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())

@@ -1,5 +1,6 @@
 import { Focusable, NavEntryPositionPreferences, TextField } from "@decky/ui";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { voiceCancel, voiceStart, voiceStop } from "../backend.ts";
 import { kbApp } from "../effect/live.ts";
 import { useSimulatorController } from "../effect/react.ts";
 import { getLocale, t } from "../i18n.ts";
@@ -59,6 +60,7 @@ export type VoiceStudioDemoMode = "idle" | "listening" | "transcribing" | "sweep
 
 export interface VoiceStudioStageProps {
   enabled: boolean;
+  ready?: boolean;
   waveformEnabled: boolean;
   waveformOpacityPct: number;
   waveformScalePct?: number;
@@ -161,9 +163,14 @@ export function SimulatedOskPreview({
   const [simPreedit, setSimPreedit] = useState("");
   const [simCands, setSimCands] = useState<string[]>([]);
   const [imeExpanded, setImeExpanded] = useState(false);
-  const [typedText, setTypedText] = useState(() => (voiceStudio ? t("voiceStageSampleText") : ""));
+  const isLiveVoiceReady = Boolean(voiceStudio?.enabled && voiceStudio?.ready);
+  const [typedText, setTypedText] = useState(() =>
+    voiceStudio && !isLiveVoiceReady ? t("voiceStageSampleText") : "",
+  );
   const [pressedTapKey, setPressedTapKey] = useState("");
+  const [heldStageVoiceKey, setHeldStageVoiceKey] = useState("");
   const [isSimSpaceScrubbing, setIsSimSpaceScrubbing] = useState(false);
+  const stageVoiceActiveRef = useRef(false);
   const voiceRendererRef = useRef<VoiceBorderWaveformRenderer | null>(null);
   const voiceDemoSessionRef = useRef(100);
   const voiceDemoTimersRef = useRef<{
@@ -215,11 +222,29 @@ export function SimulatedOskPreview({
       if (simVoiceHoldTimerRef.current !== null) clearTimeout(simVoiceHoldTimerRef.current);
       if (simSpaceTimerRef.current !== null) clearTimeout(simSpaceTimerRef.current);
       if (simResizeIdleRef.current !== null) clearTimeout(simResizeIdleRef.current);
+      if (stageVoiceActiveRef.current) {
+        stageVoiceActiveRef.current = false;
+        void voiceCancel().catch(() => {});
+      }
       clearVoiceDemoTimers(false);
       voiceRendererRef.current?.dispose();
       voiceRendererRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    if (!isLiveVoiceReady) return;
+    setTypedText((prev) => {
+      if (
+        prev === t("voiceStageSampleText") ||
+        prev === t("voiceStageSampleCommit1") ||
+        prev === t("voiceStageSampleCommit2")
+      ) {
+        return "";
+      }
+      return prev;
+    });
+  }, [isLiveVoiceReady]);
 
   const hasVoiceStudio = Boolean(voiceStudio);
   useEffect(() => {
@@ -253,8 +278,124 @@ export function SimulatedOskPreview({
   }, [voiceStudio?.waveformOpacityPct, voiceStudio?.waveformScalePct, voiceStudio?.waveformColor]);
 
   useEffect(() => {
+    if (!hasVoiceStudio) return;
+    const unsub = kbApp.subscribeVoiceState((evt) => {
+      if (!evt.stageOnly && !stageVoiceActiveRef.current) return;
+      clearVoiceDemoTimers(false);
+      voiceRendererRef.current?.onVoiceEvent(evt, Boolean(voiceStudio?.waveformEnabled));
+      if (evt.phase === "committed") {
+        stageVoiceActiveRef.current = false;
+        setHeldStageVoiceKey("");
+        if (evt.text) {
+          setTypedText((prev) => appendCommittedWord(prev, evt.text!));
+        }
+      } else if (evt.phase === "idle" || evt.phase === "error") {
+        stageVoiceActiveRef.current = false;
+        setHeldStageVoiceKey("");
+      }
+    });
+    return () => unsub();
+  }, [hasVoiceStudio, voiceStudio?.waveformEnabled]);
+
+  const startStageVoice = (source: string, heldKeyId = "") => {
+    clearVoiceDemoTimers(false);
+    if (heldKeyId) setHeldStageVoiceKey(heldKeyId);
     const renderer = voiceRendererRef.current;
-    if (!voiceStudio || !renderer || simVoiceHoldLatchedRef.current) return;
+    if (isLiveVoiceReady) {
+      if (stageVoiceActiveRef.current) return;
+      stageVoiceActiveRef.current = true;
+      if (renderer && voiceStudio?.waveformEnabled) {
+        renderer.onVoiceEvent(
+          { phase: "listening", sessionId: 0, stageOnly: true, level: 0, bands: [0, 0, 0, 0, 0, 0, 0, 0] },
+          true,
+        );
+      }
+      void voiceStart(source, false, "prose")
+        .then((res) => {
+          if (res && !res.ok) {
+            stageVoiceActiveRef.current = false;
+            setHeldStageVoiceKey("");
+            renderer?.onVoiceEvent(
+              { phase: "error", sessionId: 0, stageOnly: true, error: res.error || "Voice unavailable" },
+              Boolean(voiceStudio?.waveformEnabled),
+            );
+          }
+        })
+        .catch(() => {
+          stageVoiceActiveRef.current = false;
+          setHeldStageVoiceKey("");
+        });
+      return;
+    }
+    if (renderer && voiceStudio?.waveformEnabled) {
+      const sid = (voiceDemoSessionRef.current += 1);
+      let step = 0;
+      const first = makeSimSpeechFrame(step++);
+      renderer.onVoiceEvent(
+        { phase: "listening", sessionId: sid, level: first.level, bands: first.bands },
+        true,
+      );
+      voiceDemoTimersRef.current.intervalId = setInterval(() => {
+        const f = makeSimSpeechFrame(step++);
+        renderer.onVoiceEvent(
+          { phase: "listening", sessionId: sid, level: f.level, bands: f.bands },
+          true,
+        );
+      }, 45);
+    }
+  };
+
+  const stopStageVoice = () => {
+    setHeldStageVoiceKey("");
+    if (stageVoiceActiveRef.current) {
+      void voiceStop().catch(() => {
+        stageVoiceActiveRef.current = false;
+      });
+      return;
+    }
+    clearVoiceDemoTimers(true);
+    if (!isLiveVoiceReady) {
+      const renderer = voiceRendererRef.current;
+      const sid = voiceDemoSessionRef.current;
+      const samplePhrase = t(
+        simVoiceCommitToggleRef.current ? "voiceStageSampleCommit2" : "voiceStageSampleCommit1",
+      );
+      simVoiceCommitToggleRef.current = !simVoiceCommitToggleRef.current;
+      if (renderer && voiceStudio?.waveformEnabled) {
+        renderer.onVoiceEvent({ phase: "transcribing", sessionId: sid }, true);
+        voiceDemoTimersRef.current.timeoutIds.push(
+          setTimeout(() => {
+            setTypedText((prev) => appendCommittedWord(prev, samplePhrase));
+            renderer.onVoiceEvent(
+              {
+                phase: "committed",
+                sessionId: sid,
+                text: samplePhrase,
+                bands: [0.72, 0.88, 0.94, 0.8, 0.86, 0.72, 0.62, 0.54],
+              },
+              true,
+            );
+          }, 340),
+        );
+      } else {
+        setTypedText((prev) => appendCommittedWord(prev, samplePhrase));
+      }
+    }
+  };
+
+  const cancelStageVoice = () => {
+    setHeldStageVoiceKey("");
+    simVoiceHoldLatchedRef.current = false;
+    if (stageVoiceActiveRef.current) {
+      stageVoiceActiveRef.current = false;
+      void voiceCancel().catch(() => {});
+    }
+    clearVoiceDemoTimers(true);
+  };
+
+  useEffect(() => {
+    const renderer = voiceRendererRef.current;
+    if (!voiceStudio || !renderer || simVoiceHoldLatchedRef.current || stageVoiceActiveRef.current) return;
     clearVoiceDemoTimers(false);
     const sid = (voiceDemoSessionRef.current += 1);
 
@@ -1047,24 +1188,7 @@ export function SimulatedOskPreview({
         simVoiceHoldTimerRef.current = null;
         if (!swipeSessionRef.current?.active || swipeSessionRef.current.claimed) return;
         simVoiceHoldLatchedRef.current = true;
-        clearVoiceDemoTimers(false);
-        const renderer = voiceRendererRef.current;
-        if (renderer) {
-          const sid = (voiceDemoSessionRef.current += 1);
-          let step = 0;
-          const first = makeSimSpeechFrame(step++);
-          renderer.onVoiceEvent(
-            { phase: "listening", sessionId: sid, level: first.level, bands: first.bands },
-            Boolean(voiceStudio.waveformEnabled),
-          );
-          voiceDemoTimersRef.current.intervalId = setInterval(() => {
-            const f = makeSimSpeechFrame(step++);
-            renderer.onVoiceEvent(
-              { phase: "listening", sessionId: sid, level: f.level, bands: f.bands },
-              Boolean(voiceStudio.waveformEnabled),
-            );
-          }, 45);
-        }
+        startStageVoice("stage_touch", k);
       }, VOICE_KEY_HOLD_MS);
     }
 
@@ -1215,32 +1339,7 @@ export function SimulatedOskPreview({
 
     if (simVoiceHoldLatchedRef.current) {
       simVoiceHoldLatchedRef.current = false;
-      clearVoiceDemoTimers(false);
-      const renderer = voiceRendererRef.current;
-      const sid = voiceDemoSessionRef.current;
-      const samplePhrase = t(
-        simVoiceCommitToggleRef.current ? "voiceStageSampleCommit2" : "voiceStageSampleCommit1",
-      );
-      simVoiceCommitToggleRef.current = !simVoiceCommitToggleRef.current;
-      if (renderer && voiceStudio?.waveformEnabled) {
-        renderer.onVoiceEvent({ phase: "transcribing", sessionId: sid }, true);
-        voiceDemoTimersRef.current.timeoutIds.push(
-          setTimeout(() => {
-            setTypedText((prev) => appendCommittedWord(prev, samplePhrase));
-            renderer.onVoiceEvent(
-              {
-                phase: "committed",
-                sessionId: sid,
-                text: samplePhrase,
-                bands: [0.72, 0.88, 0.94, 0.8, 0.86, 0.72, 0.62, 0.54],
-              },
-              true,
-            );
-          }, 340),
-        );
-      } else {
-        setTypedText((prev) => appendCommittedWord(prev, samplePhrase));
-      }
+      stopStageVoice();
       return;
     }
 
@@ -1345,6 +1444,12 @@ export function SimulatedOskPreview({
     directScaleY,
     directThumbBias,
     triggerSoftPullPct,
+    isLiveVoiceReady,
+    activeHoldTargetKey,
+    voiceShortcutMode: voiceStudio?.physicalShortcut ?? "off",
+    startStageVoice,
+    stopStageVoice,
+    cancelStageVoice,
     toggleImeExpanded: () => setImeExpanded((prev) => !prev),
     handleSingleKeyTap,
     commitCandidate,
@@ -1367,6 +1472,12 @@ export function SimulatedOskPreview({
     directScaleY,
     directThumbBias,
     triggerSoftPullPct,
+    isLiveVoiceReady,
+    activeHoldTargetKey,
+    voiceShortcutMode: voiceStudio?.physicalShortcut ?? "off",
+    startStageVoice,
+    stopStageVoice,
+    cancelStageVoice,
     toggleImeExpanded: () => setImeExpanded((prev) => !prev),
     handleSingleKeyTap,
     commitCandidate,
@@ -2010,6 +2121,7 @@ export function SimulatedOskPreview({
 
                   const isVoiceArmedKey = Boolean(configuredHoldSimKey && k.id === configuredHoldSimKey);
                   const isVoiceSpotlightKey = Boolean(spotlightHoldSimKey && k.id === spotlightHoldSimKey);
+                  const isVoiceHeldKey = Boolean(heldStageVoiceKey && k.id === heldStageVoiceKey);
                   const isSpaceKey = k.id === " ";
                   const isSpaceSpotlightKey = Boolean(isSpaceKey && voiceStudio?.spotlight === "space_cursor");
 
@@ -2031,18 +2143,27 @@ export function SimulatedOskPreview({
                           {t("voiceStageHoldCallout")}
                         </div>
                       )}
+                      {(isVoiceSpotlightKey || isVoiceHeldKey) && (
+                        <span
+                          className={`kb-sim-voice-key-ripple${isVoiceHeldKey ? " is-live-hold" : ""}`}
+                          style={{ borderRadius: `${simRadius}px` }}
+                          aria-hidden="true"
+                        />
+                      )}
                       <div
-                        className={`kb-sim-keycap${isVoiceArmedKey ? " is-sim-voice-armed" : ""}${isVoiceSpotlightKey ? " is-sim-voice-spotlight" : ""}${isSpaceKey ? " is-sim-space-key" : ""}${isSpaceSpotlightKey ? " is-sim-space-spotlight" : ""}`}
+                        className={`kb-sim-keycap${isVoiceArmedKey ? " is-sim-voice-armed" : ""}${isVoiceSpotlightKey ? " is-sim-voice-spotlight" : ""}${isVoiceHeldKey ? " is-sim-voice-held" : ""}${isSpaceKey ? " is-sim-space-key" : ""}${isSpaceSpotlightKey ? " is-sim-space-spotlight" : ""}`}
                         style={{
                           position: "relative",
                           borderRadius: `${simRadius}px`,
-                          background: isTapPressed
-                            ? pointerKeyFill
-                            : isShiftActive
-                              ? rgbaString(theme.accentRgb, 0.34)
-                              : k.meta
-                                ? metaKeyFill
-                                : keyFill,
+                          background: isVoiceHeldKey
+                            ? metaKeyFill
+                            : isTapPressed
+                              ? pointerKeyFill
+                              : isShiftActive
+                                ? rgbaString(theme.accentRgb, 0.34)
+                                : k.meta
+                                  ? metaKeyFill
+                                  : keyFill,
                           borderColor: isTapPressed || isShiftActive ? theme.accentHex : keyBorder,
                           color: theme.keyTextHex,
                           fontSize: `${k.meta ? simModFontPx : rIdx === 0 ? simNumFontPx : simKeyFontPx}px`,

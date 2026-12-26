@@ -356,7 +356,7 @@ export function VoicePage({
   const switchDock = (nextDock: VoiceStudioDockId) => {
     setDock(nextDock);
     if (nextDock === "trigger") {
-      triggerStageDemo("listening", defaultSpotlightForHoldKey(holdKey));
+      triggerStageDemo("idle", defaultSpotlightForHoldKey(holdKey));
     } else if (nextDock === "wave") {
       triggerStageDemo("cycle", "wave_listening", 0, true);
     } else if (nextDock === "cursor") {
@@ -615,11 +615,11 @@ export function VoicePage({
       active: voiceEnabled,
       disabled: !state || !voiceReady,
       icon: <VoiceDockIcon kind="mic" />,
-      onFocusPreview: () => triggerStageDemo("listening", defaultSpotlightForHoldKey(holdKey), 500),
+      onFocusPreview: () => triggerStageDemo("idle", defaultSpotlightForHoldKey(holdKey), 500),
       onToggle: () => {
         if (!voiceReady) return;
         const next = !voiceEnabled;
-        if (next) triggerStageDemo("listening", defaultSpotlightForHoldKey(holdKey));
+        if (next) triggerStageDemo("idle", defaultSpotlightForHoldKey(holdKey));
         else triggerStageDemo("idle", "none");
         void runAction(() => setVoiceConfig({ enabled: next }));
       },
@@ -734,6 +734,7 @@ export function VoicePage({
         onLivePatch={patchAppearanceLive}
         voiceStudio={{
           enabled: voiceEnabled,
+          ready: voiceReady,
           waveformEnabled,
           waveformOpacityPct: liveOpacityPct,
           waveformScalePct: liveScalePct,
@@ -822,10 +823,10 @@ export function VoicePage({
                 {holdCards.map((item) => {
                   const isAct = holdKey === item.id;
                   const previewThis = () => {
-                    triggerStageDemo(item.id === "off" ? "idle" : "listening", item.spot, 380);
+                    triggerStageDemo("idle", item.spot, 200);
                   };
                   const selectThis = () => {
-                    triggerStageDemo(item.id === "off" ? "idle" : "listening", item.spot);
+                    triggerStageDemo("idle", item.spot);
                     void runAction(() => setVoiceConfig({ holdKey: item.id }));
                   };
                   return (
@@ -862,10 +863,10 @@ export function VoicePage({
                 {physCards.map((item) => {
                   const isAct = physicalShortcut === item.id;
                   const previewThis = () => {
-                    triggerStageDemo(item.id === "off" ? "idle" : "listening", item.spot, 380);
+                    triggerStageDemo("idle", item.spot, 200);
                   };
                   const selectThis = () => {
-                    triggerStageDemo(item.id === "off" ? "idle" : "listening", item.spot);
+                    triggerStageDemo("idle", item.spot);
                     void runAction(() => setVoiceConfig({ physicalShortcut: item.id }));
                   };
                   return (

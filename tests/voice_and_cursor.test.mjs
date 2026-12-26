@@ -900,3 +900,108 @@ test("VoiceBorderWaveformRenderer tracks live microphone loudness (0 silence -> 
   );
   renderer.dispose();
 });
+
+
+test("Voice Studio stage uses real ASR pipeline when ready and occludes wave & hold ripples strictly behind keycaps", () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const simSrc = fs.readFileSync(path.join(rootDir, "src/appearance/SimulatedOskPreview.tsx"), "utf8");
+  const bridgeSrc = fs.readFileSync(path.join(rootDir, "src/appearance/useSimulatedTrackpadBridge.ts"), "utf8");
+  const vcSrc = fs.readFileSync(path.join(rootDir, "src/voice/VoiceController.ts"), "utf8");
+  const layoutSrc = fs.readFileSync(path.join(rootDir, "src/styles/layout.ts"), "utf8");
+
+  // 1. Real voice pipeline wiring on stage when offline/online ASR is ready
+  assert.match(simSrc, /const\s+isLiveVoiceReady\s*=\s*Boolean\(voiceStudio\?\.enabled\s*&&\s*voiceStudio\?\.ready\)/);
+  assert.match(simSrc, /voiceStart\(source,\s*false,\s*"prose"\)/);
+  assert.match(simSrc, /voiceStop\(\)/);
+  assert.match(bridgeSrc, /startStageVoice\?\.\("stage_pad"/);
+  assert.match(bridgeSrc, /startStageVoice\?\.\("stage_chord"\)/);
+  assert.match(vcSrc, /if\s*\(this\.disposed\s*\|\|\s*evt\.stageOnly\)\s*return;/);
+
+  // 2. Stage z-index contract: keycaps (z-index: 2) strictly occlude border wave & voice-key ripple (z-index: 1)
+  assert.match(layoutSrc, /\.kb-fullpage\s+\.kb-sim-keycap,\s*\.kb-fullpage\s+\.kb-sim-ime-pill\s*\{[^}]*z-index:\s*2;/);
+  assert.match(layoutSrc, /\.kb-fullpage\s+\.kb-sim-osk\s+\.kb-osk-voice-border\s*\{[^}]*z-index:\s*1;/);
+  assert.match(layoutSrc, /\.kb-fullpage\s+\.kb-sim-voice-key-ripple\s*\{[^}]*z-index:\s*1;/);
+  assert.equal(layoutSrc.includes(".is-sim-voice-spotlight::before"), false);
+
+  // 3. Canvas2D destination-out keycap silhouette punch-out on both gapCanvas and borderCanvas
+  let queuedRaf = null;
+  const punchedOps = { border: 0, gap: 0 };
+  const makeCtx = (kind) => ({
+    globalCompositeOperation: "source-over",
+    clearRect() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    quadraticCurveTo() {},
+    closePath() {},
+    stroke() {},
+    fill() {
+      if (this.globalCompositeOperation === "destination-out") {
+        punchedOps[kind] += 1;
+      }
+    },
+    createLinearGradient() {
+      return { addColorStop() {} };
+    },
+  });
+  const makeEl = (tag, cls = "", rect = { left: 0, top: 0, right: 600, bottom: 220, width: 600, height: 220 }) => {
+    const attrs = new Map();
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: cls,
+      width: 0,
+      height: 0,
+      isConnected: true,
+      style: { borderRadius: "8px", getPropertyValue: () => "#62d9f5" },
+      ownerDocument: null,
+      get firstChild() { return children[0] ?? null; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(c) { children.push(c); return c; },
+      insertBefore(c) { children.unshift(c); return c; },
+      remove() {},
+      closest() { return el; },
+      getBoundingClientRect() { return rect; },
+      getContext() {
+        return el.className.includes("voice-border") ? makeCtx("border") : makeCtx("gap");
+      },
+      querySelector(sel) {
+        if (sel.includes("kb-osk-layer-voice")) return children.find((c) => c.className === "kb-osk-layer-voice") ?? null;
+        if (sel.includes("kb-osk-voice-border")) return children.find((c) => c.className === "kb-osk-voice-border") ?? null;
+        if (sel.includes("kb-osk-voice-pill")) return children.find((c) => c.className === "kb-osk-voice-pill") ?? null;
+        if (sel.includes("kb-osk-voice-gap-fallback")) return children.find((c) => c.className === "kb-osk-voice-gap-fallback") ?? null;
+        return null;
+      },
+      querySelectorAll() {
+        return [
+          makeEl("div", "kb-sim-keycap", { left: 8, top: 170, right: 64, bottom: 212, width: 56, height: 42 }),
+          makeEl("div", "kb-sim-keycap", { left: 70, top: 170, right: 320, bottom: 212, width: 250, height: 42 }),
+        ];
+      },
+    };
+    return el;
+  };
+  const mockWin = {
+    performance: { now: () => 3000 },
+    getComputedStyle: () => ({ borderRadius: "10px" }),
+    requestAnimationFrame(cb) { queuedRaf = cb; return 1; },
+    cancelAnimationFrame() { queuedRaf = null; },
+  };
+  const mockDoc = {
+    defaultView: mockWin,
+    createElement(t) { const e = makeEl(t); e.ownerDocument = mockDoc; return e; },
+  };
+  const panel = makeEl("div", "kb-sim-osk");
+  panel.ownerDocument = mockDoc;
+  const renderer = new VoiceBorderWaveformRenderer();
+  renderer.attachPanel(panel);
+  renderer.onVoiceEvent({ phase: "listening", sessionId: 2, level: 0.75, bands: [0.6, 0.7, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3] }, true);
+  const cb = queuedRaf;
+  queuedRaf = null;
+  cb(3016);
+  assert.equal(punchedOps.border, 1, "borderCanvas must punch out keycap silhouettes via destination-out");
+  assert.equal(punchedOps.gap, 1, "gapCanvas must punch out keycap silhouettes via destination-out");
+  renderer.dispose();
+});

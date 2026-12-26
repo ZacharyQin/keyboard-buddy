@@ -171,13 +171,18 @@ export const kbLayoutUtilityStyles = `
 .kb-fullpage .kb-sim-osk[data-kb-voice-active="1"] .kb-osk-layer-voice {
   opacity: 1;
 }
+.kb-fullpage .kb-sim-keycap,
+.kb-fullpage .kb-sim-ime-pill {
+  position: relative;
+  z-index: 2;
+}
 .kb-fullpage .kb-sim-osk .kb-osk-voice-border {
   position: absolute;
   inset: -8px;
   width: calc(100% + 16px);
   height: calc(100% + 16px);
   pointer-events: none;
-  z-index: 19;
+  z-index: 1;
   opacity: 0;
   transition: opacity 150ms ease;
 }
@@ -234,31 +239,35 @@ export const kbLayoutUtilityStyles = `
 }
 @keyframes kbSimVoiceRipple {
   0% {
-    inset: -1px;
-    opacity: 0.76;
+    inset: 1px;
+    opacity: 0.82;
   }
   100% {
-    inset: -8px;
+    inset: -6px;
     opacity: 0;
   }
 }
 .kb-fullpage .kb-sim-osk[data-sim-spotlight="hold-key"] .kb-sim-keycap:not(.is-sim-voice-spotlight) {
-  opacity: 0.54;
-  transition: opacity 160ms ease;
+  filter: brightness(0.62) saturate(0.84);
+  transition: filter 160ms ease;
 }
-.kb-fullpage .kb-sim-keycap.is-sim-voice-spotlight {
-  z-index: 16;
+.kb-fullpage .kb-sim-keycap.is-sim-voice-spotlight,
+.kb-fullpage .kb-sim-keycap.is-sim-voice-held {
+  z-index: 2;
   animation: kbSimVoiceBreathe 1.65s ease-in-out infinite;
-  background-color: color-mix(in srgb, var(--sim-accent, #62d9f5) 26%, rgba(28, 38, 54, 0.95)) !important;
+  background-color: color-mix(in srgb, var(--sim-accent, #62d9f5) 28%, rgba(24, 33, 48, 0.97)) !important;
 }
-.kb-fullpage .kb-sim-keycap.is-sim-voice-spotlight::before {
-  content: "";
+.kb-fullpage .kb-sim-voice-key-ripple {
   position: absolute;
-  inset: -1px;
-  border-radius: inherit;
+  inset: 1px;
+  z-index: 1;
   border: 1.5px solid var(--sim-accent, #62d9f5);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--sim-accent, #62d9f5) 55%, transparent);
   pointer-events: none;
-  animation: kbSimVoiceRipple 1.65s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  animation: kbSimVoiceRipple 1.55s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+.kb-fullpage .kb-sim-voice-key-ripple.is-live-hold {
+  animation-duration: 1.05s;
 }
 .kb-fullpage .kb-sim-key-callout {
   position: absolute;
@@ -317,8 +326,8 @@ export const kbLayoutUtilityStyles = `
   border: 1px solid rgba(123, 220, 197, 0.45);
 }
 .kb-fullpage .kb-sim-osk[data-sim-spotlight="space-cursor"] .kb-sim-keycap:not(.is-sim-space-spotlight) {
-  opacity: 0.56;
-  transition: opacity 160ms ease;
+  filter: brightness(0.64) saturate(0.85);
+  transition: filter 160ms ease;
 }
 .kb-fullpage .kb-sim-osk[data-sim-space-scrub="1"] .kb-sim-keycap:not(.is-sim-space-key) {
   opacity: 0.28 !important;

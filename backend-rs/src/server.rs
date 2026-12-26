@@ -240,10 +240,12 @@ impl CoreDaemon {
                     bands,
                     duration_ms,
                 } => {
+                    let stage_only = self.voice.is_stage_session(session_id);
                     self.broadcast_event_json(&json!({
                         "event": "voice_state",
                         "phase": "listening",
                         "sessionId": session_id,
+                        "stageOnly": stage_only,
                         "level": (level * 1000.0).round() / 1000.0,
                         "bands": bands.map(|b| (b * 1000.0).round() / 1000.0),
                         "durationMs": duration_ms,
@@ -253,10 +255,12 @@ impl CoreDaemon {
                     session_id,
                     duration_ms,
                 } => {
+                    let stage_only = self.voice.is_stage_session(session_id);
                     self.broadcast_event_json(&json!({
                         "event": "voice_state",
                         "phase": "transcribing",
                         "sessionId": session_id,
+                        "stageOnly": stage_only,
                         "durationMs": duration_ms,
                     }));
                 }
@@ -265,22 +269,29 @@ impl CoreDaemon {
                     text,
                     latency_ms,
                 } => {
+                    let stage_only = self.voice.is_stage_session(session_id);
                     let trimmed = text.trim();
                     if trimmed.is_empty() {
                         self.broadcast_event_json(&json!({
                             "event": "voice_state",
                             "phase": "idle",
                             "sessionId": session_id,
+                            "stageOnly": stage_only,
                             "text": "",
                             "committedViaIbus": false,
                             "latencyMs": latency_ms,
                         }));
                     } else {
-                        let via_ibus = self.try_commit_focused_ibus_text(trimmed);
+                        let via_ibus = if stage_only {
+                            false
+                        } else {
+                            self.try_commit_focused_ibus_text(trimmed)
+                        };
                         self.broadcast_event_json(&json!({
                             "event": "voice_state",
                             "phase": "committed",
                             "sessionId": session_id,
+                            "stageOnly": stage_only,
                             "text": trimmed,
                             "committedViaIbus": via_ibus,
                             "latencyMs": latency_ms,
@@ -288,18 +299,22 @@ impl CoreDaemon {
                     }
                 }
                 VoiceWorkerEvent::Error { session_id, error } => {
+                    let stage_only = self.voice.is_stage_session(session_id);
                     self.broadcast_event_json(&json!({
                         "event": "voice_state",
                         "phase": "error",
                         "sessionId": session_id,
+                        "stageOnly": stage_only,
                         "error": error,
                     }));
                 }
                 VoiceWorkerEvent::Idle { session_id } => {
+                    let stage_only = self.voice.is_stage_session(session_id);
                     self.broadcast_event_json(&json!({
                         "event": "voice_state",
                         "phase": "idle",
                         "sessionId": session_id,
+                        "stageOnly": stage_only,
                     }));
                 }
             }
@@ -1333,13 +1348,18 @@ impl CoreDaemon {
                         .unwrap_or((false, 0)),
                     FocusedKind::None => (false, 0),
                 };
-                let sensitive = req.get("sensitive").and_then(Value::as_bool).unwrap_or(false) || ibus_sens.0;
+                let is_stage = req
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.starts_with("stage_"));
+                let req_sens = req.get("sensitive").and_then(Value::as_bool).unwrap_or(false);
+                let sensitive = if is_stage { req_sens } else { req_sens || ibus_sens.0 };
                 let wire_ctx = VoiceInputContext::from_wire(
                     req.get("inputContext")
                         .or_else(|| req.get("input_context"))
                         .and_then(Value::as_str),
                 );
-                let eff_ctx = if wire_ctx == VoiceInputContext::Prose && ibus_sens.1 != 0 {
+                let eff_ctx = if !is_stage && wire_ctx == VoiceInputContext::Prose && ibus_sens.1 != 0 {
                     VoiceInputContext::from_ibus_purpose(ibus_sens.1)
                 } else {
                     wire_ctx
@@ -1348,17 +1368,21 @@ impl CoreDaemon {
                     .get("syntheticPcm")
                     .and_then(Value::as_array)
                     .map(|arr| arr.iter().filter_map(|v| v.as_i64().map(|n| n as i16)).collect::<Vec<i16>>());
-                self.voice.start_session(&self.paths, sensitive, eff_ctx, synth)
+                self.voice
+                    .start_session_for_source(&self.paths, sensitive, eff_ctx, synth, is_stage)
             }
 
             "voice_stop" => self.voice.stop_session(),
 
             "voice_cancel" => {
+                let sid = self.voice.current_session_id;
+                let stage_only = self.voice.is_stage_session(sid);
                 let res = self.voice.cancel_session();
                 self.broadcast_event_json(&json!({
                     "event": "voice_state",
                     "phase": "idle",
-                    "sessionId": self.voice.current_session_id,
+                    "sessionId": sid,
+                    "stageOnly": stage_only,
                 }));
                 res
             }

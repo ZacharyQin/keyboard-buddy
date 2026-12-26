@@ -371,6 +371,60 @@ function strokeSmoothWaveCurve(
   gctx.stroke();
 }
 
+
+interface KeycapMaskRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  r: number;
+}
+
+function punchOutKeycapMasks(
+  ctx: CanvasRenderingContext2D,
+  masks: readonly KeycapMaskRect[],
+  scaleX: number,
+  scaleY: number,
+  offsetX: number,
+  offsetY: number,
+): void {
+  if (masks.length === 0) return;
+  const prevOp = ctx.globalCompositeOperation || "source-over";
+  ctx.globalCompositeOperation = "destination-out";
+  ctx.fillStyle = "rgba(0, 0, 0, 1)";
+  ctx.beginPath();
+  const rScale = Math.min(scaleX, scaleY);
+  for (let i = 0; i < masks.length; i++) {
+    const m = masks[i];
+    const x = (m.x + offsetX) * scaleX;
+    const y = (m.y + offsetY) * scaleY;
+    const w = m.w * scaleX;
+    const h = m.h * scaleY;
+    if (w <= 1 || h <= 1) continue;
+    const rad = Math.max(0, Math.min(m.r * rScale, w * 0.5, h * 0.5));
+    if (rad <= 0.6) {
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + w, y);
+      ctx.lineTo(x + w, y + h);
+      ctx.lineTo(x, y + h);
+      ctx.closePath();
+    } else {
+      ctx.moveTo(x + rad, y);
+      ctx.lineTo(x + w - rad, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+      ctx.lineTo(x + w, y + h - rad);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+      ctx.lineTo(x + rad, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+      ctx.lineTo(x, y + rad);
+      ctx.quadraticCurveTo(x, y, x + rad, y);
+      ctx.closePath();
+    }
+  }
+  ctx.fill();
+  ctx.globalCompositeOperation = prevOp;
+}
+
 export class VoiceBorderWaveformRenderer {
   private phase: VoiceLivePhase = "idle";
   private targetLevel = 0;
@@ -386,6 +440,59 @@ export class VoiceBorderWaveformRenderer {
   private rafId: number | undefined;
   private win: Window | undefined;
   private panels = new Set<HTMLElement>();
+  private keycapMaskCache = new WeakMap<
+    HTMLElement,
+    { w: number; h: number; sig: number; masks: KeycapMaskRect[] }
+  >();
+
+  private getKeycapMasks(
+    panel: HTMLElement,
+    panelRect: { left: number; top: number; width: number; height: number },
+  ): readonly KeycapMaskRect[] {
+    if (typeof panel.querySelectorAll !== "function") return [];
+    const pw = Math.round(panelRect.width);
+    const ph = Math.round(panelRect.height);
+    const nodes = panel.querySelectorAll<HTMLElement>(
+      '[data-kb-keycap="1"], .kb-sim-keycap, [data-kb-ime-pill="1"], .kb-sim-ime-pill',
+    );
+    const count = nodes.length;
+    if (count === 0) return [];
+    const firstRect = nodes[0].getBoundingClientRect?.();
+    const lastRect = nodes[count - 1].getBoundingClientRect?.();
+    const sig =
+      count * 10007 +
+      Math.round((firstRect?.top ?? 0) - panelRect.top) * 31 +
+      Math.round((lastRect?.bottom ?? 0) - panelRect.top);
+    const hit = this.keycapMaskCache.get(panel);
+    if (hit && hit.w === pw && hit.h === ph && hit.sig === sig) {
+      return hit.masks;
+    }
+    const win = panel.ownerDocument?.defaultView;
+    const masks: KeycapMaskRect[] = [];
+    let sampledRad = -1;
+    for (let i = 0; i < count; i++) {
+      const el = nodes[i];
+      const kr = el.getBoundingClientRect?.();
+      if (!kr || kr.width <= 2 || kr.height <= 2) continue;
+      const inlineR = parseFloat(el.style?.borderRadius || "");
+      let r = Number.isFinite(inlineR) ? inlineR : -1;
+      if (r < 0) {
+        if (sampledRad < 0) {
+          sampledRad = parseFloat(win?.getComputedStyle?.(el)?.borderRadius || "0") || 0;
+        }
+        r = sampledRad;
+      }
+      masks.push({
+        x: kr.left - panelRect.left,
+        y: kr.top - panelRect.top,
+        w: kr.width,
+        h: kr.height,
+        r,
+      });
+    }
+    this.keycapMaskCache.set(panel, { w: pw, h: ph, sig, masks });
+    return masks;
+  }
 
   setOpacityPct(pct: number | undefined): void {
     if (typeof pct === "number" && Number.isFinite(pct)) {
@@ -801,6 +908,7 @@ export class VoiceBorderWaveformRenderer {
     const samples = sampleRoundedRectPerimeter(cw, ch, br + 2, bleed, 168);
     if (samples.length < 16) return;
 
+    const keycapMasks = this.getKeycapMasks(panel, rect);
     const op = Math.max(0.1, Math.min(1, this.opacityPct / 100));
 
     if (this.phase === "committed") {
@@ -855,8 +963,9 @@ export class VoiceBorderWaveformRenderer {
         ctx.stroke();
       }
       ctx.shadowBlur = 0;
+      punchOutKeycapMasks(ctx, keycapMasks, 1, 1, bleed, bleed);
 
-      // 2. Inter-key light-guide stencil
+      // 2. Inter-key light-guide stencil (strictly occluded behind keycaps)
       if (gapCanvas) {
         const gw = Math.max(96, Math.round(rect.width * 0.7));
         const gh = Math.max(48, Math.round(rect.height * 0.7));
@@ -867,6 +976,14 @@ export class VoiceBorderWaveformRenderer {
         const gctx = gapCanvas.getContext("2d");
         if (gctx) {
           this.renderGlimmInterKeyStencil(gctx, gw, gh, progress, tSec, pal);
+          punchOutKeycapMasks(
+            gctx,
+            keycapMasks,
+            gw / Math.max(1, rect.width),
+            gh / Math.max(1, rect.height),
+            0,
+            0,
+          );
         }
       }
       return;
@@ -903,6 +1020,7 @@ export class VoiceBorderWaveformRenderer {
         }
       }
       ctx.shadowBlur = 0;
+      punchOutKeycapMasks(ctx, keycapMasks, 1, 1, bleed, bleed);
       return;
     }
 
@@ -932,6 +1050,7 @@ export class VoiceBorderWaveformRenderer {
     drawWaveLoop(1, (0.18 + lv * 0.30) * effOp, 1.0 + lv * 1.1 * ampScale, 2.5 + lv * 4);
     drawWaveLoop(0, (0.42 + lv * 0.42) * effOp, 1.35 + lv * 1.5 * ampScale, 3.5 + lv * 6);
     ctx.shadowBlur = 0;
+    punchOutKeycapMasks(ctx, keycapMasks, 1, 1, bleed, bleed);
 
     if (gapCanvas) {
       const gw = Math.max(96, Math.round(rect.width * 0.7));
@@ -988,6 +1107,14 @@ export class VoiceBorderWaveformRenderer {
         gctx.strokeStyle = `rgba(${pal.crestRgb[0]}, ${pal.crestRgb[1]}, ${pal.crestRgb[2]}, ${((0.44 + lv * 0.42) * effOp).toFixed(3)})`;
         gctx.lineWidth = 1.8 + lv * 0.8 * ampScale;
         strokeSmoothWaveCurve(gctx, xs, ysA, 0);
+        punchOutKeycapMasks(
+          gctx,
+          keycapMasks,
+          gw / Math.max(1, rect.width),
+          gh / Math.max(1, rect.height),
+          0,
+          0,
+        );
       }
     }
   }

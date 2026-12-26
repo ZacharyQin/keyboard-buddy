@@ -242,6 +242,7 @@ export interface VoiceStateEvent {
   event?: "voice_state";
   phase: VoiceLivePhase;
   sessionId: number;
+  stageOnly?: boolean;
   level?: number;
   bands?: number[];
   durationMs?: number;

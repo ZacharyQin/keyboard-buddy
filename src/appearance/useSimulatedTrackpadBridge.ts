@@ -8,6 +8,14 @@ import {
   type PadButtonCallbackArg,
 } from "../osk-core/index.ts";
 import { isSteamVkmShowing } from "../osk-core/safety-contract.ts";
+import type { VoicePhysicalShortcutId } from "../types.ts";
+import {
+  PAD_BTN_BUMPER_LEFT,
+  PAD_BTN_BUMPER_RIGHT,
+  PAD_BTN_RSTICK_CLICK,
+  PhysicalVoiceChordTracker,
+  VOICE_KEY_HOLD_MS,
+} from "../voice/context-detector.ts";
 import { setSoftTriggerLease, subscribeSoftTrigger } from "./softTriggerBridge.ts";
 
 export type SimSwipePt = { x: number; y: number; t: number; seg: number };
@@ -27,6 +35,12 @@ export interface SimTrackpadBridgeState {
   directScaleY: number;
   directThumbBias: number;
   triggerSoftPullPct: number;
+  isLiveVoiceReady?: boolean;
+  activeHoldTargetKey?: string;
+  voiceShortcutMode?: VoicePhysicalShortcutId;
+  startStageVoice?: (source: string, heldKeyId?: string) => void;
+  stopStageVoice?: () => void;
+  cancelStageVoice?: () => void;
   toggleImeExpanded: () => void;
   handleSingleKeyTap: (keyId: string) => void;
   commitCandidate: (cand: string) => void;
@@ -140,6 +154,7 @@ export function useSimulatedTrackpadBridge(params: {
     type ActivePadPress =
       | { kind: "cand" }
       | { kind: "meta"; keyId: string }
+      | { kind: "voice_hold"; keyId: string; latched: boolean }
       | {
           kind: "alpha";
           keyId: string;
@@ -187,6 +202,17 @@ export function useSimulatedTrackpadBridge(params: {
       left: undefined,
       right: undefined,
     };
+    const voiceHoldTimers: Record<PadHand, ReturnType<typeof setTimeout> | undefined> = {
+      left: undefined,
+      right: undefined,
+    };
+    const clearVoiceHoldTimer = (hand: PadHand) => {
+      if (voiceHoldTimers[hand] !== undefined) {
+        clearTimeout(voiceHoldTimers[hand]);
+        voiceHoldTimers[hand] = undefined;
+      }
+    };
+    const chordTracker = new PhysicalVoiceChordTracker();
 
     let padSwipeSess: {
       claimed: boolean;
@@ -548,6 +574,26 @@ export function useSimulatedTrackpadBridge(params: {
         return;
       }
 
+      if (
+        btn === PAD_BTN_BUMPER_LEFT ||
+        btn === PAD_BTN_BUMPER_RIGHT ||
+        btn === PAD_BTN_RSTICK_CLICK
+      ) {
+        const curBr = latestSimBridgeRef.current;
+        const shortcutMode = curBr.isLiveVoiceReady ? (curBr.voiceShortcutMode ?? "off") : "off";
+        if (!isDown || (isHeroOnScreen() && !isAnyRealVkmShowing() && shortcutMode !== "off")) {
+          const act = chordTracker.onButton(btn, isDown, shortcutMode);
+          if (act === "start") {
+            curBr.startStageVoice?.("stage_chord");
+            return;
+          }
+          if (act === "stop") {
+            curBr.stopStageVoice?.();
+            return;
+          }
+        }
+      }
+
       if (!isHeroOnScreen() || isAnyRealVkmShowing()) return;
 
       if (btn === 3) {
@@ -633,6 +679,22 @@ export function useSimulatedTrackpadBridge(params: {
 
         if (!/^[a-z]$/.test(keyId)) {
           if (padSwipeSess?.claimed && handoffTimer !== undefined) commitPadSwipeNow();
+          if (br.activeHoldTargetKey && keyId === br.activeHoldTargetKey) {
+            const holdState: ActivePadPress = { kind: "voice_hold", keyId, latched: false };
+            pressed[pHand] = holdState;
+            setPressedTapKey(keyId);
+            updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y, true);
+            clearVoiceHoldTimer(pHand);
+            const holdHand = pHand;
+            voiceHoldTimers[holdHand] = setTimeout(() => {
+              voiceHoldTimers[holdHand] = undefined;
+              const cur = pressed[holdHand];
+              if (disposed || !cur || cur.kind !== "voice_hold") return;
+              cur.latched = true;
+              latestSimBridgeRef.current.startStageVoice?.("stage_pad", keyId);
+            }, VOICE_KEY_HOLD_MS);
+            return;
+          }
           pressed[pHand] = { kind: "meta", keyId };
           setPressedTapKey(keyId);
           updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y, true);
@@ -703,12 +765,21 @@ export function useSimulatedTrackpadBridge(params: {
       } else {
         const curPress = pressed[pHand];
         clearBackspaceTimers(pHand);
+        clearVoiceHoldTimer(pHand);
         delete pressed[pHand];
         setPressedTapKey("");
         if (padActive[pHand]) {
           updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y, true);
         }
         if (!curPress) return;
+        if (curPress.kind === "voice_hold") {
+          if (curPress.latched) {
+            br.stopStageVoice?.();
+          } else {
+            br.handleSingleKeyTap(curPress.keyId);
+          }
+          return;
+        }
 
         if (curPress.kind === "alpha" && padSwipeSess) {
           padSwipeSess.feedback?.release(pHand);
@@ -862,6 +933,23 @@ export function useSimulatedTrackpadBridge(params: {
     const watchdog = setInterval(syncAll, 1000);
     const scroller = stageEl.closest(".kb-wysiwyg-studio") || stageEl.parentElement;
     scroller?.addEventListener("scroll", syncActionset, { passive: true });
+    const onDocVgpCapture = (ev: Event) => {
+      const curBr = latestSimBridgeRef.current;
+      if (!curBr.isLiveVoiceReady || !isHeroOnScreen() || isAnyRealVkmShowing()) return;
+      const mode = curBr.voiceShortcutMode ?? "off";
+      if (mode === "off") return;
+      const detail = (ev as CustomEvent).detail as Record<string, unknown> | undefined;
+      const b = Number(detail?.button);
+      if (
+        (b === PAD_BTN_RSTICK_CLICK && (mode === "both" || mode === "r3")) ||
+        ((b === PAD_BTN_BUMPER_LEFT || b === PAD_BTN_BUMPER_RIGHT) && chordTracker.isActive())
+      ) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+      }
+    };
+    doc.addEventListener("vgp_onbuttondown", onDocVgpCapture, true);
+    doc.addEventListener("vgp_onbuttonup", onDocVgpCapture, true);
     doc.addEventListener("visibilitychange", syncAll);
 
     const unreg = (h: any) => {
@@ -883,11 +971,18 @@ export function useSimulatedTrackpadBridge(params: {
       if (reopenTimer !== undefined) clearTimeout(reopenTimer);
       for (const fn of vkmUnsubs) fn();
       scroller?.removeEventListener("scroll", syncActionset);
+      doc.removeEventListener("vgp_onbuttondown", onDocVgpCapture, true);
+      doc.removeEventListener("vgp_onbuttonup", onDocVgpCapture, true);
       doc.removeEventListener("visibilitychange", syncAll);
       clearHandoff();
       clearXBtnTimers();
       clearBackspaceTimers("left");
       clearBackspaceTimers("right");
+      clearVoiceHoldTimer("left");
+      clearVoiceHoldTimer("right");
+      if (chordTracker.isActive()) {
+        latestSimBridgeRef.current.cancelStageVoice?.();
+      }
       hidePadCursor("left");
       hidePadCursor("right");
       delete (panelEl as any).__kbSimTrackpad;
