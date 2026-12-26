@@ -555,20 +555,35 @@ export class OskAppearanceController {
 
       let liftPx = 0;
       if (kbOwnedByQam && kbRect) {
-        const hr = host?.getBoundingClientRect();
-        const isExpanded =
-          Boolean(hr && hr.width > 500 && hr.left < 120) || Boolean(qamDoc?.querySelector(".QAMFriendExpanded"));
-        const qamLeft = isExpanded ? 0 : 506;
-        const qamRight = hr && hr.right > qamLeft ? hr.right : 854;
-        const qamTop = hr && hr.height > 100 ? hr.top : 40;
-        const qamBottom = hr && hr.height > 100 ? hr.bottom : 494;
-        const qamHeight = Math.max(200, qamBottom - qamTop);
+        // Precision input-level occlusion check: only lift QAM when the floating keyboard's 2D bounding box
+        // ACTUALLY overlaps the focused input/textarea box itself (e.g. Friends Chat message box), never
+        // merely because .QAMFriendExpanded spans 854px or the floating keyboard sits higher/to the side.
+        const activeInput =
+          this.resolveActiveVkmElement(vkm) ??
+          (qamDoc && isEditableDomElement(qamDoc.activeElement) ? (qamDoc.activeElement as HTMLElement) : undefined);
+        if (activeInput && qamDoc && activeInput.ownerDocument === qamDoc) {
+          const ir = activeInput.getBoundingClientRect();
+          if (ir.width > 8 && ir.height > 8) {
+            const hr = host?.getBoundingClientRect();
+            const qamOffX =
+              qamWin && hr && Math.abs(qamWin.innerWidth - hr.width) <= 8 && hr.width < 846 ? hr.left : 0;
+            const qamOffY =
+              qamWin && hr && Math.abs(qamWin.innerHeight - hr.height) <= 8 && hr.height < 526 ? hr.top : 0;
+            const curLiftPx =
+              parseFloat(qamDoc.documentElement?.style?.getPropertyValue("--kb-qam-lift") || "0") || 0;
 
-        const horizOverlap = kbRect.right > qamLeft + 14 && kbRect.left < qamRight - 14;
-        const underLowerQam = kbRect.top >= qamTop + qamHeight * 0.34 && kbRect.top < qamBottom - 10;
+            const inLeft = (qamDoc === doc ? 0 : qamOffX) + ir.left;
+            const inRight = (qamDoc === doc ? 0 : qamOffX) + ir.right;
+            const inRestTop = (qamDoc === doc ? 0 : qamOffY) + ir.top - curLiftPx;
+            const inRestBottom = (qamDoc === doc ? 0 : qamOffY) + ir.bottom - curLiftPx;
 
-        if (horizOverlap && underLowerQam) {
-          liftPx = Math.round(Math.min(qamHeight * 0.56, Math.max(0, qamBottom - kbRect.top + 8)));
+            const xOverlap = kbRect.right > inLeft - 6 && kbRect.left < inRight + 6;
+            const yOverlap = kbRect.bottom > inRestTop - 6 && kbRect.top < inRestBottom + 8;
+            if (xOverlap && yOverlap) {
+              const qamHeight = hr && hr.height > 100 ? hr.height : 454;
+              liftPx = Math.round(Math.min(qamHeight * 0.56, Math.max(0, inRestBottom - kbRect.top + 12)));
+            }
+          }
         }
       }
 

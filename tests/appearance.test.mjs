@@ -475,3 +475,43 @@ test("stampKeyboardStructure preserves keycap face when extended popup mounts as
   assert.match(css, /\[data-kb-ext-key="1"\][\s\S]*?flex:\s*0 0 auto\s*!important/);
   assert.match(css, /\[data-kb-emoji-tablist="1"\][\s\S]*?overflow-x:\s*auto\s*!important/);
 });
+
+
+test("Scheme A 16:10 virtual Steam Deck screen frame preserves 1:1 isotropic keyboard W/H aspect ratio across widths and key heights", () => {
+  for (const widthPct of [44, 62, 85, 100]) {
+    for (const keyHeightPx of [30, 42, 54]) {
+      const compactLayout = widthPct <= 62;
+      const keyGapPx = 4;
+      const row0BaseH = compactLayout ? Math.round(keyHeightPx * 0.96) : keyHeightPx;
+      const keysBodyBaseH = 10 + (row0BaseH + keyGapPx) + 4 * (keyHeightPx + keyGapPx);
+      const realW = 854 * (widthPct / 100);
+      const realAspect = realW / keysBodyBaseH;
+
+      const m = computeSimStageVerticalMetrics({
+        stageW: 783,
+        stageH: 308,
+        floating: true,
+        isVoiceStage: false,
+        dragBarEnabled: true,
+        compactLayout,
+        pureStock: false,
+        keyHeightPx,
+        keyGapPx,
+        totalWithImeBaseH: keysBodyBaseH + 36,
+      });
+
+      // Virtual screen frame itself is 16:10 (854:534 = 1.599)
+      const screenAspect = m.simScreenW / m.simScreenH;
+      assert.ok(Math.abs(screenAspect - 854 / 534) < 0.015, `screenAspect=${screenAspect}`);
+
+      // Simulated keyboard W/H matches real OSK W/H within 3% rounding tolerance across all configs
+      const simW = Math.round(m.simScreenW * (widthPct / 100));
+      const simAspect = simW / m.simKeysBodyH;
+      const relErr = Math.abs(simAspect - realAspect) / realAspect;
+      assert.ok(
+        relErr <= 0.03,
+        `widthPct=${widthPct} keyH=${keyHeightPx}: simAspect=${simAspect.toFixed(3)} vs realAspect=${realAspect.toFixed(3)} (err=${(relErr * 100).toFixed(2)}%)`,
+      );
+    }
+  }
+});

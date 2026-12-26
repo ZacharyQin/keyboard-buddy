@@ -101,7 +101,7 @@ export function SimulatedOskPreview({
   const rightPadLayerRef = useRef<HTMLDivElement | null>(null);
   const leftPadCursorRef = useRef<SVGSVGElement | null>(null);
   const rightPadCursorRef = useRef<SVGSVGElement | null>(null);
-  const [stageSize, setStageSize] = useState({ w: 780, h: 252 });
+  const [stageSize, setStageSize] = useState({ w: 780, h: 308 });
   const [wpDataUrl, setWpDataUrl] = useState<string>("");
 
   const [isDraggingBar, setIsDraggingBar] = useState(false);
@@ -445,6 +445,10 @@ export function SimulatedOskPreview({
 
   const {
     unitScale,
+    simScreenW,
+    simScreenH,
+    simScreenLeft,
+    simScreenTop,
     simKeyH,
     simRow0H,
     simGap,
@@ -455,13 +459,13 @@ export function SimulatedOskPreview({
     bodyMaxY,
   } = vertMetrics;
 
-  const simPanelW = effFloating ? Math.round(stageSize.w * (effWidthPct / 100)) : stageSize.w;
-  const simImeH = Math.max(14, Number((imeRowBaseH * unitScale).toFixed(1)));
+  const simPanelW = effFloating ? Math.round(simScreenW * (effWidthPct / 100)) : simScreenW;
+  const simImeH = Math.max(11, Number((imeRowBaseH * unitScale).toFixed(1)));
   const simImeBottomGap = pureStock ? 0 : Math.max(2, Math.round(imeBottomGapBase * unitScale));
   const simPad = Number((simGap * 0.5).toFixed(2));
   const simRadius = pureStock ? 0 : Math.max(0, Number((effCfg.keyRadiusPx * unitScale).toFixed(1)));
 
-  const simPreeditLipH = simPreedit ? Math.max(10, Math.round(13 * unitScale)) : 0;
+  const simPreeditLipH = simPreedit ? Math.max(9, Math.round(13 * unitScale)) : 0;
   const simImeTotalH = Math.round(simPreeditLipH + simImeH + simGap + simImeBottomGap);
   const simActualPanelH = simKeysBodyH + (hasActiveIme ? simImeTotalH : 0);
   useEffect(() => {
@@ -472,8 +476,12 @@ export function SimulatedOskPreview({
   const activeCustomX = effCfg.customX;
   const activeCustomY = effCfg.customY;
 
-  const minX = effFloating ? 8 : 0;
-  const maxX = Math.max(minX, stageSize.w - simPanelW - (effFloating ? 8 : 0));
+  const simEdgeMargin = effFloating ? Math.max(3, Math.round(8 * unitScale)) : 0;
+  const minX = simEdgeMargin;
+  const maxX = Math.max(minX, simScreenW - simPanelW - simEdgeMargin);
+  const localMinTop = Math.max(2, minSimPanelTop - simScreenTop);
+  const localBodyMinY = Math.max(0, bodyMinY - simScreenTop);
+  const localBodyMaxY = Math.max(localBodyMinY, bodyMaxY - simScreenTop);
 
   const hasPhysSpotlight = Boolean(
     voiceStudio &&
@@ -487,12 +495,13 @@ export function SimulatedOskPreview({
     : voiceBaseTopHeadroom;
   const voiceBottomPad = effFloating ? 8 : 0;
   const voiceStageHeightPx = stageTopHud + voiceTopHeadroom + simKeysBodyH + voiceBottomPad;
+  const frameHeightPx = voiceStudio ? voiceStageHeightPx - stageTopHud : simScreenH;
 
   let simLeft = 0;
-  let baseBodySimTop = bodyMaxY;
+  let baseBodySimTop = localBodyMaxY;
   if (voiceStudio) {
-    simLeft = effFloating ? Math.max(0, Math.round((stageSize.w - simPanelW) / 2)) : 0;
-    baseBodySimTop = stageTopHud + voiceTopHeadroom;
+    simLeft = effFloating ? Math.max(0, Math.round((simScreenW - simPanelW) / 2)) : 0;
+    baseBodySimTop = voiceTopHeadroom;
   } else if (effFloating) {
     const virt = computeFloatingPlacement({
       viewportWidth: 854,
@@ -508,13 +517,13 @@ export function SimulatedOskPreview({
     const nx = activeAnchor === "custom" ? activeCustomX : Math.max(0, Math.min(1, (virt.left - 8) / virtMaxX));
     const ny = activeAnchor === "custom" ? activeCustomY : Math.max(0, Math.min(1, (virt.top - 8) / virtMaxY));
     simLeft = Math.round(minX + nx * (maxX - minX));
-    baseBodySimTop = Math.round(bodyMinY + ny * (bodyMaxY - bodyMinY));
+    baseBodySimTop = Math.round(localBodyMinY + ny * (localBodyMaxY - localBodyMinY));
   }
   const simTop = voiceStudio
-    ? voiceStageHeightPx - voiceBottomPad - simActualPanelH
+    ? frameHeightPx - voiceBottomPad - simActualPanelH
     : effFloating
-      ? Math.max(minSimPanelTop, Math.min(stageSize.h - simActualPanelH - 2, baseBodySimTop - (hasActiveIme ? simImeTotalH : 0)))
-      : stageSize.h - simActualPanelH;
+      ? Math.max(localMinTop, Math.min(simScreenH - simActualPanelH - 2, baseBodySimTop - (hasActiveIme ? simImeTotalH : 0)))
+      : simScreenH - simActualPanelH;
 
   const hasWallpaper = Boolean(cfg.enabled && !pureStock && wpDataUrl);
   const scrimAlpha = pureStock ? 1 : hasWallpaper ? effCfg.wallpaperScrim : effCfg.bgOpacity;
@@ -607,8 +616,8 @@ export function SimulatedOskPreview({
       startBodyTop: baseBodySimTop,
       minX,
       maxX,
-      bodyMinY,
-      bodyMaxY,
+      bodyMinY: localBodyMinY,
+      bodyMaxY: localBodyMaxY,
     };
     setIsDraggingBar(true);
   };
@@ -1367,6 +1376,22 @@ export function SimulatedOskPreview({
           </Focusable>
         </Focusable>
 
+        {!voiceStudio && (
+          <span className="kb-sim-screen-aspect-tag" aria-hidden="true">
+            16:10 · 854×534
+          </span>
+        )}
+
+        {/* Scheme A: 1:1 Isotropic 16:10 Virtual Steam Deck Screen Frame */}
+        <div
+          className={`kb-sim-screen-frame${voiceStudio ? " is-voice-frame" : ""}`}
+          style={{
+            left: `${simScreenLeft}px`,
+            top: `${voiceStudio ? stageTopHud : simScreenTop}px`,
+            width: `${simScreenW}px`,
+            height: `${frameHeightPx}px`,
+          }}
+        >
         {/* Colorful Mock Steam Workshop Backdrop */}
         <div className="kb-sim-backdrop" aria-hidden="true">
           <div className="kb-sim-workshop-card c1">
@@ -1870,6 +1895,7 @@ export function SimulatedOskPreview({
             ))}
           </Focusable>
         )}
+        </div>
       </div>
     </div>
   );

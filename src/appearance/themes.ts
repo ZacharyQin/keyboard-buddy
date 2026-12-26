@@ -345,6 +345,10 @@ export function computeSimStageVerticalMetrics(params: {
   totalWithImeBaseH: number;
 }): {
   unitScale: number;
+  simScreenW: number;
+  simScreenH: number;
+  simScreenLeft: number;
+  simScreenTop: number;
   simKeyH: number;
   simRow0H: number;
   simGap: number;
@@ -364,36 +368,49 @@ export function computeSimStageVerticalMetrics(params: {
     pureStock,
     keyHeightPx,
     keyGapPx,
-    totalWithImeBaseH,
   } = params;
-  const usableH = Math.max(160, stageH - SIM_STAGE_TOP_HUD_PX);
+  const bezelPadY = isVoiceStage ? 0 : 6;
+  const availW = Math.max(200, stageW - (isVoiceStage ? 0 : 16));
+  const availH = Math.max(140, stageH - SIM_STAGE_TOP_HUD_PX - bezelPadY * 2);
   const rawHorizScale = stageW / 854;
-  const dockedVertScale = (usableH - 2) / Math.max(160, totalWithImeBaseH);
-  const floatingVertScale = (usableH - 14) / SIM_FLOAT_VIRTUAL_SCREEN_H;
 
+  // Scheme A: In Appearance Studio (!isVoiceStage), embed an authentic 16:10 (854x534) virtual Steam Deck
+  // screen frame scaled isotropically in X and Y so both screen occupancy and keyboard W/H aspect ratio
+  // match the real OSK 1:1 without anisotropic vertical squishing.
   const unitScale = isVoiceStage
-    ? Math.min(rawHorizScale, 0.86)
-    : floating
-      ? Math.min(rawHorizScale, floatingVertScale)
-      : Math.min(rawHorizScale, dockedVertScale);
+    ? Number(Math.min(rawHorizScale, 0.86).toFixed(4))
+    : Number(Math.min(availW / 854, availH / 534).toFixed(4));
 
-  const simKeyH = Math.max(16, Number((keyHeightPx * unitScale).toFixed(1)));
-  const simRow0H = compactLayout ? Math.max(15, Number((simKeyH * 0.96).toFixed(1))) : simKeyH;
+  const simScreenW = Math.round(854 * unitScale);
+  const simScreenH = Math.round(534 * unitScale);
+  const simScreenLeft = Math.max(0, Math.round((stageW - simScreenW) * 0.5));
+  const simScreenTop = isVoiceStage
+    ? SIM_STAGE_TOP_HUD_PX
+    : SIM_STAGE_TOP_HUD_PX + Math.max(2, Math.round((stageH - SIM_STAGE_TOP_HUD_PX - simScreenH) * 0.5));
+
+  const simKeyH = Math.max(11, Number((keyHeightPx * unitScale).toFixed(1)));
+  const simRow0H = compactLayout ? Math.max(10.5, Number((simKeyH * 0.96).toFixed(1))) : simKeyH;
   const simGap = Number((keyGapPx * unitScale).toFixed(2));
   const simPanelPad = pureStock
-    ? Math.max(1, Math.round(2 * unitScale))
-    : Math.max(3, Math.round(5 * unitScale));
+    ? Math.max(1, Math.round(2.5 * unitScale))
+    : Math.max(2, Math.round(5 * unitScale));
   const simKeysBodyH = Math.round(
     simPanelPad * 2 + (simRow0H + simGap) + 4 * (simKeyH + simGap),
   );
 
+  const simEdgeMargin = floating ? Math.max(3, Math.round(8 * unitScale)) : 0;
   const dragTopClearance = floating ? (dragBarEnabled ? 14 : 4) : 0;
-  const minSimPanelTop = SIM_STAGE_TOP_HUD_PX + dragTopClearance;
-  const bodyMinY = floating ? minSimPanelTop : stageH - simKeysBodyH;
-  const bodyMaxY = Math.max(bodyMinY, stageH - simKeysBodyH - (floating ? 6 : 0));
+  const minSimPanelTop = simScreenTop + dragTopClearance;
+  const screenBottom = isVoiceStage ? stageH : simScreenTop + simScreenH;
+  const bodyMinY = floating ? minSimPanelTop : screenBottom - simKeysBodyH;
+  const bodyMaxY = Math.max(bodyMinY, screenBottom - simKeysBodyH - simEdgeMargin);
 
   return {
     unitScale,
+    simScreenW,
+    simScreenH,
+    simScreenLeft,
+    simScreenTop,
     simKeyH,
     simRow0H,
     simGap,
