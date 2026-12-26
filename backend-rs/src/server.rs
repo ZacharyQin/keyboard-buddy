@@ -333,11 +333,6 @@ impl CoreDaemon {
                     text,
                     sensitive,
                 } => {
-                    let via_ibus = if bs == 0 && !text.is_empty() {
-                        self.try_commit_focused_ibus_text(&text)
-                    } else {
-                        false
-                    };
                     self.broadcast_event_json(&json!({
                         "event": "lan_input_action",
                         "sessionId": session_id,
@@ -345,7 +340,7 @@ impl CoreDaemon {
                         "bs": bs,
                         "text": text,
                         "sensitive": sensitive,
-                        "committedViaIbus": via_ibus,
+                        "committedViaIbus": false,
                     }));
                 }
                 LanInputWorkerEvent::Key {

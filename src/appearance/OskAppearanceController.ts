@@ -597,10 +597,11 @@ export class OskAppearanceController {
             );
           }
         }
+        doc.body?.removeAttribute("data-kb-floating-osk-open");
         this.syncQamHostTags(doc, info, false);
         if (qamDoc && qamDoc !== doc) this.ensureQamDocLiftStyle(qamDoc, false);
         doc.documentElement?.style?.removeProperty("--kb-qam-lift");
-        if (qamBrowser && typeof qamBrowser.SetWindowStackingOrder === "function") {
+        if (qamOpen && qamBrowser && typeof qamBrowser.SetWindowStackingOrder === "function") {
           qamBrowser.SetWindowStackingOrder(1);
         }
         return;
@@ -623,8 +624,13 @@ export class OskAppearanceController {
       const kbRoot = panel?.closest<HTMLElement>('[id="virtual keyboard"]');
       const dragging = kbRoot?.getAttribute("data-kb-dragging") === "1";
 
+      if (doc.body) {
+        if (kbVisible) doc.body.setAttribute("data-kb-floating-osk-open", "1");
+        else doc.body.removeAttribute("data-kb-floating-osk-open");
+      }
+
       const hr = qamOpen && host ? host.getBoundingClientRect() : undefined;
-      if (qamBrowser && !dragging) {
+      if (qamOpen && qamBrowser && !dragging) {
         if (hr && hr.width > 40 && hr.height > 40 && typeof qamBrowser.SetBounds === "function") {
           qamBrowser.SetBounds(Math.round(hr.left), Math.round(hr.top), Math.round(hr.width), Math.round(hr.height));
         }

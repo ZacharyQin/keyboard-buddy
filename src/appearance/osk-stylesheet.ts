@@ -14,7 +14,7 @@ body[data-kb-floating-mode="1"] [data-kb-qam-embedded-inner="1"] {
   transform: translateY(var(--kb-qam-lift, 0px));
   transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
+body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
   pointer-events: none !important;
 }
 

@@ -33,6 +33,15 @@ const ALLOWED_KEYS: &[&str] = &[
 
 const VALID_THEMES: &[&str] = &["native-compat", "kb-slate-glass", "custom"];
 const VALID_PRESETS: &[&str] = &["native-docked", "phone-compact", "balanced-float", "custom"];
+const VALID_ANCHORS: &[&str] = &[
+    "center-bottom",
+    "center-top",
+    "lower-left",
+    "lower-right",
+    "upper-left",
+    "upper-right",
+    "custom",
+];
 
 #[derive(Debug, Clone)]
 pub enum LanInputWorkerEvent {
@@ -220,6 +229,10 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+fn round4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
 /// Strictly non-secret remote tuner snapshot. Never reads `voice-secret.json` or exposes endpoints/keys.
 pub fn read_safe_remote_config(paths: &KBPaths) -> Value {
     let st = load_state(paths);
@@ -270,6 +283,27 @@ pub fn read_safe_remote_config(paths: &KBPaths) -> Value {
     } else {
         "native-compat"
     };
+    let raw_anchor = app
+        .and_then(|a| a.get("anchor"))
+        .and_then(Value::as_str)
+        .unwrap_or("center-bottom");
+    let anchor = if VALID_ANCHORS.contains(&raw_anchor) {
+        raw_anchor
+    } else {
+        "center-bottom"
+    };
+    let custom_x = round4(
+        app.and_then(|a| a.get("customX"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.50)
+            .clamp(0.0, 1.0),
+    );
+    let custom_y = round4(
+        app.and_then(|a| a.get("customY"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.96)
+            .clamp(0.0, 1.0),
+    );
 
     let swipe_enabled = st.get("swipeEnabled").and_then(Value::as_bool).unwrap_or(false);
     let space_cursor_enabled = st
@@ -301,6 +335,9 @@ pub fn read_safe_remote_config(paths: &KBPaths) -> Value {
             "bgOpacity": bg_opacity,
             "keyOpacity": key_opacity,
             "themeId": theme_id,
+            "anchor": anchor,
+            "customX": custom_x,
+            "customY": custom_y,
         },
         "pillars": {
             "swipeEnabled": swipe_enabled,
@@ -440,6 +477,24 @@ pub fn apply_safe_remote_config_patch(paths: &KBPaths, body: &Value) -> Result<V
             && VALID_THEMES.contains(&th)
         {
             app_map.insert("themeId".into(), json!(th));
+            changed = true;
+        }
+        if let Some(anc) = ap.get("anchor").and_then(Value::as_str)
+            && VALID_ANCHORS.contains(&anc)
+        {
+            app_map.insert("anchor".into(), json!(anc));
+            changed = true;
+        }
+        if let Some(cx) = ap.get("customX").and_then(Value::as_f64)
+            && cx.is_finite()
+        {
+            app_map.insert("customX".into(), json!(round4(cx.clamp(0.0, 1.0))));
+            changed = true;
+        }
+        if let Some(cy) = ap.get("customY").and_then(Value::as_f64)
+            && cy.is_finite()
+        {
+            app_map.insert("customY".into(), json!(round4(cy.clamp(0.0, 1.0))));
             changed = true;
         }
     }

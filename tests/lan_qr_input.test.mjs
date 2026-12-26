@@ -318,3 +318,27 @@ test("ingestServerState broadcasts remote LAN Keyboard Tuner updates immediately
     await app.dispose();
   }
 });
+
+test("LanInputController handles Rime / handwriting inline preedit replacement (tentative ASCII letters replaced atomically by selected Chinese phrase)", async () => {
+  const app = makeTestApp();
+  const sentWire = [];
+  const ctrl = new LanInputController(app, {
+    getDocuments: () => [],
+    getActiveVkm: () => undefined,
+    getSteamInput: () => ({
+      ControllerKeyboardSendText: (s) => sentWire.push(s),
+    }),
+  });
+  try {
+    // 1. Inline preedit / handwriting streams tentative letters 'n', 'i', 'h', 'a', 'o'
+    for (const ch of ["n", "i", "h", "a", "o"]) {
+      app.emitLanInputActionForTest({ sessionId: 9, kind: "delta", bs: 0, text: ch, committedViaIbus: false });
+    }
+    // 2. User picks candidate "你好": browser diffs "nihao" -> "你好" => { bs: 5, text: "你好" }
+    app.emitLanInputActionForTest({ sessionId: 9, kind: "delta", bs: 5, text: "你好", committedViaIbus: false });
+    assert.deepEqual(sentWire, ["n", "i", "h", "a", "o", "\x02", "\x02", "\x02", "\x02", "\x02", "你好"]);
+  } finally {
+    ctrl.dispose();
+    await app.dispose();
+  }
+});

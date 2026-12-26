@@ -855,6 +855,12 @@ fn lan_input_v2_pin_pairing_lockdown_and_safe_config_isolation() {
     assert!(b_page.contains("id=\"pad2d\""));
     assert!(b_page.contains("id=\"invT\""));
     assert!(b_page.contains("id=\"viewTuner\""));
+    assert!(b_page.contains("id=\"deckStage\""));
+    assert!(b_page.contains("kb-ico-float-card"));
+    assert!(b_page.contains("-webkit-text-security:disc"));
+    assert!(b_page.contains("e.keyCode===229"));
+    assert!(!b_page.contains("type=\"password\""));
+    assert!(!b_page.contains("type=\"range\""));
     assert!(!b_page.contains("data-rkey=\"Delete\""));
 
     // 4. GET & POST /config strictly isolate secrets while hot-updating whitelisted appearance & pillars
