@@ -610,7 +610,10 @@ class Plugin:
                     _progress,
                 )
                 self._enable_bundle_flag(paths, bundle_id)
-                await self._reconcile_ibus(paths, force_restart=False)
+                await self._reconcile_ibus(
+                    paths,
+                    force_restart=bundle_id in ("voice-zh-offline", "swipe-ctc-encoder"),
+                )
                 self._set_task("idle", "done", f"{pkg_label}安装完成", 100)
             except Exception as exc:
                 self._set_task("error", "error", str(exc), 0)
@@ -939,6 +942,7 @@ class Plugin:
         target_repo = (repo_id or "rime-ice").strip() or "rime-ice"
         async with self._lock():
             paths = self._paths()
+            was_uninitialized = not bool(load_state(paths).get("activeRepoId"))
             catalog = {r["id"]: r for r in load_recommended_repos(self._plugin_dir)}
             if target_repo not in catalog or catalog[target_repo].get("kind") != "schema-pack":
                 raise ValueError(f"未知主力词库方案：{target_repo}")
@@ -1016,7 +1020,16 @@ class Plugin:
                 await self._pause_core_before_rime_deploy(paths)
                 await _run_ephemeral_worker(assemble_rime_workspace, self._plugin_dir, paths)
                 await _run_ephemeral_worker(run_rime_deploy_subprocess, self._plugin_dir, paths)
-                save_state(paths, {"enabled": True})
+                enable_patch: dict[str, Any] = {"enabled": True}
+                if was_uninitialized:
+                    enable_patch.update(
+                        {
+                            "swipeEnabled": True,
+                            "swipeTouchEnabled": True,
+                            "swipePadsEnabled": True,
+                        }
+                    )
+                save_state(paths, enable_patch)
                 await self._reconcile_ibus(paths, force_restart=True)
                 self._set_task("idle", "done", f"{meta['name']} 已就绪并自动启用", 100)
             except Exception as e:

@@ -106,6 +106,8 @@ def download_repo(
         DEFAULT_CDN_SOURCES,
         apply_github_mirror_prefix,
         extract_tar_any,
+        resolve_local_sim_cdn_dir,
+        stream_from_local_sim_cdn,
         validate_mirror_prefix,
     )
 
@@ -127,16 +129,28 @@ def download_repo(
 
     version_ref = "HEAD"
     try:
+        local_sim_cdn = resolve_local_sim_cdn_dir(paths.data_dir) if not (local_archive and local_archive.is_file()) else None
         if meta["kind"] == "dict-addon":
             if local_archive and local_archive.is_file():
                 shutil.copy2(local_archive, stage_dir / f"{repo_id}.dict.yaml")
                 version_ref = "local"
             else:
-                # CC-BY-NC-SA-3.0 compliance: NEVER fetch dict-addon from our own CDN/R2.
-                # Prefer GitHub releases/latest/download direct 302 redirect to avoid 60 req/hr REST API rate limits.
                 direct_asset_url = str(meta.get("directAssetUrl") or "").strip()
+                addon_asset_name = (
+                    Path(direct_asset_url.split("?")[0]).name if direct_asset_url else ""
+                ) or f"{repo_id}.dict.yaml"
                 downloaded_addon = False
-                if direct_asset_url:
+                if local_sim_cdn is not None and (local_sim_cdn / addon_asset_name).is_file():
+                    stream_from_local_sim_cdn(
+                        local_sim_cdn / addon_asset_name,
+                        stage_dir / addon_asset_name,
+                        on_progress=on_progress,
+                    )
+                    version_ref = "local-sim-cdn"
+                    downloaded_addon = True
+                # CC-BY-NC-SA-3.0 compliance: NEVER fetch dict-addon from our own public CDN/R2.
+                # Prefer GitHub releases/latest/download direct 302 redirect to avoid 60 req/hr REST API rate limits.
+                if not downloaded_addon and direct_asset_url:
                     asset_name = Path(direct_asset_url.split("?")[0]).name or f"{repo_id}.dict.yaml"
                     for cand_url in apply_github_mirror_prefix(direct_asset_url, mirror_prefix):
                         try:
@@ -170,12 +184,24 @@ def download_repo(
                         raise last_err
         else:
             tmp_tar = stage_dir / "_archive.tar"
+            cdn_archive = str(meta.get("cdnArchive") or "").strip()
+            local_schema_file = (
+                (local_sim_cdn / Path(cdn_archive).name)
+                if (local_sim_cdn is not None and cdn_archive)
+                else None
+            )
             if local_archive and local_archive.is_file():
                 shutil.copy2(local_archive, tmp_tar)
                 version_ref = "local"
+            elif local_schema_file is not None and local_schema_file.is_file():
+                stream_from_local_sim_cdn(
+                    local_schema_file,
+                    tmp_tar,
+                    on_progress=on_progress,
+                )
+                version_ref = "local-sim-cdn"
             else:
                 downloaded = False
-                cdn_archive = str(meta.get("cdnArchive") or "").strip()
                 cand_urls: list[tuple[str, str]] = []
                 # 1. Try high-compression verbatim .tar.zst snapshot from free edge CDNs (jsDelivr / GitHub Pages) first
                 if cdn_archive:

@@ -10,9 +10,9 @@
       "license": "CC-BY-SA-4.0",
       "source": "https://github.com/hermitdave/FrequencyWords/blob/525f9b560de45753a5ea01069454e72e9aa541c6/content/2018/en/en_50k.txt",
       "version": "freqwords-2018-10k-r1",
-      "filename": "swipe-en-lexicon-v1.tar.gz",
-      "sha256": "0d05beb69be60df42230c2b9b62fea9bb6673618b720458fa9e195b84e8fccd5",
-      "size": 93857,
+      "filename": "swipe-en-lexicon-v1.tar.zst",
+      "sha256": "9b3a45548a48affca422cead08f727b2793c0b0082fd352c0f0a2046ee3669a5",
+      "size": 78401,
       "wordCount": 10003
     },
     "swipe-ctc-encoder": {
@@ -23,9 +23,9 @@
       "license": "BSD-3-Clause AND MIT",
       "source": "https://huggingface.co/datasets/futo-org/swipe.futo.org",
       "version": "tcn-ctc-d-v4",
-      "filename": "swipe-ctc-encoder-linux-x86_64-v1.tar.gz",
-      "sha256": "1cc0bf635ad3df7eac954a5f75b5d7abdf73725a20268ac92fc68910598fd143",
-      "size": 1742933,
+      "filename": "swipe-ctc-encoder-linux-x86_64-v1.tar.zst",
+      "sha256": "0d02853a490cfa7af9a5ae03cd0ac273d3fdb43bf31fcf58b80c90630d7935a8",
+      "size": 1735153,
       "wordCount": 0
     },
     "voice-zh-offline": {

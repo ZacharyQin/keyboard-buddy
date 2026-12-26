@@ -51,6 +51,96 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+
+def resolve_local_sim_cdn_dir(base_dir: Path | None = None) -> Path | None:
+    """Locate an isolated local simulated-CDN mirror directory when staged for offline/pre-CDN testing."""
+    env_dir = str(os.environ.get("KB_LOCAL_CDN_DIR") or "").strip()
+    if env_dir:
+        cand = Path(env_dir)
+        if cand.is_dir() and not cand.is_symlink():
+            return cand
+    if base_dir is not None:
+        sibling = Path(base_dir).resolve().parent / "keyboard-buddy-local-cdn"
+        if sibling.is_dir() and not sibling.is_symlink():
+            return sibling
+    return None
+
+
+def stream_from_local_sim_cdn(
+    src_file: Path,
+    dest_file: Path,
+    *,
+    expected_sha256: str = "",
+    progress_offset: int = 0,
+    grand_total: int = 0,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> str:
+    """Stream an isolated local mirror archive with optional realistic bandwidth pacing and inline SHA-256."""
+    import hashlib
+    import json
+    import time
+
+    if not src_file.is_file() or src_file.is_symlink():
+        raise FileNotFoundError(f"Local simulated CDN file not found: {src_file}")
+
+    cfg_path = src_file.parent / ".sim-cdn.json"
+    bw_mib = 0.0
+    large_bw_mib = 0.0
+    min_dur = 0.0
+    if cfg_path.is_file() and not cfg_path.is_symlink():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                bw_mib = max(0.0, float(cfg.get("bandwidthMibPerSec") or 0.0))
+                large_bw_mib = max(0.0, float(cfg.get("largeBandwidthMibPerSec") or bw_mib))
+                min_dur = max(0.0, float(cfg.get("minDurationSec") or 0.0))
+        except Exception:
+            pass
+
+    file_total = src_file.stat().st_size
+    report_total = grand_total if grand_total > 0 else file_total
+    chunk_sz = max(1, min(256 * 1024, max(1, file_total // 12)))
+
+    eff_bw = large_bw_mib if file_total >= 50 * 1024 * 1024 else bw_mib
+    bw_sec = (file_total / (eff_bw * 1024.0 * 1024.0)) if eff_bw > 0 else 0.0
+    target_sec = max(min_dur if (eff_bw > 0 or min_dur > 0) else 0.0, bw_sec)
+
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    part_file = dest_file.with_name(f"{dest_file.name}.part")
+    h = hashlib.sha256()
+    downloaded = 0
+    t0 = time.monotonic()
+
+    try:
+        with src_file.open("rb") as in_fh, part_file.open("wb") as out_fh:
+            while True:
+                buf = in_fh.read(chunk_sz)
+                if not buf:
+                    break
+                out_fh.write(buf)
+                h.update(buf)
+                downloaded += len(buf)
+                if target_sec > 0 and file_total > 0:
+                    expected_elapsed = target_sec * (downloaded / file_total)
+                    now_elapsed = time.monotonic() - t0
+                    if expected_elapsed > now_elapsed:
+                        time.sleep(min(0.25, expected_elapsed - now_elapsed))
+                if on_progress:
+                    eff_total = max(report_total, progress_offset + downloaded) if report_total > 0 else downloaded
+                    on_progress(progress_offset + downloaded, eff_total)
+    except Exception:
+        part_file.unlink(missing_ok=True)
+        raise
+
+    actual = h.hexdigest().lower()
+    if expected_sha256 and actual != expected_sha256.lower():
+        part_file.unlink(missing_ok=True)
+        raise ValueError(f"Local simulated CDN SHA-256 mismatch: expected {expected_sha256}, got {actual}")
+
+    part_file.replace(dest_file)
+    return actual
+
+
 def validate_mirror_prefix(raw: str) -> str:
     """Validate an optional HTTPS GitHub proxy prefix (matching Power Timeline security rules)."""
     import ipaddress
@@ -353,6 +443,19 @@ def fetch_verified_asset(
 
     dest_archive = work_dir / f".dl-{asset_id}-{os.getpid()}-{filename or 'archive.tar'}"
 
+    local_sim_cdn = resolve_local_sim_cdn_dir(work_dir) if not str(custom_url or "").strip() else None
+    if local_sim_cdn is not None and filename:
+        local_single = local_sim_cdn / Path(filename).name
+        if local_single.is_file() and not local_single.is_symlink():
+            stream_from_local_sim_cdn(
+                local_single,
+                dest_archive,
+                expected_sha256=expected,
+                grand_total=expected_size,
+                on_progress=on_progress,
+            )
+            return dest_archive
+
     valid_chunks = [c for c in (chunks or []) if isinstance(c, dict) and c.get("filename") and c.get("sha256")]
     if valid_chunks and not str(custom_url or "").strip():
         chunk_root = (cache_dir or work_dir) / f".chunks-{asset_id}-{expected[:12]}"
@@ -374,24 +477,35 @@ def fetch_verified_asset(
                     chunk_paths.append(cpath)
                     continue
 
-                cands = build_asset_candidate_urls(
-                    cfname,
-                    expected_size=csize or JSDELIVR_MAX_SINGLE_FILE_BYTES,
-                    user_cdn_base=user_cdn_base,
-                    manifest_cdn_base=manifest_cdn_base,
-                    mirror_prefix=mirror_prefix,
-                    r2_fallback_base=r2_fallback_base,
-                )
-                _download_single_with_fallback(
-                    cands,
-                    cpath,
-                    expected_sha256=csha,
-                    expected_size=csize,
-                    timeout_sec=90,
-                    progress_offset=completed_bytes,
-                    grand_total=grand_total,
-                    on_progress=on_progress,
-                )
+                local_chunk = (local_sim_cdn / Path(cfname).name) if local_sim_cdn is not None else None
+                if local_chunk is not None and local_chunk.is_file() and not local_chunk.is_symlink():
+                    stream_from_local_sim_cdn(
+                        local_chunk,
+                        cpath,
+                        expected_sha256=csha,
+                        progress_offset=completed_bytes,
+                        grand_total=grand_total,
+                        on_progress=on_progress,
+                    )
+                else:
+                    cands = build_asset_candidate_urls(
+                        cfname,
+                        expected_size=csize or JSDELIVR_MAX_SINGLE_FILE_BYTES,
+                        user_cdn_base=user_cdn_base,
+                        manifest_cdn_base=manifest_cdn_base,
+                        mirror_prefix=mirror_prefix,
+                        r2_fallback_base=r2_fallback_base,
+                    )
+                    _download_single_with_fallback(
+                        cands,
+                        cpath,
+                        expected_sha256=csha,
+                        expected_size=csize,
+                        timeout_sec=90,
+                        progress_offset=completed_bytes,
+                        grand_total=grand_total,
+                        on_progress=on_progress,
+                    )
                 completed_bytes += cpath.stat().st_size
                 chunk_paths.append(cpath)
 

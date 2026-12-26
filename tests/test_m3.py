@@ -228,5 +228,80 @@ class TestM3(unittest.TestCase):
                 self.assertTrue(any(b["id"] == "swipe-en-lexicon" and not b["enabled"] for b in st_b0["bundles"]))
 
 
+
+    def test_isolated_local_sim_cdn_mirror_streaming_and_repo_install(self):
+        import hashlib
+        import shutil
+        import subprocess
+        import tarfile
+        from keyboard_buddy.cdn_fetch import fetch_verified_asset, resolve_local_sim_cdn_dir
+        from keyboard_buddy.repos import download_repo
+
+        zstd_bin = shutil.which("zstd")
+        if not zstd_bin:
+            self.skipTest("zstd CLI unavailable")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            kb_data = troot / "keyboard-buddy"
+            local_cdn = troot / "keyboard-buddy-local-cdn"
+            local_cdn.mkdir(parents=True)
+            kb_data.mkdir(parents=True)
+            (local_cdn / ".sim-cdn.json").write_text(
+                '{"bandwidthMibPerSec": 500.0, "minDurationSec": 0.01}\n',
+                encoding="utf-8",
+            )
+
+            self.assertEqual(resolve_local_sim_cdn_dir(kb_data), local_cdn)
+
+            # 1. Stage mock runtime .tar.zst in sibling keyboard-buddy-local-cdn
+            src_rt = troot / "src_rt"
+            (src_rt / "lib").mkdir(parents=True)
+            (src_rt / "lib" / "librime.so").write_bytes(b"ELF-MOCK-RIME" * 2048)
+            raw_tar = troot / "rt.tar"
+            with tarfile.open(raw_tar, "w") as tf:
+                tf.add(src_rt / "lib", arcname="lib")
+            rt_zst = local_cdn / "librime-runtime-linux-x86_64.tar.zst"
+            subprocess.run([zstd_bin, "-f", "-q", "-3", str(raw_tar), "-o", str(rt_zst)], check=True)
+            rt_sha = hashlib.sha256(rt_zst.read_bytes()).hexdigest()
+
+            prog = []
+            dl = fetch_verified_asset(
+                asset_id="sim-rt",
+                filename="librime-runtime-linux-x86_64.tar.zst",
+                expected_sha256=rt_sha,
+                expected_size=rt_zst.stat().st_size,
+                work_dir=kb_data,
+                cache_dir=kb_data / "cache",
+                on_progress=lambda d, t: prog.append((d, t)),
+            )
+            self.assertTrue(dl.is_file())
+            self.assertGreaterEqual(len(prog), 4)
+            self.assertEqual(prog[-1][0], rt_zst.stat().st_size)
+
+            # 2. Stage mock rime-ice-snapshot.tar.zst & moegirl.dict.yaml in local_cdn and verify download_repo uses local-sim-cdn
+            src_repo = troot / "src_ice"
+            src_repo.mkdir()
+            (src_repo / "rime_ice.schema.yaml").write_text("schema:\n  schema_id: rime_ice\n", encoding="utf-8")
+            repo_tar = troot / "ice.tar"
+            with tarfile.open(repo_tar, "w") as tf:
+                tf.add(src_repo / "rime_ice.schema.yaml", arcname="rime_ice.schema.yaml")
+            subprocess.run(
+                [zstd_bin, "-f", "-q", "-3", str(repo_tar), "-o", str(local_cdn / "rime-ice-snapshot.tar.zst")],
+                check=True,
+            )
+            (local_cdn / "moegirl.dict.yaml").write_text("---\nname: moegirl\n...\n测试词\tce shi ci\t100\n", encoding="utf-8")
+
+            paths = KBPaths.resolve(kb_data)
+            plugin_root = Path(__file__).resolve().parents[1]
+            ice_meta = download_repo(plugin_root, paths, "rime-ice")
+            self.assertEqual(ice_meta["versionRef"], "local-sim-cdn")
+            self.assertTrue((paths.repos_dir / "rime-ice" / "rime_ice.schema.yaml").is_file())
+
+            moe_meta = download_repo(plugin_root, paths, "mw2fcitx-moegirl")
+            self.assertEqual(moe_meta["versionRef"], "local-sim-cdn")
+            self.assertTrue((paths.repos_dir / "mw2fcitx-moegirl" / "moegirl.dict.yaml").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

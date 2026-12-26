@@ -11,7 +11,7 @@
       "defaultSchema": "rime_ice",
       "license": "GPL-3.0-only",
       "description": "长期维护的全拼/简拼现代词库与完整 Rime 配置方案，适合作为主力默认方案。",
-      "estimatedSize": 24000000,
+      "estimatedSize": 13650115,
       "cdnArchive": "rime-ice-snapshot.tar.zst"
     },
     {
@@ -49,7 +49,7 @@
       "recommended": true,
       "license": "CC-BY-NC-SA-3.0",
       "description": "游戏、二次元与 ACG 专有名词扩展词典，可挂接到主力 Rime 方案。",
-      "estimatedSize": 14000000,
+      "estimatedSize": 4145184,
       "directAssetUrl": "https://github.com/outloudvi/mw2fcitx/releases/latest/download/moegirl.dict.yaml"
     }
   ]
