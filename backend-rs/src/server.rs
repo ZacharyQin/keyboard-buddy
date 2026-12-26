@@ -953,9 +953,11 @@ impl CoreDaemon {
                         .ensure_session(self.rime.as_ref().unwrap(), &mut self.probe_sid);
                     let reranked = if !py_paths.is_empty() && self.probe_sid != 0 {
                         let swipe_ref = &self.swipe;
+                        let cur_schema = &self.pinyin_engines[py_idx].schema_id;
                         rerank_pinyin_paths_with_rime(
                             self.rime.as_ref().unwrap(),
                             self.probe_sid,
+                            cur_schema,
                             &py_paths,
                             |sk| swipe_ref.is_known_phrase(sk),
                         )
@@ -1131,9 +1133,11 @@ impl CoreDaemon {
                     let path_strs: Vec<String> = py_paths.iter().map(|p| p.text.clone()).collect();
                     let reranked = if has_rime && !py_paths.is_empty() && self.probe_sid != 0 {
                         let swipe_ref = &self.swipe;
+                        let cur_schema = &self.active_schema;
                         rerank_pinyin_paths_with_rime(
                             self.rime.as_ref().unwrap(),
                             self.probe_sid,
+                            cur_schema,
                             &py_paths,
                             |sk| swipe_ref.is_known_phrase(sk),
                         )
@@ -1155,7 +1159,8 @@ impl CoreDaemon {
                         && let Some(lib) = self.rime.as_ref()
                     {
                         lib.clear_composition(self.probe_sid);
-                        lib.set_input(self.probe_sid, &fused.best_pinyin);
+                        let rime_input = crate::shuangpin::encode_skeleton_for_rime_schema(&fused.best_pinyin, &self.active_schema);
+                        lib.set_input(self.probe_sid, &rime_input);
                         let mut snap = lib.get_context_snapshot(self.probe_sid);
                         for _ in 0..3 {
                             for c in &snap.candidates {
@@ -1220,7 +1225,7 @@ impl CoreDaemon {
                 };
                 if pinyin.is_empty()
                     || pinyin.len() > 96
-                    || !pinyin.bytes().all(|b| b.is_ascii_lowercase() || b == b'\'')
+                    || !pinyin.bytes().all(|b| b.is_ascii_lowercase() || b == b'\'' || b == b';')
                 {
                     return json!({"ok": false, "preedit": "", "candidates": [], "error": "Invalid pinyin"});
                 }
@@ -1271,7 +1276,7 @@ impl CoreDaemon {
                 };
                 if raw_py.is_empty()
                     || raw_py.len() > 96
-                    || !raw_py.bytes().all(|b| b.is_ascii_lowercase() || b == b'\'')
+                    || !raw_py.bytes().all(|b| b.is_ascii_lowercase() || b == b'\'' || b == b';')
                 {
                     return json!({"ok": false, "via": "none", "preedit": "", "candidates": [], "error": "Invalid pinyin"});
                 }

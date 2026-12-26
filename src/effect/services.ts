@@ -5,6 +5,7 @@ import type {
   PhraseItem,
   PluginState,
   PreviewResult,
+  ShuangpinConfigPatch,
   SwipeDecodeResult,
   SwipeInjectResult,
   CursorConfigPatch,
@@ -51,6 +52,7 @@ export interface KbRpcService {
   readonly updateRepo?: (repoId: string) => Effect.Effect<PluginState, KbRpcError>;
   readonly uninstallRepo: (repoId: string) => Effect.Effect<PluginState, KbRpcError>;
   readonly redeployRime: () => Effect.Effect<PluginState, KbRpcError>;
+  readonly setShuangpinConfig?: (patch: ShuangpinConfigPatch) => Effect.Effect<PluginState, KbRpcError>;
   readonly getCustomPhrases: () => Effect.Effect<PhraseItem[], KbRpcError>;
   readonly saveCustomPhrase: (word: string, code: string, weight?: number) => Effect.Effect<PhraseItem[], KbRpcError>;
   readonly removeCustomPhrase: (word: string, code: string) => Effect.Effect<PhraseItem[], KbRpcError>;

@@ -6,10 +6,12 @@ import { fileURLToPath } from "node:url";
 
 import {
   canConfigureLexiconAssets,
+  canConfigureShuangpin,
   canConfigureSwipeCtc,
   canEnableSwipeInput,
   isCoreEngineReady,
   isCoreLexiconActive,
+  isShuangpinEffectivelyActive,
   isEnglishSwipeLexiconActive,
   isOnlineVoiceConfigured,
   isSwipeCtcEffectivelyActive,
@@ -64,6 +66,7 @@ function buildMockState(bits) {
       hasApiKey: bits.voiceApiKey,
     },
     cursor: { spaceCursorEnabled: true },
+    shuangpin: { enabled: bits.swipePref, scheme: "flypy", swipeFollow: bits.ctcEnabled },
     appearance: {
       enabled: bits.appEnabled,
       floating: bits.floating,
@@ -113,7 +116,11 @@ test("Formal Invariants [Exhaustive Truth-Table]: all 7 TLA+ feature-dependency 
 
     const coreReady = isCoreEngineReady(st);
     const lexConfigurable = canConfigureLexiconAssets(st);
+    const spConfigurable = canConfigureShuangpin(st);
     const coreActive = isCoreLexiconActive(st);
+    const spActive = isShuangpinEffectivelyActive(st);
+    assert.equal(spConfigurable, coreReady);
+    assert.equal(spActive, coreActive && Boolean(st.shuangpin.enabled));
     const enActive = isEnglishSwipeLexiconActive(st);
     const swipeCan = canEnableSwipeInput(st);
     const swipeEff = isSwipeEffectivelyActive(st);
@@ -173,6 +180,7 @@ test("Cross-Surface Gate Parity & Block-Level <LockedSection> Audit across QAM, 
   const swipe = read("src/pages/SwipePage.tsx");
   const voice = read("src/pages/VoicePage.tsx");
   const manager = read("src/pages/ManagerPage.tsx");
+  const shuangpinPage = read("src/pages/ShuangpinPage.tsx");
   const voiceCtrl = read("src/voice/VoiceController.ts");
   const appearance = read("src/pages/AppearancePage.tsx");
   const lanRs = read("backend-rs/src/lan_input.rs");
@@ -229,6 +237,15 @@ test("Cross-Surface Gate Parity & Block-Level <LockedSection> Audit across QAM, 
   assert.match(lanRs, /"voiceCanEnable":\s*voice_can_enable/);
   assert.match(lanPageRs, /voiceLockBadge/);
   assert.match(lanPageRs, /pi\.voiceCanEnable!==false/);
+
+  // 6. Standalone ShuangpinPage sits right after Input Engine in left nav & uses whole-block <Card locked={subCardsLocked}>
+  const destMatch = manager.match(/const destinations:[\s\S]*?=\s*\[([\s\S]*?)\];/);
+  assert.ok(destMatch, "ManagerPage must declare destinations array");
+  const navIds = Array.from(destMatch[1].matchAll(/id:\s*"([^"]+)"/g), (m) => m[1]);
+  assert.deepEqual(navIds, ["repos", "shuangpin", "swipe", "voice", "appearance", "licenses"]);
+  assert.match(shuangpinPage, /canConfigureShuangpin/);
+  assert.match(shuangpinPage, /isShuangpinEffectivelyActive/);
+  assert.equal((shuangpinPage.match(/locked=\{subCardsLocked\}/g) || []).length, 2);
 });
 
 import { isVirtualKeyboardRelevantMutation } from "../src/osk-core/watcher.ts";

@@ -1,4 +1,4 @@
-import type { AppearanceConfig, PluginState, VoiceModeId } from "./types";
+import type { AppearanceConfig, PluginState, ShuangpinSchemeId, VoiceModeId } from "./types";
 
 export interface CandidateWindow {
   entries: string[];
@@ -69,6 +69,25 @@ export function canConfigureLexiconAssets(state?: PluginState | null): boolean {
 /** True iff the Rime Chinese/bilingual IBus engine (`pinyin`) is installed, deployed, and enabled. */
 export function isCoreLexiconActive(state?: PluginState | null): boolean {
   return Boolean(state?.enabled && isCoreEngineReady(state));
+}
+
+/** Resolves normalized Shuangpin scheme ID (`flypy` default). */
+export function resolveShuangpinScheme(state?: PluginState | null): ShuangpinSchemeId {
+  const raw = state?.shuangpin?.scheme;
+  if (raw === "flypy" || raw === "zrm" || raw === "ms" || raw === "sogou") {
+    return raw;
+  }
+  return "flypy";
+}
+
+/** True iff Shuangpin master toggle & scheme can be configured (requires initialized Rime core engine). */
+export function canConfigureShuangpin(state?: PluginState | null): boolean {
+  return isCoreEngineReady(state);
+}
+
+/** True iff Shuangpin input is currently active on the live Rime engine. */
+export function isShuangpinEffectivelyActive(state?: PluginState | null): boolean {
+  return Boolean(isCoreLexiconActive(state) && state?.shuangpin?.enabled);
 }
 
 /** True iff the standalone English 10k swipe lexicon (`xkb:us::eng`) is installed and enabled. */

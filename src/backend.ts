@@ -7,6 +7,7 @@ import type {
   PhraseItem,
   PluginState,
   PreviewResult,
+  ShuangpinConfigPatch,
   SwipeDecodeResult,
   SwipeInjectResult,
   VoiceConfigPatch,
@@ -29,6 +30,7 @@ export const activateRepo = callable<[repo_id: string, enabled?: boolean], Plugi
 export const updateRepo = callable<[repo_id: string], PluginState>("update_repo");
 export const uninstallRepo = callable<[repo_id: string], PluginState>("uninstall_repo");
 export const redeployRime = callable<[], PluginState>("redeploy_rime");
+export const setShuangpinConfig = callable<[patch: ShuangpinConfigPatch], PluginState>("set_shuangpin_config");
 export const getCustomPhrases = callable<[], PhraseItem[]>("get_custom_phrases");
 export const saveCustomPhrase = callable<[word: string, code: string, weight?: number], PhraseItem[]>("save_custom_phrase");
 export const removeCustomPhrase = callable<[word: string, code: string], PhraseItem[]>("remove_custom_phrase");

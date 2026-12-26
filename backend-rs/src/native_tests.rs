@@ -1066,3 +1066,140 @@ fn lan_input_fixed_port_and_bookmark_persistence_across_sessions() {
     let _ = daemon.handle_ipc_request(&json!({"action": "lan_input_stop"}));
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+
+#[test]
+fn shuangpin_codec_and_ptrie_mode_switch() {
+    use crate::shuangpin::{
+        CANON_MANDARIN_SYLLABLES, ShuangpinScheme, encode_skeleton_for_rime_schema,
+        resolve_swipe_shuangpin_mode, syllable_to_shuangpin,
+    };
+    use std::ffi::{CStr, CString, c_char, c_float, c_int, c_void};
+
+    unsafe extern "C" {
+        fn kb_swipe_ctc_ptrie_create(
+            dict_files_newline_sep: *const c_char,
+            cache_bin_path: *const c_char,
+            cache_sig: *const c_char,
+        ) -> *mut c_void;
+        fn kb_swipe_ctc_ptrie_destroy(ptr: *mut c_void);
+        fn kb_swipe_ctc_ptrie_set_shuangpin_mode(ptr: *mut c_void, mode: c_int);
+        fn kb_swipe_ctc_decode_ptrie(
+            ptrie_ptr: *const c_void,
+            log_probs_27: *const c_float,
+            t: c_int,
+            beam_width: c_int,
+            max_syllables: c_int,
+            acoustic_scale: c_float,
+            prior_scale: c_float,
+            top_k: c_int,
+            out_texts_buf: *mut c_char,
+            out_costs_3: *mut c_float,
+        ) -> c_int;
+    }
+
+    // 1. Every canonical 413 Mandarin syllable encodes cleanly across all 4 mainstream schemes
+    for &scheme in &[
+        ShuangpinScheme::Flypy,
+        ShuangpinScheme::Zrm,
+        ShuangpinScheme::Ms,
+        ShuangpinScheme::Sogou,
+    ] {
+        for &syl in CANON_MANDARIN_SYLLABLES {
+            let std_c = syllable_to_shuangpin(syl, scheme, false)
+                .unwrap_or_else(|| panic!("missing std shuangpin for {syl} in {scheme:?}"));
+            let cmp_c = syllable_to_shuangpin(syl, scheme, true)
+                .unwrap_or_else(|| panic!("missing 26key shuangpin for {syl} in {scheme:?}"));
+            assert!(std_c[0].is_ascii_lowercase());
+            assert!(std_c[1].is_ascii_lowercase() || std_c[1] == b';');
+            assert!(cmp_c[0].is_ascii_lowercase() && cmp_c[1].is_ascii_lowercase());
+        }
+    }
+
+    assert_eq!(encode_skeleton_for_rime_schema("shuang'pin", "double_pinyin_flypy"), "ul'pb");
+    assert_eq!(encode_skeleton_for_rime_schema("shuang'pin", "double_pinyin"), "ud'pn");
+    assert_eq!(encode_skeleton_for_rime_schema("bei'jing", "double_pinyin_mspy"), "bz'j;");
+    assert_eq!(encode_skeleton_for_rime_schema("ang'er", "double_pinyin_sogou"), "oh'or");
+    assert_eq!(encode_skeleton_for_rime_schema("shuang'pin", "rime_ice"), "shuang'pin");
+
+    let st_off = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
+        "enabled": true,
+        "shuangpin": {"enabled": true, "scheme": "flypy", "swipeFollow": false}
+    })).unwrap();
+    assert_eq!(resolve_swipe_shuangpin_mode(&st_off), 0);
+
+    let st_on = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
+        "enabled": true,
+        "shuangpin": {"enabled": true, "scheme": "flypy", "swipeFollow": true}
+    })).unwrap();
+    assert_eq!(resolve_swipe_shuangpin_mode(&st_on), 1);
+
+    // 2. Live PTrie dynamic Shuangpin L-Trie hot-swap without rebuilding P-Trie
+    let tmp = std::env::temp_dir().join(format!("kb-sp-ptrie-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let dict_p = tmp.join("mini.dict.yaml");
+    std::fs::write(
+        &dict_p,
+        "---\nname: mini\nversion: 1\n...\n双拼\tshuang pin\t5000\n攻略\tgong lve\t4200\n宁静\tning jing\t4100\n",
+    ).unwrap();
+    let c_dict = CString::new(dict_p.to_string_lossy().as_bytes()).unwrap();
+    let c_empty = CString::new("").unwrap();
+    let ptr = unsafe { kb_swipe_ctc_ptrie_create(c_dict.as_ptr(), c_empty.as_ptr(), c_empty.as_ptr()) };
+    assert!(!ptr.is_null());
+
+    let make_lp_for_letters = |letters: &[u8]| -> Vec<f32> {
+        // Interleave blank frames so repeated letters (e.g. j->y, y->y) decode cleanly in CTC
+        let mut lp = Vec::with_capacity(letters.len() * 2 * 27);
+        for &ch in letters {
+            let mut row = [-18.0f32; 27];
+            row[(ch - b'a') as usize] = -0.02f32;
+            row[26] = -4.5f32;
+            lp.extend_from_slice(&row);
+            let mut blk = [-18.0f32; 27];
+            blk[26] = -0.02f32;
+            lp.extend_from_slice(&blk);
+        }
+        lp
+    };
+
+    let decode_top1 = |lp: &[f32]| -> String {
+        let mut out_txt = vec![0u8; 5 * 128];
+        let mut out_cost = vec![0.0f32; 5 * 3];
+        let t = (lp.len() / 27) as c_int;
+        let n = unsafe {
+            kb_swipe_ctc_decode_ptrie(
+                ptr,
+                lp.as_ptr(),
+                t,
+                64,
+                6,
+                1.0,
+                1.0,
+                5,
+                out_txt.as_mut_ptr() as *mut c_char,
+                out_cost.as_mut_ptr(),
+            )
+        };
+        assert!(n > 0, "expected >= 1 decoded candidate");
+        unsafe { CStr::from_ptr(out_txt.as_ptr() as *const c_char) }
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    // Switch to Flypy (mode = 1): u-l-p-b -> shuang'pin, g-s-l-t -> gong'lve (via l_alt_syl_id on lt: lue/lve!)
+    unsafe { kb_swipe_ctc_ptrie_set_shuangpin_mode(ptr, 1) };
+    assert_eq!(decode_top1(&make_lp_for_letters(b"ulpb")), "shuang'pin");
+    assert_eq!(decode_top1(&make_lp_for_letters(b"gslt")), "gong'lve");
+
+    // Switch to MS Shuangpin (mode = 3): 26-key `Y -> ing` decodes n-y-j-y -> ning'jing (even though ny collides with nv!)
+    unsafe { kb_swipe_ctc_ptrie_set_shuangpin_mode(ptr, 3) };
+    assert_eq!(decode_top1(&make_lp_for_letters(b"nyjy")), "ning'jing");
+
+    // Switch back to Full Pinyin (mode = 0) instantaneously on the same PTrie
+    unsafe { kb_swipe_ctc_ptrie_set_shuangpin_mode(ptr, 0) };
+    assert_eq!(decode_top1(&make_lp_for_letters(b"shuangpin")), "shuang'pin");
+
+    unsafe { kb_swipe_ctc_ptrie_destroy(ptr) };
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -1,3 +1,4 @@
+import { getShuangpinSchemeSpec } from "../shuangpin";
 import { Focusable } from "@decky/ui";
 import { useEffect, useMemo, useState } from "react";
 import { FaCog, FaDownload, FaSyncAlt } from "react-icons/fa";
@@ -29,6 +30,8 @@ import {
   canEnableSwipeInput,
   isCoreEngineReady,
   isCoreLexiconActive,
+  isShuangpinEffectivelyActive,
+  resolveShuangpinScheme,
   isEnglishSwipeLexiconActive,
   isSwipeEffectivelyActive,
   isVoiceEffectivelyActive,
@@ -106,7 +109,15 @@ export function QuickPanel() {
   const isQrActive = Boolean(lanSession?.active);
   const isQrConnected = Boolean(lanSession?.active && lanSession?.peerConnected);
 
-  const shortSchemaName = active?.name ? active.name.replace(/\s*[（(].*?[)）]/g, "") : "";
+  const baseShortName = active?.name ? active.name.replace(/\s*[（(].*?[)）]/g, "") : "";
+  const spBadge = isShuangpinEffectivelyActive(state)
+    ? t(getShuangpinSchemeSpec(resolveShuangpinScheme(state)).shortNameKey)
+    : "";
+  const shortSchemaName = spBadge
+    ? baseShortName
+      ? `${baseShortName} · ${spBadge}`
+      : spBadge
+    : baseShortName;
   const swipeModeTag =
     enActive && coreActive ? t("qamTagBilingual") : enActive ? "EN" : coreActive ? t("qamTagPinyin") : "";
 

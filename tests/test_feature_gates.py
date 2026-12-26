@@ -183,5 +183,88 @@ class FeatureGateStateMachineTests(unittest.TestCase):
                 self.assertEqual(calls, ["download_repo", "pause", "assemble_rime_workspace", "run_rime_deploy_subprocess", "reconcile"])
 
 
+    def test_shuangpin_gate_schema_switch_and_phrase_projection(self) -> None:
+        import asyncio
+        from unittest.mock import patch
+        from keyboard_buddy import rpc_lexicon
+        from keyboard_buddy.custom_phrase import upsert_phrase
+        from keyboard_buddy.feature_gates import can_configure_shuangpin, is_shuangpin_effectively_active
+        from keyboard_buddy.paths import KBPaths, load_state, save_state
+        from keyboard_buddy.shuangpin import sync_custom_phrase_double
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root_d = Path(td)
+            paths = KBPaths.resolve(root_d / "data")
+            st0 = {"enabled": False, "activeRepoId": None, "shuangpin": {"enabled": True, "scheme": "flypy", "swipeFollow": False}}
+            self.assertFalse(can_configure_shuangpin(paths, st0))
+            self.assertFalse(is_shuangpin_effectively_active(paths, st0))
+
+            paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+            paths.librime_so.write_bytes(b"ELF")
+            (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
+            (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list: []\n", encoding="utf-8")
+            (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
+            save_state(paths, {"enabled": True, "activeRepoId": "rime-ice", "activeSchema": "rime_ice", "enabledAddons": []})
+
+            self.assertTrue(can_configure_shuangpin(paths, load_state(paths)))
+            self.assertFalse(is_shuangpin_effectively_active(paths, load_state(paths)))
+
+            upsert_phrase(paths, "双拼", "shuangpin", 120000)
+            upsert_phrase(paths, "北京", "beijing", 110000)
+            upsert_phrase(paths, "SteamDeck", "steam", 100000)
+            sync_custom_phrase_double(paths, "flypy")
+            cp_fly = (paths.rime_user_dir / "custom_phrase_double.txt").read_text(encoding="utf-8")
+            self.assertIn("双拼\tulpb\t120000", cp_fly)
+            self.assertIn("SteamDeck\tsteam\t100000", cp_fly)
+
+            sync_custom_phrase_double(paths, "ms")
+            cp_ms = (paths.rime_user_dir / "custom_phrase_double.txt").read_text(encoding="utf-8")
+            self.assertIn("北京\tbzj;\t110000", cp_ms)
+            self.assertIn("北京\tbzjy\t110000", cp_ms)
+
+            calls: list[str] = []
+
+            class DummyLock:
+                async def __aenter__(self): return None
+                async def __aexit__(self, *a): return False
+
+            class DummyHost:
+                plugin_dir = Path(__file__).resolve().parents[1]
+                def lock(self): return DummyLock()
+                def paths(self): return paths
+                def set_task(self, *a): pass
+                async def pause_core_before_rime_deploy(self, p): calls.append("pause")
+                async def reconcile_ibus(self, p, force_restart=False): calls.append("reconcile")
+                async def notify_core_reload(self, p): calls.append("reload_only")
+
+            async def fake_worker(fn, *args):
+                calls.append(fn.__name__)
+                return {}
+
+            with patch.object(rpc_lexicon, "run_ephemeral_worker", side_effect=fake_worker):
+                # Turn ON Shuangpin (flypy) -> switches activeSchema to double_pinyin_flypy & deploys Rime
+                asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"enabled": True, "scheme": "flypy"}))
+                st1 = load_state(paths)
+                self.assertEqual(st1["activeSchema"], "double_pinyin_flypy")
+                self.assertTrue(is_shuangpin_effectively_active(paths, st1))
+                self.assertEqual(calls, ["pause", "assemble_rime_workspace", "run_rime_deploy_subprocess", "reconcile"])
+
+                # Toggling swipeFollow ONLY skips Rime redeploy and performs lightweight core reload
+                calls.clear()
+                asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"swipeFollow": True}))
+                st2 = load_state(paths)
+                self.assertTrue(st2["shuangpin"]["swipeFollow"])
+                self.assertEqual(calls, ["reload_only"])
+
+                # Turn OFF Shuangpin -> restores Full Pinyin (rime_ice) immediately
+                calls.clear()
+                asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"enabled": False}))
+                st3 = load_state(paths)
+                self.assertEqual(st3["activeSchema"], "rime_ice")
+                self.assertFalse(is_shuangpin_effectively_active(paths, st3))
+                self.assertEqual(calls, ["pause", "assemble_rime_workspace", "run_rime_deploy_subprocess", "reconcile"])
+
+
 if __name__ == "__main__":
     unittest.main()

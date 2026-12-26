@@ -7,13 +7,15 @@ import {
   FaChevronLeft,
   FaFileAlt,
   FaHandPointer,
+  FaKeyboard,
   FaMicrophone,
   FaPalette,
   FaSyncAlt,
 } from "react-icons/fa";
 import { ActionButton, ErrorBanner, StatusPill } from "../components";
 import { t, useLocale } from "../i18n";
-import { isCoreLexiconActive, isSwipeEffectivelyActive, isVoiceEffectivelyActive } from "../oskState";
+import { isCoreLexiconActive, isShuangpinEffectivelyActive, isSwipeEffectivelyActive, isVoiceEffectivelyActive, resolveShuangpinScheme } from "../oskState";
+import { getShuangpinSchemeSpec } from "../shuangpin";
 import { LocaleSwitcher } from "../LocaleSwitcher";
 import { closeManager } from "../navigation";
 import { KeyboardBuddyStyles } from "../styles";
@@ -23,6 +25,7 @@ import { getView, updateView, useView } from "../viewState";
 import { AppearancePage } from "./AppearancePage";
 import { LicensesPage } from "./LicensesPage";
 import { RepositoriesPage } from "./RepositoriesPage";
+import { ShuangpinPage } from "./ShuangpinPage";
 import { SwipePage } from "./SwipePage";
 import { VoicePage } from "./VoicePage";
 
@@ -30,6 +33,7 @@ export const MANAGER_ROUTE = "/keyboard-buddy";
 
 const destinations: Array<{ id: ManagerPageId; label: Parameters<typeof t>[0]; icon: typeof FaMicrochip }> = [
   { id: "repos", label: "navRepos", icon: FaMicrochip },
+  { id: "shuangpin", label: "navShuangpin", icon: FaKeyboard },
   { id: "swipe", label: "navSwipe", icon: FaHandPointer },
   { id: "voice", label: "navVoice", icon: FaMicrophone },
   { id: "appearance", label: "navAppearance", icon: FaPalette },
@@ -38,6 +42,7 @@ const destinations: Array<{ id: ManagerPageId; label: Parameters<typeof t>[0]; i
 
 const pageTitle: Record<ManagerPageId, Parameters<typeof t>[0]> = {
   repos: "pageReposTitle",
+  shuangpin: "pageShuangpinTitle",
   swipe: "pageSwipeTitle",
   voice: "pageVoiceTitle",
   appearance: "pageAppearanceTitle",
@@ -56,6 +61,10 @@ function summarizeActiveModules(state: PluginState): string {
   if (isCoreLexiconActive(state)) {
     const activeRepo = state.repositories.find((repo) => repo.id === state.activeRepoId);
     tags.push(activeRepo?.name || t("navRepos"));
+    if (isShuangpinEffectivelyActive(state)) {
+      const spSpec = getShuangpinSchemeSpec(resolveShuangpinScheme(state));
+      tags.push(`${t(spSpec.shortNameKey)}${t("railTagShuangpin")}`);
+    }
   }
   if (isSwipeEffectivelyActive(state)) {
     tags.push(t("railTagSwipe"));
@@ -79,6 +88,7 @@ function pageContent(
   runAction: ReturnType<typeof useManagerState>["runAction"],
 ) {
   if (page === "repos") return <RepositoriesPage state={state} loading={loading} refresh={refresh} runAction={runAction} />;
+  if (page === "shuangpin") return <ShuangpinPage state={state} runAction={runAction} />;
   if (page === "swipe") return <SwipePage state={state} runAction={runAction} />;
   if (page === "voice") return <VoicePage state={state} runAction={runAction} />;
   if (page === "appearance") return <AppearancePage state={state} runAction={runAction} />;

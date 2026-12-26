@@ -6,6 +6,7 @@ pub mod offline_voice;
 pub mod paths;
 pub mod rime_ffi;
 pub mod server;
+pub mod shuangpin;
 pub mod swipe;
 pub mod trace_recorder;
 pub mod trigger;

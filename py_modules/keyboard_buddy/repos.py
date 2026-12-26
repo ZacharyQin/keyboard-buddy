@@ -303,7 +303,19 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
     if not repo_dir.is_dir():
         raise FileNotFoundError(f"方案仓库未安装：{active_repo_id}")
 
-    schema_id = str(state.get("activeSchema") or catalog[active_repo_id].get("defaultSchema") or "rime_ice")
+    from .shuangpin import (
+        RIME_ALGEBRA_LINES,
+        normalize_shuangpin_state,
+        resolve_effective_rime_schema,
+        sync_custom_phrase_double,
+        synthesize_fallback_shuangpin_schema,
+    )
+
+    base_default_schema = str(catalog[active_repo_id].get("defaultSchema") or "rime_ice")
+    sp_state = normalize_shuangpin_state(state)
+    schema_id = resolve_effective_rime_schema(base_default_schema, state)
+    if state.get("activeSchema") != schema_id:
+        save_state(paths, {"activeSchema": schema_id})
     paths.rime_user_dir.mkdir(parents=True, exist_ok=True)
 
     preserved_phrase = None
@@ -342,12 +354,27 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
             dict_stem = dict_file.name[: -len(".dict.yaml")]
             addon_dict_names.append(dict_stem)
 
+    if sp_state["enabled"]:
+        target_schema_file = paths.rime_user_dir / f"{schema_id}.schema.yaml"
+        base_schema_file = paths.rime_user_dir / f"{base_default_schema}.schema.yaml"
+        if not target_schema_file.is_file() and base_schema_file.is_file():
+            target_schema_file.write_text(
+                synthesize_fallback_shuangpin_schema(
+                    base_schema_file.read_text(encoding="utf-8", errors="replace"),
+                    base_default_schema,
+                    schema_id,
+                    sp_state["scheme"],
+                ),
+                encoding="utf-8",
+            )
+    sync_custom_phrase_double(paths, sp_state["scheme"])
+
     schema_patch_lines = [
         "patch:",
         "  menu/page_size: 5",
     ]
     if addon_dict_names:
-        base_dict = detect_base_dictionary(paths.rime_user_dir / f"{schema_id}.schema.yaml", schema_id)
+        base_dict = detect_base_dictionary(paths.rime_user_dir / f"{schema_id}.schema.yaml", base_default_schema)
         merged_name = f"kb_merged_{schema_id}"
         imports = "\n".join(f"  - {d}" for d in [base_dict, *addon_dict_names])
         (paths.rime_user_dir / f"{merged_name}.dict.yaml").write_text(
@@ -355,6 +382,20 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
             encoding="utf-8",
         )
         schema_patch_lines.append(f"  translator/dictionary: {merged_name}")
+
+    # Inject canonical Shuangpin algebra (adds 26-key compact `Y -> ing` alias for MS/Sogou & supports synthesized schemas)
+    if sp_state["enabled"]:
+        alg_lines = RIME_ALGEBRA_LINES.get(sp_state["scheme"]) or RIME_ALGEBRA_LINES["flypy"]
+        alphabet = (
+            "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA;`"
+            if sp_state["scheme"] in ("ms", "sogou")
+            else "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA`"
+        )
+        schema_patch_lines.append(f'  speller/alphabet: "{alphabet}"')
+        schema_patch_lines.append('  speller/initials: "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA"')
+        schema_patch_lines.append("  speller/algebra:")
+        for rule in alg_lines:
+            schema_patch_lines.append(f"    - {rule}")
 
     (paths.rime_user_dir / "default.custom.yaml").write_text(
         f"patch:\n  schema_list:\n    - schema: {schema_id}\n  menu/page_size: 5\n",

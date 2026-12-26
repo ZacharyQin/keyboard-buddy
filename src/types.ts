@@ -274,6 +274,20 @@ export interface VoiceStateEvent {
   offlinePipeline?: OfflinePipelineTelemetry;
 }
 
+export type ShuangpinSchemeId = "flypy" | "zrm" | "ms" | "sogou";
+
+export interface ShuangpinSettingsState {
+  enabled: boolean;
+  scheme: ShuangpinSchemeId;
+  swipeFollow: boolean;
+}
+
+export interface ShuangpinConfigPatch {
+  enabled?: boolean;
+  scheme?: ShuangpinSchemeId;
+  swipeFollow?: boolean;
+}
+
 export interface CursorSettingsState {
   spaceCursorEnabled: boolean;
 }
@@ -342,6 +356,7 @@ export interface PluginState {
   appearance?: AppearanceState;
   voice?: VoiceSettingsState;
   cursor?: CursorSettingsState;
+  shuangpin?: ShuangpinSettingsState;
 }
 
 export interface PhraseItem {
@@ -371,4 +386,4 @@ export interface LicenseInfo {
   runtimeFiles: Array<{ name: string; excerpt: string }>;
 }
 
-export type ManagerPageId = "repos" | "swipe" | "voice" | "appearance" | "licenses";
+export type ManagerPageId = "repos" | "shuangpin" | "swipe" | "voice" | "appearance" | "licenses";

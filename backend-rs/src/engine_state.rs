@@ -677,7 +677,8 @@ impl PinyinEngineInstance {
                 .collect();
         }
 
-        rime.set_input(sid, &reranked.best_pinyin);
+        let rime_input = crate::shuangpin::encode_skeleton_for_rime_schema(&reranked.best_pinyin, &self.schema_id);
+        rime.set_input(sid, &rime_input);
         self.last_input_was_swipe = true;
         self.swipe_override_page0 = Some(reranked.override_page0.clone());
         self.flush_commit_and_ui(paths, recorder, rime, sid, actions);

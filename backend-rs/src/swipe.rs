@@ -72,6 +72,7 @@ unsafe extern "C" {
         cache_sig: *const c_char,
     ) -> *mut c_void;
     fn kb_swipe_ctc_ptrie_destroy(ptr: *mut c_void);
+    fn kb_swipe_ctc_ptrie_set_shuangpin_mode(ptr: *mut c_void, mode: c_int);
     fn kb_swipe_ctc_ptrie_has_phrase(ptr: *const c_void, skeleton: *const c_char) -> c_int;
     fn kb_swipe_ctc_decode_ptrie(
         ptrie_ptr: *const c_void,
@@ -689,16 +690,14 @@ fn walk_safe_dict_files(paths: &KBPaths, prefer_active_workspace: bool) -> Vec<P
 
 pub fn list_mandarin_dict_files_and_sig(paths: &KBPaths) -> (Vec<String>, String) {
     let st = load_state(paths);
-    let epoch = st.get("reloadEpoch").and_then(Value::as_i64).unwrap_or(0);
     let repo = st.get("activeRepoId").and_then(Value::as_str).unwrap_or("");
-    let schema = st.get("activeSchema").and_then(Value::as_str).unwrap_or("rime_ice");
     let cp_mtime = fs::metadata(paths.custom_phrase_file())
         .map(|m| m.mtime_nsec())
         .unwrap_or(0);
 
     let files = walk_safe_dict_files(paths, true);
     let mut hasher = Sha256::new();
-    hasher.update(format!("v5:{epoch}:{repo}:{schema}:{cp_mtime}\n").as_bytes());
+    hasher.update(format!("v5:{repo}:{cp_mtime}\n").as_bytes());
 
     let mut out_paths = Vec::new();
     for p in files {
@@ -709,7 +708,7 @@ pub fn list_mandarin_dict_files_and_sig(paths: &KBPaths) -> (Vec<String>, String
             false
         } else {
             let low = fname.to_ascii_lowercase();
-            low.ends_with(".dict.yaml") && !NON_PINYIN_DICT_SUBSTRINGS.iter().any(|sub| low.contains(sub))
+            low.ends_with(".dict.yaml") && !low.starts_with("kb_merged_") && !NON_PINYIN_DICT_SUBSTRINGS.iter().any(|sub| low.contains(sub))
         };
         if !is_phrase_dict {
             continue;
@@ -943,8 +942,12 @@ impl SwipeEngine {
         if self.ptrie.is_some() && self.mandarin_mtime_guard == Some(guard_now) {
             return true;
         }
+        let sp_mode = crate::shuangpin::resolve_swipe_shuangpin_mode(&load_state(paths));
         let (dict_files, sig) = list_mandarin_dict_files_and_sig(paths);
-        if self.ptrie.is_some() && self.ptrie_sig == sig {
+        if let Some(pt) = &self.ptrie
+            && self.ptrie_sig == sig
+        {
+            unsafe { kb_swipe_ctc_ptrie_set_shuangpin_mode(pt.ptr, sp_mode) };
             self.mandarin_mtime_guard = Some(guard_now);
             return true;
         }
@@ -959,6 +962,7 @@ impl SwipeEngine {
         if ptr.is_null() {
             return false;
         }
+        unsafe { kb_swipe_ctc_ptrie_set_shuangpin_mode(ptr, sp_mode) };
         self.ptrie = Some(NativePTrie { ptr });
         self.ptrie_sig = sig;
         self.mandarin_mtime_guard = Some(guard_now);

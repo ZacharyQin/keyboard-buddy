@@ -150,9 +150,11 @@ typedef struct {
     float elastic_pen[PT_MAX_SYLS][PT_MAX_ELASTIC_PEERS];
     uint8_t elastic_kind[PT_MAX_SYLS][PT_MAX_ELASTIC_PEERS];
 
+    int shuangpin_mode;
     int n_lnodes;
     int16_t l_children[PT_MAX_LNODES][26];
     int16_t l_syl_id[PT_MAX_LNODES];
+    int16_t l_alt_syl_id[PT_MAX_LNODES];
     uint8_t l_has_canon[PT_MAX_LNODES];
     int16_t l_elided_sid[PT_MAX_LNODES][2];
 
@@ -235,11 +237,119 @@ static void add_virtual_elided_ltrie_path(
     }
 }
 
-static void init_syllable_ltrie(KbSylPhraseTrie* tr) {
+static int encode_shuangpin_26_code(const char* s, int mode, char out2[2]) {
+    /* Zero-initial syllables */
+    if (mode == 1) { /* Flypy */
+        if (strcmp(s, "a") == 0) { out2[0] = 'a'; out2[1] = 'a'; return 1; }
+        if (strcmp(s, "ai") == 0) { out2[0] = 'a'; out2[1] = 'd'; return 1; }
+        if (strcmp(s, "an") == 0) { out2[0] = 'a'; out2[1] = 'j'; return 1; }
+        if (strcmp(s, "ang") == 0) { out2[0] = 'a'; out2[1] = 'h'; return 1; }
+        if (strcmp(s, "ao") == 0) { out2[0] = 'a'; out2[1] = 'c'; return 1; }
+        if (strcmp(s, "e") == 0) { out2[0] = 'e'; out2[1] = 'e'; return 1; }
+        if (strcmp(s, "ei") == 0) { out2[0] = 'e'; out2[1] = 'w'; return 1; }
+        if (strcmp(s, "en") == 0) { out2[0] = 'e'; out2[1] = 'f'; return 1; }
+        if (strcmp(s, "eng") == 0) { out2[0] = 'e'; out2[1] = 'g'; return 1; }
+        if (strcmp(s, "er") == 0) { out2[0] = 'e'; out2[1] = 'r'; return 1; }
+        if (strcmp(s, "o") == 0) { out2[0] = 'o'; out2[1] = 'o'; return 1; }
+        if (strcmp(s, "ou") == 0) { out2[0] = 'o'; out2[1] = 'z'; return 1; }
+    } else if (mode == 2) { /* Zrm */
+        if (strcmp(s, "a") == 0) { out2[0] = 'a'; out2[1] = 'a'; return 1; }
+        if (strcmp(s, "ai") == 0) { out2[0] = 'a'; out2[1] = 'l'; return 1; }
+        if (strcmp(s, "an") == 0) { out2[0] = 'a'; out2[1] = 'j'; return 1; }
+        if (strcmp(s, "ang") == 0) { out2[0] = 'a'; out2[1] = 'h'; return 1; }
+        if (strcmp(s, "ao") == 0) { out2[0] = 'a'; out2[1] = 'k'; return 1; }
+        if (strcmp(s, "e") == 0) { out2[0] = 'e'; out2[1] = 'e'; return 1; }
+        if (strcmp(s, "ei") == 0) { out2[0] = 'e'; out2[1] = 'z'; return 1; }
+        if (strcmp(s, "en") == 0) { out2[0] = 'e'; out2[1] = 'f'; return 1; }
+        if (strcmp(s, "eng") == 0) { out2[0] = 'e'; out2[1] = 'g'; return 1; }
+        if (strcmp(s, "er") == 0) { out2[0] = 'e'; out2[1] = 'r'; return 1; }
+        if (strcmp(s, "o") == 0) { out2[0] = 'o'; out2[1] = 'o'; return 1; }
+        if (strcmp(s, "ou") == 0) { out2[0] = 'o'; out2[1] = 'b'; return 1; }
+    } else { /* Ms (3) & Sogou (4) */
+        if (strcmp(s, "a") == 0) { out2[0] = 'o'; out2[1] = 'a'; return 1; }
+        if (strcmp(s, "ai") == 0) { out2[0] = 'o'; out2[1] = 'l'; return 1; }
+        if (strcmp(s, "an") == 0) { out2[0] = 'o'; out2[1] = 'j'; return 1; }
+        if (strcmp(s, "ang") == 0) { out2[0] = 'o'; out2[1] = 'h'; return 1; }
+        if (strcmp(s, "ao") == 0) { out2[0] = 'o'; out2[1] = 'k'; return 1; }
+        if (strcmp(s, "e") == 0) { out2[0] = 'o'; out2[1] = 'e'; return 1; }
+        if (strcmp(s, "ei") == 0) { out2[0] = 'o'; out2[1] = 'z'; return 1; }
+        if (strcmp(s, "en") == 0) { out2[0] = 'o'; out2[1] = 'f'; return 1; }
+        if (strcmp(s, "eng") == 0) { out2[0] = 'o'; out2[1] = 'g'; return 1; }
+        if (strcmp(s, "er") == 0) { out2[0] = 'o'; out2[1] = 'r'; return 1; }
+        if (strcmp(s, "o") == 0) { out2[0] = 'o'; out2[1] = 'o'; return 1; }
+        if (strcmp(s, "ou") == 0) { out2[0] = 'o'; out2[1] = 'b'; return 1; }
+    }
+
+    char ini = s[0];
+    const char* fin = s + 1;
+    if (s[0] == 'z' && s[1] == 'h') { ini = 'v'; fin = s + 2; }
+    else if (s[0] == 'c' && s[1] == 'h') { ini = 'i'; fin = s + 2; }
+    else if (s[0] == 's' && s[1] == 'h') { ini = 'u'; fin = s + 2; }
+
+    char fch = 0;
+    if (strlen(fin) == 1) {
+        if (fin[0] == 'v' && (mode == 3 || mode == 4)) fch = 'y';
+        else fch = fin[0];
+    } else if (mode == 1) { /* Flypy */
+        if (strcmp(fin, "iu") == 0) fch = 'q';
+        else if (strcmp(fin, "ei") == 0) fch = 'w';
+        else if (strcmp(fin, "uan") == 0 || strcmp(fin, "van") == 0) fch = 'r';
+        else if (strcmp(fin, "ue") == 0 || strcmp(fin, "ve") == 0) fch = 't';
+        else if (strcmp(fin, "un") == 0 || strcmp(fin, "vn") == 0) fch = 'y';
+        else if (strcmp(fin, "uo") == 0) fch = 'o';
+        else if (strcmp(fin, "ie") == 0) fch = 'p';
+        else if (strcmp(fin, "ong") == 0 || strcmp(fin, "iong") == 0) fch = 's';
+        else if (strcmp(fin, "ai") == 0) fch = 'd';
+        else if (strcmp(fin, "en") == 0) fch = 'f';
+        else if (strcmp(fin, "eng") == 0) fch = 'g';
+        else if (strcmp(fin, "ang") == 0) fch = 'h';
+        else if (strcmp(fin, "an") == 0) fch = 'j';
+        else if (strcmp(fin, "ing") == 0 || strcmp(fin, "uai") == 0) fch = 'k';
+        else if (strcmp(fin, "iang") == 0 || strcmp(fin, "uang") == 0) fch = 'l';
+        else if (strcmp(fin, "ian") == 0) fch = 'm';
+        else if (strcmp(fin, "ou") == 0) fch = 'z';
+        else if (strcmp(fin, "ia") == 0 || strcmp(fin, "ua") == 0) fch = 'x';
+        else if (strcmp(fin, "iao") == 0) fch = 'n';
+        else if (strcmp(fin, "ao") == 0) fch = 'c';
+        else if (strcmp(fin, "ui") == 0) fch = 'v';
+        else if (strcmp(fin, "in") == 0) fch = 'b';
+    } else { /* Zrm (2), Ms (3), Sogou (4) share 26-key layout with ing->y on 26-key swipe */
+        if (strcmp(fin, "iu") == 0) fch = 'q';
+        else if (strcmp(fin, "ia") == 0 || strcmp(fin, "ua") == 0) fch = 'w';
+        else if (strcmp(fin, "uan") == 0 || strcmp(fin, "van") == 0) fch = 'r';
+        else if (strcmp(fin, "ue") == 0 || strcmp(fin, "ve") == 0) fch = 't';
+        else if (strcmp(fin, "ing") == 0 || strcmp(fin, "uai") == 0) fch = 'y';
+        else if (strcmp(fin, "uo") == 0) fch = 'o';
+        else if (strcmp(fin, "un") == 0 || strcmp(fin, "vn") == 0) fch = 'p';
+        else if (strcmp(fin, "ong") == 0 || strcmp(fin, "iong") == 0) fch = 's';
+        else if (strcmp(fin, "iang") == 0 || strcmp(fin, "uang") == 0) fch = 'd';
+        else if (strcmp(fin, "en") == 0) fch = 'f';
+        else if (strcmp(fin, "eng") == 0) fch = 'g';
+        else if (strcmp(fin, "ang") == 0) fch = 'h';
+        else if (strcmp(fin, "an") == 0) fch = 'j';
+        else if (strcmp(fin, "ao") == 0) fch = 'k';
+        else if (strcmp(fin, "ai") == 0) fch = 'l';
+        else if (strcmp(fin, "ian") == 0) fch = 'm';
+        else if (strcmp(fin, "ei") == 0) fch = 'z';
+        else if (strcmp(fin, "ie") == 0) fch = 'x';
+        else if (strcmp(fin, "iao") == 0) fch = 'c';
+        else if (strcmp(fin, "ui") == 0) fch = 'v';
+        else if (strcmp(fin, "ou") == 0) fch = 'b';
+        else if (strcmp(fin, "in") == 0) fch = 'n';
+    }
+    if (fch < 'a' || fch > 'z' || ini < 'a' || ini > 'z') return 0;
+    out2[0] = ini;
+    out2[1] = fch;
+    return 1;
+}
+
+static void init_syllable_ltrie_for_mode(KbSylPhraseTrie* tr, int mode) {
+    tr->shuangpin_mode = (mode >= 1 && mode <= 4) ? mode : 0;
     tr->n_syls = NUM_CANON_SYLS;
     for (int i = 0; i < PT_MAX_LNODES; ++i) {
         for (int c = 0; c < 26; ++c) tr->l_children[i][c] = -1;
         tr->l_syl_id[i] = -1;
+        tr->l_alt_syl_id[i] = -1;
         tr->l_has_canon[i] = 0;
         tr->l_elided_sid[i][0] = -1;
         tr->l_elided_sid[i][1] = -1;
@@ -270,9 +380,17 @@ static void init_syllable_ltrie(KbSylPhraseTrie* tr) {
         }
         tr->syl_prior[i] = pr;
 
+        char sp_code[2] = {0, 0};
+        const char* lseq = s;
+        int llen = sl;
+        if (tr->shuangpin_mode != 0 && encode_shuangpin_26_code(s, tr->shuangpin_mode, sp_code)) {
+            lseq = sp_code;
+            llen = 2;
+            tr->syl_last_ch[i] = (uint8_t)(sp_code[1] - 'a');
+        }
         int u = 0;
-        for (int k = 0; k < sl; ++k) {
-            int c = s[k] - 'a';
+        for (int k = 0; k < llen; ++k) {
+            int c = lseq[k] - 'a';
             int nxt = tr->l_children[u][c];
             if (nxt < 0) {
                 nxt = tr->n_lnodes++;
@@ -281,7 +399,48 @@ static void init_syllable_ltrie(KbSylPhraseTrie* tr) {
             u = nxt;
             tr->l_has_canon[u] = 1;
         }
-        tr->l_syl_id[u] = (int16_t)i;
+        if (tr->l_syl_id[u] < 0) {
+            tr->l_syl_id[u] = (int16_t)i;
+        } else if (tr->l_alt_syl_id[u] < 0) {
+            tr->l_alt_syl_id[u] = (int16_t)i;
+        }
+    }
+
+    if (tr->shuangpin_mode != 0) {
+        static const char kRowAdjPairs[][2] = {
+            {'q','w'},{'w','e'},{'e','r'},{'r','t'},{'t','y'},{'y','u'},{'u','i'},{'i','o'},{'o','p'},
+            {'a','s'},{'s','d'},{'d','f'},{'f','g'},{'g','h'},{'h','j'},{'j','k'},{'k','l'},
+            {'z','x'},{'x','c'},{'c','v'},{'v','b'},{'b','n'},{'n','m'}
+        };
+        char sp_tbl[PT_MAX_SYLS][2];
+        uint8_t sp_ok[PT_MAX_SYLS];
+        for (int i = 0; i < tr->n_syls; ++i) {
+            sp_ok[i] = (uint8_t)encode_shuangpin_26_code(tr->syl_str[i], tr->shuangpin_mode, sp_tbl[i]);
+        }
+        for (int i = 0; i < tr->n_syls; ++i) {
+            if (!sp_ok[i]) continue;
+            for (int j = 0; j < tr->n_syls; ++j) {
+                if (i == j || !sp_ok[j]) continue;
+                if (sp_tbl[i][0] == sp_tbl[j][0] && sp_tbl[i][1] != sp_tbl[j][1]) {
+                    for (size_t pk = 0; pk < sizeof(kRowAdjPairs) / sizeof(kRowAdjPairs[0]); ++pk) {
+                        if ((sp_tbl[i][1] == kRowAdjPairs[pk][0] && sp_tbl[j][1] == kRowAdjPairs[pk][1]) ||
+                            (sp_tbl[i][1] == kRowAdjPairs[pk][1] && sp_tbl[j][1] == kRowAdjPairs[pk][0])) {
+                            add_elastic_peer(tr, i, j, 0.72f, 1u);
+                            break;
+                        }
+                    }
+                } else if (sp_tbl[i][1] == sp_tbl[j][1] && sp_tbl[i][0] != sp_tbl[j][0]) {
+                    for (size_t pk = 0; pk < sizeof(kRowAdjPairs) / sizeof(kRowAdjPairs[0]); ++pk) {
+                        if ((sp_tbl[i][0] == kRowAdjPairs[pk][0] && sp_tbl[j][0] == kRowAdjPairs[pk][1]) ||
+                            (sp_tbl[i][0] == kRowAdjPairs[pk][1] && sp_tbl[j][0] == kRowAdjPairs[pk][0])) {
+                            add_elastic_peer(tr, i, j, 0.82f, 1u);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return;
     }
 
     static const char kQwertyInitPairs[][2] = {
@@ -414,6 +573,18 @@ static void init_syllable_ltrie(KbSylPhraseTrie* tr) {
     for (size_t vk = 0; vk < sizeof(kVirtElided) / sizeof(kVirtElided[0]); ++vk) {
         add_virtual_elided_ltrie_path(tr, kVirtElided[vk].virt, kVirtElided[vk].t1, kVirtElided[vk].t2);
     }
+}
+
+static void init_syllable_ltrie(KbSylPhraseTrie* tr) {
+    init_syllable_ltrie_for_mode(tr, 0);
+}
+
+void kb_swipe_ctc_ptrie_set_shuangpin_mode(void* ptr, int mode) {
+    if (!ptr) return;
+    KbSylPhraseTrie* tr = (KbSylPhraseTrie*)ptr;
+    int clean_mode = (mode >= 1 && mode <= 4) ? mode : 0;
+    if (tr->shuangpin_mode == clean_mode) return;
+    init_syllable_ltrie_for_mode(tr, clean_mode);
 }
 
 static inline uint32_t ptrie_find_child(const KbSylPhraseTrie* tr, uint32_t pnode, uint16_t syl_id) {
@@ -1347,8 +1518,10 @@ int kb_swipe_ctc_decode_ptrie(
                                 PT_NEG_INF, ext_pnb, s->pc, (int8_t)c);
 
                 if ((int)s->n_syls < max_syllables) {
-                    int16_t exact_sid = tr->l_syl_id[lv];
-                    if (exact_sid >= 0) {
+                    int16_t exact_sids[2] = { tr->l_syl_id[lv], tr->l_alt_syl_id[lv] };
+                    for (int esi = 0; esi < 2; ++esi) {
+                        int16_t exact_sid = exact_sids[esi];
+                        if (exact_sid < 0) continue;
                         /* 3A. Exact canonical syllable transition (root and inside P-Trie) */
                         uint32_t pv = ptrie_find_child(tr, s->p_node, (uint16_t)exact_sid);
                         if (pv != 0) {

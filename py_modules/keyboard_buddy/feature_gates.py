@@ -55,3 +55,14 @@ def is_online_voice_configured(has_api_key: bool, base_url: str) -> bool:
 def is_voice_engine_ready(mode: str, offline_installed: bool, has_api_key: bool, base_url: str) -> bool:
     """True iff the selected Voice ASR backend (local 5-stage bundle or online endpoint) is configured."""
     return bool(offline_installed) if mode == "local" else is_online_voice_configured(has_api_key, base_url)
+
+
+def can_configure_shuangpin(paths: KBPaths, state: dict[str, Any]) -> bool:
+    """True once core librime runtime and primary schema are initialized."""
+    return is_core_engine_ready(paths, state)
+
+
+def is_shuangpin_effectively_active(paths: KBPaths, state: dict[str, Any]) -> bool:
+    """True iff Rime engine is active and Shuangpin toggle is ON."""
+    sp = state.get("shuangpin")
+    return is_core_lexicon_active(paths, state) and bool(isinstance(sp, dict) and sp.get("enabled"))

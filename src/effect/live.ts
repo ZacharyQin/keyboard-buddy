@@ -30,6 +30,7 @@ export const LiveKbRpcLayer = Layer.succeed(KbRpc, {
   updateRepo: (id) => wrapRpc("update_repo", () => backend.updateRepo(id)),
   uninstallRepo: (id) => wrapRpc("uninstall_repo", () => backend.uninstallRepo(id)),
   redeployRime: () => wrapRpc("redeploy_rime", () => backend.redeployRime()),
+  setShuangpinConfig: (patch) => wrapRpc("set_shuangpin_config", () => backend.setShuangpinConfig(patch)),
   getCustomPhrases: () => wrapRpc("get_custom_phrases", () => backend.getCustomPhrases()),
   saveCustomPhrase: (w, c, wt) => wrapRpc("save_custom_phrase", () => backend.saveCustomPhrase(w, c, wt)),
   removeCustomPhrase: (w, c) => wrapRpc("remove_custom_phrase", () => backend.removeCustomPhrase(w, c)),

@@ -44,6 +44,7 @@ class Plugin:
         from .custom_phrase import list_phrases
         from .repos import list_catalog_with_status
         from .runtime import get_runtime_status
+        from .shuangpin import normalize_shuangpin_state
 
         paths = self._host.paths()
         st = load_state(paths)
@@ -83,6 +84,7 @@ class Plugin:
             "appearance": app_state,
             "voice": rpc_voice.normalize_voice_state(paths, st),
             "cursor": rpc_cursor.normalize_cursor_state(st),
+            "shuangpin": normalize_shuangpin_state(st),
         }
     # --- Domain 1: Lexicon & Rime ---
     async def set_cdn_base_url(self, cdn_base_url: str) -> dict[str, Any]:
@@ -133,6 +135,10 @@ class Plugin:
         await rpc_lexicon.redeploy_rime(self._host)
         return await self.get_state()
 
+    async def set_shuangpin_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        await rpc_lexicon.set_shuangpin_config(self._host, patch)
+        return await self.get_state()
+
     async def get_custom_phrases(self) -> list[dict[str, Any]]:
         return await rpc_lexicon.get_custom_phrases(self._host)
 
@@ -164,13 +170,8 @@ class Plugin:
         await rpc_swipe.remove_bundle(self._host, bundle_id)
         return await self.get_state()
 
-    async def set_swipe_config(
-        self, enabled: bool, touch_enabled: bool = True, pads_enabled: bool = False,
-        trail_enabled: bool = True, en_lexicon_enabled: bool = True, trace_recording_enabled: bool | None = None,
-    ) -> dict[str, Any]:
-        await rpc_swipe.set_swipe_config(
-            self._host, enabled, touch_enabled, pads_enabled, trail_enabled, en_lexicon_enabled, trace_recording_enabled,
-        )
+    async def set_swipe_config(self, enabled: bool, touch_enabled: bool = True, pads_enabled: bool = False, trail_enabled: bool = True, en_lexicon_enabled: bool = True, trace_recording_enabled: bool | None = None) -> dict[str, Any]:
+        await rpc_swipe.set_swipe_config(self._host, enabled, touch_enabled, pads_enabled, trail_enabled, en_lexicon_enabled, trace_recording_enabled)
         return await self.get_state()
 
     async def set_swipe_trace_recording(self, enabled: bool) -> dict[str, Any]:

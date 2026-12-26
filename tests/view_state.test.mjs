@@ -291,3 +291,21 @@ test("input engine rename, QAM ordering, repo update wiring, and 5-stage offline
   const swipePage = fs.readFileSync(new URL("../src/pages/SwipePage.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(swipePage, /swipeEnglishOffPill/);
 });
+
+
+test("Standalone Shuangpin settings page covers the 4 mainstream schemes & complete 26-key QWERTY mnemonic diagrams", async () => {
+  const { SHUANGPIN_SCHEMES } = await import("../src/shuangpin.ts");
+  assert.deepEqual(
+    SHUANGPIN_SCHEMES.map((s) => s.id),
+    ["flypy", "zrm", "ms", "sogou"],
+  );
+  for (const spec of SHUANGPIN_SCHEMES) {
+    const keys = spec.rows.flat().map((c) => c.key).sort().join("");
+    assert.equal(keys, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", `Scheme ${spec.id} must cover all 26 keys`);
+    const flat = spec.rows.flat();
+    assert.equal(flat.find((c) => c.key === "V")?.specialInitial, "zh");
+    assert.equal(flat.find((c) => c.key === "I")?.specialInitial, "ch");
+    assert.equal(flat.find((c) => c.key === "U")?.specialInitial, "sh");
+    assert.equal(Boolean(flat.find((c) => c.key === "O")?.zeroInitialLead), spec.id === "ms" || spec.id === "sogou");
+  }
+});

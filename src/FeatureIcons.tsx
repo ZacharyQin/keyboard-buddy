@@ -383,3 +383,26 @@ export function QrCompanionIcon({ active, connected = false }: { active: boolean
     </svg>
   );
 }
+
+
+export function ShuangpinKeymapIcon({ active }: { active: boolean }) {
+  if (active) {
+    return (
+      <svg className="kb-ficon is-on" width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <rect x="1.8" y="3.2" width="6.4" height="11.6" rx="1.8" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.35" />
+        <rect x="9.8" y="3.2" width="6.4" height="11.6" rx="1.8" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.35" />
+        <path d="M3.9 7.2H6.1M5 7.2V11.1" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+        <path d="M11.8 11.1V7.1L14.2 11.1V7.1" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+        <circle className="kb-ico-sparkle" cx="14.7" cy="3.1" r="1.4" fill="currentColor" />
+      </svg>
+    );
+  }
+  return (
+    <svg className="kb-ficon is-off" width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <rect x="1.8" y="3.2" width="6.4" height="11.6" rx="1.8" stroke="currentColor" strokeOpacity="0.62" strokeWidth="1.25" />
+      <rect x="9.8" y="3.2" width="6.4" height="11.6" rx="1.8" stroke="currentColor" strokeOpacity="0.62" strokeWidth="1.25" />
+      <path d="M3.9 7.2H6.1M5 7.2V11.1" stroke="currentColor" strokeOpacity="0.62" strokeWidth="1.25" strokeLinecap="round" />
+      <path d="M11.8 11.1V7.1L14.2 11.1V7.1" stroke="currentColor" strokeOpacity="0.62" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}

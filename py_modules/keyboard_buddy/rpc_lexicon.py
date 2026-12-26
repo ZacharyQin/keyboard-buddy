@@ -155,7 +155,7 @@ async def bootstrap_core_engine(host: HostContext, repo_id: str = "rime-ice") ->
                 paths,
                 {
                     "activeRepoId": target_repo,
-                    "activeSchema": meta.get("defaultSchema") or "rime_ice",
+                    "activeSchema": __import__("keyboard_buddy.shuangpin", fromlist=["resolve_effective_rime_schema"]).resolve_effective_rime_schema(str(meta.get("defaultSchema") or "rime_ice"), load_state(paths)),
                 },
             )
 
@@ -213,7 +213,7 @@ async def install_and_activate_repo(host: HostContext, repo_id: str) -> None:
                     paths,
                     {
                         "activeRepoId": repo_id,
-                        "activeSchema": meta.get("defaultSchema") or "rime_ice",
+                        "activeSchema": __import__("keyboard_buddy.shuangpin", fromlist=["resolve_effective_rime_schema"]).resolve_effective_rime_schema(str(meta.get("defaultSchema") or "rime_ice"), load_state(paths)),
                     },
                 )
             else:
@@ -252,7 +252,7 @@ async def activate_repo(host: HostContext, repo_id: str, enabled: bool = True) -
                 paths,
                 {
                     "activeRepoId": repo_id,
-                    "activeSchema": meta.get("defaultSchema") or "rime_ice",
+                    "activeSchema": __import__("keyboard_buddy.shuangpin", fromlist=["resolve_effective_rime_schema"]).resolve_effective_rime_schema(str(meta.get("defaultSchema") or "rime_ice"), load_state(paths)),
                 },
             )
         else:
@@ -357,8 +357,11 @@ async def save_custom_phrase(host: HostContext, word: str, code: str, weight: in
     paths = host.paths()
     if not is_core_assets_configurable(paths, load_state(paths)):
         raise ValueError("请先初始化核心词库引擎")
+    from .shuangpin import normalize_shuangpin_state, sync_custom_phrase_double
+
     items = upsert_phrase(paths, word, code, weight)
     st = load_state(paths)
+    sync_custom_phrase_double(paths, normalize_shuangpin_state(st)["scheme"])
     save_state(paths, {"reloadEpoch": int(st.get("reloadEpoch") or 0) + 1})
     await host.notify_core_reload(paths)
     return items
@@ -370,8 +373,11 @@ async def remove_custom_phrase(host: HostContext, word: str, code: str) -> list[
     paths = host.paths()
     if not is_core_assets_configurable(paths, load_state(paths)):
         raise ValueError("请先初始化核心词库引擎")
+    from .shuangpin import normalize_shuangpin_state, sync_custom_phrase_double
+
     items = delete_phrase(paths, word, code)
     st = load_state(paths)
+    sync_custom_phrase_double(paths, normalize_shuangpin_state(st)["scheme"])
     save_state(paths, {"reloadEpoch": int(st.get("reloadEpoch") or 0) + 1})
     await host.notify_core_reload(paths)
     return items
@@ -495,3 +501,66 @@ async def get_licenses(host: HostContext) -> dict[str, Any]:
         ],
         "runtimeFiles": runtime_files,
     }
+
+
+async def set_shuangpin_config(host: HostContext, patch: dict[str, Any]) -> None:
+    from .repos import assemble_rime_workspace, load_recommended_repos, run_rime_deploy_subprocess
+    from .shuangpin import (
+        SHUANGPIN_DISPLAY_NAMES,
+        VALID_SHUANGPIN_SCHEMES,
+        normalize_shuangpin_state,
+        resolve_effective_rime_schema,
+    )
+
+    async with host.lock():
+        paths = host.paths()
+        st = load_state(paths)
+        if not is_core_assets_configurable(paths, st):
+            raise ValueError("请先初始化核心词库引擎")
+
+        cur = normalize_shuangpin_state(st)
+        p = patch if isinstance(patch, dict) else {}
+        nxt = dict(cur)
+        if "enabled" in p and p["enabled"] is not None:
+            nxt["enabled"] = bool(p["enabled"])
+        if "scheme" in p and p["scheme"] is not None:
+            cand_sc = str(p["scheme"]).strip().lower()
+            if cand_sc in VALID_SHUANGPIN_SCHEMES:
+                nxt["scheme"] = cand_sc
+        if "swipeFollow" in p and p["swipeFollow"] is not None:
+            nxt["swipeFollow"] = bool(p["swipeFollow"])
+
+        catalog = {r["id"]: r for r in load_recommended_repos(host.plugin_dir)}
+        active_repo = str(st.get("activeRepoId") or "rime-ice")
+        base_default = str((catalog.get(active_repo) or {}).get("defaultSchema") or "rime_ice")
+        next_effective_schema = resolve_effective_rime_schema(base_default, {"shuangpin": nxt})
+        prev_effective_schema = str(st.get("activeSchema") or base_default)
+        schema_changed = (
+            nxt["enabled"] != cur["enabled"]
+            or (nxt["enabled"] and nxt["scheme"] != cur["scheme"])
+            or next_effective_schema != prev_effective_schema
+        )
+
+        save_state(
+            paths,
+            {
+                "shuangpin": nxt,
+                "activeSchema": next_effective_schema,
+                "reloadEpoch": int(st.get("reloadEpoch") or 0) + 1,
+            },
+        )
+
+        if schema_changed and paths.librime_so.is_file() and st.get("activeRepoId"):
+            label = SHUANGPIN_DISPLAY_NAMES.get(nxt["scheme"], "双拼") if nxt["enabled"] else "全拼"
+            host.set_task("running", "deploying", f"正在编译并切换至{label}模式...", 58)
+            try:
+                await host.pause_core_before_rime_deploy(paths)
+                await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
+                await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
+                await host.reconcile_ibus(paths, force_restart=True)
+                host.set_task("idle", "done", f"已切换至{label}模式", 100)
+            except Exception as e:
+                host.set_task("error", "error", str(e), 0)
+                raise
+        else:
+            await host.notify_core_reload(paths)

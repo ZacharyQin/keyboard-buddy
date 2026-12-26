@@ -609,6 +609,7 @@ fn count_cjk(s: &str) -> usize {
 pub fn rerank_pinyin_paths_with_rime<F>(
     rime: &RimeLibrary,
     probe_sid: RimeSessionId,
+    active_schema: &str,
     paths: &[DecodedCandidate],
     known_phrase_fn: F,
 ) -> Option<PinyinRerankResult>
@@ -630,8 +631,9 @@ where
         if idx >= 2 && (cand.cost - MAX_LEXICAL_BONUS) > (best_fused_so_far + RUNNER_UP_WINDOW) {
             continue;
         }
+        let rime_code = crate::shuangpin::encode_skeleton_for_rime_schema(code, active_schema);
         rime.clear_composition(probe_sid);
-        if !rime.set_input(probe_sid, code) {
+        if !rime.set_input(probe_sid, &rime_code) {
             continue;
         }
         let snap = rime.get_context_snapshot(probe_sid);

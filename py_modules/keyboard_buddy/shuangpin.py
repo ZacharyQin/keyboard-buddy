@@ -1,0 +1,415 @@
+"""Canonical 4-scheme Shuangpin (flypy, zrm, ms, sogou) codec, Rime schema assembly, and custom_phrase projection."""
+from __future__ import annotations
+
+import re
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+    from .paths import KBPaths
+
+VALID_SHUANGPIN_SCHEMES = ("flypy", "zrm", "ms", "sogou")
+
+SHUANGPIN_RIME_SCHEMA_IDS: dict[str, str] = {
+    "flypy": "double_pinyin_flypy",
+    "zrm": "double_pinyin",
+    "ms": "double_pinyin_mspy",
+    "sogou": "double_pinyin_sogou",
+}
+
+SHUANGPIN_DISPLAY_NAMES: dict[str, str] = {
+    "flypy": "小鹤双拼",
+    "zrm": "自然码",
+    "ms": "微软双拼",
+    "sogou": "搜狗双拼",
+}
+
+_CANON_SYLLABLES: frozenset[str] = frozenset([
+    "a","ai","an","ang","ao",
+    "ba","bai","ban","bang","bao","bei","ben","beng","bi","bian","biao","bie","bin","bing","bo","bu",
+    "ca","cai","can","cang","cao","ce","cen","ceng","cha","chai","chan","chang","chao","che","chen","cheng","chi","chong","chou","chu","chua","chuai","chuan","chuang","chui","chun","chuo","ci","cong","cou","cu","cuan","cui","cun","cuo",
+    "da","dai","dan","dang","dao","de","dei","den","deng","di","dia","dian","diao","die","ding","diu","dong","dou","du","duan","dui","dun","duo",
+    "e","ei","en","eng","er",
+    "fa","fan","fang","fei","fen","feng","fo","fou","fu",
+    "ga","gai","gan","gang","gao","ge","gei","gen","geng","gong","gou","gu","gua","guai","guan","guang","gui","gun","guo",
+    "ha","hai","han","hang","hao","he","hei","hen","heng","hong","hou","hu","hua","huai","huan","huang","hui","hun","huo",
+    "ji","jia","jian","jiang","jiao","jie","jin","jing","jiong","jiu","ju","juan","jue","jun",
+    "ka","kai","kan","kang","kao","ke","kei","ken","keng","kong","kou","ku","kua","kuai","kuan","kuang","kui","kun","kuo",
+    "la","lai","lan","lang","lao","le","lei","leng","li","lia","lian","liang","liao","lie","lin","ling","liu","lo","long","lou","lu","luan","lue","lun","luo","lv","lve",
+    "ma","mai","man","mang","mao","me","mei","men","meng","mi","mian","miao","mie","min","ming","mo","mou","mu",
+    "na","nai","nan","nang","nao","ne","nei","nen","neng","ni","nian","niang","niao","nie","nin","ning","niu","nong","nou","nu","nuan","nue","nuo","nv","nve",
+    "o","ou",
+    "pa","pai","pan","pang","pao","pei","pen","peng","pi","pian","piao","pie","pin","ping","po","pou","pu",
+    "qi","qia","qian","qiang","qiao","qie","qin","qing","qiong","qiu","qu","quan","que","qun",
+    "ran","rang","rao","re","ren","reng","ri","rong","rou","ru","rua","ruan","rui","run","ruo",
+    "sa","sai","san","sang","sao","se","sen","seng","sha","shai","shan","shang","shao","she","shei","shen","sheng","shi","shou","shu","shua","shuai","shuan","shuang","shui","shun","shuo","si","song","sou","su","suan","sui","sun","suo",
+    "ta","tai","tan","tang","tao","te","teng","ti","tian","tiao","tie","ting","tong","tou","tu","tuan","tui","tun","tuo",
+    "wa","wai","wan","wang","wei","wen","weng","wo","wu",
+    "xi","xia","xian","xiang","xiao","xie","xin","xing","xiong","xiu","xu","xuan","xue","xun",
+    "ya","yan","yang","yao","ye","yi","yin","ying","yo","yong","you","yu","yuan","yue","yun",
+    "za","zai","zan","zang","zao","ze","zei","zen","zeng","zha","zhai","zhan","zhang","zhao","zhe","zhei","zhen","zheng","zhi","zhong","zhou","zhu","zhua","zhuai","zhuan","zhuang","zhui","zhun","zhuo","zi","zong","zou","zu","zuan","zui","zun","zuo",
+])
+
+_FINALS_TABLE: dict[str, dict[str, str]] = {
+    "flypy": {
+        "a": "a", "e": "e", "i": "i", "o": "o", "u": "u", "v": "v",
+        "iu": "q", "ei": "w", "uan": "r", "van": "r", "ue": "t", "ve": "t",
+        "un": "y", "vn": "y", "uo": "o", "ie": "p", "ong": "s", "iong": "s",
+        "ai": "d", "en": "f", "eng": "g", "ang": "h", "an": "j",
+        "ing": "k", "uai": "k", "iang": "l", "uang": "l", "ian": "m",
+        "ou": "z", "ia": "x", "ua": "x", "iao": "n", "ao": "c",
+        "ui": "v", "in": "b",
+    },
+    "zrm": {
+        "a": "a", "e": "e", "i": "i", "o": "o", "u": "u", "v": "v",
+        "iu": "q", "ia": "w", "ua": "w", "uan": "r", "van": "r", "ue": "t", "ve": "t",
+        "ing": "y", "uai": "y", "uo": "o", "un": "p", "vn": "p",
+        "ong": "s", "iong": "s", "iang": "d", "uang": "d", "en": "f", "eng": "g",
+        "ang": "h", "an": "j", "ao": "k", "ai": "l", "ian": "m",
+        "ei": "z", "ie": "x", "iao": "c", "ui": "v", "ou": "b", "in": "n",
+    },
+    "ms": {
+        "a": "a", "e": "e", "i": "i", "o": "o", "u": "u", "v": "y",
+        "iu": "q", "ia": "w", "ua": "w", "uan": "r", "van": "r", "ue": "t", "ve": "t",
+        "uai": "y", "uo": "o", "un": "p", "vn": "p",
+        "ong": "s", "iong": "s", "iang": "d", "uang": "d", "en": "f", "eng": "g",
+        "ang": "h", "an": "j", "ao": "k", "ai": "l", "ian": "m",
+        "ei": "z", "ie": "x", "iao": "c", "ui": "v", "ou": "b", "in": "n",
+        "ing": ";",
+    },
+    "sogou": {
+        "a": "a", "e": "e", "i": "i", "o": "o", "u": "u", "v": "y",
+        "iu": "q", "ia": "w", "ua": "w", "uan": "r", "van": "r", "ue": "t", "ve": "t",
+        "uai": "y", "uo": "o", "un": "p", "vn": "p",
+        "ong": "s", "iong": "s", "iang": "d", "uang": "d", "en": "f", "eng": "g",
+        "ang": "h", "an": "j", "ao": "k", "ai": "l", "ian": "m",
+        "ei": "z", "ie": "x", "iao": "c", "ui": "v", "ou": "b", "in": "n",
+        "ing": ";",
+    },
+}
+
+_ZERO_INITIALS: dict[str, dict[str, str]] = {
+    "flypy": {
+        "a": "aa", "ai": "ad", "an": "aj", "ang": "ah", "ao": "ac",
+        "e": "ee", "ei": "ew", "en": "ef", "eng": "eg", "er": "er",
+        "o": "oo", "ou": "oz",
+    },
+    "zrm": {
+        "a": "aa", "ai": "al", "an": "aj", "ang": "ah", "ao": "ak",
+        "e": "ee", "ei": "ez", "en": "ef", "eng": "eg", "er": "er",
+        "o": "oo", "ou": "ob",
+    },
+    "ms": {
+        "a": "oa", "ai": "ol", "an": "oj", "ang": "oh", "ao": "ok",
+        "e": "oe", "ei": "oz", "en": "of", "eng": "og", "er": "or",
+        "o": "oo", "ou": "ob",
+    },
+    "sogou": {
+        "a": "oa", "ai": "ol", "an": "oj", "ang": "oh", "ao": "ok",
+        "e": "oe", "ei": "oz", "en": "of", "eng": "og", "er": "or",
+        "o": "oo", "ou": "ob",
+    },
+}
+
+RIME_ALGEBRA_LINES: dict[str, list[str]] = {
+    "flypy": [
+        "erase/^xx$/",
+        "derive/^([jqxy])u$/$1v/",
+        "derive/^([aoe])([ioun])$/$1$1$2/",
+        "xform/^([aoe])(ng)?$/$1$1$2/",
+        "xform/iu$/Ⓠ/",
+        "xform/(.)ei$/$1Ⓦ/",
+        "xform/uan$/Ⓡ/",
+        "xform/[uv]e$/Ⓣ/",
+        "xform/un$/Ⓨ/",
+        "xform/^sh/Ⓤ/",
+        "xform/^ch/Ⓘ/",
+        "xform/^zh/Ⓥ/",
+        "xform/uo$/Ⓞ/",
+        "xform/ie$/Ⓟ/",
+        "xform/(.)i?ong$/$1Ⓢ/",
+        "xform/ing$|uai$/Ⓚ/",
+        "xform/(.)ai$/$1Ⓓ/",
+        "xform/(.)en$/$1Ⓕ/",
+        "xform/(.)eng$/$1Ⓖ/",
+        "xform/[iu]ang$/Ⓛ/",
+        "xform/(.)ang$/$1Ⓗ/",
+        "xform/ian$/Ⓜ/",
+        "xform/(.)an$/$1Ⓙ/",
+        "xform/(.)ou$/$1Ⓩ/",
+        "xform/[iu]a$/Ⓧ/",
+        "xform/iao$/Ⓝ/",
+        "xform/(.)ao$/$1Ⓒ/",
+        "xform/ui$/Ⓥ/",
+        "xform/in$/Ⓑ/",
+        "xlit/ⓆⓌⓇⓉⓎⓊⒾⓄⓅⓈⒹⒻⒼⒽⒿⓀⓁⓏⓍⒸⓋⒷⓃⓂ/qwrtyuiopsdfghjklzxcvbnm/",
+    ],
+    "zrm": [
+        "erase/^xx$/",
+        "derive/^([jqxy])u$/$1v/",
+        "derive/^([aoe])([ioun])$/$1$1$2/",
+        "xform/^([aoe])(ng)?$/$1$1$2/",
+        "xform/iu$/Ⓠ/",
+        "xform/[iu]a$/Ⓦ/",
+        "xform/[uv]an$/Ⓡ/",
+        "xform/[uv]e$/Ⓣ/",
+        "xform/ing$|uai$/Ⓨ/",
+        "xform/^sh/Ⓤ/",
+        "xform/^ch/Ⓘ/",
+        "xform/^zh/Ⓥ/",
+        "xform/uo$/Ⓞ/",
+        "xform/[uv]n$/Ⓟ/",
+        "xform/(.)i?ong$/$1Ⓢ/",
+        "xform/[iu]ang$/Ⓓ/",
+        "xform/(.)en$/$1Ⓕ/",
+        "xform/(.)eng$/$1Ⓖ/",
+        "xform/(.)ang$/$1Ⓗ/",
+        "xform/ian$/Ⓜ/",
+        "xform/(.)an$/$1Ⓙ/",
+        "xform/iao$/Ⓒ/",
+        "xform/(.)ao$/$1Ⓚ/",
+        "xform/(.)ai$/$1Ⓛ/",
+        "xform/(.)ei$/$1Ⓩ/",
+        "xform/ie$/Ⓧ/",
+        "xform/ui$/Ⓥ/",
+        "xform/(.)ou$/$1Ⓑ/",
+        "xform/in$/Ⓝ/",
+        "xlit/ⓆⓌⓇⓉⓎⓊⒾⓄⓅⓈⒹⒻⒼⒽⓂⒿⒸⓀⓁⓏⓍⓋⒷⓃ/qwrtyuiopsdfghmjcklzxvbn/",
+    ],
+    "ms": [
+        "erase/^xx$/",
+        "derive/^([jqxy])u$/$1v/",
+        "derive/^([aoe].*)$/o$1/",
+        "xform/^([ae])(.*)$/$1$1$2/",
+        "xform/iu$/Ⓠ/",
+        "xform/[iu]a$/Ⓦ/",
+        "xform/er$|[uv]an$/Ⓡ/",
+        "xform/[uv]e$/Ⓣ/",
+        "xform/v$|uai$/Ⓨ/",
+        "xform/^sh/Ⓤ/",
+        "xform/^ch/Ⓘ/",
+        "xform/^zh/Ⓥ/",
+        "xform/uo$/Ⓞ/",
+        "xform/[uv]n$/Ⓟ/",
+        "xform/(.)i?ong$/$1Ⓢ/",
+        "xform/[iu]ang$/Ⓓ/",
+        "xform/(.)en$/$1Ⓕ/",
+        "xform/(.)eng$/$1Ⓖ/",
+        "xform/(.)ang$/$1Ⓗ/",
+        "xform/ian$/Ⓜ/",
+        "xform/(.)an$/$1Ⓙ/",
+        "xform/iao$/Ⓒ/",
+        "xform/(.)ao$/$1Ⓚ/",
+        "xform/(.)ai$/$1Ⓛ/",
+        "xform/(.)ei$/$1Ⓩ/",
+        "xform/ie$/Ⓧ/",
+        "xform/ui$/Ⓥ/",
+        "derive/Ⓣ$/Ⓥ/",
+        "xform/(.)ou$/$1Ⓑ/",
+        "xform/in$/Ⓝ/",
+        "derive/ing$/Ⓨ/",
+        "xform/ing$/;/",
+        "xlit/ⓆⓌⓇⓉⓎⓊⒾⓄⓅⓈⒹⒻⒼⒽⓂⒿⒸⓀⓁⓏⓍⓋⒷⓃ/qwrtyuiopsdfghmjcklzxvbn/",
+    ],
+    "sogou": [
+        "erase/^xx$/",
+        "derive/^([jqxy])u$/$1v/",
+        "derive/^([aoe].*)$/o$1/",
+        "xform/^([ae])(.*)$/$1$1$2/",
+        "xform/iu$/Ⓠ/",
+        "xform/[iu]a$/Ⓦ/",
+        "xform/er$|[uv]an$/Ⓡ/",
+        "xform/[uv]e$/Ⓣ/",
+        "xform/v$|uai$/Ⓨ/",
+        "xform/^sh/Ⓤ/",
+        "xform/^ch/Ⓘ/",
+        "xform/^zh/Ⓥ/",
+        "xform/uo$/Ⓞ/",
+        "xform/[uv]n$/Ⓟ/",
+        "xform/(.)i?ong$/$1Ⓢ/",
+        "xform/[iu]ang$/Ⓓ/",
+        "xform/(.)en$/$1Ⓕ/",
+        "xform/(.)eng$/$1Ⓖ/",
+        "xform/(.)ang$/$1Ⓗ/",
+        "xform/ian$/Ⓜ/",
+        "xform/(.)an$/$1Ⓙ/",
+        "xform/iao$/Ⓒ/",
+        "xform/(.)ao$/$1Ⓚ/",
+        "xform/(.)ai$/$1Ⓛ/",
+        "xform/(.)ei$/$1Ⓩ/",
+        "xform/ie$/Ⓧ/",
+        "xform/ui$/Ⓥ/",
+        "xform/(.)ou$/$1Ⓑ/",
+        "xform/in$/Ⓝ/",
+        "derive/ing$/Ⓨ/",
+        "xform/ing$/;/",
+        "xlit/ⓆⓌⓇⓉⓎⓊⒾⓄⓅⓈⒹⒻⒼⒽⓂⒿⒸⓀⓁⓏⓍⓋⒷⓃ/qwrtyuiopsdfghmjcklzxvbn/",
+    ],
+}
+
+
+def normalize_shuangpin_state(state: dict[str, Any]) -> dict[str, Any]:
+    raw = state.get("shuangpin")
+    sp = raw if isinstance(raw, dict) else {}
+    scheme = str(sp.get("scheme") or "flypy").strip().lower()
+    if scheme not in VALID_SHUANGPIN_SCHEMES:
+        scheme = "flypy"
+    return {
+        "enabled": bool(sp.get("enabled", False)),
+        "scheme": scheme,
+        "swipeFollow": bool(sp.get("swipeFollow", False)),
+    }
+
+
+def resolve_effective_rime_schema(base_default_schema: str, state: dict[str, Any]) -> str:
+    sp = normalize_shuangpin_state(state)
+    if sp["enabled"]:
+        return SHUANGPIN_RIME_SCHEMA_IDS[sp["scheme"]]
+    return (base_default_schema or "rime_ice").strip() or "rime_ice"
+
+
+def syllable_to_shuangpin(syl: str, scheme: str, compact_26key: bool = False) -> str | None:
+    s = syl.strip().lower().replace("ü", "v")
+    if s not in _CANON_SYLLABLES:
+        return None
+    sc = scheme if scheme in VALID_SHUANGPIN_SCHEMES else "flypy"
+    if s in _ZERO_INITIALS[sc]:
+        return _ZERO_INITIALS[sc][s]
+    if s.startswith("zh"):
+        ini, fin = "v", s[2:]
+    elif s.startswith("ch"):
+        ini, fin = "i", s[2:]
+    elif s.startswith("sh"):
+        ini, fin = "u", s[2:]
+    else:
+        ini, fin = s[0], s[1:]
+    fch = _FINALS_TABLE[sc].get(fin)
+    if not fch:
+        return None
+    if fch == ";" and compact_26key:
+        fch = "y"
+    return ini + fch
+
+
+def _segment_full_pinyin(code: str) -> list[str] | None:
+    s = code.strip().lower().replace("ü", "v")
+    if not s:
+        return None
+    if " " in s or "'" in s:
+        parts = [p for p in re.split(r"[\s']+", s) if p]
+        return parts if parts and all(p in _CANON_SYLLABLES for p in parts) else None
+    memo: dict[int, list[str] | None] = {}
+
+    def _dfs(idx: int) -> list[str] | None:
+        if idx == len(s):
+            return []
+        if idx in memo:
+            return memo[idx]
+        for ln in range(min(6, len(s) - idx), 0, -1):
+            piece = s[idx : idx + ln]
+            if piece in _CANON_SYLLABLES:
+                rest = _dfs(idx + ln)
+                if rest is not None:
+                    memo[idx] = [piece, *rest]
+                    return memo[idx]
+        memo[idx] = None
+        return None
+
+    res = _dfs(0)
+    return res if res and len(res) >= 1 else None
+
+
+def sync_custom_phrase_double(paths: KBPaths, scheme: str) -> None:
+    """Project custom_phrase.txt into custom_phrase_double.txt so both raw codes and full-Pinyin shortcuts work in Shuangpin."""
+    from .custom_phrase import HEADER as CUSTOM_PHRASE_HEADER
+    from .paths import ensure_owned_by_target_user
+
+    dst = paths.rime_user_dir / "custom_phrase_double.txt"
+    paths.rime_user_dir.mkdir(parents=True, exist_ok=True)
+    double_hdr = CUSTOM_PHRASE_HEADER.replace("custom_phrase.txt", "custom_phrase_double.txt")
+    if not paths.custom_phrase_file.is_file():
+        dst.write_text(double_hdr, encoding="utf-8")
+        ensure_owned_by_target_user(dst, paths.user)
+        return
+
+    src_lines = paths.custom_phrase_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    out_lines: list[str] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    in_yaml_frontmatter = False
+    for raw in src_lines:
+        stripped = raw.strip()
+        if stripped == "---" and not out_lines:
+            in_yaml_frontmatter = True
+            out_lines.append(raw)
+            continue
+        if in_yaml_frontmatter:
+            out_lines.append(raw)
+            if stripped == "...":
+                in_yaml_frontmatter = False
+            continue
+        if not stripped or stripped.startswith("#"):
+            out_lines.append(raw.replace("custom_phrase.txt", "custom_phrase_double.txt"))
+            continue
+        parts = raw.split("\t")
+        if len(parts) < 2:
+            out_lines.append(raw)
+            continue
+        word, code = parts[0].strip(), parts[1].strip()
+        weight = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else ""
+        if not word or not code:
+            continue
+
+        if (word, code) not in seen_pairs:
+            seen_pairs.add((word, code))
+            out_lines.append(f"{word}\t{code}\t{weight}".rstrip("\t"))
+
+        syls = _segment_full_pinyin(code)
+        if syls:
+            sp_codes_std = [syllable_to_shuangpin(sy, scheme, False) for sy in syls]
+            if all(sp_codes_std):
+                proj_std = "".join(c for c in sp_codes_std if c)
+                if proj_std and (word, proj_std) not in seen_pairs:
+                    seen_pairs.add((word, proj_std))
+                    out_lines.append(f"{word}\t{proj_std}\t{weight}".rstrip("\t"))
+            if scheme in ("ms", "sogou"):
+                sp_codes_26 = [syllable_to_shuangpin(sy, scheme, True) for sy in syls]
+                if all(sp_codes_26):
+                    proj_26 = "".join(c for c in sp_codes_26 if c)
+                    if proj_26 and (word, proj_26) not in seen_pairs:
+                        seen_pairs.add((word, proj_26))
+                        out_lines.append(f"{word}\t{proj_26}\t{weight}".rstrip("\t"))
+
+    dst.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    ensure_owned_by_target_user(dst, paths.user)
+
+
+def synthesize_fallback_shuangpin_schema(
+    base_schema_yaml: str,
+    base_schema_id: str,
+    target_schema_id: str,
+    scheme: str,
+) -> str:
+    """Synthesizes a standalone Shuangpin schema YAML when an upstream repo (e.g. wanxiang) lacks double_pinyin_*.schema.yaml."""
+    sc = scheme if scheme in VALID_SHUANGPIN_SCHEMES else "flypy"
+    disp = SHUANGPIN_DISPLAY_NAMES[sc]
+    text = re.sub(
+        rf"(^\s*schema_id:\s*){re.escape(base_schema_id)}\b",
+        rf"\g<1>{target_schema_id}",
+        base_schema_yaml,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    text = re.sub(
+        r"(^\s*name:\s*).*$",
+        rf"\g<1>{disp}",
+        text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    text = re.sub(r"^\s*-\s*lua_filter@\*v_filter.*$\n?", "", text, flags=re.MULTILINE)
+    text = re.sub(
+        r"(^\s*user_dict:\s*)custom_phrase\b",
+        r"\g<1>custom_phrase_double",
+        text,
+        flags=re.MULTILINE,
+    )
+    return text
