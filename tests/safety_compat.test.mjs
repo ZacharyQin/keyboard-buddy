@@ -313,6 +313,21 @@ test("Gate 5 [TLA+ Formal Spec Parity]: tests/formal/OskSafetyHardened.tla & .cf
     assert.ok(tla.includes(`${inv} ==`), `OskSafetyHardened.tla must define invariant ${inv}`);
     assert.ok(cfg.includes(`INVARIANT ${inv}`), `OskSafetyHardened.cfg must verify INVARIANT ${inv}`);
   }
+
+  const layoutTla = fs.readFileSync(path.join(rootDir, "tests/formal/OskViewportLayout.tla"), "utf8");
+  const layoutCfg = fs.readFileSync(path.join(rootDir, "tests/formal/OskViewportLayout.cfg"), "utf8");
+  const requiredLayoutInvariants = [
+    "FloatingNeverLiftsPage",
+    "DockedFullWidthAlwaysLiftsActiveSurface",
+    "QamNeverHiddenInUnderlay",
+    "FloatingOverQamAlwaysUncoveredAndClickable",
+    "NoResidualApertureOrBlockingWhenInactive",
+    "ModeHotSwitchBoundsConsistent",
+  ];
+  for (const inv of requiredLayoutInvariants) {
+    assert.ok(layoutTla.includes(`${inv} ==`), `OskViewportLayout.tla must define invariant ${inv}`);
+    assert.ok(layoutCfg.includes(`INVARIANT ${inv}`), `OskViewportLayout.cfg must verify INVARIANT ${inv}`);
+  }
 });
 
 test("Gate 6 [Rust Native Core Fail-Safe Crash-Guard]: keyboard-buddy-core --ibus immediately execv-fallbacks to stock engine when disabled or crash-looping", async () => {

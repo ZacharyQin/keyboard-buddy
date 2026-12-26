@@ -117,6 +117,7 @@ export class OskAppearanceController {
   private patchedNavTrees = new WeakMap<object, PatchedNavTreeRecord>();
   private patchedKbNodes = new WeakMap<object, PatchedKbNodeRecord>();
   private qamHostCache = new WeakMap<Document, CachedQamHostInfo>();
+  private wasFloatingModeByDoc = new WeakMap<Document, boolean>();
   private taggedQamHosts = new Set<HTMLElement>();
   private menuStoreCleanups = new Map<object, () => void>();
   private observedDocs = new Map<Document, MutationObserver>();
@@ -496,7 +497,7 @@ export class OskAppearanceController {
   }
 
   private clearQamApertureDom(qamDoc: Document): void {
-    qamDoc.documentElement?.style?.setProperty("--kb-qam-lift", "0px");
+    qamDoc.documentElement?.style?.removeProperty("--kb-qam-lift");
     qamDoc.documentElement?.style?.removeProperty("--kb-qam-aperture-clip");
     this.syncQamPassthroughNodes(qamDoc, []);
   }
@@ -527,14 +528,11 @@ export class OskAppearanceController {
       }
     }
 
+    // FloatingNeverLiftsPage invariant: never apply translateY lift to .BasicUI in floating mode;
+    // only carve the transparent pass-through aperture so the narrow keyboard floats purely over QAM.
     const css = `
 [data-kb-qam-clip-root="1"] {
   clip-path: var(--kb-qam-aperture-clip, none) !important;
-}
-.BasicUI {
-  transform: translateY(var(--kb-qam-lift, 0px)) !important;
-  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
-  will-change: transform;
 }
 `;
     if (existing) {
@@ -567,14 +565,36 @@ export class OskAppearanceController {
     floatingHere: boolean,
   ): void {
     try {
+      const wasFloating = Boolean(this.wasFloatingModeByDoc.get(doc));
+      this.wasFloatingModeByDoc.set(doc, floatingHere);
+
       if (doc.body) {
         if (floatingHere) doc.body.setAttribute("data-kb-floating-mode", "1");
         else doc.body.removeAttribute("data-kb-floating-mode");
       }
 
-      const { host, qamBrowser, qamWin } = this.resolveQamHostInfo(doc, floatingHere);
+      // Resolve before untagging so transitioning floating -> docked can sync Valve's shrunk docked QAM bounds!
+      const info = this.resolveQamHostInfo(doc, floatingHere || wasFloating);
+      const { host, qamBrowser, qamWin } = info;
       const qamDoc = qamWin?.document;
+      const openSideMenu = inst?.MenuStore?.GetOpenSideMenu?.();
+      const qamOpen = openSideMenu === 2;
+
       if (!floatingHere) {
+        // Regime 1 (DockedFullWidth): restore native SteamOS shrunk/lifted QAM bounds (255px / 227px with IME)
+        // immediately when hot-switching out of floating mode while QAM is open (Valve's qL lacks a ResizeObserver).
+        if (wasFloating && qamOpen && host && qamBrowser && typeof qamBrowser.SetBounds === "function") {
+          const shrunkRect = host.getBoundingClientRect();
+          if (shrunkRect.width > 40 && shrunkRect.height > 40) {
+            qamBrowser.SetBounds(
+              Math.round(shrunkRect.left),
+              Math.round(shrunkRect.top),
+              Math.round(shrunkRect.width),
+              Math.round(shrunkRect.height),
+            );
+          }
+        }
+        this.syncQamHostTags(doc, info, false);
         if (qamDoc && qamDoc !== doc) this.ensureQamDocLiftStyle(qamDoc, false);
         doc.documentElement?.style?.removeProperty("--kb-qam-lift");
         if (qamBrowser && typeof qamBrowser.SetWindowStackingOrder === "function") {
@@ -583,10 +603,10 @@ export class OskAppearanceController {
         return;
       }
 
+      // Regime 2 (FloatingOverlay): keep QAM & Friends Chat stationary at full 454px height (0px lift),
+      // keep qamBrowser on Top (order 1), and carve transparent pass-through aperture for the floating keyboard.
       if (qamDoc && qamDoc !== doc) this.ensureQamDocLiftStyle(qamDoc, true);
 
-      const openSideMenu = inst?.MenuStore?.GetOpenSideMenu?.();
-      const qamOpen = openSideMenu === 2;
       if (qamOpen && this.qamOpenedAt === 0) {
         this.qamOpenedAt = nowMs();
       }
@@ -604,12 +624,13 @@ export class OskAppearanceController {
         if (hr && hr.width > 40 && hr.height > 40 && typeof qamBrowser.SetBounds === "function") {
           qamBrowser.SetBounds(Math.round(hr.left), Math.round(hr.top), Math.round(hr.width), Math.round(hr.height));
         }
-        // Steam Deck Gamescope/CEF reports bUnderlaySupported=false and #GamepadUI_Full_Root is opaque:
-        // qamBrowser MUST remain at SetWindowStackingOrder(1) (Top) so Friends Chat & QAM never vanish.
         if (typeof qamBrowser.SetWindowStackingOrder === "function") {
           qamBrowser.SetWindowStackingOrder(1);
         }
       }
+
+      qamDoc?.documentElement?.style?.removeProperty("--kb-qam-lift");
+      doc.documentElement?.style?.setProperty("--kb-qam-lift", "0px");
 
       if (kbOwnedByQam && kbRect && panel) {
         const qamBounds =
@@ -619,7 +640,7 @@ export class OskAppearanceController {
         const qamVw = qamWin?.innerWidth || Math.round(qamBounds.width) || 854;
         const qamVh = qamWin?.innerHeight || Math.round(qamBounds.height) || 454;
 
-        const occlusionBoxesInSp: ApertureBox[] = [
+        const apertureBoxesInSp: ApertureBox[] = [
           {
             left: kbRect.left,
             top: kbRect.top,
@@ -632,7 +653,7 @@ export class OskAppearanceController {
         if (dragBar?.isConnected) {
           const dr = dragBar.getBoundingClientRect();
           if (dr.width > 12 && dr.height > 8) {
-            occlusionBoxesInSp.push({
+            apertureBoxesInSp.push({
               left: dr.left,
               top: dr.top,
               right: dr.right,
@@ -641,8 +662,6 @@ export class OskAppearanceController {
             });
           }
         }
-
-        const apertureBoxesInSp: ApertureBox[] = [...occlusionBoxesInSp];
         for (const extRow of Array.from(panel.querySelectorAll<HTMLElement>('[data-kb-ext-row="1"]'))) {
           const er = extRow.getBoundingClientRect();
           if (er.width > 12 && er.height > 12) {
@@ -656,63 +675,14 @@ export class OskAppearanceController {
           }
         }
 
-        let restInputBoxInSp: ApertureBox | undefined;
-        const activeInput =
-          this.resolveActiveVkmElement(vkm) ??
-          (qamDoc && isEditableDomElement(qamDoc.activeElement) ? (qamDoc.activeElement as HTMLElement) : undefined);
-        if (activeInput && qamDoc && activeInput.ownerDocument === qamDoc) {
-          const ir = activeInput.getBoundingClientRect();
-          if (ir.width > 8 && ir.height > 8) {
-            const qamOffX =
-              qamWin && hr && Math.abs(qamWin.innerWidth - hr.width) <= 8 ? hr.left : 0;
-            const qamOffY =
-              qamWin && hr && Math.abs(qamWin.innerHeight - hr.height) <= 8 && hr.height < 526 ? hr.top : 0;
-            let curLiftPx =
-              parseFloat(qamDoc.documentElement?.style?.getPropertyValue("--kb-qam-lift") || "0") || 0;
-            const basicUi = qamDoc.querySelector<HTMLElement>(".BasicUI");
-            const liveTf = basicUi && qamWin && typeof qamWin.getComputedStyle === "function"
-              ? qamWin.getComputedStyle(basicUi).transform
-              : "";
-            if (liveTf && liveTf !== "none") {
-              const m2d = liveTf.match(/^matrix\(([^)]+)\)$/);
-              if (m2d) {
-                const parts = m2d[1].split(",").map((v) => parseFloat(v.trim()));
-                if (parts.length === 6 && Number.isFinite(parts[5])) {
-                  curLiftPx = parts[5];
-                }
-              } else {
-                const m3d = liveTf.match(/^matrix3d\(([^)]+)\)$/);
-                if (m3d) {
-                  const parts = m3d[1].split(",").map((v) => parseFloat(v.trim()));
-                  if (parts.length === 16 && Number.isFinite(parts[13])) {
-                    curLiftPx = parts[13];
-                  }
-                }
-              }
-            }
-            const offX = qamDoc === doc ? 0 : qamOffX;
-            const offY = qamDoc === doc ? 0 : qamOffY;
-            restInputBoxInSp = {
-              left: offX + ir.left,
-              top: offY + ir.top - curLiftPx,
-              right: offX + ir.right,
-              bottom: offY + ir.bottom - curLiftPx,
-            };
-          }
-        }
-
         const plan = computeQamFloatingOverlayPlan({
           qamBounds,
           qamViewportWidth: qamVw,
           qamViewportHeight: qamVh,
           apertureBoxesInSp,
-          occlusionBoxesInSp,
-          restInputBoxInSp,
           dragging,
         });
 
-        qamDoc?.documentElement?.style?.setProperty("--kb-qam-lift", plan.liftCss);
-        doc.documentElement?.style?.setProperty("--kb-qam-lift", plan.liftCss);
         if (qamDoc && qamDoc !== doc) {
           if (plan.clipPathCss !== "none") {
             qamDoc.documentElement?.style?.setProperty("--kb-qam-aperture-clip", plan.clipPathCss);
@@ -721,13 +691,8 @@ export class OskAppearanceController {
           }
           this.syncQamPassthroughNodes(qamDoc, plan.passthroughBoxesInQam);
         }
-      } else {
-        if (qamDoc && qamDoc !== doc) {
-          this.clearQamApertureDom(qamDoc);
-        } else {
-          qamDoc?.documentElement?.style?.setProperty("--kb-qam-lift", "0px");
-        }
-        doc.documentElement?.style?.setProperty("--kb-qam-lift", "0px");
+      } else if (qamDoc && qamDoc !== doc) {
+        this.clearQamApertureDom(qamDoc);
       }
     } catch {
       /* resilient across SteamUI updates */
@@ -1684,6 +1649,19 @@ export class OskAppearanceController {
         vkm.k_rgKeyboardLocations = [...record.origLocations];
         if (typeof vkm.m_iKeyboardLocation === "number" && vkm.m_iKeyboardLocation >= record.origLocations.length) {
           vkm.m_iKeyboardLocation = 0;
+        }
+        // DockedFullWidthAlwaysLiftsActiveSurface invariant: reset modal flag when leaving floating mode
+        // so #MainNavMenu-Rest and QAM immediately resume stock SteamOS full-width viewport lift!
+        if (vkm.m_bIsVirtualKeyboardModal?.Value === true) {
+          vkm.m_bIsVirtualKeyboardModal?.Set?.(false);
+        }
+        try {
+          const storeBrowser = inst.m_StoreBrowser?.GetBrowser?.();
+          if (storeBrowser && typeof storeBrowser.SetWindowStackingOrder === "function") {
+            storeBrowser.SetWindowStackingOrder(1);
+          }
+        } catch {
+          /* ignore */
         }
       }
     } else if (record) {

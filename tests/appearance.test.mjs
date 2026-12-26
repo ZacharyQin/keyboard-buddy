@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   computeQamFloatingOverlayPlan,
-  decomposeDisjointQamSlabs,
+  resolveKeyboardViewportRegime,
 } from "../src/appearance/qam-aperture.ts";
 import {
   buildLayoutPresetPatch,
@@ -521,26 +521,27 @@ test("Scheme A 16:10 virtual Steam Deck screen frame preserves 1:1 isotropic key
 });
 
 
-test("QAM Friends Chat floating keyboard aperture keeps qamBrowser on Top (order 1), carves disjoint CCW slabs, and lifts textarea clear of dragbar & IME", () => {
+test("Dual-regime viewport contract: narrow floating keyboard keeps 0px page lift with Top-order pass-through aperture, while docked full-width restores native SteamOS lift", () => {
+  // Regime classification
+  assert.equal(resolveKeyboardViewportRegime({ enabled: true, floating: true }), "floating-overlay");
+  assert.equal(resolveKeyboardViewportRegime({ enabled: true, floating: false }), "docked-full-width");
+  assert.equal(resolveKeyboardViewportRegime({ enabled: false, floating: true }), "docked-full-width");
+
   const qamBounds = { left: 0, top: 40, width: 854, height: 454 };
   const panelBox = { left: 239, top: 346, right: 615, bottom: 525.8, radiusPx: 15 };
   const dragBarBox = { left: 366.3, top: 324, right: 487.7, bottom: 347.3, radiusPx: 11 };
-  const restTextareaInSp = { left: 298.7, top: 440.7, right: 800.7, bottom: 484.7 };
 
-  // 1. Resting floating keyboard overlapping Friends Chat textarea
+  // 1. Narrow floating keyboard overlapping Friends Chat textarea MUST NEVER lift the page (liftPx === 0)
   const basePlan = computeQamFloatingOverlayPlan({
     qamBounds,
     qamViewportWidth: 854,
     qamViewportHeight: 454,
     apertureBoxesInSp: [panelBox, dragBarBox],
-    occlusionBoxesInSp: [panelBox, dragBarBox],
-    restInputBoxInSp: restTextareaInSp,
     dragging: false,
   });
 
-  // Lifts textarea completely clear of .kb-osk-dragbar (top = 324)
-  assert.ok(restTextareaInSp.bottom - basePlan.liftPx <= dragBarBox.top - 8, `liftPx=${basePlan.liftPx}`);
-  assert.equal(basePlan.liftCss, `-${basePlan.liftPx}px`);
+  assert.equal(basePlan.liftPx, 0);
+  assert.equal(basePlan.liftCss, "0px");
 
   // Two pairwise-disjoint horizontal slabs in qamDoc coordinates (dragbar [284..306] + panel [306..454])
   assert.equal(basePlan.slabsInQam.length, 2);
@@ -557,18 +558,16 @@ test("QAM Friends Chat floating keyboard aperture keeps qamBrowser on Top (order
   assert.match(basePlan.clipPathCss, /^path\("M 0 0 H 854 V 454 H 0 Z M /);
   assert.equal(basePlan.passthroughBoxesInQam.length, 2);
 
-  // 2. Long-press extended popup overlapping both dragbar and panel Row 0 produces strictly disjoint slabs & stable liftPx
+  // 2. Long-press extended popup overlapping both dragbar and panel Row 0 produces strictly disjoint slabs & 0px lift
   const extPopupBox = { left: 235, top: 290, right: 480, bottom: 352, radiusPx: 10 };
   const extPlan = computeQamFloatingOverlayPlan({
     qamBounds,
     qamViewportWidth: 854,
     qamViewportHeight: 454,
     apertureBoxesInSp: [panelBox, dragBarBox, extPopupBox],
-    occlusionBoxesInSp: [panelBox, dragBarBox],
-    restInputBoxInSp: restTextareaInSp,
     dragging: false,
   });
-  assert.equal(extPlan.liftPx, basePlan.liftPx, "transient long-press popup must not bounce QAM lift");
+  assert.equal(extPlan.liftPx, 0);
   for (let i = 0; i < extPlan.slabsInQam.length; i++) {
     for (let j = i + 1; j < extPlan.slabsInQam.length; j++) {
       const a = extPlan.slabsInQam[i];
@@ -579,7 +578,7 @@ test("QAM Friends Chat floating keyboard aperture keeps qamBrowser on Top (order
     }
   }
 
-  // 3. Dragging keyboard to top-left over Friends list drops liftPx to 0 and expands drag pass-through to full viewport
+  // 3. Dragging floating keyboard expands drag pass-through to full viewport while keeping 0px page lift
   const topLeftPanel = { left: 12, top: 68, right: 388, bottom: 248, radiusPx: 15 };
   const topLeftDrag = { left: 139, top: 46, right: 261, bottom: 69, radiusPx: 11 };
   const dragPlan = computeQamFloatingOverlayPlan({
@@ -587,18 +586,21 @@ test("QAM Friends Chat floating keyboard aperture keeps qamBrowser on Top (order
     qamViewportWidth: 854,
     qamViewportHeight: 454,
     apertureBoxesInSp: [topLeftPanel, topLeftDrag],
-    occlusionBoxesInSp: [topLeftPanel, topLeftDrag],
-    restInputBoxInSp: restTextareaInSp,
     dragging: true,
   });
   assert.equal(dragPlan.liftPx, 0);
-  assert.equal(dragPlan.liftCss, "0px");
   assert.deepEqual(dragPlan.passthroughBoxesInQam, [{ left: 0, top: 0, right: 854, bottom: 454 }]);
-  assert.equal(dragPlan.slabsInQam[1].rBL, 15, "unclamped floating panel keeps rounded bottom corners");
+  assert.equal(dragPlan.slabsInQam[1].rBL, 15);
   assert.equal(dragPlan.slabsInQam[1].rBR, 15);
 
-  // 4. Hard guard: OskAppearanceController must NEVER put qamBrowser into Underlay (SetWindowStackingOrder(2))
+  // 4. Hard controller invariants:
+  //    - NEVER put qamBrowser into Underlay (SetWindowStackingOrder(2))
+  //    - NEVER apply translateY lift to .BasicUI inside QAM
+  //    - Reset m_bIsVirtualKeyboardModal.Set(false) and sync shrunk QAM SetBounds when switching to docked-full-width
   const ctrlSrc = fs.readFileSync(new URL("../src/appearance/OskAppearanceController.ts", import.meta.url), "utf8");
   assert.doesNotMatch(ctrlSrc, /qamBrowser\.SetWindowStackingOrder\(\s*(?:2|kbOwnedByQam)/);
+  assert.doesNotMatch(ctrlSrc, /\.BasicUI\s*\{[\s\S]*?translateY/);
   assert.match(ctrlSrc, /qamBrowser\.SetWindowStackingOrder\(1\)/);
+  assert.match(ctrlSrc, /vkm\.m_bIsVirtualKeyboardModal\?\.Set\?\.\(false\)/);
+  assert.match(ctrlSrc, /wasFloating && qamOpen && host && qamBrowser/);
 });

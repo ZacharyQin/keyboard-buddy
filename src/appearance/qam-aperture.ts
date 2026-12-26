@@ -1,3 +1,19 @@
+export type KeyboardViewportRegime = "docked-full-width" | "floating-overlay";
+
+/**
+ * Classifies Keyboard Buddy's two mutually exclusive keyboard-viewport interaction regimes:
+ * - "docked-full-width": Stock 100% full-width docked keyboard (!cfg.enabled || !cfg.floating).
+ *   Underlying surfaces (Main Window /chat, /library, and QAM / QAM Friends Chat) lift/shrink upward natively.
+ * - "floating-overlay": Narrow / partial-width floating keyboard (cfg.enabled && cfg.floating).
+ *   Underlying surfaces NEVER lift or shrink (0px lift, full height); keyboard floats purely on top.
+ */
+export function resolveKeyboardViewportRegime(cfg: {
+  enabled: boolean;
+  floating: boolean;
+}): KeyboardViewportRegime {
+  return cfg.enabled && cfg.floating ? "floating-overlay" : "docked-full-width";
+}
+
 export interface ApertureBox {
   left: number;
   top: number;
@@ -23,17 +39,13 @@ export interface QamFloatingOverlayInput {
   qamViewportHeight: number;
   /** Boxes to uncover & pass pointer/touch input through in spDoc coordinates (panel, dragbar, extended popup). */
   apertureBoxesInSp: ApertureBox[];
-  /** Persistent body boxes in spDoc coordinates used for input-occlusion lift (panel + dragbar, excluding transient popups). */
-  occlusionBoxesInSp?: ApertureBox[];
-  /** Focused input/textarea rest bounding box in spDoc coordinates (with current --kb-qam-lift removed). */
-  restInputBoxInSp?: ApertureBox;
   /** While actively dragging .kb-osk-dragbar, expand pass-through hit region to full QAM viewport so fast drags never drop frames. */
   dragging?: boolean;
 }
 
 export interface QamFloatingOverlayPlan {
-  liftPx: number;
-  liftCss: string;
+  liftPx: 0;
+  liftCss: "0px";
   clipPathCss: string;
   slabsInQam: DisjointQamSlab[];
   passthroughBoxesInQam: ApertureBox[];
@@ -244,6 +256,10 @@ export function buildQamApertureClipPath(
   return `path("${outerCw} ${holesCcw}")`;
 }
 
+/**
+ * Computes the pure floating-overlay plan for QAM & QAM Friends Chat (FloatingNeverLiftsPage invariant:
+ * liftPx is strictly 0 so underlying pages stay stationary while the narrow keyboard floats on top).
+ */
 export function computeQamFloatingOverlayPlan(input: QamFloatingOverlayInput): QamFloatingOverlayPlan {
   const W = Math.max(0, Math.round(input.qamViewportWidth));
   const H = Math.max(0, Math.round(input.qamViewportHeight));
@@ -256,30 +272,6 @@ export function computeQamFloatingOverlayPlan(input: QamFloatingOverlayInput): Q
   );
   const clipPathCss = buildQamApertureClipPath(W, H, slabsInQam);
 
-  let liftPx = 0;
-  const occBoxes = (input.occlusionBoxesInSp ?? input.apertureBoxesInSp).filter(
-    (b) => b.right > b.left && b.bottom > b.top,
-  );
-  const restIn = input.restInputBoxInSp;
-  if (occBoxes.length > 0 && restIn && restIn.right - restIn.left > 8 && restIn.bottom - restIn.top > 8) {
-    let occLeft = Infinity;
-    let occTop = Infinity;
-    let occRight = -Infinity;
-    let occBottom = -Infinity;
-    for (const b of occBoxes) {
-      if (b.left < occLeft) occLeft = b.left;
-      if (b.top < occTop) occTop = b.top;
-      if (b.right > occRight) occRight = b.right;
-      if (b.bottom > occBottom) occBottom = b.bottom;
-    }
-    const xOverlap = occRight > restIn.left - 6 && occLeft < restIn.right + 6;
-    const yOverlap = occBottom > restIn.top - 6 && occTop < restIn.bottom + 8;
-    if (xOverlap && yOverlap) {
-      const qamHeight = input.qamBounds.height > 100 ? input.qamBounds.height : H || 454;
-      liftPx = Math.round(Math.min(qamHeight * 0.56, Math.max(0, restIn.bottom - occTop + 10)));
-    }
-  }
-
   const passthroughBoxesInQam: ApertureBox[] =
     input.dragging && W > 0 && H > 0 && slabsInQam.length > 0
       ? [{ left: 0, top: 0, right: W, bottom: H }]
@@ -291,8 +283,8 @@ export function computeQamFloatingOverlayPlan(input: QamFloatingOverlayInput): Q
         }));
 
   return {
-    liftPx,
-    liftCss: liftPx > 0 ? `-${liftPx}px` : "0px",
+    liftPx: 0,
+    liftCss: "0px",
     clipPathCss,
     slabsInQam,
     passthroughBoxesInQam,
