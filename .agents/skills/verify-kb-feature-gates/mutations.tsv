@@ -1,0 +1,8 @@
+moegirl-preinit	NoPreInitLexiconAssets
+rpc-addon-preinit	AllSurfacesAgreeOnGates
+lock-after-init-off	PostInitOfflineSchemaSwitchable
+deadlock-en-lexicon	NoEnglishSwipeDeadlock
+ctc-without-pinyin	CtcRequiresPinyinSwipe
+voice-phantom-on	NoPhantomActiveFeature
+tuner-voice-bypass	AllSurfacesAgreeOnGates
+half-locked-appearance	WholeBlockHierarchyCoherence
