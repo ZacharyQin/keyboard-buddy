@@ -225,9 +225,8 @@ def install_bundle_archive(
 ) -> dict[str, Any]:
     """Verify, validate, and atomically install one bundle archive."""
     import shutil
-    import tarfile
     import tempfile
-    from .runtime import _safe_extract_tar, sha256_file
+    from .cdn_fetch import extract_tar_any, sha256_file
 
     archive = Path(archive_path)
     if not archive.is_file():
@@ -248,9 +247,7 @@ def install_bundle_archive(
     backup: Path | None = None
     target = _bundle_path(paths, safe_id)
     try:
-        # r:gz accepts the deterministic archives produced by the companion CLI.
-        with tarfile.open(archive, "r:gz") as tf:
-            _safe_extract_tar(tf, staging)
+        extract_tar_any(archive, staging)
         word_count, _payload = _validate_archive_contents(staging, safe_id)
         atomic_write_json(
             staging / ".installed.json",
@@ -309,9 +306,9 @@ def download_and_install_bundle(
     custom_sha256: str = "",
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
-    """Download a manifest bundle or a caller-supplied URL and install it."""
-    import tempfile
-    import urllib.request
+    """Download a manifest bundle across the built-in multi-CDN chain (supporting <=19 MiB chunks & .tar.zst) and install it."""
+    from .cdn_fetch import fetch_verified_asset
+
     entry = _bundle_entry(Path(plugin_dir), bundle_id)
     requested_custom_url = bool(str(custom_url or "").strip())
     supplied_sha = str(custom_sha256 or "").strip().lower()
@@ -324,65 +321,38 @@ def download_and_install_bundle(
 
     state = load_state(paths)
     manifest = load_bundles_manifest(Path(plugin_dir))
-    cdn_base = str(state.get("cdnBaseUrl") or manifest.get("cdnBaseUrl") or "").strip()
     filename = str(entry.get("filename") or "")
-    direct_url = str(entry.get("downloadUrl") or "").strip()
-    url = str(custom_url or "").strip()
-    if not url and filename:
-        cached_archive = paths.cache_dir / filename
-        if cached_archive.is_file() and not cached_archive.is_symlink():
-            from .runtime import sha256_file
-            if sha256_file(cached_archive).lower() == expected:
-                sz = cached_archive.stat().st_size
-                if on_progress:
-                    on_progress(sz, sz)
-                return install_bundle_archive(
-                    cached_archive,
-                    paths,
-                    bundle_id,
-                    expected_sha256=expected,
-                    version=str(entry.get("version") or "local"),
-                )
-    if not url:
-        if direct_url:
-            url = direct_url
-        else:
-            if not cdn_base:
-                raise ValueError("尚未配置 CDN 基础地址（cdnBaseUrl），请先填写 CDN URL 或导入本地离线包")
-            if not filename:
-                raise ValueError(f"Bundle manifest is missing filename: {bundle_id}")
-            url = f"{cdn_base.rstrip('/')}/{filename}"
+    expected_size = int(entry.get("size") or 0)
+    chunks = entry.get("chunks") if isinstance(entry.get("chunks"), list) else None
 
-    paths.data_dir.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".bundle-dl-", suffix=".tar.gz", dir=str(paths.data_dir))
-    os.close(fd)
-    temp_path = Path(tmp_name)
-    req_timeout = 300 if int(entry.get("size") or 0) > 50_000_000 else 60
+    dl_path = fetch_verified_asset(
+        asset_id=f"bundle-{bundle_id}",
+        filename=filename,
+        expected_sha256=expected,
+        expected_size=expected_size,
+        work_dir=paths.data_dir,
+        cache_dir=paths.cache_dir,
+        chunks=chunks,
+        custom_url=str(custom_url or "").strip(),
+        user_cdn_base=str(state.get("cdnBaseUrl") or "").strip(),
+        manifest_cdn_base=str(manifest.get("cdnBaseUrl") or "").strip(),
+        direct_url=str(entry.get("downloadUrl") or "").strip(),
+        mirror_prefix=str(state.get("mirrorPrefix") or "").strip(),
+        r2_fallback_base=str(manifest.get("r2FallbackBaseUrl") or "").strip(),
+        on_progress=on_progress,
+    )
+    is_cached = paths.cache_dir in dl_path.parents
     try:
-        request = urllib.request.Request(url, headers={"User-Agent": "KeyboardBuddy/0.1"})
-        with urllib.request.urlopen(request, timeout=req_timeout, context=create_ssl_context()) as response, temp_path.open("wb") as output:
-            total = int(response.headers.get("Content-Length") or entry.get("size") or 0)
-            downloaded = 0
-            while True:
-                chunk = response.read(128 * 1024)
-                if not chunk:
-                    break
-                output.write(chunk)
-                downloaded += len(chunk)
-                if on_progress:
-                    on_progress(downloaded, total)
         return install_bundle_archive(
-            temp_path,
+            dl_path,
             paths,
             bundle_id,
             expected_sha256=expected,
             version=str(entry.get("version") or "custom"),
         )
     finally:
-        try:
-            temp_path.unlink()
-        except FileNotFoundError:
-            pass
+        if not is_cached and dl_path.exists():
+            dl_path.unlink(missing_ok=True)
 
 
 def install_bundle(

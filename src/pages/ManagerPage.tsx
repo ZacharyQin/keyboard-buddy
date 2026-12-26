@@ -1,6 +1,17 @@
 import { DialogBody, Focusable } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
-import { FaAngleDoubleLeft, FaAngleDoubleRight, FaBook, FaChevronLeft, FaCommentAlt, FaFileAlt, FaHandPointer, FaMicrochip, FaMicrophone, FaPalette, FaVial } from "react-icons/fa";
+import {
+  FaAngleDoubleLeft,
+  FaAngleDoubleRight,
+  FaBook,
+  FaChevronLeft,
+  FaCommentAlt,
+  FaFileAlt,
+  FaHandPointer,
+  FaMicrophone,
+  FaPalette,
+  FaSyncAlt,
+} from "react-icons/fa";
 import { ActionButton, ErrorBanner, StatusPill } from "../components";
 import { t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
@@ -12,9 +23,7 @@ import { getView, updateView, useView } from "../viewState";
 import { AppearancePage } from "./AppearancePage";
 import { LicensesPage } from "./LicensesPage";
 import { PhrasesPage } from "./PhrasesPage";
-import { PreviewPage } from "./PreviewPage";
 import { RepositoriesPage } from "./RepositoriesPage";
-import { RuntimePage } from "./RuntimePage";
 import { SwipePage } from "./SwipePage";
 import { VoicePage } from "./VoicePage";
 
@@ -25,9 +34,7 @@ const destinations: Array<{ id: ManagerPageId; label: Parameters<typeof t>[0]; i
   { id: "swipe", label: "navSwipe", icon: FaHandPointer },
   { id: "voice", label: "navVoice", icon: FaMicrophone },
   { id: "appearance", label: "navAppearance", icon: FaPalette },
-  { id: "runtime", label: "navRuntime", icon: FaMicrochip },
   { id: "phrases", label: "navPhrases", icon: FaCommentAlt },
-  { id: "preview", label: "navPreview", icon: FaVial },
   { id: "licenses", label: "navLicenses", icon: FaFileAlt },
 ];
 
@@ -36,38 +43,60 @@ const pageTitle: Record<ManagerPageId, Parameters<typeof t>[0]> = {
   swipe: "pageSwipeTitle",
   voice: "pageVoiceTitle",
   appearance: "pageAppearanceTitle",
-  runtime: "pageRuntimeTitle",
   phrases: "pagePhrasesTitle",
-  preview: "pagePreviewTitle",
   licenses: "pageLicensesTitle",
 };
+
+function normalizePageId(raw: string | undefined): ManagerPageId {
+  if (raw && destinations.some((d) => d.id === raw)) {
+    return raw as ManagerPageId;
+  }
+  return "repos";
+}
 
 function pageContent(
   page: ManagerPageId,
   state: ReturnType<typeof useManagerState>["state"],
+  loading: boolean,
+  refresh: ReturnType<typeof useManagerState>["refresh"],
   runAction: ReturnType<typeof useManagerState>["runAction"],
 ) {
-  if (page === "repos") return <RepositoriesPage state={state} runAction={runAction} />;
+  if (page === "repos") return <RepositoriesPage state={state} loading={loading} refresh={refresh} runAction={runAction} />;
   if (page === "swipe") return <SwipePage state={state} runAction={runAction} />;
   if (page === "voice") return <VoicePage state={state} runAction={runAction} />;
   if (page === "appearance") return <AppearancePage state={state} runAction={runAction} />;
-  if (page === "runtime") return <RuntimePage state={state} runAction={runAction} />;
   if (page === "phrases") return <PhrasesPage runAction={runAction} />;
-  if (page === "preview") return <PreviewPage state={state} />;
-  return <LicensesPage />;
+  return <LicensesPage state={state} runAction={runAction} />;
 }
 
 export function ManagerPage() {
   useLocale();
   const view = useView();
-  const { state, error, runAction } = useManagerState();
-  const page = view.page || getView().page;
+  const { state, error, loading, refresh, runAction } = useManagerState();
+  const page = normalizePageId(view.page || getView().page);
   const activeRepo = state?.repositories.find((repo) => repo.id === state.activeRepoId);
-  const ready = Boolean(state?.enabled && state?.runtime.installed && state?.deployed);
+  const coreInitialized = Boolean(state?.runtime.installed && state?.activeRepoId && state?.deployed);
+  const ready = Boolean(state?.enabled && coreInitialized);
+
+  const railStatusLabel = !state
+    ? loading
+      ? t("statusConnecting")
+      : t("statusDisconnected")
+    : !coreInitialized
+      ? t("statusNeedSetup")
+      : state.enabled
+        ? t("commonEnabled")
+        : t("commonDisabled");
+
+  const railSubLabel = !state
+    ? loading
+      ? t("commonLoading")
+      : t("statusReconnect")
+    : !coreInitialized
+      ? t("qamNeedSetup")
+      : `${activeRepo?.name || t("commonNone")}${state.runtime.librimeVersion ? ` · ${state.runtime.librimeVersion}` : ""}`;
 
   const isPinnedStudio = page === "appearance" || page === "voice";
-
-  // Auto-collapse rail when entering Appearance or Voice Studio for ~94% 1:1 physical screen preview width, while honoring manual toggle
   const [navCollapsed, setNavCollapsed] = useState(isPinnedStudio);
   const manualOverrideRef = useRef(false);
 
@@ -109,7 +138,7 @@ export function ManagerPage() {
                   <h1 className="kb-rail-title">{t("appName")}</h1>
                   <span className={`kb-rail-rec${ready ? "" : " warn"}`}>
                     <i />
-                    {state?.enabled ? t("commonEnabled") : t("commonDisabled")}
+                    {railStatusLabel}
                   </span>
                 </div>
               )}
@@ -123,12 +152,7 @@ export function ManagerPage() {
                 {navCollapsed ? <FaAngleDoubleRight aria-hidden="true" /> : <FaAngleDoubleLeft aria-hidden="true" />}
               </ActionButton>
             </div>
-            {!navCollapsed && (
-              <span className="kb-rail-sub">
-                {activeRepo?.name || t("commonNone")}
-                {state?.runtime.librimeVersion ? ` · ${state.runtime.librimeVersion}` : ""}
-              </span>
-            )}
+            {!navCollapsed && <span className="kb-rail-sub">{railSubLabel}</span>}
           </div>
 
           {destinations.map(({ id, label, icon: Icon }) => (
@@ -140,9 +164,7 @@ export function ManagerPage() {
               description={t(label)}
             >
               <Icon aria-hidden="true" style={{ flexShrink: 0, fontSize: navCollapsed ? "13px" : "11.5px" }} />
-              {!navCollapsed && (
-                <span className="kb-u-truncate">{t(label)}</span>
-              )}
+              {!navCollapsed && <span className="kb-u-truncate">{t(label)}</span>}
             </ActionButton>
           ))}
 
@@ -168,20 +190,36 @@ export function ManagerPage() {
                 <div className="kb-subtitle">{t("qamSubtitle")}</div>
               </div>
               <div className="kb-u-row kb-u-gap-8">
-                <StatusPill ok={Boolean(state?.runtime.installed)}>
-                  {state?.runtime.librimeVersion ? `librime ${state.runtime.librimeVersion}` : t("runtimeNotInstalled")}
-                </StatusPill>
-                <StatusPill ok={Boolean(state?.ibus.serviceActive)}>
-                  IBus {state?.ibus.serviceActive ? t("qamReady") : t("qamNotReady")}
-                </StatusPill>
+                {!state ? (
+                  <>
+                    <StatusPill ok={false}>
+                      {loading ? t("statusConnecting") : t("statusDisconnected")}
+                    </StatusPill>
+                    {!loading && (
+                      <ActionButton variant="primary" onClick={() => void refresh()}>
+                        <FaSyncAlt aria-hidden="true" /> {t("statusReconnect")}
+                      </ActionButton>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <StatusPill ok={Boolean(state.runtime.installed)}>
+                      {state.runtime.librimeVersion ? `librime ${state.runtime.librimeVersion}` : t("statusNeedSetup")}
+                    </StatusPill>
+                    <StatusPill ok={Boolean(state.ibus.serviceActive)}>
+                      IBus {state.ibus.serviceActive ? t("qamReady") : t("qamNotReady")}
+                    </StatusPill>
+                  </>
+                )}
               </div>
             </div>
           )}
 
-          <main className={`kb-content${isPinnedStudio ? " kb-content-studio" : ""}`} tabIndex={-1}>
-            <ErrorBanner error={error} />
-            {pageContent(page, state, runAction)}
-          </main>
+          <ErrorBanner error={error} />
+
+          <div className={isPinnedStudio ? "kb-studio-viewport" : "kb-scroll-body"}>
+            {pageContent(page, state, loading, refresh, runAction)}
+          </div>
         </Focusable>
       </Focusable>
     </DialogBody>

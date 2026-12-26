@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "cdnBaseUrl": "",
+  "cdnBaseUrl": "https://fastly.jsdelivr.net/gh/ZacharyQin/keyboard-buddy@assets",
   "artifacts": {
     "linux-x86_64": {
       "version": "librime-1.19.0-r1",
@@ -14,5 +14,6 @@
       ],
       "glibcBaseline": "2.39"
     }
-  }
+  },
+  "r2FallbackBaseUrl": "https://update.192168233.xyz/keyboard-buddy/assets"
 }

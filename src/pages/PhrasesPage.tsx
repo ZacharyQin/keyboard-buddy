@@ -1,4 +1,3 @@
-import { Focusable } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { getCustomPhrases, removeCustomPhrase, saveCustomPhrase } from "../backend";
 import { ActionButton, Card, confirmDestructive, EmptyState, FocusGrid, SegmentedSwitch, StatusPill, TextInputField } from "../components";
@@ -43,6 +42,8 @@ export function PhrasesPage({ runAction }: { runAction: (action: () => Promise<u
     });
 
   const weightTier = weight === "200000" ? "200000" : weight === "10000" ? "10000" : "100000";
+  const tierLabel = (w: number) =>
+    w >= 180000 ? t("phrasePresetTop") : w <= 20000 ? t("phrasePresetLow") : t("phrasePresetNormal");
 
   return (
     <>
@@ -65,7 +66,7 @@ export function PhrasesPage({ runAction }: { runAction: (action: () => Promise<u
           </FocusGrid>
         }
       >
-        <FocusGrid className="kb-phrase-form-grid">
+        <FocusGrid className="kb-studio-grid-2">
           <TextInputField
             label={t("phraseWord")}
             value={word}
@@ -80,16 +81,6 @@ export function PhrasesPage({ runAction }: { runAction: (action: () => Promise<u
             value={code}
             placeholder={t("phraseCodeHint")}
             onChange={setCode}
-            onEnter={save}
-          />
-          <TextInputField
-            label={t("phraseWeight")}
-            prefix="#"
-            mono
-            clearable={false}
-            value={weight}
-            mustBeNumeric
-            onChange={setWeight}
             onEnter={save}
           />
         </FocusGrid>
@@ -111,7 +102,7 @@ export function PhrasesPage({ runAction }: { runAction: (action: () => Promise<u
                   <div className="kb-list-title">{item.word}</div>
                   <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 4, flexWrap: "wrap" }}>
                     <span className="kb-mono-tag">{item.code}</span>
-                    <span className="kb-muted">#{item.weight}</span>
+                    <span className="kb-muted">{tierLabel(item.weight)}</span>
                   </div>
                 </div>
                 <ActionButton variant="danger" onClick={() => remove(item)}>

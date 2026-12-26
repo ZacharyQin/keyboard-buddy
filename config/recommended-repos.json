@@ -10,7 +10,9 @@
       "recommended": true,
       "defaultSchema": "rime_ice",
       "license": "GPL-3.0-only",
-      "description": "长期维护的全拼/简拼现代词库与完整 Rime 配置方案，适合作为主力默认方案。"
+      "description": "长期维护的全拼/简拼现代词库与完整 Rime 配置方案，适合作为主力默认方案。",
+      "estimatedSize": 24000000,
+      "cdnArchive": "rime-ice-snapshot.tar.zst"
     },
     {
       "id": "rime-wanxiang",
@@ -21,7 +23,9 @@
       "recommended": false,
       "defaultSchema": "wanxiang",
       "license": "CC-BY-4.0",
-      "description": "覆盖面广、带辅助码与丰富新词生态的 Rime 方案。"
+      "description": "覆盖面广、带辅助码与丰富新词生态的 Rime 方案。",
+      "estimatedSize": 38000000,
+      "cdnArchive": "rime-wanxiang-snapshot.tar.zst"
     },
     {
       "id": "rime-frost",
@@ -32,7 +36,9 @@
       "recommended": false,
       "defaultSchema": "rime_frost",
       "license": "GPL-3.0-only",
-      "description": "基于雾凇派生并整合多源词表的社区 Rime 方案。"
+      "description": "基于雾凇派生并整合多源词表的社区 Rime 方案。",
+      "estimatedSize": 28000000,
+      "cdnArchive": "rime-frost-snapshot.tar.zst"
     },
     {
       "id": "mw2fcitx-moegirl",
@@ -42,7 +48,9 @@
       "kind": "dict-addon",
       "recommended": true,
       "license": "CC-BY-NC-SA-3.0",
-      "description": "游戏、二次元与 ACG 专有名词扩展词典，可挂接到主力 Rime 方案。"
+      "description": "游戏、二次元与 ACG 专有名词扩展词典，可挂接到主力 Rime 方案。",
+      "estimatedSize": 14000000,
+      "directAssetUrl": "https://github.com/outloudvi/mw2fcitx/releases/latest/download/moegirl.dict.yaml"
     }
   ]
 }

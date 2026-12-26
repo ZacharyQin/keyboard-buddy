@@ -1,0 +1,437 @@
+"""Multi-CDN fallback resolver, high-compression tar extractor (.tar.zst/.tar.xz/.tar.gz),
+and <=19 MiB static chunked / Range-resumable verified downloader aligned with Power Timeline.
+
+NOTE: Keep heavy stdlib imports (urllib, tarfile, hashlib, shutil, subprocess, ipaddress)
+lazy inside functions so Decky forkserver hot-path RPCs (`get_state`) stay zero-overhead!
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Callable
+
+from .paths import create_ssl_context
+
+JSDELIVR_MAX_SINGLE_FILE_BYTES = 19 * 1024 * 1024  # 19 MiB safe ceiling under jsDelivr 20 MB cap
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+GITHUB_REPO_SLUG = "ZacharyQin/keyboard-buddy"
+GITHUB_ASSETS_BRANCH = "assets"
+GITHUB_ASSETS_RELEASE_TAG = "assets-v1"
+
+# Ordered mirror chain: free global edge CDNs (jsDelivr / GitHub Pages / GitHub Releases) first,
+# Cloudflare R2 strictly last as emergency fallback to minimize R2 egress usage.
+DEFAULT_CDN_SOURCES: tuple[tuple[str, str], ...] = (
+    ("jsdelivr-fastly", f"https://fastly.jsdelivr.net/gh/{GITHUB_REPO_SLUG}@{GITHUB_ASSETS_BRANCH}"),
+    ("jsdelivr-gcore", f"https://gcore.jsdelivr.net/gh/{GITHUB_REPO_SLUG}@{GITHUB_ASSETS_BRANCH}"),
+    ("github-pages", "https://zacharyqin.github.io/keyboard-buddy/assets"),
+    ("jsdelivr-cdn", f"https://cdn.jsdelivr.net/gh/{GITHUB_REPO_SLUG}@{GITHUB_ASSETS_BRANCH}"),
+    ("github-releases", f"https://github.com/{GITHUB_REPO_SLUG}/releases/download/{GITHUB_ASSETS_RELEASE_TAG}"),
+    ("github-raw", f"https://raw.githubusercontent.com/{GITHUB_REPO_SLUG}/{GITHUB_ASSETS_BRANCH}"),
+    ("cloudflare-r2", "https://update.192168233.xyz/keyboard-buddy/assets"),
+)
+
+DEFAULT_PRIMARY_CDN_BASE = DEFAULT_CDN_SOURCES[0][1]
+DEFAULT_R2_FALLBACK_BASE = DEFAULT_CDN_SOURCES[-1][1]
+
+
+def sha256_file(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            buf = fh.read(256 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def validate_mirror_prefix(raw: str) -> str:
+    """Validate an optional HTTPS GitHub proxy prefix (matching Power Timeline security rules)."""
+    import ipaddress
+    import urllib.parse
+
+    cleaned = str(raw or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme != "https":
+        raise ValueError("代理前缀必须使用 https:// 协议")
+    if not parsed.netloc or parsed.username or parsed.password:
+        raise ValueError("代理前缀不能包含用户名或密码凭据")
+    if parsed.query or parsed.fragment:
+        raise ValueError("代理前缀不能包含查询参数或锚点")
+    if ":" in parsed.netloc:
+        raise ValueError("代理前缀不支持自定义端口或 IPv6 字面量")
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host == "localhost" or host.endswith(".local"):
+        raise ValueError("代理前缀不能指向本地或内网主机")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified:
+            raise ValueError("代理前缀不能指向内网或保留 IP 地址")
+    except ValueError as exc:
+        if "代理前缀" in str(exc):
+            raise
+    return cleaned
+
+
+def apply_github_mirror_prefix(url: str, mirror_prefix: str) -> list[str]:
+    """Return candidate URLs prepending optional user GitHub proxy prefix before direct GitHub URL."""
+    prefix = validate_mirror_prefix(mirror_prefix)
+    if prefix and url.startswith(("https://github.com/", "https://codeload.github.com/", "https://raw.githubusercontent.com/")):
+        return [f"{prefix}/{url}", url]
+    return [url]
+
+
+def build_asset_candidate_urls(
+    filename: str,
+    *,
+    expected_size: int = 0,
+    custom_url: str = "",
+    user_cdn_base: str = "",
+    manifest_cdn_base: str = "",
+    direct_url: str = "",
+    mirror_prefix: str = "",
+    r2_fallback_base: str = "",
+) -> list[tuple[str, str]]:
+    """Construct ordered (source_name, url) candidates for one file or chunk."""
+    explicit = str(custom_url or "").strip()
+    if explicit:
+        return [("custom-url", explicit)]
+
+    fname = str(filename or "").lstrip("/")
+    if not fname and not direct_url:
+        raise ValueError("Asset filename is empty")
+
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(source: str, url: str) -> None:
+        u = url.strip()
+        if u and u not in seen:
+            seen.add(u)
+            candidates.append((source, u))
+
+    # 1. Explicit user-configured CDN base override
+    u_cdn = str(user_cdn_base or "").strip().rstrip("/")
+    default_bases = {base.rstrip("/") for _, base in DEFAULT_CDN_SOURCES}
+    if u_cdn and u_cdn not in default_bases and fname:
+        _add("user-cdn", f"{u_cdn}/{fname}")
+
+    # 2. Optional user-configured GitHub proxy prefix
+    prefix = validate_mirror_prefix(mirror_prefix)
+    if prefix and fname:
+        _add("mirror-github-releases", f"{prefix}/https://github.com/{GITHUB_REPO_SLUG}/releases/download/{GITHUB_ASSETS_RELEASE_TAG}/{fname}")
+        _add("mirror-github-raw", f"{prefix}/https://raw.githubusercontent.com/{GITHUB_REPO_SLUG}/{GITHUB_ASSETS_BRANCH}/{fname}")
+
+    # 3. Direct asset URL if specified in manifest
+    if direct_url:
+        for idx, u in enumerate(apply_github_mirror_prefix(str(direct_url).strip(), prefix)):
+            _add("direct-mirror" if idx == 0 and prefix else "direct-url", u)
+
+    # 4. Manifest custom CDN base (if customized away from standard default list)
+    m_cdn = str(manifest_cdn_base or "").strip().rstrip("/")
+    if m_cdn and m_cdn not in default_bases and fname:
+        _add("manifest-cdn", f"{m_cdn}/{fname}")
+
+    # 5. Built-in multi-CDN chain: skip jsDelivr for unchunked files > 20 MB,
+    # while <= 19 MiB files and chunks hit jsDelivr Fastly/GCore first and Cloudflare R2 strictly last!
+    oversized_for_jsdelivr = expected_size > 20 * 1024 * 1024
+    if fname:
+        for src_name, base in DEFAULT_CDN_SOURCES:
+            if src_name == "cloudflare-r2":
+                continue
+            if oversized_for_jsdelivr and src_name.startswith("jsdelivr-"):
+                continue
+            _add(src_name, f"{base.rstrip('/')}/{fname}")
+
+        r2_base = (str(r2_fallback_base or "").strip() or DEFAULT_R2_FALLBACK_BASE).rstrip("/")
+        if r2_base:
+            _add("cloudflare-r2", f"{r2_base}/{fname}")
+
+    return candidates
+
+
+def _check_tar_member_safe(member: Any, base: Path) -> None:
+    if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+        raise ValueError(f"Unsupported special tar entry: {member.name}")
+    target = (base / member.name).resolve()
+    if target != base and base not in target.parents:
+        raise ValueError(f"Unsafe tar path traversal: {member.name}")
+    if member.issym() or member.islnk():
+        link_base = target.parent if member.issym() else base
+        link_target = (link_base / member.linkname).resolve()
+        if link_target != base and base not in link_target.parents:
+            raise ValueError(f"Unsafe tar link target: {member.name} -> {member.linkname}")
+
+
+def _extract_stream_or_file_tar(tf: Any, dest: Path) -> None:
+    import tarfile
+
+    if hasattr(tarfile, "data_filter"):
+        tf.extractall(dest, filter="data")
+        return
+    base = dest.resolve()
+    for member in tf:
+        _check_tar_member_safe(member, base)
+        tf.extract(member, dest)
+
+
+def extract_tar_any(archive_path: Path, dest: Path) -> None:
+    """Extract .tar.zst, .tar.xz, .tar.bz2, .tar.gz, or .tar safely with minimal terminal CPU overhead."""
+    import shutil
+    import subprocess
+    import tarfile
+
+    dest.mkdir(parents=True, exist_ok=True)
+    with archive_path.open("rb") as fh:
+        magic = fh.read(6)
+
+    # Zstandard magic: 0xFD2FB528 (little-endian: 28 b5 2f fd)
+    if magic[:4] == bytes.fromhex("28b52ffd"):
+        try:
+            from compression import zstd as stdlib_zstd  # Python 3.14+ stdlib (SteamOS default)
+        except ImportError:
+            stdlib_zstd = None  # type: ignore[assignment]
+
+        if stdlib_zstd is not None:
+            with stdlib_zstd.open(archive_path, "rb") as zfh:
+                with tarfile.open(fileobj=zfh, mode="r|") as tf:
+                    _extract_stream_or_file_tar(tf, dest)
+            return
+
+        zstd_bin = shutil.which("zstd")
+        if not zstd_bin:
+            raise RuntimeError("zstd decompression requires Python 3.14+ compression.zstd or zstd CLI")
+        proc = subprocess.Popen(
+            [zstd_bin, "-dc", "--", str(archive_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdout is not None
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+                _extract_stream_or_file_tar(tf, dest)
+            stderr_bytes = proc.stderr.read() if proc.stderr else b""
+            rc = proc.wait(timeout=30)
+            if rc != 0:
+                raise ValueError(f"zstd decompression failed (rc={rc}): {stderr_bytes.decode('utf-8', 'ignore').strip()}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        return
+
+    with tarfile.open(archive_path, mode="r:*") as tf:
+        _extract_stream_or_file_tar(tf, dest)
+
+
+def _download_single_with_fallback(
+    candidates: list[tuple[str, str]],
+    dest_file: Path,
+    *,
+    expected_sha256: str = "",
+    expected_size: int = 0,
+    timeout_sec: int = 90,
+    progress_offset: int = 0,
+    grand_total: int = 0,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> str:
+    """Download one file across ordered candidate URLs with HTTP Range .part resume and SHA-256 check."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    if not candidates:
+        raise ValueError("No download candidate URLs available")
+
+    part_file = dest_file.with_name(f"{dest_file.name}.part")
+    ssl_ctx = create_ssl_context()
+    errors: list[str] = []
+
+    for src_name, url in candidates:
+        try:
+            parsed_scheme = urllib.parse.urlsplit(url).scheme.lower()
+            existing = part_file.stat().st_size if (part_file.is_file() and parsed_scheme in ("http", "https")) else 0
+            headers = {"User-Agent": "KeyboardBuddy/0.1"}
+            if existing > 0 and (expected_size <= 0 or existing < expected_size):
+                headers["Range"] = f"bytes={existing}-"
+            else:
+                existing = 0
+
+            req = urllib.request.Request(url, headers=headers)
+            ctx_kw: dict[str, Any] = {"context": ssl_ctx} if parsed_scheme == "https" else {}
+            with urllib.request.urlopen(req, timeout=timeout_sec, **ctx_kw) as resp:
+                status = getattr(resp, "status", None) or resp.getcode() or 200
+                resuming = existing > 0 and status == 206
+                if not resuming:
+                    existing = 0
+                cl_raw = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
+                content_len = int(cl_raw) if (cl_raw and str(cl_raw).isdigit()) else 0
+                file_total = (existing + content_len) if content_len > 0 else expected_size
+                report_total = grand_total if grand_total > 0 else file_total
+
+                mode = "ab" if resuming else "wb"
+                downloaded = existing
+                with part_file.open(mode) as out:
+                    if on_progress and downloaded > 0:
+                        on_progress(progress_offset + downloaded, report_total)
+                    while True:
+                        buf = resp.read(128 * 1024)
+                        if not buf:
+                            break
+                        out.write(buf)
+                        downloaded += len(buf)
+                        if on_progress:
+                            eff_total = max(report_total, progress_offset + downloaded) if report_total > 0 else 0
+                            on_progress(progress_offset + downloaded, eff_total)
+
+            if expected_sha256:
+                actual = sha256_file(part_file).lower()
+                if actual != expected_sha256.lower():
+                    try:
+                        part_file.unlink()
+                    except OSError:
+                        pass
+                    raise ValueError(f"SHA-256 mismatch from {src_name}: expected {expected_sha256}, got {actual}")
+
+            part_file.replace(dest_file)
+            return src_name
+        except Exception as exc:
+            if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500:
+                try:
+                    part_file.unlink()
+                except OSError:
+                    pass
+            errors.append(f"{src_name}: {exc}")
+
+    if len(candidates) == 1 and any("SHA-256 mismatch" in msg for msg in errors):
+        raise ValueError(errors[0])
+    raise RuntimeError("所有内置 CDN 与备用下载源均未能完成下载（" + "；".join(errors[:3]) + "）")
+
+
+def fetch_verified_asset(
+    *,
+    asset_id: str,
+    filename: str,
+    expected_sha256: str,
+    expected_size: int,
+    work_dir: Path,
+    cache_dir: Path | None = None,
+    chunks: list[dict[str, Any]] | None = None,
+    custom_url: str = "",
+    user_cdn_base: str = "",
+    manifest_cdn_base: str = "",
+    direct_url: str = "",
+    mirror_prefix: str = "",
+    r2_fallback_base: str = "",
+    on_progress: Callable[[int, int], None] | None = None,
+) -> Path:
+    """Download an archive (via <=19 MiB chunks or single file) across the multi-CDN chain and verify SHA-256."""
+    import hashlib
+    import shutil
+
+    expected = str(expected_sha256 or "").strip().lower()
+    if not _SHA256_RE.fullmatch(expected):
+        raise ValueError(f"Invalid expected SHA-256 for {asset_id}")
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    if cache_dir is not None and not str(custom_url or "").strip() and filename:
+        cached = cache_dir / filename
+        if cached.is_file() and not cached.is_symlink():
+            if sha256_file(cached).lower() == expected:
+                sz = cached.stat().st_size
+                if on_progress:
+                    on_progress(sz, sz)
+                return cached
+
+    dest_archive = work_dir / f".dl-{asset_id}-{os.getpid()}-{filename or 'archive.tar'}"
+
+    valid_chunks = [c for c in (chunks or []) if isinstance(c, dict) and c.get("filename") and c.get("sha256")]
+    if valid_chunks and not str(custom_url or "").strip():
+        chunk_root = (cache_dir or work_dir) / f".chunks-{asset_id}-{expected[:12]}"
+        chunk_root.mkdir(parents=True, exist_ok=True)
+        grand_total = expected_size or sum(int(c.get("size") or 0) for c in valid_chunks)
+        completed_bytes = 0
+        chunk_paths: list[Path] = []
+        try:
+            for idx, cmeta in enumerate(valid_chunks):
+                cfname = str(cmeta["filename"]).strip()
+                csha = str(cmeta["sha256"]).strip().lower()
+                csize = int(cmeta.get("size") or 0)
+                cpath = chunk_root / f"{idx:04d}-{Path(cfname).name}"
+                if cpath.is_file() and sha256_file(cpath).lower() == csha:
+                    actual_csize = cpath.stat().st_size
+                    completed_bytes += actual_csize
+                    if on_progress:
+                        on_progress(completed_bytes, max(grand_total, completed_bytes))
+                    chunk_paths.append(cpath)
+                    continue
+
+                cands = build_asset_candidate_urls(
+                    cfname,
+                    expected_size=csize or JSDELIVR_MAX_SINGLE_FILE_BYTES,
+                    user_cdn_base=user_cdn_base,
+                    manifest_cdn_base=manifest_cdn_base,
+                    mirror_prefix=mirror_prefix,
+                    r2_fallback_base=r2_fallback_base,
+                )
+                _download_single_with_fallback(
+                    cands,
+                    cpath,
+                    expected_sha256=csha,
+                    expected_size=csize,
+                    timeout_sec=90,
+                    progress_offset=completed_bytes,
+                    grand_total=grand_total,
+                    on_progress=on_progress,
+                )
+                completed_bytes += cpath.stat().st_size
+                chunk_paths.append(cpath)
+
+            h_all = hashlib.sha256()
+            with dest_archive.open("wb") as out_fh:
+                for cp in chunk_paths:
+                    with cp.open("rb") as in_fh:
+                        while True:
+                            buf = in_fh.read(256 * 1024)
+                            if not buf:
+                                break
+                            h_all.update(buf)
+                            out_fh.write(buf)
+            if h_all.hexdigest().lower() != expected:
+                dest_archive.unlink(missing_ok=True)
+                raise ValueError(f"Assembled archive SHA-256 mismatch for {asset_id}")
+            shutil.rmtree(chunk_root, ignore_errors=True)
+            return dest_archive
+        except Exception:
+            dest_archive.unlink(missing_ok=True)
+            if not filename:
+                raise
+
+    cands = build_asset_candidate_urls(
+        filename,
+        expected_size=expected_size,
+        custom_url=custom_url,
+        user_cdn_base=user_cdn_base,
+        manifest_cdn_base=manifest_cdn_base,
+        direct_url=direct_url,
+        mirror_prefix=mirror_prefix,
+        r2_fallback_base=r2_fallback_base,
+    )
+    timeout_sec = 300 if expected_size > 50 * 1024 * 1024 else 90
+    _download_single_with_fallback(
+        cands,
+        dest_archive,
+        expected_sha256=expected,
+        expected_size=expected_size,
+        timeout_sec=timeout_sec,
+        on_progress=on_progress,
+    )
+    return dest_archive

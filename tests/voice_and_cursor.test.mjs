@@ -570,7 +570,7 @@ test("Voice Studio page enforces WYSIWYG live stage, tabbed dockbar, focus-drive
   const voicePageSrc = fs.readFileSync(path.join(rootDir, "src/pages/VoicePage.tsx"), "utf8");
   const managerSrc = fs.readFileSync(path.join(rootDir, "src/pages/ManagerPage.tsx"), "utf8");
   const simSrc = fs.readFileSync(path.join(rootDir, "src/appearance/SimulatedOskPreview.tsx"), "utf8");
-  const qamDetailSrc = fs.readFileSync(path.join(rootDir, "src/qam/QamDetailSheet.tsx"), "utf8");
+  const qamDetailSrc = fs.readFileSync(path.join(rootDir, "src/qam/QuickPanel.tsx"), "utf8");
 
   // 1. ManagerPage enters pinned Studio mode & auto-collapses rail for both appearance and voice
   assert.match(managerSrc, /isPinnedStudio\s*=\s*page\s*===\s*"appearance"\s*\|\|\s*page\s*===\s*"voice"/);
@@ -602,7 +602,7 @@ test("Voice Studio page enforces WYSIWYG live stage, tabbed dockbar, focus-drive
   assert.equal(zhSrc.includes("仿 iOS"), false, "zh-cn.ts must not contain '仿 iOS'");
 
   // 4. Zero hardcoded OpenAI-Compat preset or private IP/model in frontend UI
-  for (const [name, src] of [["VoicePage.tsx", voicePageSrc], ["QamDetailSheet.tsx", qamDetailSrc]]) {
+  for (const [name, src] of [["VoicePage.tsx", voicePageSrc], ["QuickPanel.tsx", qamDetailSrc]]) {
     assert.equal(/gateway_compat/i.test(src), false, `${name} must not hardcode OpenAI-Compat as a separate UI provider`);
     assert.equal(src.includes("100.64.0.42"), false, `${name} must not hardcode private gateway IP`);
     assert.equal(src.includes("acme-speech"), false, `${name} must not hardcode private model ID`);

@@ -469,8 +469,11 @@ fn test_dev_voice_raw_wav_recording_and_prerelease_cleanup() {
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let paths = KBPaths::resolve(Some(&tmp_dir));
 
-    let cfg = ResolvedVoiceConfig::load(&paths, None);
-    assert!(cfg.dev_recording_enabled, "devRecordingEnabled defaults to true during active dev phase");
+    let default_cfg = ResolvedVoiceConfig::load(&paths, None);
+    assert!(!default_cfg.dev_recording_enabled, "devRecordingEnabled defaults to false for production privacy");
+    let opt_in = serde_json::json!({"devRecordingEnabled": true});
+    let cfg = ResolvedVoiceConfig::load(&paths, opt_in.as_object());
+    assert!(cfg.dev_recording_enabled);
 
     let pcm: Vec<i16> = (0..4000).map(|i| ((i * 37) % 9000 - 4500) as i16).collect();
     let wav = encode_wav_s16le_mono(&pcm, VOICE_SAMPLE_RATE);

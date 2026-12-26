@@ -66,12 +66,19 @@ def list_catalog_with_status(plugin_dir: Path, paths: KBPaths) -> list[dict[str,
     return result
 
 
-def _download_file(url: str, dest: Path, on_progress: Callable[[int, int], None] | None = None) -> None:
+def _download_file(
+    url: str,
+    dest: Path,
+    on_progress: Callable[[int, int], None] | None = None,
+    estimated_size: int = 0,
+) -> None:
     import urllib.request
 
     req = urllib.request.Request(url, headers={"User-Agent": "KeyboardBuddy/0.1"})
     with urllib.request.urlopen(req, timeout=90, context=create_ssl_context()) as resp, dest.open("wb") as out:
-        total = int(resp.headers.get("Content-Length") or 0)
+        cl_raw = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
+        content_len = int(cl_raw) if (cl_raw and str(cl_raw).isdigit()) else 0
+        total = content_len if content_len > 0 else max(0, int(estimated_size or 0))
         done = 0
         while True:
             chunk = resp.read(128 * 1024)
@@ -80,7 +87,8 @@ def _download_file(url: str, dest: Path, on_progress: Callable[[int, int], None]
             out.write(chunk)
             done += len(chunk)
             if on_progress:
-                on_progress(done, total)
+                eff_total = max(total, done) if total > 0 else 0
+                on_progress(done, eff_total)
 
 
 def download_repo(
@@ -91,15 +99,27 @@ def download_repo(
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     import shutil
-    import tarfile
     import tempfile
     import urllib.error
     import urllib.request
+    from .cdn_fetch import (
+        DEFAULT_CDN_SOURCES,
+        apply_github_mirror_prefix,
+        extract_tar_any,
+        validate_mirror_prefix,
+    )
+
     catalog = {r["id"]: r for r in load_recommended_repos(plugin_dir)}
     if repo_id not in catalog:
         raise ValueError(f"Unknown repository id: {repo_id}")
     meta = catalog[repo_id]
     slug = meta["repository"]
+    estimated_size = int(meta.get("estimatedSize") or 20_000_000)
+    state = load_state(paths)
+    try:
+        mirror_prefix = validate_mirror_prefix(str(state.get("mirrorPrefix") or ""))
+    except ValueError:
+        mirror_prefix = ""
 
     paths.repos_dir.mkdir(parents=True, exist_ok=True)
     target_dir = paths.repos_dir / repo_id
@@ -112,42 +132,85 @@ def download_repo(
                 shutil.copy2(local_archive, stage_dir / f"{repo_id}.dict.yaml")
                 version_ref = "local"
             else:
-                api_url = f"https://api.github.com/repos/{slug}/releases/latest"
-                req = urllib.request.Request(api_url, headers={"User-Agent": "KeyboardBuddy/0.1"})
-                rel = json.loads(urllib.request.urlopen(req, timeout=20, context=create_ssl_context()).read().decode("utf-8"))
-                version_ref = str(rel.get("tag_name") or "latest")
-                assets = rel.get("assets") or []
-                dict_asset = next((a for a in assets if str(a.get("name", "")).endswith(".dict.yaml")), None)
-                if not dict_asset:
-                    raise RuntimeError(f"No .dict.yaml asset found in {slug} latest release")
-                dl_url = dict_asset["browser_download_url"]
-                asset_name = Path(dict_asset["name"]).name
-                _download_file(dl_url, stage_dir / asset_name, on_progress=on_progress)
+                # CC-BY-NC-SA-3.0 compliance: NEVER fetch dict-addon from our own CDN/R2.
+                # Prefer GitHub releases/latest/download direct 302 redirect to avoid 60 req/hr REST API rate limits.
+                direct_asset_url = str(meta.get("directAssetUrl") or "").strip()
+                downloaded_addon = False
+                if direct_asset_url:
+                    asset_name = Path(direct_asset_url.split("?")[0]).name or f"{repo_id}.dict.yaml"
+                    for cand_url in apply_github_mirror_prefix(direct_asset_url, mirror_prefix):
+                        try:
+                            _download_file(cand_url, stage_dir / asset_name, on_progress=on_progress, estimated_size=estimated_size)
+                            version_ref = "latest"
+                            downloaded_addon = True
+                            break
+                        except Exception:
+                            (stage_dir / asset_name).unlink(missing_ok=True)
+                if not downloaded_addon:
+                    api_url = f"https://api.github.com/repos/{slug}/releases/latest"
+                    req = urllib.request.Request(api_url, headers={"User-Agent": "KeyboardBuddy/0.1"})
+                    rel = json.loads(urllib.request.urlopen(req, timeout=20, context=create_ssl_context()).read().decode("utf-8"))
+                    version_ref = str(rel.get("tag_name") or "latest")
+                    assets = rel.get("assets") or []
+                    dict_asset = next((a for a in assets if str(a.get("name", "")).endswith(".dict.yaml")), None)
+                    if not dict_asset:
+                        raise RuntimeError(f"No .dict.yaml asset found in {slug} latest release")
+                    dl_url = dict_asset["browser_download_url"]
+                    asset_name = Path(dict_asset["name"]).name
+                    last_err: Exception | None = None
+                    for cand_url in apply_github_mirror_prefix(dl_url, mirror_prefix):
+                        try:
+                            _download_file(cand_url, stage_dir / asset_name, on_progress=on_progress, estimated_size=estimated_size)
+                            last_err = None
+                            break
+                        except Exception as exc:
+                            last_err = exc
+                            (stage_dir / asset_name).unlink(missing_ok=True)
+                    if last_err is not None:
+                        raise last_err
         else:
-            tmp_tar = stage_dir / "_archive.tar.gz"
+            tmp_tar = stage_dir / "_archive.tar"
             if local_archive and local_archive.is_file():
                 shutil.copy2(local_archive, tmp_tar)
                 version_ref = "local"
             else:
                 downloaded = False
+                cdn_archive = str(meta.get("cdnArchive") or "").strip()
+                cand_urls: list[tuple[str, str]] = []
+                # 1. Try high-compression verbatim .tar.zst snapshot from free edge CDNs (jsDelivr / GitHub Pages) first
+                if cdn_archive:
+                    for src_name, base in DEFAULT_CDN_SOURCES:
+                        if src_name == "cloudflare-r2":
+                            continue
+                        cand_urls.append((f"cdn:{src_name}", f"{base.rstrip('/')}/{cdn_archive}"))
+                # 2. Upstream GitHub codeload (with optional user proxy prefix)
                 for branch in ("main", "master"):
-                    url = f"https://codeload.github.com/{slug}/tar.gz/refs/heads/{branch}"
+                    raw_codeload = f"https://codeload.github.com/{slug}/tar.gz/refs/heads/{branch}"
+                    for u in apply_github_mirror_prefix(raw_codeload, mirror_prefix):
+                        cand_urls.append((branch, u))
+                # 3. Cloudflare R2 verbatim snapshot strictly last as emergency fallback
+                if cdn_archive:
+                    r2_name, r2_base = DEFAULT_CDN_SOURCES[-1]
+                    cand_urls.append((f"cdn:{r2_name}", f"{r2_base.rstrip('/')}/{cdn_archive}"))
+
+                last_exc: Exception | None = None
+                for ref_label, url in cand_urls:
                     try:
-                        _download_file(url, tmp_tar, on_progress=on_progress)
-                        version_ref = branch
-                        downloaded = True
-                        break
-                    except urllib.error.HTTPError as e:
-                        if e.code != 404:
-                            raise
+                        _download_file(url, tmp_tar, on_progress=on_progress, estimated_size=estimated_size)
+                        if tmp_tar.is_file() and tmp_tar.stat().st_size > 1024:
+                            version_ref = ref_label
+                            downloaded = True
+                            break
+                    except Exception as exc:
+                        last_exc = exc
+                        tmp_tar.unlink(missing_ok=True)
                 if not downloaded:
-                    raise RuntimeError(f"Unable to download main/master archive for {slug}")
+                    raise RuntimeError(f"无法下载词库方案 {slug}: {last_exc}")
 
             extract_root = stage_dir / "extracted"
             extract_root.mkdir()
-            with tarfile.open(tmp_tar, "r:gz") as tf:
-                tf.extractall(extract_root, filter="data")
-            tmp_tar.unlink()
+            extract_tar_any(tmp_tar, extract_root)
+            tmp_tar.unlink(missing_ok=True)
 
             children = [p for p in extract_root.iterdir()]
             src_tree = children[0] if len(children) == 1 and children[0].is_dir() else extract_root

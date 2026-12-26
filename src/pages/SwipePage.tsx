@@ -1,15 +1,11 @@
-import { FaBolt, FaDotCircle, FaGamepad, FaHandPointer, FaMagic } from "react-icons/fa";
-import { openFilePicker, type FileSelectionType } from "@decky/api";
-import { useEffect, useState } from "react";
-import { clearSwipeTraces, importLocalBundle, installBundle, removeBundle, setSwipeConfig, setSwipeTraceRecording } from "../backend";
-import { ActionButton, Card, confirmDestructive, FocusGrid, StatusPill, TextInputField, ToggleRow } from "../components";
+import { FaBolt, FaDownload, FaGamepad, FaHandPointer, FaMagic, FaTrashAlt } from "react-icons/fa";
+import { installBundle, removeBundle, setBundleEnabled, setSwipeConfig } from "../backend";
+import { ActionButton, Card, confirmDestructive, FocusGrid, StatusPill, ToggleRow } from "../components";
 import { t } from "../i18n";
-import { isValidSha256 } from "../oskState";
+import { formatBytes } from "../oskState";
 import type { PluginState } from "../types";
 
 const BUNDLE_ID = "swipe-en-lexicon";
-const FILE_SELECTION_FILE = 0 as FileSelectionType;
-
 
 export function SwipePage({
   state,
@@ -20,14 +16,9 @@ export function SwipePage({
 }) {
   const swipe = state?.swipe;
   const bundle = state?.bundles?.find((item) => item.id === BUNDLE_ID);
-  const [direct, setDirect] = useState("");
-  const [sha, setSha] = useState("");
-  const [local, setLocal] = useState("/home/deck/Downloads/swipe-en-lexicon-v1.tar.gz");
-
-  useEffect(() => {
-    setDirect("");
-    setSha("");
-  }, [bundle?.installedSha256]);
+  const taskRunning = state?.task?.status === "running";
+  const enInstalled = Boolean(bundle?.installed ?? swipe?.enLexiconInstalled);
+  const enEnabled = Boolean(bundle?.enabled && (swipe?.enLexiconEnabled ?? true));
 
   const update = (
     enabled: boolean,
@@ -37,42 +28,16 @@ export function SwipePage({
     en = swipe?.enLexiconEnabled ?? true,
   ) => void runAction(() => setSwipeConfig(enabled, touch, pads, trail, en));
 
-  const shaOkay = !sha.trim() || isValidSha256(sha);
-
-  const pickArchive = async () => {
-    const res = await openFilePicker(
-      FILE_SELECTION_FILE,
-      "/home/deck/Downloads",
-      true,
-      true,
-      undefined,
-      ["gz", "tgz", "tar", "xz", "zip"],
-    );
-    const chosen = res?.realpath || res?.path;
-    if (chosen) setLocal(chosen);
-  };
-
   const remove = () =>
     confirmDestructive({
       title: t("swipeRemoveTitle"),
       description: t("swipeRemoveDesc"),
-      okText: t("swipeRemove"),
+      okText: t("commonDelete"),
       cancelText: t("commonCancel"),
       onConfirm: () => void runAction(() => removeBundle(BUNDLE_ID)),
     });
 
-  const clearTraces = () =>
-    confirmDestructive({
-      title: t("swipeTraceClearTitle"),
-      description: t("swipeTraceClearDesc"),
-      okText: t("swipeTraceClear"),
-      cancelText: t("commonCancel"),
-      onConfirm: () => void runAction(() => clearSwipeTraces()),
-    });
-
-  const traceCount = swipe?.traceCount ?? 0;
-  const traceMax = swipe?.traceMaxCount ?? 5000;
-  const tracePct = Math.max(0, Math.min(100, (traceCount / Math.max(1, traceMax)) * 100));
+  const sizeLabel = formatBytes(bundle?.expectedSize || 93857);
 
   return (
     <>
@@ -126,145 +91,75 @@ export function SwipePage({
       </Card>
 
       <Card
-        title={t("swipeTraceTitle")}
+        title={t("swipeEnglishTitle")}
         right={
-          <StatusPill ok={!swipe?.traceCapReached}>
-            {t("swipeTraceCount", { count: traceCount, max: traceMax })}
+          <StatusPill ok={enInstalled}>
+            {enInstalled ? (enEnabled ? t("commonEnabled") : t("commonDisabled")) : t("swipeBundleMissing")}
           </StatusPill>
         }
       >
-        <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "stretch" }} focusable={Boolean(state)}>
-          <ToggleRow
-            icon={<FaDotCircle />}
-            title={t("swipeTraceEnable")}
-            description={t("swipeTraceDesc")}
-            checked={Boolean(swipe?.traceRecordingEnabled)}
-            disabled={!state}
-            onChange={(next) => void runAction(() => setSwipeTraceRecording(next))}
-          />
-
+        {!enInstalled ? (
           <div className="kb-bento-tile">
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span className="kb-field-label">{t("swipeTraceShort")}</span>
-              <ActionButton variant="danger" disabled={!traceCount} onClick={clearTraces}>
-                {t("swipeTraceClear")}
-              </ActionButton>
-            </div>
-            <div className="kb-progress" style={{ marginTop: 2 }}>
-              <span style={{ width: `${tracePct}%` }} />
-            </div>
-            {swipe?.traceCapReached && (
-              <div className="kb-list-desc" style={{ color: "var(--kb-coral)" }}>
-                {t("swipeTraceCapHint")}
+            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <div className="kb-u-minw0" style={{ flex: 1 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <span className="kb-list-title">{bundle?.name || t("swipeEnglishTitle")}</span>
+                  <span className="kb-mono-tag">CC-BY-SA-4.0</span>
+                </div>
+                <div className="kb-list-desc" style={{ marginTop: 3 }}>
+                  {t("swipeEnglishDesc")}
+                </div>
               </div>
-            )}
-            {swipe?.traceFilePath && (
-              <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px" }}>
-                {swipe.traceFilePath}
-              </div>
-            )}
-          </div>
-        </FocusGrid>
-      </Card>
-
-      <Card
-        title={t("swipeEnglishTitle")}
-        right={
-          <FocusGrid style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }} focusable={Boolean(state?.cdnBaseUrl?.trim())}>
-            <StatusPill ok={Boolean(bundle?.installed)}>
-              {bundle?.installed ? t("swipeBundleInstalled") : t("swipeBundleMissing")}
-            </StatusPill>
-            <ActionButton
-              variant="primary"
-              disabled={!state?.cdnBaseUrl?.trim()}
-              onClick={() => void runAction(() => installBundle(BUNDLE_ID))}
-            >
-              {t("swipeDownload")}
-            </ActionButton>
-          </FocusGrid>
-        }
-      >
-        <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "stretch" }} focusable={Boolean(bundle?.installed && swipe?.enabled)}>
-          <ToggleRow
-            title={t("swipeEnglishEnabled")}
-            description={bundle?.installed ? t("swipeEnglishDesc") : t("swipeEnglishDisabled")}
-            checked={Boolean(swipe?.enLexiconEnabled)}
-            disabled={!bundle?.installed || !swipe?.enabled}
-            onChange={(next) => update(Boolean(swipe?.enabled), undefined, undefined, undefined, next)}
-          />
-
-          <div className="kb-bento-tile">
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-              <span className="kb-list-title">{bundle?.name || BUNDLE_ID}</span>
-              <span className="kb-mono-tag">CC-BY-SA-4.0</span>
-            </div>
-            <div className="kb-muted">
-              {!state?.cdnBaseUrl?.trim() ? t("swipeCdnUnavailable") : t("swipeEnglishDesc")}
-            </div>
-          </div>
-        </FocusGrid>
-
-        <FocusGrid className="kb-studio-grid-2" style={{ marginTop: 8, alignItems: "start" }}>
-          <div className="kb-bento-tile">
-            <TextInputField
-              label={t("swipeDirect")}
-              prefix="URL"
-              mono
-              value={direct}
-              placeholder="https://.../swipe-en-lexicon-v1.tar.gz"
-              onChange={setDirect}
-            />
-            <TextInputField
-              label={t("swipeSha")}
-              prefix="SHA"
-              mono
-              invalid={!shaOkay}
-              hint={!shaOkay ? t("runtimeShaInvalid") : undefined}
-              value={sha}
-              placeholder="64-hex SHA-256"
-              onChange={setSha}
-            />
-            <div style={{ display: "flex", justifyContent: "flex-end" }}>
               <ActionButton
                 variant="primary"
-                disabled={!direct.trim() || !shaOkay}
-                onClick={() => void runAction(() => installBundle(BUNDLE_ID, direct.trim(), sha.trim()))}
+                disabled={!state || taskRunning}
+                onClick={() => void runAction(() => installBundle(BUNDLE_ID))}
               >
-                {t("swipeDirectInstall")}
+                <FaDownload aria-hidden="true" />{" "}
+                {taskRunning ? t("assetDownloading") : t("assetDownloadBtn", { size: sizeLabel })}
               </ActionButton>
-            </div>
+            </FocusGrid>
+            {taskRunning && (
+              <div style={{ marginTop: 8 }}>
+                <div className="kb-progress">
+                  <span style={{ width: `${Math.max(4, Math.min(100, state?.task.progress || 10))}%` }} />
+                </div>
+                <div className="kb-muted" style={{ marginTop: 4, display: "flex", justifyContent: "space-between" }}>
+                  <span>{state?.task.message || t("assetDownloading")}</span>
+                  <span>{Math.max(4, Math.min(100, state?.task.progress || 10))}%</span>
+                </div>
+              </div>
+            )}
           </div>
-
-          <div className="kb-bento-tile">
-            <TextInputField
-              label={t("swipeOffline")}
-              prefix="TAR"
-              mono
-              value={local}
-              placeholder={t("swipePath")}
-              onChange={setLocal}
-              trailing={
-                <ActionButton variant="ghost" onClick={() => void pickArchive()}>
-                  {t("commonBrowse")}
-                </ActionButton>
-              }
-            />
-            <FocusGrid style={{ display: "flex", gap: 7, flexWrap: "wrap", justifyContent: "flex-end", marginTop: 4 }} focusable={Boolean(bundle?.installed || local.trim())}>
-              {bundle?.installed && (
-                <ActionButton variant="danger" onClick={remove}>
-                  {t("swipeRemove")}
-                </ActionButton>
-              )}
-              <ActionButton
-                variant="primary"
-                disabled={!local.trim()}
-                onClick={() => void runAction(() => importLocalBundle(BUNDLE_ID, local.trim()))}
-              >
-                {t("swipeImport")}
+        ) : (
+          <div className={`kb-bento-tile${enEnabled ? " highlight" : ""}`}>
+            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <ToggleRow
+                  title={t("swipeEnglishEnabled")}
+                  description={t("swipeEnglishDesc")}
+                  checked={enEnabled}
+                  disabled={!state || taskRunning}
+                  onChange={(next) =>
+                    void runAction(async () => {
+                      await setBundleEnabled(BUNDLE_ID, next);
+                      return setSwipeConfig(
+                        Boolean(swipe?.enabled ?? true),
+                        swipe?.touchEnabled ?? true,
+                        swipe?.padsEnabled ?? false,
+                        swipe?.trailEnabled ?? true,
+                        next,
+                      );
+                    })
+                  }
+                />
+              </div>
+              <ActionButton variant="danger" disabled={taskRunning} onClick={remove}>
+                <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
               </ActionButton>
             </FocusGrid>
           </div>
-        </FocusGrid>
+        )}
       </Card>
     </>
   );

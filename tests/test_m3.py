@@ -110,5 +110,123 @@ class TestM3(unittest.TestCase):
             self.assertEqual(prev_trad["candidates"][0], "國際化")
 
 
+
+
+    def test_multi_cdn_order_and_zstd_chunked_install(self):
+        import asyncio
+        import hashlib
+        import shutil
+        import subprocess
+        import tarfile
+        from keyboard_buddy.cdn_fetch import (
+            DEFAULT_CDN_SOURCES,
+            build_asset_candidate_urls,
+            extract_tar_any,
+            fetch_verified_asset,
+            validate_mirror_prefix,
+        )
+        from keyboard_buddy.plugin import Plugin
+
+        # 1. Verify jsDelivr is prioritized first and Cloudflare R2 is strictly last
+        self.assertEqual(DEFAULT_CDN_SOURCES[0][0], "jsdelivr-fastly")
+        self.assertEqual(DEFAULT_CDN_SOURCES[1][0], "jsdelivr-gcore")
+        self.assertEqual(DEFAULT_CDN_SOURCES[-1][0], "cloudflare-r2")
+
+        cands_small = build_asset_candidate_urls("librime-runtime-linux-x86_64.tar.zst", expected_size=4_000_000)
+        self.assertEqual(cands_small[0][0], "jsdelivr-fastly")
+        self.assertEqual(cands_small[-1][0], "cloudflare-r2")
+
+        # Unchunked >20 MiB single files automatically skip jsDelivr 403 endpoints
+        cands_huge = build_asset_candidate_urls("voice-huge.tar.zst", expected_size=50_000_000)
+        self.assertTrue(all(not name.startswith("jsdelivr-") for name, _ in cands_huge))
+        self.assertEqual(cands_huge[-1][0], "cloudflare-r2")
+
+        # 2. Mirror prefix security validation
+        self.assertEqual(validate_mirror_prefix(" https://gh-proxy.com/ "), "https://gh-proxy.com")
+        self.assertEqual(validate_mirror_prefix(""), "")
+        for bad in (
+            "http://gh-proxy.com",
+            "https://localhost",
+            "https://127.0.0.1",
+            "https://192.168.1.1",
+            "https://10.0.0.2",
+            "https://user@gh-proxy.com",
+            "https://gh-proxy.com:8443",
+            "https://gh-proxy.com?x=1",
+        ):
+            with self.assertRaises(ValueError):
+                validate_mirror_prefix(bad)
+
+        # 3. High-compression .tar.zst + multi-chunk assembly & resume + streaming extraction
+        zstd_bin = shutil.which("zstd")
+        if zstd_bin:
+            with tempfile.TemporaryDirectory() as tmp:
+                tdir = Path(tmp)
+                src_dir = tdir / "src_rt"
+                (src_dir / "lib").mkdir(parents=True)
+                payload_bytes = (b"ELF-LIBRIME-MOCK-" * 4096)
+                (src_dir / "lib" / "librime.so").write_bytes(payload_bytes)
+
+                raw_tar = tdir / "rt.tar"
+                with tarfile.open(raw_tar, "w") as tf:
+                    tf.add(src_dir / "lib", arcname="lib")
+                zst_path = tdir / "rt.tar.zst"
+                subprocess.run([zstd_bin, "-f", "-q", "-19", str(raw_tar), "-o", str(zst_path)], check=True)
+
+                zst_bytes = zst_path.read_bytes()
+                zst_sha = hashlib.sha256(zst_bytes).hexdigest()
+
+                # Split into 3 shards served from local file:// directory acting as user_cdn_base
+                cdn_dir = tdir / "cdn"
+                cdn_dir.mkdir()
+                mid1 = max(1, len(zst_bytes) // 3)
+                mid2 = max(mid1 + 1, (len(zst_bytes) * 2) // 3)
+                slices = [zst_bytes[:mid1], zst_bytes[mid1:mid2], zst_bytes[mid2:]]
+                chunks_meta = []
+                for idx, sb in enumerate(slices):
+                    cname = f"rt.tar.zst.part{idx:02d}"
+                    (cdn_dir / cname).write_bytes(sb)
+                    chunks_meta.append({
+                        "filename": cname,
+                        "size": len(sb),
+                        "sha256": hashlib.sha256(sb).hexdigest(),
+                    })
+
+                progress_events = []
+                assembled = fetch_verified_asset(
+                    asset_id="test-zst-rt",
+                    filename="rt.tar.zst",
+                    expected_sha256=zst_sha,
+                    expected_size=len(zst_bytes),
+                    work_dir=tdir / "work",
+                    cache_dir=tdir / "cache",
+                    chunks=chunks_meta,
+                    user_cdn_base=cdn_dir.as_uri(),
+                    on_progress=lambda d, t: progress_events.append((d, t)),
+                )
+                self.assertTrue(assembled.is_file())
+                self.assertGreaterEqual(len(progress_events), 3)
+                self.assertEqual(progress_events[-1][0], len(zst_bytes))
+
+                out_extract = tdir / "extracted"
+                extract_tar_any(assembled, out_extract)
+                self.assertEqual((out_extract / "lib" / "librime.so").read_bytes(), payload_bytes)
+
+                # Verifyinstall_runtime_archive accepts .tar.zst directly
+                paths = KBPaths.resolve(tdir / "kbdata")
+                inst = install_runtime_archive(assembled, paths, expected_sha256=zst_sha, version="zst-v1")
+                self.assertEqual(inst["sha256"], zst_sha)
+                self.assertTrue(paths.librime_so.is_file())
+
+                # Verify devRecordingEnabled defaults to False & set_bundle_enabled toggles cleanly
+                plug = Plugin(plugin_dir=Path(__file__).resolve().parents[1], data_dir=tdir / "kbdata")
+                st = asyncio.run(plug.get_state())
+                self.assertFalse(st["voice"]["devRecordingEnabled"])
+                st_b1 = asyncio.run(plug.set_bundle_enabled("swipe-en-lexicon", True))
+                self.assertTrue(any(b["id"] == "swipe-en-lexicon" and b["enabled"] for b in st_b1["bundles"]))
+                st_b0 = asyncio.run(plug.set_bundle_enabled("swipe-en-lexicon", False))
+                self.assertTrue(any(b["id"] == "swipe-en-lexicon" and not b["enabled"] for b in st_b0["bundles"]))
+
+
 if __name__ == "__main__":
     unittest.main()

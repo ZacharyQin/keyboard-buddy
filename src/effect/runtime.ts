@@ -357,6 +357,12 @@ export function createKeyboardBuddyApp(
     if (disposed || actionInFlight) return undefined;
     actionInFlight = true;
     updateStore((prev) => ({ ...prev, busy: true, error: "" }));
+    const fastPollMs = Math.max(80, Math.min(350, intervals.pollMs));
+    const progressTimer = setInterval(() => {
+      if (!disposed && actionInFlight) {
+        void refreshNow();
+      }
+    }, fastPollMs);
     try {
       const candidate = action();
       const result = Effect.isEffect(candidate)
@@ -373,6 +379,7 @@ export function createKeyboardBuddyApp(
       await refreshNow();
       return undefined;
     } finally {
+      clearInterval(progressTimer);
       actionInFlight = false;
       if (!disposed) {
         updateStore((prev) => ({ ...prev, busy: false }));
@@ -384,7 +391,13 @@ export function createKeyboardBuddyApp(
   const sessionPollingEffect = Effect.scoped(
     Effect.gen(function* () {
       yield* pullStateEffect;
-      const loop = Effect.sleep(Duration.millis(intervals.pollMs)).pipe(
+      const dynamicDelay = Effect.suspend(() => {
+        const snap = SubscriptionRef.getUnsafe(storeRef);
+        const activeTask = actionInFlight || snap.busy || snap.serverState?.task?.status === "running";
+        const ms = activeTask ? Math.max(80, Math.min(350, intervals.pollMs)) : intervals.pollMs;
+        return Effect.sleep(Duration.millis(ms));
+      });
+      const loop = dynamicDelay.pipe(
         Effect.andThen(pullStateEffect),
         Effect.forever,
       );

@@ -654,7 +654,7 @@ impl ResolvedVoiceConfig {
             .and_then(|o| o.get("devRecordingEnabled"))
             .and_then(Value::as_bool)
             .or_else(|| vobj.and_then(|o| o.get("devRecordingEnabled")).and_then(Value::as_bool))
-            .unwrap_or(true);
+            .unwrap_or(false);
 
         let raw_provider = pick_str("provider", "openai_compat");
         let provider = match raw_provider.as_str() {

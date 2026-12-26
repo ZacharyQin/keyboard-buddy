@@ -1,4 +1,4 @@
-"""CDN runtime download, SHA-256 verification, local archive import, and status checks."""
+"""Multi-CDN runtime download, SHA-256 verification, high-compression archive install, and status checks."""
 from __future__ import annotations
 
 import json
@@ -10,7 +10,13 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any, Callable
 
-from .paths import KBPaths, atomic_write_json, create_ssl_context, ensure_owned_by_target_user, load_state, save_state
+from .cdn_fetch import (
+    DEFAULT_PRIMARY_CDN_BASE,
+    extract_tar_any,
+    fetch_verified_asset,
+    sha256_file,
+)
+from .paths import KBPaths, atomic_write_json, ensure_owned_by_target_user, load_state, save_state
 
 
 def current_arch_key() -> str:
@@ -25,25 +31,12 @@ def load_runtime_manifest(plugin_dir: Path) -> dict[str, Any]:
     return json.loads(manifest_file.read_text(encoding="utf-8"))
 
 
-def sha256_file(path: Path) -> str:
-    import hashlib
-
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while True:
-            chunk = f.read(256 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def get_runtime_status(plugin_dir: Path, paths: KBPaths) -> dict[str, Any]:
     manifest = load_runtime_manifest(plugin_dir)
     arch = current_arch_key()
     artifact = manifest.get("artifacts", {}).get(arch, {})
     state = load_state(paths)
-    cdn_base = (state.get("cdnBaseUrl") or manifest.get("cdnBaseUrl") or "").strip()
+    cdn_base = (state.get("cdnBaseUrl") or manifest.get("cdnBaseUrl") or DEFAULT_PRIMARY_CDN_BASE).strip()
 
     installed = paths.librime_so.is_file()
     info: dict[str, Any] = {}
@@ -113,7 +106,6 @@ def install_runtime_archive(
     version: str = "",
 ) -> dict[str, Any]:
     import shutil
-    import tarfile
     import tempfile
     if not archive_path.is_file():
         raise FileNotFoundError(f"Runtime archive not found: {archive_path}")
@@ -128,8 +120,7 @@ def install_runtime_archive(
     staging = Path(tempfile.mkdtemp(prefix=".runtime-stage-", dir=str(paths.data_dir)))
     backup: Path | None = None
     try:
-        with tarfile.open(archive_path, "r:gz") as tf:
-            _safe_extract_tar(tf, staging)
+        extract_tar_any(archive_path, staging)
 
         if not (staging / "lib" / "librime.so").exists():
             raise ValueError("Invalid runtime archive: missing lib/librime.so")
@@ -171,23 +162,12 @@ def download_and_install_runtime(
     on_progress: Callable[[int, int], None] | None = None,
     custom_sha256: str | None = None,
 ) -> dict[str, Any]:
-    import tempfile
-    import urllib.request
     requested_custom_url = bool((custom_url or "").strip())
     manifest = load_runtime_manifest(plugin_dir)
     arch = current_arch_key()
     artifact = manifest.get("artifacts", {}).get(arch)
     if not artifact:
         raise ValueError(f"Unsupported architecture: {arch}")
-
-    state = load_state(paths)
-    cdn_base = (state.get("cdnBaseUrl") or manifest.get("cdnBaseUrl") or "").strip()
-    filename = str(artifact.get("filename") or "librime-runtime-linux-x86_64.tar.gz")
-    url = (custom_url or "").strip()
-    if not url:
-        if not cdn_base:
-            raise ValueError("尚未配置 CDN 基础地址（cdnBaseUrl），请先填写 CDN URL 或导入本地离线包")
-        url = f"{cdn_base.rstrip('/')}/{filename}"
 
     if requested_custom_url:
         supplied_sha = (custom_sha256 or "").strip().lower()
@@ -198,33 +178,39 @@ def download_and_install_runtime(
         expected_sha = str(artifact.get("sha256") or "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
         raise ValueError("Runtime manifest is missing a valid SHA-256 digest")
+
+    state = load_state(paths)
+    filename = str(artifact.get("filename") or "librime-runtime-linux-x86_64.tar.gz")
     expected_size = int(artifact.get("size") or 0)
+    chunks = artifact.get("chunks") if isinstance(artifact.get("chunks"), list) else None
 
-    paths.data_dir.mkdir(parents=True, exist_ok=True)
-    fd_path = Path(tempfile.mktemp(prefix=".runtime-dl-", suffix=".tar.gz", dir=str(paths.data_dir)))
+    dl_path = fetch_verified_asset(
+        asset_id=f"runtime-{arch}",
+        filename=filename,
+        expected_sha256=expected_sha,
+        expected_size=expected_size,
+        work_dir=paths.data_dir,
+        cache_dir=paths.cache_dir,
+        chunks=chunks,
+        custom_url=(custom_url or "").strip(),
+        user_cdn_base=str(state.get("cdnBaseUrl") or "").strip(),
+        manifest_cdn_base=str(manifest.get("cdnBaseUrl") or "").strip(),
+        direct_url=str(artifact.get("downloadUrl") or "").strip(),
+        mirror_prefix=str(state.get("mirrorPrefix") or "").strip(),
+        r2_fallback_base=str(manifest.get("r2FallbackBaseUrl") or "").strip(),
+        on_progress=on_progress,
+    )
+    is_cached = paths.cache_dir in dl_path.parents
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "KeyboardBuddy/0.1"})
-        with urllib.request.urlopen(req, timeout=60, context=create_ssl_context()) as resp, fd_path.open("wb") as out:
-            total = int(resp.headers.get("Content-Length") or expected_size or 0)
-            downloaded = 0
-            while True:
-                chunk = resp.read(128 * 1024)
-                if not chunk:
-                    break
-                out.write(chunk)
-                downloaded += len(chunk)
-                if on_progress:
-                    on_progress(downloaded, total)
-
         return install_runtime_archive(
-            fd_path,
+            dl_path,
             paths,
             expected_sha256=expected_sha,
             version=str(artifact.get("version") or ""),
         )
     finally:
-        if fd_path.exists():
-            fd_path.unlink()
+        if not is_cached and dl_path.exists():
+            dl_path.unlink(missing_ok=True)
 
 
 def remove_runtime(paths: KBPaths) -> None:

@@ -24,6 +24,7 @@ export interface RepoItem {
   defaultSchema?: string;
   license: string;
   description: string;
+  estimatedSize?: number;
   installed: boolean;
   active: boolean;
   installedAt: number | null;
@@ -259,6 +260,7 @@ export interface PluginState {
   activeSchema: string;
   enabledAddons: string[];
   cdnBaseUrl: string;
+  mirrorPrefix?: string;
   deployed: boolean;
   runtime: RuntimeStatus;
   ibus: IBusStatus;
@@ -298,4 +300,4 @@ export interface LicenseInfo {
   runtimeFiles: Array<{ name: string; excerpt: string }>;
 }
 
-export type ManagerPageId = "repos" | "swipe" | "voice" | "appearance" | "runtime" | "phrases" | "preview" | "licenses";
+export type ManagerPageId = "repos" | "swipe" | "voice" | "appearance" | "phrases" | "licenses";

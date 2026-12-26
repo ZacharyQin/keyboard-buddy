@@ -180,7 +180,7 @@ def _normalize_voice_state(paths: KBPaths, state: dict[str, Any]) -> dict[str, A
         "spaceCursorEnabled": bool(v.get("spaceCursorEnabled", True)),
         "hasApiKey": has_key,
         "apiKeyPreview": preview,
-        "devRecordingEnabled": bool(v.get("devRecordingEnabled", True)),
+        "devRecordingEnabled": bool(v.get("devRecordingEnabled", False)),
         "devRecordingCount": rec_count,
         "devRecordingBytes": rec_bytes,
         "devRecordingDir": str(paths.voice_dev_traces_dir),
@@ -463,6 +463,7 @@ class Plugin:
             "activeSchema": st.get("activeSchema") or "rime_ice",
             "enabledAddons": st.get("enabledAddons") or [],
             "cdnBaseUrl": rt["cdnBaseUrl"],
+            "mirrorPrefix": str(st.get("mirrorPrefix") or "").strip(),
             "deployed": deployed,
             "runtime": rt,
             "ibus": ibus_st,
@@ -478,6 +479,40 @@ class Plugin:
     async def set_cdn_base_url(self, cdn_base_url: str) -> dict[str, Any]:
         paths = self._paths()
         save_state(paths, {"cdnBaseUrl": (cdn_base_url or "").strip()})
+        return await self.get_state()
+
+    async def set_mirror_prefix(self, mirror_prefix: str = "") -> dict[str, Any]:
+        from .cdn_fetch import validate_mirror_prefix
+
+        paths = self._paths()
+        cleaned = validate_mirror_prefix(mirror_prefix)
+        save_state(paths, {"mirrorPrefix": cleaned})
+        return await self.get_state()
+
+    async def set_bundle_enabled(self, bundle_id: str, enabled: bool = True) -> dict[str, Any]:
+        from .bundles import _bundle_entry
+
+        paths = self._paths()
+        _bundle_entry(self._plugin_dir, bundle_id)
+        st = load_state(paths)
+        cur = [str(item) for item in (st.get("enabledBundles") or []) if isinstance(item, str)]
+        cur = list(dict.fromkeys(cur))
+        want = bool(enabled)
+        if want and bundle_id not in cur:
+            cur.append(bundle_id)
+        elif not want:
+            cur = [item for item in cur if item != bundle_id]
+        updates: dict[str, Any] = {"enabledBundles": cur}
+        if bundle_id == "voice-zh-offline":
+            voice_raw = dict(st.get("voice") or {}) if isinstance(st.get("voice"), dict) else {}
+            if want:
+                voice_raw["enabled"] = True
+                voice_raw["mode"] = "local"
+            elif str(voice_raw.get("mode") or "local") == "local":
+                voice_raw["enabled"] = False
+            updates["voice"] = voice_raw
+        save_state(paths, updates)
+        await self._reconcile_ibus(paths, force_restart=False)
         return await self.get_state()
 
     async def set_swipe_config(
@@ -895,8 +930,103 @@ class Plugin:
         await _run_ephemeral_worker(remove_runtime, paths)
         return await self.get_state()
 
+    async def bootstrap_core_engine(self, repo_id: str = "rime-ice") -> dict[str, Any]:
+        """1-click minimal-friction onboarding: install librime runtime + neural swipe encoder + main Rime schema, deploy, and auto-enable."""
+        from .bundles import download_and_install_bundle
+        from .repos import assemble_rime_workspace, download_repo, load_recommended_repos, run_rime_deploy_subprocess
+        from .runtime import download_and_install_runtime, get_runtime_status
+
+        target_repo = (repo_id or "rime-ice").strip() or "rime-ice"
+        async with self._lock():
+            paths = self._paths()
+            catalog = {r["id"]: r for r in load_recommended_repos(self._plugin_dir)}
+            if target_repo not in catalog or catalog[target_repo].get("kind") != "schema-pack":
+                raise ValueError(f"未知主力词库方案：{target_repo}")
+            meta = catalog[target_repo]
+
+            try:
+                rt_st = get_runtime_status(self._plugin_dir, paths)
+                if not rt_st["installed"] or rt_st["needsUpdate"]:
+                    self._set_task("running", "downloading", "正在下载 librime 核心运行时...", 3)
+
+                    def _rt_prog(done: int, total: int) -> None:
+                        pct = 3 + (int(done * 23 / total) if total > 0 else 12)
+                        mb = done / (1024 * 1024)
+                        tmb = total / (1024 * 1024) if total > 0 else 6.0
+                        self._set_task("running", "downloading", f"正在下载核心运行时 ({mb:.1f} / {tmb:.1f} MiB)...", pct)
+
+                    await _run_ephemeral_worker(
+                        download_and_install_runtime,
+                        self._plugin_dir,
+                        paths,
+                        None,
+                        _rt_prog,
+                        None,
+                    )
+
+                ctc_so = paths.bundles_dir / "swipe-ctc-encoder" / "libkb_swipe_ctc.so"
+                if not ctc_so.is_file():
+                    self._set_task("running", "downloading", "正在下载神经网络滑行编码器...", 27)
+
+                    def _ctc_prog(done: int, total: int) -> None:
+                        pct = 27 + (int(done * 12 / total) if total > 0 else 6)
+                        mb = done / (1024 * 1024)
+                        tmb = total / (1024 * 1024) if total > 0 else 1.7
+                        self._set_task("running", "downloading", f"正在下载滑行编码器 ({mb:.1f} / {tmb:.1f} MiB)...", pct)
+
+                    try:
+                        await _run_ephemeral_worker(
+                            download_and_install_bundle,
+                            self._plugin_dir,
+                            paths,
+                            "swipe-ctc-encoder",
+                            "",
+                            "",
+                            _ctc_prog,
+                        )
+                        self._enable_bundle_flag(paths, "swipe-ctc-encoder")
+                    except Exception:
+                        pass
+                else:
+                    self._enable_bundle_flag(paths, "swipe-ctc-encoder")
+
+                if not (paths.repos_dir / target_repo).is_dir():
+                    self._set_task("running", "downloading", f"正在下载 {meta['name']}...", 40)
+
+                    def _repo_prog(done: int, total: int) -> None:
+                        pct = 40 + (int(done * 36 / total) if total > 0 else 18)
+                        mb = done / (1024 * 1024)
+                        if total > 0:
+                            tmb = total / (1024 * 1024)
+                            self._set_task("running", "downloading", f"正在下载 {meta['name']} ({mb:.1f} / {tmb:.1f} MiB)...", pct)
+                        else:
+                            self._set_task("running", "downloading", f"正在下载 {meta['name']} ({mb:.1f} MiB)...", pct)
+
+                    await _run_ephemeral_worker(download_repo, self._plugin_dir, paths, target_repo, None, _repo_prog)
+
+                save_state(
+                    paths,
+                    {
+                        "activeRepoId": target_repo,
+                        "activeSchema": meta.get("defaultSchema") or "rime_ice",
+                    },
+                )
+
+                self._set_task("running", "deploying", f"正在编译部署 {meta['name']} 与索引缓存...", 80)
+                await self._pause_core_before_rime_deploy(paths)
+                await _run_ephemeral_worker(assemble_rime_workspace, self._plugin_dir, paths)
+                await _run_ephemeral_worker(run_rime_deploy_subprocess, self._plugin_dir, paths)
+                save_state(paths, {"enabled": True})
+                await self._reconcile_ibus(paths, force_restart=True)
+                self._set_task("idle", "done", f"{meta['name']} 已就绪并自动启用", 100)
+            except Exception as e:
+                self._set_task("error", "error", str(e), 0)
+                raise
+        return await self.get_state()
+
     async def install_and_activate_repo(self, repo_id: str) -> dict[str, Any]:
         from .repos import assemble_rime_workspace, download_repo, load_recommended_repos, run_rime_deploy_subprocess
+        from .runtime import download_and_install_runtime
 
         async with self._lock():
             paths = self._paths()
@@ -904,13 +1034,28 @@ class Plugin:
             if repo_id not in catalog:
                 raise ValueError(f"未知词库方案：{repo_id}")
             meta = catalog[repo_id]
-            self._set_task("running", "downloading", f"正在拉取 {meta['name']}...", 10)
-
-            def _progress(done: int, total: int) -> None:
-                pct = 10 + (int(done * 45 / total) if total > 0 else 25)
-                self._set_task("running", "downloading", f"正在下载 {meta['name']} ({done // 1024} KiB)...", pct)
+            was_uninitialized = not bool(load_state(paths).get("activeRepoId"))
 
             try:
+                if not paths.librime_so.is_file():
+                    self._set_task("running", "downloading", "正在自动准备 librime 核心运行时...", 5)
+
+                    def _rt_p(done: int, total: int) -> None:
+                        pct = 5 + (int(done * 15 / total) if total > 0 else 8)
+                        self._set_task("running", "downloading", f"正在下载核心运行时 ({done // 1024} KiB)...", pct)
+
+                    await _run_ephemeral_worker(download_and_install_runtime, self._plugin_dir, paths, None, _rt_p, None)
+
+                self._set_task("running", "downloading", f"正在拉取 {meta['name']}...", 22)
+
+                def _progress(done: int, total: int) -> None:
+                    pct = 22 + (int(done * 46 / total) if total > 0 else 23)
+                    mb = done / (1024 * 1024)
+                    if total >= 1024 * 1024:
+                        self._set_task("running", "downloading", f"正在下载 {meta['name']} ({mb:.1f} / {total / (1024 * 1024):.1f} MiB)...", pct)
+                    else:
+                        self._set_task("running", "downloading", f"正在下载 {meta['name']} ({done // 1024} KiB)...", pct)
+
                 await _run_ephemeral_worker(download_repo, self._plugin_dir, paths, repo_id, None, _progress)
                 st = load_state(paths)
                 if meta["kind"] == "schema-pack":
@@ -927,10 +1072,12 @@ class Plugin:
 
                 st_now = load_state(paths)
                 if st_now.get("activeRepoId") and paths.librime_so.is_file():
-                    self._set_task("running", "deploying", f"正在编译部署 Rime 词库（{meta['name']}）...", 70)
+                    self._set_task("running", "deploying", f"正在编译部署 Rime 词库（{meta['name']}）...", 74)
                     await self._pause_core_before_rime_deploy(paths)
                     await _run_ephemeral_worker(assemble_rime_workspace, self._plugin_dir, paths)
                     await _run_ephemeral_worker(run_rime_deploy_subprocess, self._plugin_dir, paths)
+                    if was_uninitialized and meta["kind"] == "schema-pack":
+                        save_state(paths, {"enabled": True})
                     await self._reconcile_ibus(paths, force_restart=True)
                 self._set_task("idle", "done", f"{meta['name']} 已就绪", 100)
             except Exception as e:

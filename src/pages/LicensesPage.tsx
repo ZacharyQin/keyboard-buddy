@@ -1,16 +1,30 @@
 import { useEffect, useState } from "react";
-import { getLicenses } from "../backend";
-import { ActionButton, Card, EmptyState, FocusGrid } from "../components";
+import { getLicenses, setMirrorPrefix } from "../backend";
+import { ActionButton, Card, EmptyState, FocusGrid, TextInputField } from "../components";
 import { t } from "../i18n";
-import type { LicenseInfo } from "../types";
+import type { LicenseInfo, PluginState } from "../types";
 
-export function LicensesPage() {
+export function LicensesPage({
+  state,
+  runAction,
+}: {
+  state?: PluginState | null;
+  runAction?: (action: () => Promise<PluginState | void>) => Promise<void>;
+} = {}) {
   const [info, setInfo] = useState<LicenseInfo | null>(null);
   const [selected, setSelected] = useState<{ name: string; text: string } | null>(null);
+  const [showRescue, setShowRescue] = useState(false);
+  const [prefixInput, setPrefixInput] = useState(state?.mirrorPrefix || "");
 
   useEffect(() => {
     void getLicenses().then(setInfo).catch(() => undefined);
   }, []);
+
+  useEffect(() => {
+    if (state?.mirrorPrefix !== undefined) {
+      setPrefixInput(state.mirrorPrefix);
+    }
+  }, [state?.mirrorPrefix]);
 
   if (selected) {
     return (
@@ -26,6 +40,8 @@ export function LicensesPage() {
       </Card>
     );
   }
+
+  const activeMirror = (state?.mirrorPrefix || "").trim();
 
   return (
     <>
@@ -98,6 +114,52 @@ export function LicensesPage() {
           <EmptyState>{t("licensesNotInstalled")}</EmptyState>
         )}
       </Card>
+
+      {runAction && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            <ActionButton variant="ghost" onClick={() => setShowRescue((prev) => !prev)}>
+              {showRescue ? t("mirrorRescueHide") : t("mirrorRescueToggle")}
+            </ActionButton>
+          </div>
+          {showRescue && (
+            <Card title={t("mirrorRescueToggle")}>
+              <div className="kb-list-desc" style={{ marginBottom: 6 }}>
+                {t("mirrorRescueHint")}
+              </div>
+              <div className="kb-muted" style={{ marginBottom: 8 }}>
+                {activeMirror ? t("mirrorRescueActive", { url: activeMirror }) : t("mirrorRescueDefault")}
+              </div>
+              <TextInputField
+                label={t("mirrorRescueLabel")}
+                prefix="HTTPS"
+                mono
+                value={prefixInput}
+                placeholder={t("mirrorRescuePlaceholder")}
+                onChange={setPrefixInput}
+              />
+              <FocusGrid style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
+                {activeMirror && (
+                  <ActionButton
+                    onClick={() => {
+                      setPrefixInput("");
+                      void runAction(() => setMirrorPrefix(""));
+                    }}
+                  >
+                    {t("mirrorRescueClear")}
+                  </ActionButton>
+                )}
+                <ActionButton
+                  variant="primary"
+                  onClick={() => void runAction(() => setMirrorPrefix(prefixInput.trim()))}
+                >
+                  {t("mirrorRescueSave")}
+                </ActionButton>
+              </FocusGrid>
+            </Card>
+          )}
+        </div>
+      )}
     </>
   );
 }

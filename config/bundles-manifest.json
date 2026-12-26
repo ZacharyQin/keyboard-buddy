@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "cdnBaseUrl": "",
+  "cdnBaseUrl": "https://fastly.jsdelivr.net/gh/ZacharyQin/keyboard-buddy@assets",
   "bundles": {
     "swipe-en-lexicon": {
       "id": "swipe-en-lexicon",
@@ -42,5 +42,6 @@
       "unpackedSize": 495808700,
       "wordCount": 295392
     }
-  }
+  },
+  "r2FallbackBaseUrl": "https://update.192168233.xyz/keyboard-buddy/assets"
 }

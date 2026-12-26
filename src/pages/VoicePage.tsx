@@ -35,11 +35,13 @@ import {
   installBundle,
   listVoiceModels,
   removeBundle,
+  setBundleEnabled,
   setVoiceConfig,
   testVoiceConnection,
 } from "../backend";
 import {
   ActionButton,
+  confirmDestructive,
   FocusGrid,
   KbSliderTile,
   TextInputField,
@@ -348,8 +350,16 @@ export function VoicePage({
   };
 
   const handleRemoveOfflineWorkflow = () => {
-    setTestResult(null);
-    void runAction(() => removeBundle("voice-zh-offline"));
+    confirmDestructive({
+      title: t("voiceLocalRemoveBtn"),
+      description: t("voiceLocalUninstalledTitle"),
+      okText: t("commonDelete"),
+      cancelText: t("commonCancel"),
+      onConfirm: () => {
+        setTestResult(null);
+        void runAction(() => removeBundle("voice-zh-offline"));
+      },
+    });
   };
 
   const handleOfflineSelfTest = async () => {
@@ -1067,6 +1077,12 @@ export function VoicePage({
                   >
                     {offlineInstalled ? (
                       <>
+                        <ToggleRow
+                          title={voiceEnabled ? t("commonEnabled") : t("commonDisabled")}
+                          checked={Boolean(voiceEnabled && (offlineBundle?.enabled ?? true))}
+                          disabled={taskRunning}
+                          onChange={(next) => void runAction(() => setBundleEnabled("voice-zh-offline", next))}
+                        />
                         <ActionButton
                           variant="ghost"
                           disabled={testing || taskRunning}
@@ -1080,7 +1096,7 @@ export function VoicePage({
                           disabled={taskRunning}
                           onClick={handleRemoveOfflineWorkflow}
                         >
-                          <FaTrashAlt aria-hidden="true" /> {t("voiceLocalRemoveBtn")}
+                          <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
                         </ActionButton>
                       </>
                     ) : (
