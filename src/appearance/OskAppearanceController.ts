@@ -502,7 +502,20 @@ export class OskAppearanceController {
     this.syncQamPassthroughNodes(qamDoc, []);
   }
 
-  private ensureQamDocLiftStyle(qamDoc: Document, active: boolean): void {
+  private resolveQamClipCandidate(qamDoc: Document | undefined): HTMLElement | undefined {
+    if (!qamDoc) return undefined;
+    const basicUi = qamDoc.querySelector<HTMLElement>(".BasicUI");
+    const basicParent = basicUi?.parentElement ?? undefined;
+    const candidate =
+      (basicParent && basicParent !== qamDoc.body && basicParent.id !== "browserview_target"
+        ? basicParent
+        : basicUi) ??
+      (qamDoc.getElementById("browserview_target")?.firstElementChild as HTMLElement | null) ??
+      undefined;
+    return candidate && candidate !== qamDoc.documentElement ? candidate : undefined;
+  }
+
+  private ensureQamDocLiftStyle(qamDoc: Document, active: boolean): boolean {
     const existing = qamDoc.querySelector<HTMLStyleElement>('style[data-kb-qam-lift-style="1"]');
     if (!active) {
       existing?.remove();
@@ -512,14 +525,14 @@ export class OskAppearanceController {
         el.removeAttribute("data-kb-qam-clip-root");
       }
       this.syncQamPassthroughNodes(qamDoc, []);
-      return;
+      return false;
     }
 
-    const clipCandidate =
-      (qamDoc.getElementById("browserview_target")?.firstElementChild as HTMLElement | null) ??
-      qamDoc.querySelector<HTMLElement>(".BasicUI")?.parentElement ??
-      undefined;
-    if (clipCandidate && clipCandidate !== qamDoc.documentElement) {
+    const clipCandidate = this.resolveQamClipCandidate(qamDoc);
+    if (!clipCandidate || !qamDoc.body) {
+      return false;
+    }
+    if (clipCandidate !== qamDoc.documentElement) {
       for (const el of Array.from(qamDoc.querySelectorAll<HTMLElement>('[data-kb-qam-clip-root="1"]'))) {
         if (el !== clipCandidate) el.removeAttribute("data-kb-qam-clip-root");
       }
@@ -537,12 +550,13 @@ export class OskAppearanceController {
 `;
     if (existing) {
       if (existing.textContent !== css) existing.textContent = css;
-      return;
+      return true;
     }
     const style = qamDoc.createElement("style");
     style.setAttribute("data-kb-qam-lift-style", "1");
     style.textContent = css;
     (qamDoc.head || qamDoc.documentElement)?.appendChild(style);
+    return true;
   }
 
   private isPanelActuallyVisible(doc: Document, panel: HTMLElement | undefined): boolean {
@@ -565,22 +579,29 @@ export class OskAppearanceController {
     floatingHere: boolean,
   ): void {
     try {
-      const wasFloating = Boolean(this.wasFloatingModeByDoc.get(doc));
-      this.wasFloatingModeByDoc.set(doc, floatingHere);
-
-      if (doc.body) {
-        if (floatingHere) doc.body.setAttribute("data-kb-floating-mode", "1");
-        else doc.body.removeAttribute("data-kb-floating-mode");
-      }
-
       // Resolve before untagging so transitioning floating -> docked can sync Valve's shrunk docked QAM bounds!
-      const info = this.resolveQamHostInfo(doc, floatingHere || wasFloating);
+      const wasFloating = Boolean(this.wasFloatingModeByDoc.get(doc));
+      const info = this.resolveQamHostInfo(doc, false);
       const { host, qamBrowser, qamWin } = info;
       const qamDoc = qamWin?.document;
       const openSideMenu = inst?.MenuStore?.GetOpenSideMenu?.();
       const qamOpen = openSideMenu === 2;
 
-      if (!floatingHere) {
+      // Forward-compatibility capability pre-check: only stretch separate QAM BrowserView to full 454px
+      // when its same-origin document & clip container are verified accessible for aperture carving.
+      const apertureCapable =
+        !host ||
+        Boolean(info.embedded) ||
+        Boolean(qamDoc && qamDoc !== doc && qamDoc.body && this.resolveQamClipCandidate(qamDoc));
+      const effectiveFloatingQam = Boolean(floatingHere && apertureCapable);
+      this.wasFloatingModeByDoc.set(doc, effectiveFloatingQam);
+
+      if (doc.body) {
+        if (effectiveFloatingQam) doc.body.setAttribute("data-kb-floating-mode", "1");
+        else doc.body.removeAttribute("data-kb-floating-mode");
+      }
+
+      if (!effectiveFloatingQam) {
         // Regime 1 (DockedFullWidth): restore native SteamOS shrunk/lifted QAM bounds (255px / 227px with IME)
         // immediately when hot-switching out of floating mode while QAM is open (Valve's qL lacks a ResizeObserver).
         if (wasFloating && qamOpen && host && qamBrowser && typeof qamBrowser.SetBounds === "function") {
@@ -605,6 +626,7 @@ export class OskAppearanceController {
 
       // Regime 2 (FloatingOverlay): keep QAM & Friends Chat stationary at full 454px height (0px lift),
       // keep qamBrowser on Top (order 1), and carve transparent pass-through aperture for the floating keyboard.
+      this.syncQamHostTags(doc, info, true);
       if (qamDoc && qamDoc !== doc) this.ensureQamDocLiftStyle(qamDoc, true);
 
       if (qamOpen && this.qamOpenedAt === 0) {
@@ -2079,6 +2101,7 @@ export class OskAppearanceController {
     bar.addEventListener("mousedown", onMouseDown, { capture: true });
     win.addEventListener("mousemove", onMouseMove, true);
     win.addEventListener("mouseup", onMouseUp, true);
+    win.addEventListener("blur", endDrag);
 
     this.dragCleanups.set(panel, () => {
       if (dragState?.rafId) {
@@ -2097,6 +2120,7 @@ export class OskAppearanceController {
       bar.removeEventListener("mousedown", onMouseDown, true);
       win.removeEventListener("mousemove", onMouseMove, true);
       win.removeEventListener("mouseup", onMouseUp, true);
+      win.removeEventListener("blur", endDrag);
     });
   }
 
@@ -2292,6 +2316,9 @@ export class OskAppearanceController {
         const panel = this.findPanel(kbRoot);
         if (!panel) continue;
         activePanel = panel;
+        if (!isSteamVkmShowing(winVkm) && kbRoot.getAttribute("data-kb-dragging") === "1") {
+          kbRoot.removeAttribute("data-kb-dragging");
+        }
 
         kbRoot.setAttribute("data-kb-styled", "1");
         if (floatingHere) kbRoot.setAttribute("data-kb-floating", "1");
