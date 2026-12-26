@@ -166,7 +166,6 @@ test("Pstack 2D geometric focus hierarchy & slider non-trap invariants across al
   assert.match(appSrc, /<Focusable[\s\S]*?className="kb-wp-del"/);
 
   for (const pageRel of [
-    "src/qam/QuickPanel.tsx",
     "src/pages/RepositoriesPage.tsx",
     "src/pages/SwipePage.tsx",
     "src/pages/VoicePage.tsx",

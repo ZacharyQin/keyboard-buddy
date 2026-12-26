@@ -41,6 +41,9 @@ test("v2.6 minimal-friction UI invariants: tri-state header, 6 tabs, zero manual
   const qam = fs.readFileSync(path.join(rootDir, "src/qam/QuickPanel.tsx"), "utf8");
   assert.match(qam, /bootstrapCoreEngine/);
   assert.doesNotMatch(qam, /QamDetailSheet|swipeTraceEnable/);
+  assert.match(qam, /state && coreReady &&[\s\S]*?title=\{t\("qamDetails"\)\}/);
+  assert.match(qam, /t\("qamSettingsBtn"\)/);
+  assert.doesNotMatch(qam, /kb-nav-pills/);
 
   const swipe = fs.readFileSync(path.join(rootDir, "src/pages/SwipePage.tsx"), "utf8");
   assert.match(swipe, /setBundleEnabled/);

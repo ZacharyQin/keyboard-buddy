@@ -3,7 +3,7 @@ import type { MessageKey } from "./en";
 export const zhCn: Record<MessageKey, string> = {
   appName: "Keyboard Buddy",
   commonLoading: "加载中…", commonError: "错误", commonRetry: "重试", commonBack: "返回", commonCancel: "取消", commonConfirm: "确认", commonDelete: "删除", commonSave: "保存", commonInstall: "安装", commonRefresh: "刷新", commonEnabled: "已启用", commonDisabled: "已停用", commonUnknown: "未知", commonNone: "无",
-  navRepos: "输入引擎", navSwipe: "滑动输入", navVoice: "语音转写", navRuntime: "运行时管理", navPhrases: "个人短语", navPreview: "试打验证", navLicenses: "开源许可", navOpenFull: "打开完整管理页", navClose: "关闭管理页",
+  navRepos: "输入引擎", navSwipe: "滑动输入", navVoice: "语音转写", navRuntime: "运行时管理", navPhrases: "个人短语", navPreview: "试打验证", navLicenses: "开源许可", navOpenFull: "打开完整管理页", qamSettingsBtn: "设置", navClose: "关闭管理页",
   localeChinese: "中文", localeEnglish: "EN",
   qamTitle: "Keyboard Buddy", qamSubtitle: "原生 Rime 候选增强", qamEnable: "启用 Rime 候选增强", qamSwipeEnable: "启用滑动输入", qamSwipeDesc: "在原生键盘上使用触屏或触控板滑行", qamEnableDesc: "在 SteamOS 中使用 Rime 候选", qamNeedSetup: "请先安装运行时与词库方案", qamUsingNative: "当前使用 SteamOS 原生中文输入", qamActive: "Rime 正在提供候选", qamCurrentSchema: "当前方案", qamAddons: "扩展词库", qamRuntime: "librime 运行时", qamIbus: "IBus 状态", qamReady: "就绪", qamNotReady: "未就绪", qamTask: "后台任务", qamDetails: "查看详情", qamOpenTab: "打开{name}", qamReposHint: "一键初始化与扩展词库", qamRuntimeHint: "健康状态和安装包", qamPhrasesHint: "个人 custom_phrase 词条", qamPreviewHint: "验证 Rime 候选", qamLicensesHint: "开源声明", qamSwipeHint: "配置触屏、触控板和可选英文词库", qamVoiceHint: "在实时舞台预览声波与触发按键，配置 OpenAI 兼容或 ElevenLabs 转写接口", qamVoiceConfigBtn: "配置 ASR 接口地址与 API Key",
   pageReposTitle: "输入引擎与词库", pageSwipeTitle: "滑动输入", pageVoiceTitle: "语音转写与光标", pageRuntimeTitle: "运行时管理", pagePhrasesTitle: "个人短语", pagePreviewTitle: "试打验证", pageLicensesTitle: "开源许可",

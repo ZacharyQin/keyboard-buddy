@@ -22,6 +22,7 @@ export const en = {
   navPreview: "Preview",
   navLicenses: "Licenses",
   navOpenFull: "Open full manager",
+  qamSettingsBtn: "Settings",
   navClose: "Close manager",
   localeChinese: "中文",
   localeEnglish: "EN",

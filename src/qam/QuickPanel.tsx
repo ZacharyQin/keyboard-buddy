@@ -1,34 +1,15 @@
 import { Focusable } from "@decky/ui";
-import {
-  FaBook,
-  FaCommentAlt,
-  FaDownload,
-  FaExpand,
-  FaFileAlt,
-  FaHandPointer,
-  FaMicrophone,
-  FaPalette,
-  FaSyncAlt,
-} from "react-icons/fa";
+import { FaCog, FaDownload, FaSyncAlt } from "react-icons/fa";
 import { buildLayoutPresetPatch } from "../appearance/themes";
 import { bootstrapCoreEngine, setEnabled, setSwipeConfig, setVoiceConfig } from "../backend";
-import { ActionButton, Card, ErrorBanner, FocusGrid, MetricGrid, StatusPill, ToggleRow } from "../components";
+import { ActionButton, Card, ErrorBanner, MetricGrid, StatusPill, ToggleRow } from "../components";
 import { kbApp } from "../effect/live.ts";
 import { t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
 import { openManager } from "../navigation";
 import { KeyboardBuddyStyles } from "../styles";
-import type { ManagerPageId } from "../types";
 import { useManagerState } from "../useManagerState";
-
-const tabs: Array<{ id: ManagerPageId; key: Parameters<typeof t>[0]; icon: typeof FaBook; hint: Parameters<typeof t>[0] }> = [
-  { id: "repos", key: "navRepos", icon: FaBook, hint: "qamReposHint" },
-  { id: "swipe", key: "navSwipe", icon: FaHandPointer, hint: "qamSwipeHint" },
-  { id: "voice", key: "navVoice", icon: FaMicrophone, hint: "qamVoiceHint" },
-  { id: "appearance", key: "navAppearance", icon: FaPalette, hint: "qamAppearanceHint" },
-  { id: "phrases", key: "navPhrases", icon: FaCommentAlt, hint: "qamPhrasesHint" },
-  { id: "licenses", key: "navLicenses", icon: FaFileAlt, hint: "qamLicensesHint" },
-];
+import { getView } from "../viewState";
 
 export function QuickPanel() {
   useLocale();
@@ -45,16 +26,7 @@ export function QuickPanel() {
           <div className="kb-title">{t("qamTitle")}</div>
           <div className="kb-subtitle">{t("qamSubtitle")}</div>
         </div>
-        <Focusable className="kb-u-row kb-u-gap-6" flow-children="row">
-          <LocaleSwitcher />
-          <ActionButton
-            ariaLabel={t("navOpenFull")}
-            description={t("navOpenFull")}
-            onClick={() => openManager("repos", true)}
-          >
-            <FaExpand aria-hidden="true" />
-          </ActionButton>
-        </Focusable>
+        <LocaleSwitcher />
       </div>
 
       {!state ? (
@@ -163,13 +135,13 @@ export function QuickPanel() {
         </Card>
       )}
 
-      {state && (
+      {state && coreReady && (
         <Card
           title={t("qamDetails")}
           right={
             <div style={{ display: "flex", gap: 6 }}>
               <StatusPill ok={Boolean(state.enabled)}>
-                {!coreReady ? t("statusNeedSetup") : state.enabled ? t("commonEnabled") : t("commonDisabled")}
+                {state.enabled ? t("commonEnabled") : t("commonDisabled")}
               </StatusPill>
               <StatusPill ok={Boolean(state.ibus.serviceActive)}>
                 {state.ibus.serviceActive ? t("qamReady") : t("qamNotReady")}
@@ -190,19 +162,16 @@ export function QuickPanel() {
 
       <ErrorBanner error={error} />
 
-      <FocusGrid className="kb-nav-pills">
-        {tabs.map(({ id, key, icon: Icon, hint }) => (
-          <ActionButton
-            key={id}
-            className="kb-nav-pill"
-            onClick={() => openManager(id, true)}
-            ariaLabel={t(key)}
-            description={t(hint)}
-          >
-            <Icon aria-hidden="true" /> {t(key)}
-          </ActionButton>
-        ))}
-      </FocusGrid>
+      <div style={{ padding: "2px 12px 2px" }}>
+        <ActionButton
+          className="kb-qam-cta-btn"
+          onClick={() => openManager(coreReady ? getView().page || "repos" : "repos", true)}
+          ariaLabel={t("qamSettingsBtn")}
+          description={t("navOpenFull")}
+        >
+          <FaCog aria-hidden="true" /> {t("qamSettingsBtn")}
+        </ActionButton>
+      </div>
     </Focusable>
   );
 }
