@@ -82,6 +82,7 @@ export function QuickPanel() {
           </div>
           <ActionButton
             variant="primary"
+            className="kb-qam-cta-btn"
             disabled={taskRunning}
             onClick={() => void runAction(() => bootstrapCoreEngine("rime-ice"))}
           >

@@ -10,6 +10,57 @@ export const kbLayoutUtilityStyles = `
   }
 }
 
+/* QAM <-> Fullpage typography & row spacing parity (prevents QuickAccess 16px body inheritance) */
+:where(.kb-qam, .kb-fullpage, .kb-modal-shell) {
+  font-size: 11px;
+  line-height: 1.45;
+}
+.kb-qam .kb-list-title {
+  font-size: 11.5px;
+  line-height: 16px;
+  font-weight: 700;
+  color: #eef3f8;
+}
+.kb-qam .kb-list-desc {
+  color: var(--kb-muted);
+  font-size: 9.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.kb-qam .kb-toggle-row + .kb-toggle-row {
+  margin-top: 6px;
+}
+.kb-qam .kb-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+}
+.kb-qam .kb-row:last-child {
+  border-bottom: 0px;
+}
+.kb-qam .kb-bento-tile {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.086);
+  background: rgba(6, 9, 14, 0.34);
+  min-width: 0px;
+}
+.kb-qam .kb-studio-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0px, 1fr));
+  gap: 7px;
+}
+.kb-qam .kb-qam-cta-btn {
+  width: 100%;
+}
+
 /* Scoped zero-drift pixel layout utilities */
 :where(.kb-qam, .kb-fullpage, .kb-modal-shell) .kb-u-row { display: flex; align-items: center; }
 :where(.kb-qam, .kb-fullpage, .kb-modal-shell) .kb-u-between { display: flex; align-items: center; justify-content: space-between; }

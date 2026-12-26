@@ -35,6 +35,8 @@ test("v2.6 minimal-friction UI invariants: tri-state header, 6 tabs, zero manual
   const layoutCss = fs.readFileSync(path.join(rootDir, "src/styles/layout.ts"), "utf8");
   assert.match(mgr, /padding:\s*"0px"/);
   assert.match(layoutCss, /@container kb-page \(max-height: 480px\)[\s\S]*?padding-bottom:\s*0px/);
+  assert.match(layoutCss, /\.kb-qam \.kb-list-title[\s\S]*?font-size:\s*11\.5px/);
+  assert.match(layoutCss, /\.kb-qam \.kb-list-desc[\s\S]*?font-size:\s*9\.5px/);
 
   const qam = fs.readFileSync(path.join(rootDir, "src/qam/QuickPanel.tsx"), "utf8");
   assert.match(qam, /bootstrapCoreEngine/);
