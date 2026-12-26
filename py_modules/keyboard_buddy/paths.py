@@ -100,6 +100,14 @@ class KBPaths:
         return self.traces_dir / "swipe-traces-v1.jsonl"
 
     @property
+    def voice_dev_traces_dir(self) -> Path:
+        return self.traces_dir / "voice-dev"
+
+    @property
+    def voice_dev_manifest_file(self) -> Path:
+        return self.voice_dev_traces_dir / "voice-recordings-v1.jsonl"
+
+    @property
     def pinyin_swipe_cache_file(self) -> Path:
         return self.cache_dir / "pinyin-swipe-lexicon.json"
 

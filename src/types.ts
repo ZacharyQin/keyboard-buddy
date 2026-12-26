@@ -200,6 +200,10 @@ export interface VoiceSettingsState {
   spaceCursorEnabled: boolean;
   hasApiKey: boolean;
   apiKeyPreview: string;
+  devRecordingEnabled?: boolean;
+  devRecordingCount?: number;
+  devRecordingBytes?: number;
+  devRecordingDir?: string;
 }
 
 export interface VoiceConfigPatch {
@@ -215,6 +219,7 @@ export interface VoiceConfigPatch {
   waveformEnabled?: boolean;
   waveformOpacityPct?: number;
   spaceCursorEnabled?: boolean;
+  devRecordingEnabled?: boolean;
 }
 
 export interface VoiceRemoteModelItem {

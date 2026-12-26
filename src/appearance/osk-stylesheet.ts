@@ -401,6 +401,128 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   width: 11.8% !important;
 }
 
+
+/* Long-Press Extended Character / Accent / Tint Callout Bar & Stacking Context */
+[data-kb-styled="1"] [data-kb-row-ext="1"] {
+  z-index: 40 !important;
+}
+[data-kb-styled="1"] [data-kb-has-ext="1"] {
+  z-index: 45 !important;
+  overflow: visible !important;
+}
+[data-kb-styled="1"] [data-kb-ext-row="1"] {
+  position: absolute !important;
+  z-index: 50 !important;
+  top: calc(-1 * (var(--kb-key-height, 42px) + 6px)) !important;
+  bottom: auto !important;
+  display: inline-flex !important;
+  flex-direction: row !important;
+  flex-wrap: nowrap !important;
+  align-items: stretch !important;
+  width: max-content !important;
+  min-width: max-content !important;
+  max-width: none !important;
+  height: calc(var(--kb-key-height, 42px) + 6px) !important;
+  padding: 2px 3px 4px !important;
+  gap: 2px !important;
+  box-sizing: border-box !important;
+  border-radius: calc(var(--kb-key-radius, 8px) + 2px) !important;
+  background: rgba(16, 22, 32, 0.97) !important;
+  border: 1px solid rgba(255, 255, 255, 0.24) !important;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.6) !important;
+  pointer-events: auto !important;
+}
+[data-kb-styled="1"] [data-kb-ext-row="1"][data-kb-ext-below="1"] {
+  top: calc(100% - 2px) !important;
+  padding: 4px 3px 2px !important;
+}
+[data-kb-styled="1"] [data-kb-ext-key="1"] {
+  flex: 0 0 auto !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: auto !important;
+  min-width: clamp(32px, calc(var(--kb-key-height, 42px) * 0.96), 46px) !important;
+  max-width: none !important;
+  height: 100% !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  padding: 0 6px !important;
+  margin: 0 !important;
+  box-sizing: border-box !important;
+  border-radius: var(--kb-key-radius, 7px) !important;
+  pointer-events: auto !important;
+}
+[data-kb-styled="1"] [data-kb-ext-label="1"] {
+  font-size: var(--kb-key-font-size, 14.5px) !important;
+  line-height: 1.1 !important;
+  font-weight: 600 !important;
+  white-space: nowrap !important;
+  pointer-events: none !important;
+}
+
+/* Emoji & Steam Items Top Category Header Bar Alignment in Floating / 10-Column Compact Views */
+[data-kb-styled="1"] [data-kb-emoji-header="1"] {
+  position: relative;
+  z-index: 2;
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 2px !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  padding: 0 2px 2px !important;
+  margin: 0 !important;
+  box-sizing: border-box !important;
+  background: transparent !important;
+}
+[data-kb-styled="1"] [data-kb-emoji-bumper="1"] {
+  flex: 0 0 auto !important;
+  width: 18px !important;
+  height: 18px !important;
+  margin: 0 3px !important;
+  align-self: center !important;
+  object-fit: contain !important;
+}
+[data-kb-compact="1"] [data-kb-emoji-bumper="1"],
+[data-kb-compact="1"] [data-kb-emoji-spacer="1"] {
+  display: none !important;
+}
+[data-kb-styled="1"] [data-kb-emoji-tablist="1"] {
+  flex: 1 1 0 !important;
+  min-width: 0 !important;
+  display: flex !important;
+  flex-direction: row !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+  scrollbar-width: none !important;
+  gap: 1px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  background: transparent !important;
+}
+[data-kb-styled="1"] [data-kb-emoji-tablist="1"]::-webkit-scrollbar {
+  display: none !important;
+}
+[data-kb-styled="1"] [data-kb-emoji-tab="1"] {
+  flex: 1 0 30px !important;
+  width: auto !important;
+  min-width: 30px !important;
+  max-width: none !important;
+  height: calc(var(--kb-key-height, 36px) * 0.92 + var(--kb-key-gap, 4px)) !important;
+  min-height: calc(var(--kb-key-height, 36px) * 0.92 + var(--kb-key-gap, 4px)) !important;
+  max-height: calc(var(--kb-key-height, 36px) * 0.92 + var(--kb-key-gap, 4px)) !important;
+}
+[data-kb-styled="1"] [data-kb-emoji-body="1"] {
+  position: relative;
+  width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+}
+
 /* Underlay Stack: Wallpaper -> Dimming Scrim -> Reserved Voice Waveform Light-Guide */
 [data-kb-styled="1"] .kb-osk-underlay-stack {
   position: absolute;

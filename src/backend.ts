@@ -84,3 +84,5 @@ export const voiceStart = callable<
 >("voice_start");
 export const voiceStop = callable<[], { ok: boolean; sessionId?: number; stopping?: boolean; error?: string }>("voice_stop");
 export const voiceCancel = callable<[], { ok: boolean; sessionId?: number; canceled?: boolean }>("voice_cancel");
+
+export const clearVoiceRecordings = callable<[], PluginState>("clear_voice_recordings");

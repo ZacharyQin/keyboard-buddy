@@ -75,6 +75,12 @@ impl KBPaths {
     pub fn swipe_traces_file(&self) -> PathBuf {
         self.traces_dir().join("swipe-traces-v1.jsonl")
     }
+    pub fn voice_dev_traces_dir(&self) -> PathBuf {
+        self.traces_dir().join("voice-dev")
+    }
+    pub fn voice_dev_manifest_file(&self) -> PathBuf {
+        self.voice_dev_traces_dir().join("voice-recordings-v1.jsonl")
+    }
     pub fn ptrie_cache_file(&self) -> PathBuf {
         self.cache_dir().join("pinyin-ptrie-v5.bin")
     }

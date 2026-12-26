@@ -240,11 +240,18 @@ export class KeyboardFeedback implements CaptureFeedback {
     this.root = root;
     this.valid = valid;
     this.resolvedKeys = keys.map(k => {
-      const firstChild = k.element.firstElementChild as HTMLElement | null;
-      const face =
-        firstChild && firstChild.tagName === "DIV" && !firstChild.hasAttribute("parent-row")
-          ? firstChild
-          : k.element;
+      let face: HTMLElement = k.element;
+      for (const rawCh of Array.from(k.element.children || [])) {
+        const ch = rawCh as HTMLElement;
+        if (
+          ch.tagName === "DIV" &&
+          !ch.hasAttribute("parent-row") &&
+          ch.getAttribute("data-kb-ext-row") !== "1" &&
+          !(typeof ch.querySelector === "function" && ch.querySelector("[parent-row]"))
+        ) {
+          face = ch;
+        }
+      }
       return { face, rect: k.rect };
     });
 

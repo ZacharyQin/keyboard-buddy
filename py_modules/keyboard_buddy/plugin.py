@@ -107,6 +107,24 @@ def _read_voice_secret_preview(paths: KBPaths) -> tuple[bool, str]:
         return False, ""
 
 
+
+def _fast_voice_dev_stats(paths: KBPaths) -> tuple[int, int]:
+    vdir = paths.voice_dev_traces_dir
+    if not vdir.is_dir() or vdir.is_symlink():
+        return 0, 0
+    count = 0
+    total_bytes = 0
+    try:
+        for ent in vdir.iterdir():
+            if ent.is_file() and not ent.is_symlink():
+                total_bytes += ent.stat().st_size
+                if ent.suffix == ".wav":
+                    count += 1
+    except OSError:
+        return 0, 0
+    return count, total_bytes
+
+
 def _normalize_voice_state(paths: KBPaths, state: dict[str, Any]) -> dict[str, Any]:
     raw = state.get("voice")
     v = raw if isinstance(raw, dict) else {}
@@ -136,6 +154,7 @@ def _normalize_voice_state(paths: KBPaths, state: dict[str, Any]) -> dict[str, A
     from .bundles import is_voice_offline_bundle_ready
 
     has_key, preview = _read_voice_secret_preview(paths)
+    rec_count, rec_bytes = _fast_voice_dev_stats(paths)
     offline_installed = is_voice_offline_bundle_ready(paths.bundles_dir / "voice-zh-offline")
     raw_mode = str(v.get("mode") or "").strip()
     if raw_mode in _VALID_VOICE_MODES:
@@ -161,6 +180,10 @@ def _normalize_voice_state(paths: KBPaths, state: dict[str, Any]) -> dict[str, A
         "spaceCursorEnabled": bool(v.get("spaceCursorEnabled", True)),
         "hasApiKey": has_key,
         "apiKeyPreview": preview,
+        "devRecordingEnabled": bool(v.get("devRecordingEnabled", True)),
+        "devRecordingCount": rec_count,
+        "devRecordingBytes": rec_bytes,
+        "devRecordingDir": str(paths.voice_dev_traces_dir),
     }
 
 
@@ -1204,7 +1227,7 @@ class Plugin:
                     if "model" not in p:
                         merged["model"] = ""
 
-        for bool_k in ("enabled", "waveformEnabled", "spaceCursorEnabled"):
+        for bool_k in ("enabled", "waveformEnabled", "spaceCursorEnabled", "devRecordingEnabled"):
             if bool_k in p:
                 merged[bool_k] = bool(p[bool_k])
         for str_k in ("baseUrl", "model", "language"):
@@ -1263,6 +1286,21 @@ class Plugin:
         if is_ibus_socket_ready(paths.ibus_socket_file):
             return await async_send_ibus_command(paths.ibus_socket_file, {"action": "voice_stop"}, 2.0)
         return {"ok": False, "error": "Native core daemon is not running"}
+
+
+    async def clear_voice_recordings(self) -> dict[str, Any]:
+        import shutil
+
+        paths = self._paths()
+        cleared_via_ipc = False
+        if is_ibus_socket_ready(paths.ibus_socket_file):
+            res = await async_send_ibus_command(paths.ibus_socket_file, {"action": "clear_voice_traces"}, 1.5)
+            cleared_via_ipc = bool(res.get("ok"))
+        if not cleared_via_ipc:
+            vdir = paths.voice_dev_traces_dir
+            if vdir.is_dir() and not vdir.is_symlink():
+                shutil.rmtree(vdir, ignore_errors=True)
+        return await self.get_state()
 
     async def voice_cancel(self) -> dict[str, Any]:
         paths = self._paths()

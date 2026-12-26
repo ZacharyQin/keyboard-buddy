@@ -1,4 +1,4 @@
-use crate::paths::{KBPaths, load_state};
+use crate::paths::{KBPaths, atomic_write_bytes, load_state};
 use serde_json::{Value, json};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs;
@@ -407,6 +407,7 @@ where
 #[derive(Clone, Debug)]
 pub struct ResolvedVoiceConfig {
     pub enabled: bool,
+    pub dev_recording_enabled: bool,
     pub mode: String,
     pub provider: String,
     pub base_url: String,
@@ -433,6 +434,12 @@ impl ResolvedVoiceConfig {
             .and_then(|o| o.get("enabled"))
             .and_then(Value::as_bool)
             .or_else(|| vobj.and_then(|o| o.get("enabled")).and_then(Value::as_bool))
+            .unwrap_or(true);
+
+        let dev_recording_enabled = override_obj
+            .and_then(|o| o.get("devRecordingEnabled"))
+            .and_then(Value::as_bool)
+            .or_else(|| vobj.and_then(|o| o.get("devRecordingEnabled")).and_then(Value::as_bool))
             .unwrap_or(true);
 
         let raw_provider = pick_str("provider", "openai_compat");
@@ -488,6 +495,7 @@ impl ResolvedVoiceConfig {
 
         Self {
             enabled,
+            dev_recording_enabled,
             mode,
             provider,
             base_url,
@@ -1090,6 +1098,143 @@ pub fn parse_speech_models_payload(provider: &str, body_str: &str) -> (Vec<Value
     (matched, total_count)
 }
 
+
+pub const VOICE_DEV_MAX_FILES: usize = 500;
+pub const VOICE_DEV_MAX_BYTES: u64 = 250 * 1024 * 1024;
+
+pub fn record_dev_voice_utterance(
+    paths: &KBPaths,
+    cfg: &ResolvedVoiceConfig,
+    session_id: u64,
+    audio_ms: u64,
+    sample_count: usize,
+    wav_bytes: &[u8],
+    latency_ms: u64,
+    outcome: &Result<String, String>,
+) {
+    if !cfg.dev_recording_enabled || wav_bytes.len() <= 44 {
+        return;
+    }
+    let dir = paths.voice_dev_traces_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+
+    // Enforce bounded disk ring (<= 500 WAVs, <= 250 MiB)
+    if let Ok(rd) = fs::read_dir(&dir) {
+        let mut wavs: Vec<(String, PathBuf, u64)> = rd
+            .flatten()
+            .filter_map(|ent| {
+                let p = ent.path();
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name.starts_with("voice-") && name.ends_with(".wav") {
+                    let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                    Some((name, p, sz))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        wavs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut total_bytes: u64 = wavs.iter().map(|x| x.2).sum();
+        let incoming = wav_bytes.len() as u64;
+        let mut idx = 0usize;
+        while idx < wavs.len()
+            && (wavs.len().saturating_sub(idx) >= VOICE_DEV_MAX_FILES
+                || total_bytes.saturating_add(incoming) > VOICE_DEV_MAX_BYTES)
+        {
+            let _ = fs::remove_file(&wavs[idx].1);
+            total_bytes = total_bytes.saturating_sub(wavs[idx].2);
+            idx += 1;
+        }
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let wav_name = format!("voice-{now_ms}-s{session_id}.wav");
+    let wav_path = dir.join(&wav_name);
+    if atomic_write_bytes(&wav_path, wav_bytes, 0o600).is_err() {
+        return;
+    }
+
+    let (ok, text_val, err_val) = match outcome {
+        Ok(txt) => (true, txt.as_str(), ""),
+        Err(err) => (false, "", err.as_str()),
+    };
+    let (eff_provider, eff_model) = if cfg.mode == "local" {
+        ("voice-zh-offline", "paraformer-zh-int8+bert+punc")
+    } else {
+        (cfg.provider.as_str(), cfg.model.as_str())
+    };
+    let entry = json!({
+        "ts": now_ms,
+        "sessionId": session_id,
+        "mode": cfg.mode,
+        "provider": eff_provider,
+        "model": eff_model,
+        "durationMs": audio_ms,
+        "samples": sample_count,
+        "latencyMs": latency_ms,
+        "ok": ok,
+        "text": text_val,
+        "error": redact_secret(err_val, &cfg.api_key),
+        "wavFile": wav_name,
+    });
+    if let Ok(mut line) = serde_json::to_vec(&entry) {
+        line.push(b'\n');
+        let manifest_path = paths.voice_dev_manifest_file();
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&manifest_path)
+        {
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+            let _ = f.write_all(&line);
+        }
+    }
+}
+
+pub fn get_dev_voice_recording_stats(paths: &KBPaths) -> Value {
+    let dir = paths.voice_dev_traces_dir();
+    let mut wav_count = 0usize;
+    let mut total_bytes = 0u64;
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if let Ok(meta) = fs::symlink_metadata(&p)
+                && meta.file_type().is_file()
+            {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                if p.extension().and_then(|s| s.to_str()) == Some("wav") {
+                    wav_count += 1;
+                }
+            }
+        }
+    }
+    json!({
+        "ok": true,
+        "count": wav_count,
+        "bytes": total_bytes,
+        "maxCount": VOICE_DEV_MAX_FILES,
+        "maxBytes": VOICE_DEV_MAX_BYTES,
+        "dirPath": dir.to_string_lossy(),
+    })
+}
+
+pub fn clear_dev_voice_recordings(paths: &KBPaths) -> Value {
+    let dir = paths.voice_dev_traces_dir();
+    if let Ok(meta) = fs::symlink_metadata(&dir)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_dir()
+    {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    json!({"ok": true})
+}
+
 #[derive(Clone, Debug)]
 pub enum VoiceWorkerEvent {
     Listening {
@@ -1380,6 +1525,13 @@ impl VoiceEngine {
                 duration_ms: audio_ms,
             });
 
+            let sample_count = captured.len();
+            let dev_wav = if cfg.dev_recording_enabled || cfg.mode != "local" {
+                Some(encode_wav_s16le_mono(&captured, VOICE_SAMPLE_RATE))
+            } else {
+                None
+            };
+
             let t_req = Instant::now();
             let result = if cfg.mode == "local" {
                 unsafe {
@@ -1389,17 +1541,31 @@ impl VoiceEngine {
                 drop(captured);
                 res
             } else {
-                let wav_bytes = encode_wav_s16le_mono(&captured, VOICE_SAMPLE_RATE);
                 drop(captured);
-                transcribe_wav_http(&cfg, &runtime_dir, sid, &wav_bytes)
+                let wav_ref = dev_wav.as_deref().unwrap_or(&[]);
+                transcribe_wav_http(&cfg, &runtime_dir, sid, wav_ref)
             };
+            let latency_ms = t_req.elapsed().as_millis() as u64;
+
+            if let Some(wav_bytes) = dev_wav.as_deref() {
+                record_dev_voice_utterance(
+                    &paths_clone,
+                    &cfg,
+                    sid,
+                    audio_ms,
+                    sample_count,
+                    wav_bytes,
+                    latency_ms,
+                    &result,
+                );
+            }
 
             match result {
                 Ok(text) => {
                     push_ev(VoiceWorkerEvent::Completed {
                         session_id: sid,
                         text,
-                        latency_ms: t_req.elapsed().as_millis() as u64,
+                        latency_ms,
                     });
                 }
                 Err(err) => {

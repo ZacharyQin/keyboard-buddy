@@ -310,3 +310,168 @@ test("Gamescope (1279,799)->(852.7,532.7) cursor-hide warp and touch/mouse cross
   assert.match(ctrlSrc, /if \(!st\.moved\) \{[\s\S]*?return;\s*\}/);
   assert.match(simSrc, /if \(orig\.modality === "touch"\)[\s\S]*?if \(pointerType === "mouse"\) return false;/);
 });
+
+
+import { stampKeyboardStructure } from "../src/appearance/dom-stamper.ts";
+import { buildOskStyleSheetText } from "../src/appearance/osk-stylesheet.ts";
+
+function makeMockNode(tag, attrs = {}, cls = []) {
+  const attrMap = new Map(Object.entries(attrs).map(([k, v]) => [k, String(v)]));
+  const classSet = new Set(cls);
+  const node = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    children: [],
+    parentElement: null,
+    textContent: "",
+    childElementCount: 0,
+    style: {
+      transform: "",
+      removeProperty(k) {
+        if (k === "transform") this.transform = "";
+      },
+    },
+    ownerDocument: { defaultView: { innerWidth: 854 } },
+    classList: {
+      contains: (c) => classSet.has(c),
+      add: (...cs) => cs.forEach((c) => classSet.add(c)),
+      remove: (...cs) => cs.forEach((c) => classSet.delete(c)),
+    },
+    get firstElementChild() {
+      return this.children[0] ?? null;
+    },
+    hasAttribute: (k) => attrMap.has(k),
+    getAttribute: (k) => (attrMap.has(k) ? attrMap.get(k) : null),
+    setAttribute: (k, v) => attrMap.set(k, String(v)),
+    removeAttribute: (k) => attrMap.delete(k),
+    getBoundingClientRect: () => ({ left: 120, top: 260, right: 390, bottom: 296, width: 270, height: 36 }),
+    appendChild(ch) {
+      ch.parentElement = this;
+      this.children.push(ch);
+      this.childElementCount = this.children.length;
+      return ch;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const visit = (cur) => {
+        for (const ch of cur.children) {
+          let match = false;
+          if (sel === '[role="button"][data-key]') {
+            match = ch.getAttribute("role") === "button" && ch.hasAttribute("data-key");
+          } else if (sel === "[parent-row]") {
+            match = ch.hasAttribute("parent-row");
+          } else if (sel === '[role="tablist"]') {
+            match = ch.getAttribute("role") === "tablist";
+          } else if (sel === "svg") {
+            match = ch.tagName === "SVG";
+          } else if (sel === "img") {
+            match = ch.tagName === "IMG";
+          } else if (sel === "span") {
+            match = ch.tagName === "SPAN";
+          }
+          if (match) out.push(ch);
+          visit(ch);
+        }
+      };
+      visit(this);
+      return out;
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] ?? null;
+    },
+  };
+  return node;
+}
+
+test("stampKeyboardStructure preserves keycap face when extended popup mounts as firstElementChild and styles 10-col Emoji category tabbar", () => {
+  const panel = makeMockNode("div", { "data-kb-osk-panel": "1" });
+
+  // Row 0 with '1' key hosting an open extendedKeyRow ('1', '!') as firstElementChild before the real keycap DIV
+  const row0 = makeMockNode("div", { role: "row" }, ["Row_0", "Panel"]);
+  const btn1 = makeMockNode("div", { role: "button", "data-key": "1", "data-key-row": "0", "data-key-col": "1" });
+  const extRow1 = makeMockNode("div", { "data-kb-keycap": "1" }); // simulate stale mis-stamp too
+  for (const [idx, ch] of ["1", "!"].entries()) {
+    const extItem = makeMockNode("div", { role: "button", "data-key": ch, "data-key-col": idx, "parent-row": "0", "parent-col": "1" });
+    const sp = makeMockNode("span");
+    sp.textContent = ch;
+    extItem.appendChild(sp);
+    extRow1.appendChild(extItem);
+  }
+  const face1 = makeMockNode("div");
+  const sub1 = makeMockNode("span"); sub1.textContent = "!";
+  const main1 = makeMockNode("span"); main1.textContent = "1";
+  face1.appendChild(sub1);
+  face1.appendChild(main1);
+  btn1.appendChild(extRow1);
+  btn1.appendChild(face1);
+  row0.appendChild(btn1);
+  panel.appendChild(row0);
+
+  // Row 1 with 'o' key hosting 9-item vowel extended row ('o','ó','ò','ô','õ','ö','ø','ō','œ')
+  const row1 = makeMockNode("div", { role: "row" }, ["Row_1", "Panel"]);
+  const btnO = makeMockNode("div", { role: "button", "data-key": "o", "data-key-row": "1", "data-key-col": "9" });
+  const extRowO = makeMockNode("div");
+  const vowelOpts = ["o", "ó", "ò", "ô", "õ", "ö", "ø", "ō", "œ"];
+  vowelOpts.forEach((ch, idx) => {
+    const extItem = makeMockNode("div", { role: "button", "data-key": ch, "data-key-col": idx, "parent-row": "1", "parent-col": "9" });
+    const sp = makeMockNode("span"); sp.textContent = ch;
+    extItem.appendChild(sp);
+    extRowO.appendChild(extItem);
+  });
+  const faceO = makeMockNode("div");
+  const mainO = makeMockNode("span"); mainO.textContent = "o";
+  faceO.appendChild(mainO);
+  btnO.appendChild(extRowO);
+  btnO.appendChild(faceO);
+  row1.appendChild(btnO);
+  panel.appendChild(row1);
+
+  // Emoji header bar with L1 bumper img + role="tablist" (category tab + spacer) + R1 bumper img
+  const emojiHeader = makeMockNode("div", {}, ["Panel"]);
+  const l1Img = makeMockNode("img");
+  const tablist = makeMockNode("div", { role: "tablist" }, ["Row_-1", "Panel"]);
+  const tabWrap = makeMockNode("div", { role: "tab" });
+  const tabBtn = makeMockNode("div", { role: "button", "data-key": "SwitchKeys_Emoticons", "data-key-row": "-1", "data-key-col": "1" });
+  const tabFace = makeMockNode("div");
+  const tabIconImg = makeMockNode("img");
+  tabFace.appendChild(tabIconImg);
+  tabBtn.appendChild(tabFace);
+  tabWrap.appendChild(tabBtn);
+  const spacerSlot = makeMockNode("div", { role: "tab" });
+  tablist.appendChild(tabWrap);
+  tablist.appendChild(spacerSlot);
+  const r1Img = makeMockNode("img");
+  emojiHeader.appendChild(l1Img);
+  emojiHeader.appendChild(tablist);
+  emojiHeader.appendChild(r1Img);
+  panel.appendChild(emojiHeader);
+
+  stampKeyboardStructure(panel);
+
+  // 1A: '1' keycap face stays stamped data-kb-keycap="1", while extRow1 is NEVER stamped data-kb-keycap!
+  assert.equal(face1.getAttribute("data-kb-keycap"), "1");
+  assert.equal(extRow1.getAttribute("data-kb-keycap"), null);
+  assert.equal(extRow1.getAttribute("data-kb-ext-row"), "1");
+  assert.equal(btn1.getAttribute("data-kb-has-ext"), "1");
+  assert.equal(row0.getAttribute("data-kb-row-ext"), "1");
+
+  // 1B: 'o' 9-option vowel row stamps all 9 items with data-kb-ext-key="1" for natural max-content expansion
+  assert.equal(faceO.getAttribute("data-kb-keycap"), "1");
+  assert.equal(extRowO.getAttribute("data-kb-keycap"), null);
+  assert.equal(extRowO.getAttribute("data-kb-ext-row"), "1");
+  assert.equal(extRowO.children.filter((c) => c.getAttribute("data-kb-ext-key") === "1").length, 9);
+
+  // 1C: Emoji top header bar stamps header, bumpers, tablist, tabs, spacer, and preserves tab icon img in compact mode
+  assert.equal(emojiHeader.getAttribute("data-kb-emoji-header"), "1");
+  assert.equal(l1Img.getAttribute("data-kb-emoji-bumper"), "1");
+  assert.equal(r1Img.getAttribute("data-kb-emoji-bumper"), "1");
+  assert.equal(tablist.getAttribute("data-kb-emoji-tablist"), "1");
+  assert.equal(tabBtn.getAttribute("data-kb-emoji-tab"), "1");
+  assert.equal(tabIconImg.getAttribute("data-kb-key-img"), null, "Emoji category tab icon must not be hidden as controller badge");
+  assert.equal(spacerSlot.getAttribute("data-kb-emoji-spacer"), "1");
+
+  const css = buildOskStyleSheetText();
+  assert.match(css, /\[data-kb-ext-row="1"\][\s\S]*?width:\s*max-content\s*!important/);
+  assert.match(css, /\[data-kb-ext-key="1"\][\s\S]*?flex:\s*0 0 auto\s*!important/);
+  assert.match(css, /\[data-kb-emoji-tablist="1"\][\s\S]*?overflow-x:\s*auto\s*!important/);
+});

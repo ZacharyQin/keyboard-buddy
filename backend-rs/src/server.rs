@@ -13,7 +13,7 @@ use crate::trace_recorder::{
     AsyncTraceRecorder, clear_recorded_traces, get_trace_recording_stats,
 };
 use crate::trigger::NeptuneTriggerMonitor;
-use crate::voice::{ResolvedVoiceConfig, VoiceEngine, VoiceWorkerEvent, test_voice_endpoint_http};
+use crate::voice::{ResolvedVoiceConfig, VoiceEngine, VoiceWorkerEvent, clear_dev_voice_recordings, get_dev_voice_recording_stats, test_voice_endpoint_http};
 use dbus::arg::messageitem::MessageItem;
 use dbus::channel::{Channel, default_reply};
 use dbus::strings::Path as DbusPath;
@@ -1279,6 +1279,10 @@ impl CoreDaemon {
                 "phase": self.voice.phase,
                 "sessionId": self.voice.current_session_id,
             }),
+
+            "voice_trace_stats" => get_dev_voice_recording_stats(&self.paths),
+
+            "clear_voice_traces" => clear_dev_voice_recordings(&self.paths),
 
             "voice_test" => {
                 let ov = req.get("override").and_then(Value::as_object);

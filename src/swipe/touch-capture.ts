@@ -140,6 +140,7 @@ export class NativeTouchCapture {
         ? target.closest<HTMLElement>("[data-key]") ?? undefined
         : undefined;
     const domKey = keyEl?.getAttribute("data-key")?.toLowerCase() || "";
+    if (domKey && !/^[a-z]$/.test(domKey)) return;
     const startKey =
       (/^[a-z]$/.test(domKey) ? this.geometry.keys.find(item => item.key === domKey) : undefined) ||
       hitKeyAt(this.geometry, pt.x, pt.y);

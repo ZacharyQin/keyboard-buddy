@@ -455,3 +455,47 @@ fn test_offline_voice_dual_mode_guard_and_live_bundle_if_present() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+
+#[test]
+fn test_dev_voice_raw_wav_recording_and_prerelease_cleanup() {
+    use crate::voice::{
+        ResolvedVoiceConfig, VOICE_SAMPLE_RATE, clear_dev_voice_recordings,
+        encode_wav_s16le_mono, get_dev_voice_recording_stats, record_dev_voice_utterance,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("kb-voice-dev-rec-{}", unsafe { libc::getpid() }));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let paths = KBPaths::resolve(Some(&tmp_dir));
+
+    let cfg = ResolvedVoiceConfig::load(&paths, None);
+    assert!(cfg.dev_recording_enabled, "devRecordingEnabled defaults to true during active dev phase");
+
+    let pcm: Vec<i16> = (0..4000).map(|i| ((i * 37) % 9000 - 4500) as i16).collect();
+    let wav = encode_wav_s16le_mono(&pcm, VOICE_SAMPLE_RATE);
+    record_dev_voice_utterance(
+        &paths,
+        &cfg,
+        77,
+        250,
+        pcm.len(),
+        &wav,
+        145,
+        &Ok("测试开发期原始语音留存。".to_string()),
+    );
+
+    let st1 = get_dev_voice_recording_stats(&paths);
+    assert_eq!(st1.get("count").and_then(|v| v.as_u64()), Some(1));
+    assert!(st1.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0) > 8000);
+    let manifest_txt = std::fs::read_to_string(paths.voice_dev_manifest_file()).expect("voice-recordings-v1.jsonl");
+    assert!(manifest_txt.contains("测试开发期原始语音留存。"));
+    assert!(manifest_txt.contains("\"sessionId\":77"));
+
+    clear_dev_voice_recordings(&paths);
+    let st2 = get_dev_voice_recording_stats(&paths);
+    assert_eq!(st2.get("count").and_then(|v| v.as_u64()), Some(0));
+    assert!(!paths.voice_dev_traces_dir().exists());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

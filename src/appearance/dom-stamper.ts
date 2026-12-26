@@ -163,6 +163,18 @@ export const KB_STAMP_ATTRS = [
   "data-kb-ime-pill",
   "data-kb-ime-primary",
   "data-kb-ime-text",
+  "data-kb-row-ext",
+  "data-kb-has-ext",
+  "data-kb-ext-row",
+  "data-kb-ext-below",
+  "data-kb-ext-key",
+  "data-kb-ext-label",
+  "data-kb-emoji-header",
+  "data-kb-emoji-bumper",
+  "data-kb-emoji-tablist",
+  "data-kb-emoji-tab",
+  "data-kb-emoji-spacer",
+  "data-kb-emoji-body",
 ] as const;
 
 export function toggleAttr(el: Element, attr: string, on: boolean, val = "1"): void {
@@ -173,25 +185,90 @@ export function toggleAttr(el: Element, attr: string, on: boolean, val = "1"): v
   }
 }
 
-export function stampKeyButton(btn: HTMLElement, rowIdxHint = -1): void {
-  if (btn.hasAttribute("parent-row")) return;
+function stampExtendedPopupContainer(extRow: HTMLElement, hostBtn?: HTMLElement): void {
+  toggleAttr(extRow, "data-kb-keycap", false);
+  toggleAttr(extRow, "data-kb-meta-keycap", false);
+  toggleAttr(extRow, "data-kb-ext-row", true);
+
+  let popBelow = false;
+  if (hostBtn && typeof hostBtn.getBoundingClientRect === "function") {
+    const br = hostBtn.getBoundingClientRect();
+    if (br.height > 0 && br.top < br.height + 22) {
+      popBelow = true;
+    }
+  }
+  toggleAttr(extRow, "data-kb-ext-below", popBelow);
+
+  const items =
+    typeof extRow.querySelectorAll === "function"
+      ? Array.from(extRow.querySelectorAll<HTMLElement>("[parent-row]"))
+      : [];
+  for (const item of items) {
+    toggleAttr(item, "data-kb-ext-key", true);
+    if (typeof item.querySelectorAll === "function") {
+      for (const sp of Array.from(item.querySelectorAll<HTMLElement>("span"))) {
+        toggleAttr(sp, "data-kb-ext-label", true);
+      }
+    }
+  }
+
+  if (typeof extRow.getBoundingClientRect === "function") {
+    extRow.style?.removeProperty?.("transform");
+    const er = extRow.getBoundingClientRect();
+    const vw = extRow.ownerDocument?.defaultView?.innerWidth || 854;
+    if (er.width > 0 && vw > 0) {
+      if (er.left < 6) {
+        extRow.style.transform = `translateX(${Math.round(6 - er.left)}px)`;
+      } else if (er.right > vw - 6) {
+        extRow.style.transform = `translateX(${Math.round(vw - 6 - er.right)}px)`;
+      }
+    }
+  }
+}
+
+export function stampKeyButton(btn: HTMLElement, rowIdxHint = -1): boolean {
+  if (btn.hasAttribute("parent-row")) return false;
   const dk = btn.getAttribute("data-key") || "";
   const col = btn.getAttribute("data-key-col") || "";
   const rowAttr = btn.getAttribute("data-key-row");
-  const isRow0 = rowIdxHint === 0 || rowAttr === "0";
+  const isEmojiTab = rowIdxHint === -2;
+  const isRow0 = !isEmojiTab && (rowIdxHint === 0 || rowAttr === "0");
 
   toggleAttr(btn, "data-kb-key", true);
   toggleAttr(btn, "data-kb-row0-key", isRow0);
-  toggleAttr(btn, "data-kb-compact-hide", COMPACT_HIDDEN_KEYS.has(dk) || (dk === "Shift" && col !== "0"));
+  toggleAttr(
+    btn,
+    "data-kb-compact-hide",
+    !isEmojiTab && (COMPACT_HIDDEN_KEYS.has(dk) || (dk === "Shift" && col !== "0")),
+  );
   toggleAttr(btn, "data-kb-compact-bs", dk === "Backspace" && isRow0);
   toggleAttr(btn, "data-kb-compact-enter", dk === "Enter");
   toggleAttr(btn, "data-kb-compact-lshift", dk === "Shift" && col === "0");
 
-  const face = btn.firstElementChild as HTMLElement | null;
-  if (!face || face.tagName !== "DIV" || face.hasAttribute("parent-row")) return;
+  let extRow: HTMLElement | null = null;
+  let face: HTMLElement | null = null;
+  for (const rawCh of Array.from(btn.children)) {
+    const ch = rawCh as HTMLElement;
+    if (ch.tagName !== "DIV") continue;
+    const isExt =
+      ch.hasAttribute("parent-row") ||
+      (typeof ch.querySelector === "function" && Boolean(ch.querySelector("[parent-row]")));
+    if (isExt) {
+      extRow = ch;
+    } else {
+      face = ch;
+    }
+  }
 
-  const isMeta = META_EXACT_KEYS.has(dk) || dk.startsWith("VK") || dk.startsWith("SwitchKeys");
-  const isModText = MOD_LABEL_EXACT_KEYS.has(dk) || dk.startsWith("SwitchKeys");
+  if (extRow) {
+    stampExtendedPopupContainer(extRow, btn);
+  }
+  toggleAttr(btn, "data-kb-has-ext", Boolean(extRow));
+
+  if (!face) return Boolean(extRow);
+
+  const isMeta = !isEmojiTab && (META_EXACT_KEYS.has(dk) || dk.startsWith("VK") || dk.startsWith("SwitchKeys"));
+  const isModText = !isEmojiTab && (MOD_LABEL_EXACT_KEYS.has(dk) || dk.startsWith("SwitchKeys"));
   const isArrow = dk === "ArrowLeft" || dk === "ArrowRight";
   const isClose = dk === "VKClose";
 
@@ -202,7 +279,7 @@ export function stampKeyButton(btn: HTMLElement, rowIdxHint = -1): void {
     toggleAttr(svg, "data-kb-key-svg", true);
   }
   for (const img of Array.from(face.querySelectorAll("img"))) {
-    toggleAttr(img, "data-kb-key-img", true);
+    toggleAttr(img, "data-kb-key-img", !isEmojiTab);
   }
 
   const spans: HTMLElement[] = [];
@@ -218,7 +295,7 @@ export function stampKeyButton(btn: HTMLElement, rowIdxHint = -1): void {
       toggleAttr(sp, "data-kb-key-label", false);
       toggleAttr(sp, "data-kb-key-sub", false);
     }
-    return;
+    return Boolean(extRow);
   }
 
   if (spans.length >= 2) {
@@ -242,6 +319,7 @@ export function stampKeyButton(btn: HTMLElement, rowIdxHint = -1): void {
     toggleAttr(only, "data-kb-num-main", false);
     toggleAttr(only, "data-kb-key-sub", false);
   }
+  return Boolean(extRow);
 }
 
 export function stampImeRow(imeRow: HTMLElement): { auxText: string; candCount: number } {
@@ -341,9 +419,11 @@ export function stampKeyboardStructure(panel: HTMLElement): void {
     if (matchedRow >= 0) {
       if (matchedRow === 1) hasStandardRows = true;
       toggleAttr(child, "data-kb-row", true, String(matchedRow));
+      let rowHasExt = false;
       for (const btn of Array.from(child.querySelectorAll<HTMLElement>('[role="button"][data-key]'))) {
-        stampKeyButton(btn, matchedRow);
+        if (stampKeyButton(btn, matchedRow)) rowHasExt = true;
       }
+      toggleAttr(child, "data-kb-row-ext", rowHasExt);
       continue;
     }
 
@@ -356,11 +436,61 @@ export function stampKeyboardStructure(panel: HTMLElement): void {
       continue;
     }
 
+    const tablist =
+      child.getAttribute("role") === "tablist"
+        ? child
+        : typeof child.querySelector === "function"
+          ? child.querySelector<HTMLElement>('[role="tablist"]')
+          : null;
+    if (tablist) {
+      toggleAttr(child, "data-kb-emoji-header", true);
+      toggleAttr(tablist, "data-kb-emoji-tablist", true);
+      for (const sib of Array.from(child.children) as HTMLElement[]) {
+        if (sib !== tablist) {
+          toggleAttr(sib, "data-kb-emoji-bumper", true);
+        }
+      }
+      for (const tabSlot of Array.from(tablist.children) as HTMLElement[]) {
+        const btn =
+          tabSlot.getAttribute("role") === "button" && tabSlot.hasAttribute("data-key")
+            ? tabSlot
+            : typeof tabSlot.querySelector === "function"
+              ? tabSlot.querySelector<HTMLElement>('[role="button"][data-key]')
+              : null;
+        if (btn && (btn.getAttribute("data-key") || "").length > 0) {
+          stampKeyButton(btn, -2);
+          toggleAttr(btn, "data-kb-emoji-tab", true);
+        } else {
+          toggleAttr(tabSlot, "data-kb-emoji-spacer", true);
+        }
+      }
+      continue;
+    }
+
+    if (child.getAttribute("role") === "tabpanel") {
+      toggleAttr(child, "data-kb-emoji-body", true);
+      let bodyHasExt = false;
+      if (typeof child.querySelectorAll === "function") {
+        for (const extItem of Array.from(child.querySelectorAll<HTMLElement>("[parent-row]"))) {
+          const extParent = extItem.parentElement as HTMLElement | null;
+          if (extParent && extParent.getAttribute("data-kb-ext-row") !== "1") {
+            stampExtendedPopupContainer(extParent, extParent.parentElement as HTMLElement | undefined);
+            if (extParent.parentElement) toggleAttr(extParent.parentElement, "data-kb-has-ext", true);
+          }
+          bodyHasExt = true;
+        }
+      }
+      toggleAttr(child, "data-kb-row-ext", bodyHasExt);
+      continue;
+    }
+
     if (child.classList.contains("Panel")) {
       toggleAttr(child, "data-kb-subpanel", true);
+      let subHasExt = false;
       for (const btn of Array.from(child.querySelectorAll<HTMLElement>('[role="button"][data-key]'))) {
-        stampKeyButton(btn, -1);
+        if (stampKeyButton(btn, -1)) subHasExt = true;
       }
+      toggleAttr(child, "data-kb-row-ext", subHasExt);
     }
   }
   toggleAttr(panel, "data-kb-std-layout", hasStandardRows);
