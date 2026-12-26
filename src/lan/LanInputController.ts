@@ -67,6 +67,7 @@ export class LanInputController {
   private readonly app: KeyboardBuddyApp;
   private readonly env: Required<LanExecutionEnv>;
   private unsubActions?: () => void;
+  private unsubConfig?: () => void;
   private lastEditable: unknown;
   private docListeners = new Map<Document, (ev: Event) => void>();
   private docScanTimer?: ReturnType<typeof setInterval>;
@@ -81,6 +82,7 @@ export class LanInputController {
     };
     this.attachFocusTrackers();
     this.unsubActions = this.app.subscribeLanInputAction((evt) => this.executeAction(evt));
+    this.unsubConfig = this.app.subscribeLanConfig((st) => this.app.ingestServerState(st));
   }
 
   private attachFocusTrackers(): void {
@@ -320,6 +322,8 @@ export class LanInputController {
     }
     this.unsubActions?.();
     this.unsubActions = undefined;
+    this.unsubConfig?.();
+    this.unsubConfig = undefined;
     for (const [doc, fn] of this.docListeners.entries()) {
       try {
         doc.removeEventListener("focusin", fn, true);

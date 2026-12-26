@@ -260,6 +260,9 @@ export interface LanInputSessionState {
   active: boolean;
   sessionId: number;
   url: string;
+  pin?: string;
+  pinUrl?: string;
+  pinLocked?: boolean;
   lanIp: string;
   port: number;
   locale: string;

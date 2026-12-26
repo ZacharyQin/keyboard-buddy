@@ -1,7 +1,9 @@
 import { kbApp } from "../effect/live.ts";
 import { closeScopeSync, makeCloseableScope, registerScopeFinalizer } from "../effect/services.ts";
 import {
+  computeCornerResizeStep,
   computeTrackpadSpanRatio,
+  type OskResizeCorner,
   normalizePadButtonArgs,
   projectTrackpadAnalog,
   SoftTriggerArbitrator,
@@ -664,6 +666,20 @@ export class OskAppearanceController {
             });
           }
         }
+        if (panel.closest('[id="virtual keyboard"]')?.getAttribute("data-kb-resize-mode") === "1") {
+          for (const rh of Array.from(panel.querySelectorAll<HTMLElement>(".kb-osk-resize-handle"))) {
+            const rr = rh.getBoundingClientRect();
+            if (rr.width > 8 && rr.height > 8) {
+              apertureBoxesInSp.push({
+                left: rr.left,
+                top: rr.top,
+                right: rr.right,
+                bottom: rr.bottom,
+                radiusPx: 9,
+              });
+            }
+          }
+        }
         for (const extRow of Array.from(panel.querySelectorAll<HTMLElement>('[data-kb-ext-row="1"]'))) {
           const er = extRow.getBoundingClientRect();
           if (er.width > 12 && er.height > 12) {
@@ -845,7 +861,7 @@ export class OskAppearanceController {
     if (!this.focusGuardCleanups.has(panel)) {
       const onMouseDownPreventFocus = (ev: MouseEvent) => {
         const target = ev.target as HTMLElement | null;
-        if (target?.closest?.(".kb-osk-dragbar")) return;
+        if (target?.closest?.(".kb-osk-dragbar, .kb-osk-resize-handle")) return;
         ev.preventDefault();
       };
       panel.addEventListener("mousedown", onMouseDownPreventFocus, true);
@@ -1751,11 +1767,13 @@ export class OskAppearanceController {
   ): void {
     const existing = panel.querySelector<HTMLElement>(':scope > .kb-osk-dragbar[data-kb-injected="dragbar"]');
     if (!wantDragBar) {
+      kbRoot.removeAttribute("data-kb-resize-mode");
       this.dragCleanups.get(panel)?.();
       this.dragCleanups.delete(panel);
       this.imeCleanups.get(panel)?.();
       this.imeCleanups.delete(panel);
       existing?.remove();
+      for (const rn of Array.from(panel.querySelectorAll('[data-kb-injected="resize"]'))) rn.remove();
       return;
     }
     if (existing) return;
@@ -1765,10 +1783,93 @@ export class OskAppearanceController {
     bar.setAttribute("data-kb-injected", "dragbar");
     bar.setAttribute("role", "separator");
     bar.setAttribute("aria-label", "Drag Floating Keyboard");
+
+    const resizeBtn = doc.createElement("div");
+    resizeBtn.className = "kb-osk-resize-btn";
+    resizeBtn.setAttribute("role", "button");
+    resizeBtn.setAttribute("aria-label", "Resize Floating Keyboard");
+    resizeBtn.innerHTML =
+      '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M10.5 3.5H12.5V5.5M5.5 12.5H3.5V10.5M12.2 3.8L9.2 6.8M3.8 12.2L6.8 9.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    bar.appendChild(resizeBtn);
     panel.appendChild(bar);
+
+    const makeCornerHandle = (corner: OskResizeCorner): HTMLElement => {
+      const h = doc.createElement("div");
+      h.className = `kb-osk-resize-handle is-${corner}`;
+      h.setAttribute("data-kb-injected", "resize");
+      h.setAttribute("data-kb-corner", corner);
+      h.setAttribute("role", "button");
+      h.setAttribute("aria-label", corner === "bl" ? "Resize Bottom Left" : "Resize Bottom Right");
+      h.innerHTML =
+        corner === "bl"
+          ? '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 6.5V12.5H9.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+          : '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M12.5 6.5V12.5H6.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      panel.appendChild(h);
+      return h;
+    };
+    const handleBl = makeCornerHandle("bl");
+    const handleBr = makeCornerHandle("br");
+
+    const resizeHud = doc.createElement("div");
+    resizeHud.className = "kb-osk-resize-hud";
+    resizeHud.setAttribute("data-kb-injected", "resize");
+    resizeHud.setAttribute("aria-hidden", "true");
+    panel.appendChild(resizeHud);
 
     const win = doc.defaultView;
     if (!win) return;
+
+    let resizeIdleTimer = 0;
+    let holdUnlockTimer = 0;
+    let activeCornerResize:
+      | {
+          corner: OskResizeCorner;
+          pointerId: number | null;
+          startClientX: number;
+          startClientY: number;
+          latestClientX: number;
+          latestClientY: number;
+          vw: number;
+          vh: number;
+          startLeft: number;
+          startBodyTop: number;
+          startWidth: number;
+          startWidthPct: number;
+          startKeyHeightPx: number;
+          imeExtraH: number;
+          rafId: number;
+        }
+      | undefined;
+
+    const clearHoldUnlockTimer = () => {
+      if (holdUnlockTimer) {
+        win.clearTimeout(holdUnlockTimer);
+        holdUnlockTimer = 0;
+      }
+    };
+    const clearResizeIdleTimer = () => {
+      if (resizeIdleTimer) {
+        win.clearTimeout(resizeIdleTimer);
+        resizeIdleTimer = 0;
+      }
+    };
+    const updateResizeHudText = (wPct = this.cfg.widthPct, kH = this.cfg.keyHeightPx) => {
+      resizeHud.textContent = `${wPct}% · ${kH}px`;
+    };
+    const setResizeMode = (next: boolean) => {
+      clearResizeIdleTimer();
+      if (!next) {
+        kbRoot.removeAttribute("data-kb-resize-mode");
+        this.reconcileAdaptiveQamLift(inst, doc, panel, false);
+        return;
+      }
+      updateResizeHudText();
+      kbRoot.setAttribute("data-kb-resize-mode", "1");
+      this.reconcileAdaptiveQamLift(inst, doc, panel, false);
+      resizeIdleTimer = win.setTimeout(() => {
+        if (!activeCornerResize) setResizeMode(false);
+      }, 2200);
+    };
 
     let lastTouchEventAt = 0;
     let dragState:
@@ -1870,6 +1971,13 @@ export class OskAppearanceController {
         bodyMaxY,
         rafId: 0,
       };
+      clearHoldUnlockTimer();
+      holdUnlockTimer = win.setTimeout(() => {
+        if (dragState && !dragState.moved) {
+          endDrag();
+          setResizeMode(kbRoot.getAttribute("data-kb-resize-mode") !== "1");
+        }
+      }, 320);
       this.reconcileAdaptiveQamLift(inst, doc, panel, true);
     };
 
@@ -1915,6 +2023,7 @@ export class OskAppearanceController {
           return;
         }
         dragState.moved = true;
+        clearHoldUnlockTimer();
       }
       dragState.latestClientX = clientX;
       dragState.latestClientY = clientY;
@@ -1924,9 +2033,11 @@ export class OskAppearanceController {
     };
 
     const endDrag = () => {
+      clearHoldUnlockTimer();
       bar.classList.remove("is-dragging");
       if (!dragState) {
         kbRoot.removeAttribute("data-kb-dragging");
+    kbRoot.removeAttribute("data-kb-resize-mode");
         return;
       }
       if (dragState.rafId) {
@@ -1959,6 +2070,7 @@ export class OskAppearanceController {
     };
 
     const onPointerDown = (e: PointerEvent) => {
+      if ((e.target as HTMLElement | null)?.closest?.(".kb-osk-resize-btn")) return;
       if (e.pointerType !== "mouse") {
         lastTouchEventAt = nowMs();
         try {
@@ -2013,6 +2125,7 @@ export class OskAppearanceController {
     };
 
     const onTouchStart = (e: TouchEvent) => {
+      if ((e.target as HTMLElement | null)?.closest?.(".kb-osk-resize-btn")) return;
       lastTouchEventAt = nowMs();
       if (dragState) {
         if (dragState.modality === "touch" && dragState.touchIdentifier === null && e.touches.length >= 1) {
@@ -2049,6 +2162,7 @@ export class OskAppearanceController {
     };
 
     const onMouseDown = (e: MouseEvent) => {
+      if ((e.target as HTMLElement | null)?.closest?.(".kb-osk-resize-btn")) return;
       if (nowMs() - lastTouchEventAt < 650) return;
       if (dragState) {
         if (dragState.modality === "mouse") {
@@ -2074,6 +2188,219 @@ export class OskAppearanceController {
       endDrag();
     };
 
+    let lastResizeBtnToggleAt = 0;
+    const onResizeBtnTap = (e: Event) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const t = nowMs();
+      if (t - lastResizeBtnToggleAt < 180) return;
+      lastResizeBtnToggleAt = t;
+      setResizeMode(kbRoot.getAttribute("data-kb-resize-mode") !== "1");
+    };
+    resizeBtn.addEventListener("pointerdown", onResizeBtnTap, { capture: true });
+    resizeBtn.addEventListener("touchstart", onResizeBtnTap, { capture: true, passive: false });
+    resizeBtn.addEventListener("mousedown", onResizeBtnTap, { capture: true });
+
+    const computeCurrentCornerStep = (st: NonNullable<typeof activeCornerResize>) =>
+      computeCornerResizeStep({
+        corner: st.corner,
+        viewportWidth: st.vw,
+        viewportHeight: st.vh,
+        startLeft: st.startLeft,
+        startBodyTop: st.startBodyTop,
+        startWidth: st.startWidth,
+        startWidthPct: st.startWidthPct,
+        startKeyHeightPx: st.startKeyHeightPx,
+        dx: st.latestClientX - st.startClientX,
+        dy: st.latestClientY - st.startClientY,
+        keyGapPx: this.cfg.keyGapPx,
+        compactLayout: this.cfg.compactLayout,
+      });
+
+    const flushCornerResizeFrame = () => {
+      if (!activeCornerResize) return;
+      activeCornerResize.rafId = 0;
+      const step = computeCurrentCornerStep(activeCornerResize);
+      const topFloor = this.cfg.dragBarEnabled ? 22 : 4;
+      const nextPanelTop = Math.max(topFloor, step.bodyTop - activeCornerResize.imeExtraH);
+      panel.style.setProperty("width", `${step.targetWidth}px`, "important");
+      panel.style.setProperty("left", `${step.left}px`, "important");
+      panel.style.setProperty("top", `${nextPanelTop}px`, "important");
+      panel.style.removeProperty("transform");
+      kbRoot.style.setProperty("--kb-key-height", `${step.keyHeightPx}px`);
+      const spanRatio = computeTrackpadSpanRatio(step.targetWidth, activeCornerResize.vw);
+      kbRoot.style.setProperty("--kb-pad-span-pct", `${Number((spanRatio * 100).toFixed(2))}%`);
+      updateResizeHudText(step.widthPct, step.keyHeightPx);
+
+      this.cfg.widthPct = step.widthPct;
+      this.cfg.scale = step.scale;
+      this.cfg.keyHeightPx = step.keyHeightPx;
+      this.cfg.anchor = "custom";
+      this.cfg.layoutPreset = "custom";
+      this.cfg.customX = step.customX;
+      this.cfg.customY = step.customY;
+      this.liveCustomPos = { x: step.customX, y: step.customY };
+      this.reconcileAdaptiveQamLift(inst, doc, panel, true);
+    };
+
+    const beginCornerResize = (
+      corner: OskResizeCorner,
+      clientX: number,
+      clientY: number,
+      pointerId: number | null,
+      ev: Event,
+    ) => {
+      if (kbRoot.getAttribute("data-kb-resize-mode") !== "1") return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      clearResizeIdleTimer();
+      const rect = panel.getBoundingClientRect();
+      const vw = win.innerWidth || 854;
+      const vh = win.innerHeight || 534;
+      const sw = rect.width || panel.offsetWidth || 460;
+      const imeExtraH = measureOskImeExtraHeight(panel, this.cfg);
+      const startLeft = Math.round(rect.left);
+      const startBodyTop = Math.round(rect.top) + imeExtraH;
+      kbRoot.setAttribute("data-kb-dragging", "1");
+      activeCornerResize = {
+        corner,
+        pointerId,
+        startClientX: clientX,
+        startClientY: clientY,
+        latestClientX: clientX,
+        latestClientY: clientY,
+        vw,
+        vh,
+        startLeft,
+        startBodyTop,
+        startWidth: sw,
+        startWidthPct: this.cfg.widthPct,
+        startKeyHeightPx: this.cfg.keyHeightPx,
+        imeExtraH,
+        rafId: 0,
+      };
+      this.reconcileAdaptiveQamLift(inst, doc, panel, true);
+    };
+
+    const moveCornerResize = (clientX: number, clientY: number, ev: Event) => {
+      if (!activeCornerResize) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      activeCornerResize.latestClientX = clientX;
+      activeCornerResize.latestClientY = clientY;
+      if (!activeCornerResize.rafId) {
+        activeCornerResize.rafId = win.requestAnimationFrame(flushCornerResizeFrame);
+      }
+    };
+
+    const endCornerResize = () => {
+      if (!activeCornerResize) return;
+      if (activeCornerResize.rafId) {
+        win.cancelAnimationFrame(activeCornerResize.rafId);
+        activeCornerResize.rafId = 0;
+      }
+      const st = activeCornerResize;
+      activeCornerResize = undefined;
+      kbRoot.removeAttribute("data-kb-dragging");
+      const step = computeCurrentCornerStep(st);
+      this.cfg.widthPct = step.widthPct;
+      this.cfg.scale = step.scale;
+      this.cfg.keyHeightPx = step.keyHeightPx;
+      this.cfg.anchor = "custom";
+      this.cfg.layoutPreset = "custom";
+      this.cfg.customX = step.customX;
+      this.cfg.customY = step.customY;
+      this.liveCustomPos = undefined;
+
+      this.reconcileAll();
+      triggerKeyboardGeometryScan();
+      this.schedulePersist({
+        widthPct: step.widthPct,
+        scale: step.scale,
+        keyHeightPx: step.keyHeightPx,
+        anchor: "custom",
+        layoutPreset: "custom",
+        customX: step.customX,
+        customY: step.customY,
+      });
+      setResizeMode(true);
+    };
+
+    const bindCornerEvents = (handleEl: HTMLElement, corner: OskResizeCorner) => {
+      const onHPointerDown = (e: PointerEvent) => {
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        try {
+          handleEl.setPointerCapture?.(e.pointerId);
+        } catch {
+          /* ignore synthetic pointerId */
+        }
+        beginCornerResize(corner, e.clientX, e.clientY, e.pointerId, e);
+      };
+      const onHTouchStart = (e: TouchEvent) => {
+        if (activeCornerResize || e.touches.length !== 1) return;
+        beginCornerResize(corner, e.touches[0].clientX, e.touches[0].clientY, null, e);
+      };
+      handleEl.addEventListener("pointerdown", onHPointerDown, { capture: true });
+      handleEl.addEventListener("touchstart", onHTouchStart, { capture: true, passive: false });
+      return () => {
+        handleEl.removeEventListener("pointerdown", onHPointerDown, true);
+        handleEl.removeEventListener("touchstart", onHTouchStart, true);
+      };
+    };
+    const unbindBl = bindCornerEvents(handleBl, "bl");
+    const unbindBr = bindCornerEvents(handleBr, "br");
+
+    const onWinResizePointerMove = (e: PointerEvent) => {
+      if (!activeCornerResize) return;
+      if (activeCornerResize.pointerId !== null && e.pointerId !== activeCornerResize.pointerId) return;
+      moveCornerResize(e.clientX, e.clientY, e);
+    };
+    const onWinResizePointerUp = (e: PointerEvent) => {
+      if (!activeCornerResize) return;
+      if (activeCornerResize.pointerId !== null && e.pointerId !== activeCornerResize.pointerId) return;
+      endCornerResize();
+    };
+    const onWinResizeTouchMove = (e: TouchEvent) => {
+      if (!activeCornerResize || activeCornerResize.pointerId !== null || e.touches.length === 0) return;
+      moveCornerResize(e.touches[0].clientX, e.touches[0].clientY, e);
+    };
+    const onWinResizeTouchEnd = (e: TouchEvent) => {
+      if (!activeCornerResize || activeCornerResize.pointerId !== null) return;
+      if (e.touches.length === 0) endCornerResize();
+    };
+
+    // While unlocked in resize mode, tap on keycaps or outside panel cleanly locks back to typing without misfiring keys/swipes
+    const onPanelShieldCapture = (e: Event) => {
+      if (kbRoot.getAttribute("data-kb-resize-mode") !== "1" || activeCornerResize) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.(".kb-osk-dragbar, .kb-osk-resize-handle")) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.type === "pointerdown" || e.type === "touchstart" || e.type === "mousedown") {
+        setResizeMode(false);
+      }
+    };
+    const onDocOutsideCapture = (e: Event) => {
+      if (kbRoot.getAttribute("data-kb-resize-mode") !== "1" || activeCornerResize) return;
+      const target = e.target as Node | null;
+      if (target && panel.contains(target)) return;
+      setResizeMode(false);
+    };
+
+    panel.addEventListener("pointerdown", onPanelShieldCapture, true);
+    panel.addEventListener("touchstart", onPanelShieldCapture, { capture: true, passive: false });
+    panel.addEventListener("mousedown", onPanelShieldCapture, true);
+    panel.addEventListener("click", onPanelShieldCapture, true);
+    doc.addEventListener("pointerdown", onDocOutsideCapture, true);
+    doc.addEventListener("touchstart", onDocOutsideCapture, true);
+
+    win.addEventListener("pointermove", onWinResizePointerMove, { capture: true });
+    win.addEventListener("pointerup", onWinResizePointerUp, true);
+    win.addEventListener("pointercancel", onWinResizePointerUp, true);
+    win.addEventListener("touchmove", onWinResizeTouchMove, { capture: true, passive: false });
+    win.addEventListener("touchend", onWinResizeTouchEnd, true);
+    win.addEventListener("touchcancel", onWinResizeTouchEnd, true);
+
     bar.addEventListener("pointerdown", onPointerDown, { capture: true });
     win.addEventListener("pointermove", onPointerMove, { capture: true });
     win.addEventListener("pointerup", onPointerUp, true);
@@ -2085,14 +2412,38 @@ export class OskAppearanceController {
     bar.addEventListener("mousedown", onMouseDown, { capture: true });
     win.addEventListener("mousemove", onMouseMove, true);
     win.addEventListener("mouseup", onMouseUp, true);
-    win.addEventListener("blur", endDrag);
+    const onWinBlurAll = () => {
+      endDrag();
+      endCornerResize();
+    };
+    win.addEventListener("blur", onWinBlurAll);
 
     this.dragCleanups.set(panel, () => {
-      if (dragState?.rafId) {
-        win.cancelAnimationFrame(dragState.rafId);
-      }
+      clearHoldUnlockTimer();
+      clearResizeIdleTimer();
+      if (dragState?.rafId) win.cancelAnimationFrame(dragState.rafId);
+      if (activeCornerResize?.rafId) win.cancelAnimationFrame(activeCornerResize.rafId);
       dragState = undefined;
+      activeCornerResize = undefined;
       kbRoot.removeAttribute("data-kb-dragging");
+      kbRoot.removeAttribute("data-kb-resize-mode");
+      unbindBl();
+      unbindBr();
+      resizeBtn.removeEventListener("pointerdown", onResizeBtnTap, true);
+      resizeBtn.removeEventListener("touchstart", onResizeBtnTap, true);
+      resizeBtn.removeEventListener("mousedown", onResizeBtnTap, true);
+      panel.removeEventListener("pointerdown", onPanelShieldCapture, true);
+      panel.removeEventListener("touchstart", onPanelShieldCapture, true);
+      panel.removeEventListener("mousedown", onPanelShieldCapture, true);
+      panel.removeEventListener("click", onPanelShieldCapture, true);
+      doc.removeEventListener("pointerdown", onDocOutsideCapture, true);
+      doc.removeEventListener("touchstart", onDocOutsideCapture, true);
+      win.removeEventListener("pointermove", onWinResizePointerMove, true);
+      win.removeEventListener("pointerup", onWinResizePointerUp, true);
+      win.removeEventListener("pointercancel", onWinResizePointerUp, true);
+      win.removeEventListener("touchmove", onWinResizeTouchMove, true);
+      win.removeEventListener("touchend", onWinResizeTouchEnd, true);
+      win.removeEventListener("touchcancel", onWinResizeTouchEnd, true);
       bar.removeEventListener("pointerdown", onPointerDown, true);
       win.removeEventListener("pointermove", onPointerMove, true);
       win.removeEventListener("pointerup", onPointerUp, true);
@@ -2104,7 +2455,7 @@ export class OskAppearanceController {
       bar.removeEventListener("mousedown", onMouseDown, true);
       win.removeEventListener("mousemove", onMouseMove, true);
       win.removeEventListener("mouseup", onMouseUp, true);
-      win.removeEventListener("blur", endDrag);
+      win.removeEventListener("blur", onWinBlurAll);
     });
   }
 
@@ -2300,8 +2651,9 @@ export class OskAppearanceController {
         const panel = this.findPanel(kbRoot);
         if (!panel) continue;
         activePanel = panel;
-        if (!isSteamVkmShowing(winVkm) && kbRoot.getAttribute("data-kb-dragging") === "1") {
-          kbRoot.removeAttribute("data-kb-dragging");
+        if (!isSteamVkmShowing(winVkm)) {
+          if (kbRoot.getAttribute("data-kb-dragging") === "1") kbRoot.removeAttribute("data-kb-dragging");
+          if (kbRoot.getAttribute("data-kb-resize-mode") === "1") kbRoot.removeAttribute("data-kb-resize-mode");
         }
 
         kbRoot.setAttribute("data-kb-styled", "1");

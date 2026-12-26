@@ -361,6 +361,13 @@ impl CoreDaemon {
                         "count": count,
                     }));
                 }
+                LanInputWorkerEvent::ConfigUpdated { session_id } => {
+                    self.voice.on_reload_state(&self.paths);
+                    self.broadcast_event_json(&json!({
+                        "event": "lan_config_updated",
+                        "sessionId": session_id,
+                    }));
+                }
             }
         }
     }
@@ -1391,7 +1398,7 @@ impl CoreDaemon {
                 let ttl = req.get("ttlSeconds").and_then(Value::as_u64).unwrap_or(600);
                 let locale = req.get("locale").and_then(Value::as_str).unwrap_or("zh-cn");
                 let local_only = req.get("bindLocalOnly").and_then(Value::as_bool).unwrap_or(false);
-                let status = self.lan_input.start(local_only, ttl, locale);
+                let status = self.lan_input.start(&self.paths, local_only, ttl, locale);
                 self.broadcast_event_json(&json!({
                     "event": "lan_input_state",
                     "state": status,

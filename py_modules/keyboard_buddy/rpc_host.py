@@ -29,10 +29,12 @@ class HostContext:
         plugin_dir: Path,
         data_dir_override: Path | None = None,
         ensure_daemon_hook: Callable[[KBPaths], Any] | None = None,
+        state_getter: Callable[[], Any] | None = None,
     ):
         self.plugin_dir: Path = plugin_dir
         self.data_dir_override: Path | None = data_dir_override
         self._ensure_daemon_hook = ensure_daemon_hook
+        self._state_getter = state_getter
         self.task: dict[str, Any] = {
             "status": "idle",
             "phase": "",
@@ -188,6 +190,8 @@ class HostContext:
                             await self.emit_lan_input_state(st_obj)
                     elif evt.get("event") == "lan_input_action":
                         await self.emit_lan_input_action(evt)
+                    elif evt.get("event") == "lan_config_updated":
+                        await self.emit_lan_config()
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -229,6 +233,17 @@ class HostContext:
             import decky  # type: ignore[import-not-found]
 
             await decky.emit("kb_lan_input_action", payload)
+        except Exception:
+            pass
+
+    async def emit_lan_config(self) -> None:
+        if self._state_getter is None:
+            return
+        try:
+            st = await self._state_getter()
+            import decky  # type: ignore[import-not-found]
+
+            await decky.emit("kb_lan_config", st)
         except Exception:
             pass
 

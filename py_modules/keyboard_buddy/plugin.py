@@ -19,7 +19,7 @@ class Plugin:
         self._host = HostContext(
             plugin_dir=resolved_dir,
             data_dir_override=data_dir,
-            ensure_daemon_hook=lambda p: self._ensure_core_daemon(p),
+            ensure_daemon_hook=lambda p: self._ensure_core_daemon(p), state_getter=lambda: self.get_state(),
         )
 
     async def _ensure_core_daemon(self, paths: KBPaths) -> bool:

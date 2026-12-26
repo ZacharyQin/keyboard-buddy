@@ -174,8 +174,11 @@ export function QuickPanel() {
                 <span className="kb-qam-qr-pill">
                   {isQrConnected ? t("qamQrLive") : t("qamQrScan")} · {formatTtl(lanSession.remainingSeconds)}
                 </span>
-                <div className="kb-qam-qr-addr">
-                  {lanSession.lanIp}:{lanSession.port}
+                <div className="kb-qam-qr-pin-row">
+                  {lanSession.pin && <span className="kb-qam-qr-pin">PIN {lanSession.pin}</span>}
+                  <div className="kb-qam-qr-addr">
+                    {lanSession.lanIp}:{lanSession.port}
+                  </div>
                 </div>
               </div>
             </div>

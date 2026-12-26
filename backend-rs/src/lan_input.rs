@@ -1,4 +1,6 @@
-use serde_json::{Value, json};
+use crate::lan_input_page::{render_companion_html, render_pin_gate_html};
+use crate::paths::{KBPaths, atomic_write_bytes, load_state};
+use serde_json::{Map, Value, json};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
@@ -12,6 +14,7 @@ const DEFAULT_TTL_SECS: u64 = 600;
 const MIN_TTL_SECS: u64 = 15;
 const MAX_TTL_SECS: u64 = 3600;
 const MAX_CONCURRENT_CONNS: usize = 6;
+const MAX_PIN_ATTEMPTS: usize = 5;
 const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 
@@ -27,6 +30,9 @@ const ALLOWED_KEYS: &[&str] = &[
     "Home",
     "End",
 ];
+
+const VALID_THEMES: &[&str] = &["native-compat", "kb-slate-glass", "custom"];
+const VALID_PRESETS: &[&str] = &["native-docked", "phone-compact", "balanced-float", "custom"];
 
 #[derive(Debug, Clone)]
 pub enum LanInputWorkerEvent {
@@ -44,6 +50,9 @@ pub enum LanInputWorkerEvent {
         session_id: u64,
         key: String,
         count: u32,
+    },
+    ConfigUpdated {
+        session_id: u64,
     },
     Expired {
         session_id: u64,
@@ -130,12 +139,26 @@ fn random_token_128() -> String {
     format!("{nanos:032x}")
 }
 
+fn random_pin_4() -> String {
+    let mut bytes = [0u8; 4];
+    if let Ok(mut f) = File::open("/dev/urandom")
+        && f.read_exact(&mut bytes).is_ok()
+    {
+        let v = 1000 + (u32::from_le_bytes(bytes) % 9000);
+        return format!("{v:04}");
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    format!("{:04}", 1000 + (nanos % 9000))
+}
+
 fn rank_ipv4(ip: Ipv4Addr) -> u8 {
     let oct = ip.octets();
     if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() {
         return 0;
     }
-    // RFC1918 LAN addresses get top priority
     if oct[0] == 192 && oct[1] == 168 {
         return 5;
     }
@@ -145,7 +168,6 @@ fn rank_ipv4(ip: Ipv4Addr) -> u8 {
     if oct[0] == 172 && (16..=31).contains(&oct[1]) {
         return 4;
     }
-    // Tailscale / CGNAT mesh fallback
     if oct[0] == 100 && (64..=127).contains(&oct[1]) {
         return 2;
     }
@@ -194,9 +216,285 @@ pub fn detect_lan_ipv4() -> Ipv4Addr {
     enumerate_lan_ipv4_via_ifaddrs().unwrap_or(Ipv4Addr::LOCALHOST)
 }
 
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Strictly non-secret remote tuner snapshot. Never reads `voice-secret.json` or exposes endpoints/keys.
+pub fn read_safe_remote_config(paths: &KBPaths) -> Value {
+    let st = load_state(paths);
+    let app = st.get("appearance").and_then(Value::as_object);
+    let floating = app.and_then(|a| a.get("floating")).and_then(Value::as_bool).unwrap_or(false);
+    let compact = app.and_then(|a| a.get("compactLayout")).and_then(Value::as_bool).unwrap_or(false);
+    let raw_preset = app
+        .and_then(|a| a.get("layoutPreset"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let preset = if VALID_PRESETS.contains(&raw_preset) {
+        raw_preset
+    } else if floating && compact {
+        "phone-compact"
+    } else if floating {
+        "balanced-float"
+    } else {
+        "native-docked"
+    };
+    let width_pct = app
+        .and_then(|a| a.get("widthPct"))
+        .and_then(Value::as_i64)
+        .unwrap_or(100)
+        .clamp(44, 100);
+    let key_height_px = app
+        .and_then(|a| a.get("keyHeightPx"))
+        .and_then(Value::as_i64)
+        .unwrap_or(44)
+        .clamp(30, 54);
+    let bg_opacity = round2(
+        app.and_then(|a| a.get("bgOpacity"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0)
+            .clamp(0.05, 1.0),
+    );
+    let key_opacity = round2(
+        app.and_then(|a| a.get("keyOpacity"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0)
+            .clamp(0.15, 1.0),
+    );
+    let raw_theme = app
+        .and_then(|a| a.get("themeId"))
+        .and_then(Value::as_str)
+        .unwrap_or("native-compat");
+    let theme_id = if VALID_THEMES.contains(&raw_theme) {
+        raw_theme
+    } else {
+        "native-compat"
+    };
+
+    let swipe_enabled = st.get("swipeEnabled").and_then(Value::as_bool).unwrap_or(false);
+    let space_cursor_enabled = st
+        .get("cursor")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("spaceCursorEnabled"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            st.get("voice")
+                .and_then(Value::as_object)
+                .and_then(|v| v.get("spaceCursorEnabled"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(true);
+    let voice_enabled = st
+        .get("voice")
+        .and_then(Value::as_object)
+        .and_then(|v| v.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    json!({
+        "appearance": {
+            "floating": floating,
+            "layoutPreset": preset,
+            "compactLayout": compact,
+            "widthPct": width_pct,
+            "keyHeightPx": key_height_px,
+            "bgOpacity": bg_opacity,
+            "keyOpacity": key_opacity,
+            "themeId": theme_id,
+        },
+        "pillars": {
+            "swipeEnabled": swipe_enabled,
+            "spaceCursorEnabled": space_cursor_enabled,
+            "voiceEnabled": voice_enabled,
+        }
+    })
+}
+
+fn apply_preset_to_appearance(app: &mut Map<String, Value>, preset: &str) {
+    match preset {
+        "phone-compact" => {
+            app.insert("enabled".into(), json!(true));
+            app.insert("floating".into(), json!(true));
+            app.insert("layoutPreset".into(), json!("phone-compact"));
+            app.insert("compactLayout".into(), json!(true));
+            app.insert("passiveTouchFocus".into(), json!(true));
+            app.insert("widthPct".into(), json!(54));
+            app.insert("scale".into(), json!(0.54));
+            app.insert("keyHeightPx".into(), json!(42));
+            app.insert("keyRadiusPx".into(), json!(9));
+            app.insert("keyGapPx".into(), json!(4));
+            app.insert("backdropBlurPx".into(), json!(12));
+            app.insert("bgOpacity".into(), json!(0.92));
+            app.insert("keyOpacity".into(), json!(0.94));
+        }
+        "balanced-float" => {
+            app.insert("enabled".into(), json!(true));
+            app.insert("floating".into(), json!(true));
+            app.insert("layoutPreset".into(), json!("balanced-float"));
+            app.insert("compactLayout".into(), json!(false));
+            app.insert("passiveTouchFocus".into(), json!(true));
+            app.insert("widthPct".into(), json!(76));
+            app.insert("scale".into(), json!(0.76));
+            app.insert("keyHeightPx".into(), json!(40));
+            app.insert("keyRadiusPx".into(), json!(8));
+            app.insert("keyGapPx".into(), json!(3));
+            app.insert("backdropBlurPx".into(), json!(12));
+            app.insert("bgOpacity".into(), json!(0.92));
+            app.insert("keyOpacity".into(), json!(0.94));
+        }
+        "native-docked" => {
+            app.insert("enabled".into(), json!(true));
+            app.insert("floating".into(), json!(false));
+            app.insert("layoutPreset".into(), json!("native-docked"));
+            app.insert("compactLayout".into(), json!(false));
+            app.insert("widthPct".into(), json!(100));
+            app.insert("scale".into(), json!(1.0));
+            app.insert("keyHeightPx".into(), json!(44));
+            app.insert("themeId".into(), json!("native-compat"));
+            app.insert("keyRadiusPx".into(), json!(0));
+            app.insert("keyGapPx".into(), json!(3));
+            app.insert("backdropBlurPx".into(), json!(0));
+            app.insert("bgOpacity".into(), json!(1.0));
+            app.insert("keyOpacity".into(), json!(1.0));
+        }
+        _ => {}
+    }
+}
+
+/// Applies strictly whitelisted non-sensitive tuner fields to `state.json`.
+/// Rejects or ignores any secret/network fields (`apiKey`, `baseUrl`, `cdnBaseUrl`, etc.).
+pub fn apply_safe_remote_config_patch(paths: &KBPaths, body: &Value) -> Result<Value, String> {
+    let obj = body.as_object().ok_or_else(|| "Patch must be a JSON object".to_string())?;
+    let mut st = load_state(paths);
+    let mut changed = false;
+
+    let mut app_map = st
+        .get("appearance")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    app_map.entry("enabled".to_string()).or_insert_with(|| json!(true));
+
+    if let Some(preset) = obj.get("preset").and_then(Value::as_str)
+        && matches!(preset, "phone-compact" | "balanced-float" | "native-docked")
+    {
+        apply_preset_to_appearance(&mut app_map, preset);
+        changed = true;
+    }
+
+    if let Some(ap) = obj.get("appearance").and_then(Value::as_object) {
+        if let Some(preset) = ap.get("layoutPreset").and_then(Value::as_str)
+            && matches!(preset, "phone-compact" | "balanced-float" | "native-docked")
+        {
+            apply_preset_to_appearance(&mut app_map, preset);
+            changed = true;
+        }
+        if let Some(fl) = ap.get("floating").and_then(Value::as_bool) {
+            app_map.insert("floating".into(), json!(fl));
+            if fl {
+                app_map.insert("enabled".into(), json!(true));
+                app_map.insert("passiveTouchFocus".into(), json!(true));
+            } else {
+                app_map.insert("layoutPreset".into(), json!("native-docked"));
+            }
+            changed = true;
+        }
+        if let Some(cl) = ap.get("compactLayout").and_then(Value::as_bool) {
+            app_map.insert("compactLayout".into(), json!(cl));
+            changed = true;
+        }
+        if let Some(w) = ap.get("widthPct").and_then(Value::as_f64)
+            && w.is_finite()
+        {
+            let wc = (w.round() as i64).clamp(44, 100);
+            app_map.insert("floating".into(), json!(true));
+            app_map.insert("enabled".into(), json!(true));
+            app_map.insert("widthPct".into(), json!(wc));
+            app_map.insert("scale".into(), json!(round2(wc as f64 / 100.0)));
+            app_map.insert("layoutPreset".into(), json!("custom"));
+            changed = true;
+        }
+        if let Some(kh) = ap.get("keyHeightPx").and_then(Value::as_f64)
+            && kh.is_finite()
+        {
+            let khc = (kh.round() as i64).clamp(30, 54);
+            app_map.insert("keyHeightPx".into(), json!(khc));
+            if app_map.get("floating").and_then(Value::as_bool).unwrap_or(false) {
+                app_map.insert("layoutPreset".into(), json!("custom"));
+            }
+            changed = true;
+        }
+        if let Some(bg) = ap.get("bgOpacity").and_then(Value::as_f64)
+            && bg.is_finite()
+        {
+            app_map.insert("bgOpacity".into(), json!(round2(bg.clamp(0.05, 1.0))));
+            changed = true;
+        }
+        if let Some(ko) = ap.get("keyOpacity").and_then(Value::as_f64)
+            && ko.is_finite()
+        {
+            app_map.insert("keyOpacity".into(), json!(round2(ko.clamp(0.15, 1.0))));
+            changed = true;
+        }
+        if let Some(th) = ap.get("themeId").and_then(Value::as_str)
+            && VALID_THEMES.contains(&th)
+        {
+            app_map.insert("themeId".into(), json!(th));
+            changed = true;
+        }
+    }
+
+    if changed {
+        st.insert("appearance".into(), Value::Object(app_map));
+    }
+
+    if let Some(pil) = obj.get("pillars").and_then(Value::as_object) {
+        if let Some(sw) = pil.get("swipeEnabled").and_then(Value::as_bool) {
+            st.insert("swipeEnabled".into(), json!(sw));
+            changed = true;
+        }
+        if let Some(sc) = pil.get("spaceCursorEnabled").and_then(Value::as_bool) {
+            let mut cur_map = st
+                .get("cursor")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            cur_map.insert("spaceCursorEnabled".into(), json!(sc));
+            st.insert("cursor".into(), Value::Object(cur_map));
+            if let Some(Value::Object(vm)) = st.get_mut("voice") {
+                vm.remove("spaceCursorEnabled");
+            }
+            changed = true;
+        }
+        if let Some(ve) = pil.get("voiceEnabled").and_then(Value::as_bool) {
+            let mut v_map = st
+                .get("voice")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            v_map.insert("enabled".into(), json!(ve));
+            st.insert("voice".into(), Value::Object(v_map));
+            changed = true;
+        }
+    }
+
+    if changed {
+        let epoch = st.get("reloadEpoch").and_then(Value::as_i64).unwrap_or(0) + 1;
+        st.insert("reloadEpoch".into(), json!(epoch));
+        let bytes = serde_json::to_vec_pretty(&Value::Object(st))
+            .map_err(|e| format!("Failed to encode state: {e}"))?;
+        atomic_write_bytes(&paths.state_file(), &bytes, 0o600)
+            .map_err(|e| format!("Failed to write state: {e}"))?;
+    }
+
+    Ok(read_safe_remote_config(paths))
+}
+
 struct ActiveLanSession {
     session_id: u64,
     url: String,
+    pin: String,
+    pin_url: String,
     lan_ip: String,
     port: u16,
     locale: String,
@@ -204,6 +502,7 @@ struct ActiveLanSession {
     started_at: Instant,
     deadline_offset_ms: Arc<AtomicU64>,
     peer_connected: Arc<AtomicBool>,
+    pin_locked: Arc<AtomicBool>,
     ops_count: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -228,6 +527,9 @@ impl ActiveLanSession {
             "active": !self.is_expired(),
             "sessionId": self.session_id,
             "url": self.url,
+            "pin": self.pin,
+            "pinUrl": self.pin_url,
+            "pinLocked": self.pin_locked.load(Ordering::Acquire),
             "lanIp": self.lan_ip,
             "port": self.port,
             "locale": self.locale,
@@ -282,12 +584,28 @@ impl LanInputEngine {
         self.wake.as_ref().map(|w| w.read_fd)
     }
 
+    pub fn drain_events(&self) -> Vec<LanInputWorkerEvent> {
+        if let Some(w) = self.wake.as_ref() {
+            w.drain();
+        }
+        let mut out = Vec::new();
+        if let Ok(rx) = self.rx.lock() {
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
     pub fn inactive_json() -> Value {
         json!({
             "ok": true,
             "active": false,
             "sessionId": 0,
             "url": "",
+            "pin": "",
+            "pinUrl": "",
+            "pinLocked": false,
             "lanIp": "",
             "port": 0,
             "locale": "zh-cn",
@@ -320,7 +638,13 @@ impl LanInputEngine {
         Self::inactive_json()
     }
 
-    pub fn start(&mut self, bind_local_only: bool, ttl_seconds: u64, locale: &str) -> Value {
+    pub fn start(
+        &mut self,
+        paths: &KBPaths,
+        bind_local_only: bool,
+        ttl_seconds: u64,
+        locale: &str,
+    ) -> Value {
         self.stop();
         let bind_addr = if bind_local_only { "127.0.0.1:0" } else { "0.0.0.0:0" };
         let listener = match TcpListener::bind(bind_addr) {
@@ -364,7 +688,9 @@ impl LanInputEngine {
         let ttl = ttl_seconds.clamp(MIN_TTL_SECS, MAX_TTL_SECS);
         let ttl_ms = ttl * 1000;
         let token = random_token_128();
+        let pin = random_pin_4();
         let url = format!("http://{lan_ip}:{port}/i/{token}");
+        let pin_url = format!("http://{lan_ip}:{port}/");
 
         let session_id = self.next_session_id;
         self.next_session_id += 1;
@@ -372,16 +698,24 @@ impl LanInputEngine {
         let started_at = Instant::now();
         let deadline_offset_ms = Arc::new(AtomicU64::new(ttl_ms));
         let peer_connected = Arc::new(AtomicBool::new(false));
+        let pin_locked = Arc::new(AtomicBool::new(false));
+        let pin_fails = Arc::new(AtomicUsize::new(0));
         let ops_count = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let active_conns = Arc::new(AtomicUsize::new(0));
+        let cfg_lock = Arc::new(Mutex::new(()));
 
-        let html_bytes = Arc::new(render_mobile_companion_html(&token, &norm_locale).into_bytes());
+        let html_bytes = Arc::new(render_companion_html(&token, &norm_locale).into_bytes());
+        let pin_html_bytes = Arc::new(render_pin_gate_html(&norm_locale).into_bytes());
         let token_arc = Arc::new(token);
+        let pin_arc = Arc::new(pin.clone());
+        let paths_arc = Arc::new(paths.clone());
 
         let th_stop = stop.clone();
         let th_dl = deadline_offset_ms.clone();
         let th_peer = peer_connected.clone();
+        let th_pin_locked = pin_locked.clone();
+        let th_pin_fails = pin_fails.clone();
         let th_ops = ops_count.clone();
         let th_tx = self.tx.clone();
         let th_wake = self.wake.clone();
@@ -414,30 +748,28 @@ impl LanInputEngine {
                             );
                             continue;
                         }
-                        let c_stop = th_stop.clone();
-                        let c_dl = th_dl.clone();
-                        let c_peer = th_peer.clone();
-                        let c_ops = th_ops.clone();
-                        let c_tok = token_arc.clone();
-                        let c_html = html_bytes.clone();
+                        let ctx = ClientCtx {
+                            session_id,
+                            started_at,
+                            ttl_ms,
+                            token: token_arc.clone(),
+                            pin: pin_arc.clone(),
+                            paths: paths_arc.clone(),
+                            cfg_lock: cfg_lock.clone(),
+                            html: html_bytes.clone(),
+                            pin_html: pin_html_bytes.clone(),
+                            stop: th_stop.clone(),
+                            deadline_offset_ms: th_dl.clone(),
+                            peer_connected: th_peer.clone(),
+                            pin_locked: th_pin_locked.clone(),
+                            pin_fails: th_pin_fails.clone(),
+                            ops_count: th_ops.clone(),
+                            tx: th_tx.clone(),
+                            wake: th_wake.clone(),
+                        };
                         let c_conns = active_conns.clone();
-                        let c_tx = th_tx.clone();
-                        let c_wake = th_wake.clone();
                         workers.push(thread::spawn(move || {
-                            handle_lan_client(
-                                stream,
-                                session_id,
-                                started_at,
-                                ttl_ms,
-                                &c_tok,
-                                &c_html,
-                                &c_stop,
-                                &c_dl,
-                                &c_peer,
-                                &c_ops,
-                                &c_tx,
-                                c_wake.as_deref(),
-                            );
+                            handle_lan_client(stream, &ctx);
                             c_conns.fetch_sub(1, Ordering::AcqRel);
                         }));
                     }
@@ -463,6 +795,8 @@ impl LanInputEngine {
         let sess = ActiveLanSession {
             session_id,
             url,
+            pin,
+            pin_url,
             lan_ip: lan_ip.to_string(),
             port,
             locale: norm_locale,
@@ -470,6 +804,7 @@ impl LanInputEngine {
             started_at,
             deadline_offset_ms,
             peer_connected,
+            pin_locked,
             ops_count,
             stop,
             handle: Some(handle),
@@ -478,25 +813,26 @@ impl LanInputEngine {
         self.active = Some(sess);
         status
     }
+}
 
-    pub fn drain_events(&mut self) -> Vec<LanInputWorkerEvent> {
-        if let Some(w) = self.wake.as_ref() {
-            w.drain();
-        }
-        let mut out = Vec::new();
-        if let Ok(rx) = self.rx.lock() {
-            while let Ok(ev) = rx.try_recv() {
-                out.push(ev);
-            }
-        }
-        if let Some(sess) = self.active.as_ref()
-            && sess.is_expired()
-            && let Some(mut old) = self.active.take()
-        {
-            old.shutdown();
-        }
-        out
-    }
+struct ClientCtx {
+    session_id: u64,
+    started_at: Instant,
+    ttl_ms: u64,
+    token: Arc<String>,
+    pin: Arc<String>,
+    paths: Arc<KBPaths>,
+    cfg_lock: Arc<Mutex<()>>,
+    html: Arc<Vec<u8>>,
+    pin_html: Arc<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+    deadline_offset_ms: Arc<AtomicU64>,
+    peer_connected: Arc<AtomicBool>,
+    pin_locked: Arc<AtomicBool>,
+    pin_fails: Arc<AtomicUsize>,
+    ops_count: Arc<AtomicU64>,
+    tx: mpsc::Sender<LanInputWorkerEvent>,
+    wake: Option<Arc<WakePipe>>,
 }
 
 fn write_http_response(
@@ -506,792 +842,448 @@ fn write_http_response(
     keep_alive: bool,
     body: &[u8],
 ) -> std::io::Result<()> {
-    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: {conn}\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: {conn_hdr}\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
     stream.flush()
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|idx| idx + 4)
+struct ParsedHttpReq {
+    method: String,
+    path: String,
+    keep_alive: bool,
+    body: Vec<u8>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_lan_client(
-    mut stream: TcpStream,
-    session_id: u64,
-    started_at: Instant,
-    ttl_ms: u64,
-    expected_token: &str,
-    html_bytes: &[u8],
+fn read_next_http_request(
+    stream: &mut TcpStream,
+    carry: &mut Vec<u8>,
     stop: &AtomicBool,
-    deadline_offset_ms: &AtomicU64,
-    peer_connected: &AtomicBool,
-    ops_count: &AtomicU64,
-    tx: &mpsc::Sender<LanInputWorkerEvent>,
-    wake: Option<&WakePipe>,
-) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-    let page_path = format!("/i/{expected_token}");
-    let act_path = format!("/i/{expected_token}/act");
-
-    let mut buf: Vec<u8> = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-
-    for _req_num in 0..16_384 {
-        if stop.load(Ordering::Acquire) {
-            break;
+) -> Option<ParsedHttpReq> {
+    let idle_deadline = Instant::now() + Duration::from_secs(45);
+    let hdr_end = loop {
+        if let Some(pos) = carry.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
         }
-        // Read until \r\n\r\n
-        let header_end = loop {
-            if let Some(pos) = find_header_end(&buf) {
-                break Some(pos);
-            }
-            if buf.len() >= MAX_HTTP_HEADER_BYTES {
-                let _ = write_http_response(&mut stream, "431 Request Header Fields Too Large", "text/plain", false, b"Header too large");
-                return;
-            }
-            match stream.read(&mut chunk) {
-                Ok(0) => return,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(_) => return,
-            }
-        };
-        let Some(hend) = header_end else { return };
-        if stop.load(Ordering::Acquire) {
-            return;
+        if carry.len() > MAX_HTTP_HEADER_BYTES || stop.load(Ordering::Acquire) {
+            return None;
         }
-
-        let header_str = match std::str::from_utf8(&buf[..hend]) {
-            Ok(s) => s,
-            Err(_) => {
-                let _ = write_http_response(&mut stream, "400 Bad Request", "text/plain", false, b"Invalid header");
-                return;
-            }
-        };
-
-        let mut lines = header_str.split("\r\n");
-        let req_line = lines.next().unwrap_or("");
-        let mut parts = req_line.split_whitespace();
-        let method = parts.next().unwrap_or("");
-        let raw_target = parts.next().unwrap_or("");
-        let http_ver = parts.next().unwrap_or("HTTP/1.1");
-        let path_only = raw_target.split('?').next().unwrap_or("");
-
-        let mut content_len: usize = 0;
-        let mut client_wants_close = http_ver.eq_ignore_ascii_case("HTTP/1.0");
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let k_trim = k.trim();
-                let v_trim = v.trim();
-                if k_trim.eq_ignore_ascii_case("content-length") {
-                    content_len = v_trim.parse::<usize>().unwrap_or(0);
-                } else if k_trim.eq_ignore_ascii_case("connection") {
-                    if v_trim.eq_ignore_ascii_case("close") {
-                        client_wants_close = true;
-                    } else if v_trim.eq_ignore_ascii_case("keep-alive") {
-                        client_wants_close = false;
-                    }
-                }
-            }
+        if Instant::now() >= idle_deadline {
+            return None;
         }
-
-        let method_owned = method.to_string();
-        let path_owned = path_only.to_string();
-
-        if content_len > MAX_HTTP_BODY_BYTES {
-            let _ = write_http_response(&mut stream, "413 Payload Too Large", "text/plain", false, b"Payload too large");
-            return;
-        }
-
-        let total_needed = hend + content_len;
-        while buf.len() < total_needed {
-            match stream.read(&mut chunk) {
-                Ok(0) => return,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(_) => return,
-            }
-        }
-        let body_bytes = buf[hend..total_needed].to_vec();
-        buf.drain(..total_needed);
-
-        let elapsed_ms = started_at.elapsed().as_millis() as u64;
-        if elapsed_ms >= deadline_offset_ms.load(Ordering::Acquire) {
-            let _ = write_http_response(&mut stream, "410 Gone", "text/plain", false, b"Session expired");
-            return;
-        }
-
-        let is_page = ct_eq(path_owned.as_bytes(), page_path.as_bytes());
-        let is_act = ct_eq(path_owned.as_bytes(), act_path.as_bytes());
-
-        if !is_page && !is_act {
-            let _ = write_http_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", false, b"Not Found");
-            return;
-        }
-
-        // Refresh rolling idle TTL on every authenticated hit
-        let next_dl = elapsed_ms.saturating_add(ttl_ms);
-        deadline_offset_ms.store(next_dl, Ordering::Release);
-        let keep_alive = !client_wants_close;
-
-        if is_page {
-            if method_owned != "GET" && method_owned != "HEAD" {
-                let _ = write_http_response(&mut stream, "405 Method Not Allowed", "text/plain", false, b"Method Not Allowed");
-                return;
-            }
-            if !peer_connected.swap(true, Ordering::AcqRel) {
-                let _ = tx.send(LanInputWorkerEvent::PeerState {
-                    session_id,
-                    peer_connected: true,
-                });
-                if let Some(w) = wake {
-                    w.notify();
-                }
-            }
-            let payload = if method_owned == "HEAD" { &[][..] } else { html_bytes };
-            if write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", keep_alive, payload).is_err() || !keep_alive {
-                return;
-            }
-            continue;
-        }
-
-        // POST /i/{token}/act
-        if method_owned != "POST" {
-            let _ = write_http_response(&mut stream, "405 Method Not Allowed", "text/plain", false, b"Method Not Allowed");
-            return;
-        }
-
-        let parsed: Value = match serde_json::from_slice(&body_bytes) {
-            Ok(v) => v,
-            Err(_) => {
-                let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", keep_alive, br#"{"ok":false,"error":"invalid_json"}"#);
-                if !keep_alive {
-                    return;
+        let mut tmp = [0u8; 2048];
+        match stream.read(&mut tmp) {
+            Ok(0) => return None,
+            Ok(n) => carry.extend_from_slice(&tmp[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if stop.load(Ordering::Acquire) {
+                    return None;
                 }
                 continue;
             }
-        };
+            Err(_) => return None,
+        }
+    };
 
-        let op = parsed.get("op").and_then(Value::as_str).unwrap_or("");
-        let mut resp_ok = true;
-        match op {
-            "hello" => {
-                if !peer_connected.swap(true, Ordering::AcqRel) {
-                    let _ = tx.send(LanInputWorkerEvent::PeerState {
-                        session_id,
-                        peer_connected: true,
-                    });
-                    if let Some(w) = wake {
-                        w.notify();
-                    }
+    let hdr_str = std::str::from_utf8(&carry[..hdr_end]).ok()?.to_string();
+    let mut lines = hdr_str.split("\r\n");
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let raw_target = parts.next()?;
+    let version = parts.next().unwrap_or("HTTP/1.1");
+    let path = raw_target.split('?').next().unwrap_or(raw_target).to_string();
+
+    let mut content_len = 0usize;
+    let mut keep_alive = version.eq_ignore_ascii_case("HTTP/1.1");
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.eq_ignore_ascii_case("content-length") {
+                content_len = vt.parse::<usize>().ok()?;
+                if content_len > MAX_HTTP_BODY_BYTES {
+                    return None;
                 }
-            }
-            "bye" => {
-                if peer_connected.swap(false, Ordering::AcqRel) {
-                    let _ = tx.send(LanInputWorkerEvent::PeerState {
-                        session_id,
-                        peer_connected: false,
-                    });
-                    if let Some(w) = wake {
-                        w.notify();
-                    }
+            } else if kt.eq_ignore_ascii_case("connection") {
+                if vt.to_ascii_lowercase().contains("close") {
+                    keep_alive = false;
+                } else if vt.to_ascii_lowercase().contains("keep-alive") {
+                    keep_alive = true;
                 }
-            }
-            "delta" => {
-                if !peer_connected.swap(true, Ordering::AcqRel) {
-                    let _ = tx.send(LanInputWorkerEvent::PeerState {
-                        session_id,
-                        peer_connected: true,
-                    });
-                }
-                let bs = parsed.get("bs").and_then(Value::as_u64).unwrap_or(0).min(512) as u32;
-                let text = parsed.get("text").and_then(Value::as_str).unwrap_or("").to_string();
-                let sensitive = parsed.get("sensitive").and_then(Value::as_bool).unwrap_or(false);
-                if bs > 0 || !text.is_empty() {
-                    ops_count.fetch_add(1, Ordering::AcqRel);
-                    let _ = tx.send(LanInputWorkerEvent::Delta {
-                        session_id,
-                        bs,
-                        text,
-                        sensitive,
-                    });
-                    if let Some(w) = wake {
-                        w.notify();
-                    }
-                }
-            }
-            "key" => {
-                if !peer_connected.swap(true, Ordering::AcqRel) {
-                    let _ = tx.send(LanInputWorkerEvent::PeerState {
-                        session_id,
-                        peer_connected: true,
-                    });
-                }
-                let key = parsed.get("key").and_then(Value::as_str).unwrap_or("");
-                let count = parsed.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 32) as u32;
-                if ALLOWED_KEYS.contains(&key) {
-                    ops_count.fetch_add(1, Ordering::AcqRel);
-                    let _ = tx.send(LanInputWorkerEvent::Key {
-                        session_id,
-                        key: key.to_string(),
-                        count,
-                    });
-                    if let Some(w) = wake {
-                        w.notify();
-                    }
-                } else {
-                    resp_ok = false;
-                }
-            }
-            _ => {
-                resp_ok = false;
             }
         }
+    }
 
-        let rem_secs = (next_dl.saturating_sub(elapsed_ms)) / 1000;
-        let reply = if resp_ok {
-            format!(r#"{{"ok":true,"ttl":{rem_secs}}}"#)
-        } else {
-            r#"{"ok":false,"error":"unsupported_op"}"#.to_string()
-        };
-        if write_http_response(
-            &mut stream,
-            if resp_ok { "200 OK" } else { "400 Bad Request" },
-            "application/json; charset=utf-8",
-            keep_alive,
-            reply.as_bytes(),
-        )
-        .is_err()
-            || !keep_alive
-        {
-            return;
+    let total_needed = hdr_end + content_len;
+    let body_deadline = Instant::now() + Duration::from_secs(10);
+    while carry.len() < total_needed {
+        if stop.load(Ordering::Acquire) || Instant::now() >= body_deadline {
+            return None;
+        }
+        let mut tmp = [0u8; 2048];
+        match stream.read(&mut tmp) {
+            Ok(0) => return None,
+            Ok(n) => carry.extend_from_slice(&tmp[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        }
+    }
+
+    let body = carry[hdr_end..total_needed].to_vec();
+    carry.drain(..total_needed);
+    Some(ParsedHttpReq {
+        method,
+        path,
+        keep_alive,
+        body,
+    })
+}
+
+fn mark_peer_alive(ctx: &ClientCtx) {
+    let now_off = ctx.started_at.elapsed().as_millis() as u64;
+    ctx.deadline_offset_ms
+        .store(now_off.saturating_add(ctx.ttl_ms), Ordering::Release);
+    if !ctx.peer_connected.swap(true, Ordering::AcqRel) {
+        let _ = ctx.tx.send(LanInputWorkerEvent::PeerState {
+            session_id: ctx.session_id,
+            peer_connected: true,
+        });
+        if let Some(w) = ctx.wake.as_ref() {
+            w.notify();
         }
     }
 }
 
-pub fn render_mobile_companion_html(token: &str, locale: &str) -> String {
-    let is_en = locale == "en";
-    let placeholder = if is_en { "Type to stream live…" } else { "输入即刻同步上屏…" };
-    let secret_placeholder = if is_en { "Masked secret stream…" } else { "无痕掩码直传…" };
-    let title = if is_en { "Steam Deck Input" } else { "Steam Deck 协同输入" };
-    let act_url = format!("/i/{token}/act");
+fn handle_lan_client(mut stream: TcpStream, ctx: &ClientCtx) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+    let mut carry = Vec::with_capacity(2048);
 
-    format!(
-        r##"<!doctype html>
-<html lang="{lang}">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,interactive-widget=resizes-content" />
-<title>{title}</title>
-<style>
-:root {{
-  --bg: #080d14;
-  --card: rgba(17, 25, 38, 0.92);
-  --line: rgba(123, 220, 197, 0.18);
-  --mint: #7bdcc5;
-  --cyan: #62d9f5;
-  --amber: #f5b962;
-  --rose: #ff7a7a;
-  --txt: #eef6ff;
-  --muted: rgba(200, 218, 240, 0.52);
-  --vvh: 100dvh;
-}}
-* {{ box-sizing: border-box; -webkit-tap-highlight-color: transparent; }}
-html, body {{
-  margin: 0; padding: 0; width: 100%; height: var(--vvh);
-  overflow: hidden; background: radial-gradient(circle at 50% -10%, rgba(98,217,245,0.14), transparent 58%), var(--bg);
-  color: var(--txt); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
-}}
-.shell {{
-  display: flex; flex-direction: column; width: 100%; height: 100%;
-  max-width: 540px; margin: 0 auto; padding: 10px 12px max(10px, env(safe-area-inset-bottom));
-  gap: 8px;
-}}
-.top {{
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
-}}
-.brand {{
-  display: inline-flex; align-items: center; gap: 8px; padding: 6px 11px;
-  border-radius: 999px; background: var(--card); border: 1px solid var(--line);
-  font-size: 12.5px; font-weight: 700; letter-spacing: 0.02em;
-}}
-.dot {{
-  width: 8px; height: 8px; border-radius: 999px; background: var(--mint);
-  box-shadow: 0 0 10px var(--mint); animation: pulse 2s ease-in-out infinite;
-}}
-.brand[data-state="err"] .dot {{ background: var(--rose); box-shadow: 0 0 10px var(--rose); animation: none; }}
-.brand[data-state="secret"] .dot {{ background: var(--amber); box-shadow: 0 0 10px var(--amber); }}
-@keyframes pulse {{ 0%, 100% {{ transform: scale(1); opacity: 0.9; }} 50% {{ transform: scale(1.28); opacity: 0.45; }} }}
-.tools {{ display: flex; align-items: center; gap: 6px; }}
-.ibtn {{
-  appearance: none; border: 1px solid rgba(255,255,255,0.1); background: var(--card);
-  color: var(--txt); width: 38px; height: 38px; border-radius: 12px;
-  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
-  transition: transform 90ms ease, border-color 140ms ease, background 140ms ease, color 140ms ease;
-}}
-.ibtn:active {{ transform: scale(0.92); }}
-.ibtn svg {{ width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }}
-.ibtn[data-on="1"] {{
-  color: #10161f; background: linear-gradient(135deg, var(--amber), #ffd79a);
-  border-color: transparent; box-shadow: 0 0 14px rgba(245,185,98,0.38);
-}}
-.ibtn.ok-flash {{
-  color: #091512; background: var(--mint); border-color: transparent;
-}}
-.stage {{
-  position: relative; flex: 1; min-height: 76px; border-radius: 16px;
-  background: var(--card); border: 1.5px solid var(--line);
-  display: flex; flex-direction: column; overflow: hidden;
-  transition: border-color 150ms ease, box-shadow 150ms ease;
-}}
-.stage[data-composing="1"] {{ border-color: rgba(98,217,245,0.65); box-shadow: 0 0 18px rgba(98,217,245,0.16); }}
-.stage[data-secret="1"] {{ border-color: rgba(245,185,98,0.52); }}
-.stage::after {{
-  content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2.5px;
-  background: linear-gradient(90deg, transparent, var(--mint), var(--cyan), transparent);
-  opacity: 0; transform: scaleX(0.35); transition: opacity 160ms ease, transform 220ms ease;
-  pointer-events: none;
-}}
-.stage[data-ripple="1"]::after {{ opacity: 1; transform: scaleX(1); }}
-#pad {{
-  flex: 1; width: 100%; border: 0; outline: 0; resize: none; background: transparent;
-  color: var(--txt); font-size: 17px; line-height: 1.45; padding: 13px 14px 28px;
-  font-family: inherit; caret-color: var(--cyan);
-}}
-.stage[data-secret="1"] #pad {{ -webkit-text-security: disc; letter-spacing: 0.08em; caret-color: var(--amber); }}
-.hint {{
-  position: absolute; left: 14px; top: 13px; color: var(--muted); font-size: 16px;
-  pointer-events: none; transition: opacity 100ms ease;
-}}
-.hint[data-hide="1"] {{ opacity: 0; }}
-.echo {{
-  position: absolute; right: 10px; bottom: 7px; display: inline-flex; align-items: center; gap: 5px;
-  padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
-  color: var(--mint); background: rgba(123,220,197,0.11); opacity: 0;
-  transform: translateY(3px); transition: opacity 130ms ease, transform 130ms ease; pointer-events: none;
-}}
-.echo[data-show="1"] {{ opacity: 1; transform: translateY(0); }}
-.scrub {{
-  position: relative; height: 38px; border-radius: 12px; flex-shrink: 0;
-  background: rgba(18, 28, 42, 0.94); border: 1px solid rgba(98,217,245,0.2);
-  display: flex; align-items: center; justify-content: space-between; padding: 0 16px;
-  touch-action: none; user-select: none; overflow: hidden;
-}}
-.scrub svg {{ width: 14px; height: 14px; stroke: var(--muted); fill: none; stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; }}
-.puck {{
-  width: 28px; height: 6px; border-radius: 999px;
-  background: linear-gradient(90deg, var(--mint), var(--cyan));
-  box-shadow: 0 0 10px rgba(98,217,245,0.5);
-  transition: transform 60ms linear;
-}}
-.scrub[data-active="1"] {{ border-color: var(--cyan); background: rgba(24, 38, 58, 0.98); }}
-.dock {{ display: flex; flex-direction: column; gap: 7px; flex-shrink: 0; }}
-.row6 {{ display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }}
-.row2 {{ display: grid; grid-template-columns: 1fr 2.4fr; gap: 6px; }}
-.kbtn {{
-  appearance: none; border: 1px solid rgba(255,255,255,0.1); border-radius: 13px;
-  background: rgba(20, 30, 44, 0.95); color: var(--txt); height: 44px;
-  display: flex; align-items: center; justify-content: center; gap: 6px;
-  cursor: pointer; touch-action: manipulation; user-select: none;
-  transition: transform 75ms ease, background 120ms ease, border-color 120ms ease;
-}}
-.kbtn:active, .kbtn[data-held="1"] {{
-  transform: scale(0.94); background: rgba(98,217,245,0.18); border-color: rgba(98,217,245,0.55);
-}}
-.kbtn svg {{ width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }}
-.kbtn.del {{ color: #ffb4b4; border-color: rgba(255,122,122,0.2); }}
-.kbtn.submit {{
-  color: #061412; font-weight: 800; border: 0;
-  background: linear-gradient(135deg, var(--mint), var(--cyan));
-  box-shadow: 0 4px 16px rgba(98,217,245,0.28);
-}}
-.kbtn.submit:active {{ transform: scale(0.97); filter: brightness(1.06); }}
-</style>
-</head>
-<body>
-<div class="shell">
-  <div class="top">
-    <div class="brand" id="brand" data-state="ok">
-      <span class="dot"></span>
-      <span>{title}</span>
-    </div>
-    <div class="tools">
-      <button class="ibtn" id="btnLock" type="button" data-on="0" aria-label="Secret Lock">
-        <svg id="icoUnlock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2.5"/><path d="M8 11V7a4 4 0 0 1 7.6-1.7"/></svg>
-        <svg id="icoLock" viewBox="0 0 24 24" style="display:none"><rect x="4" y="11" width="16" height="10" rx="2.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
-      </button>
-      <button class="ibtn" id="btnPaste" type="button" aria-label="Paste Clipboard">
-        <svg viewBox="0 0 24 24"><path d="M9 4h6a1 1 0 0 1 1 1v2H8V5a1 1 0 0 1 1-1z"/><path d="M8 6H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-2"/><path d="M12 11v6"/><path d="M9.5 14.5 12 17l2.5-2.5"/></svg>
-      </button>
-      <button class="ibtn" id="btnClear" type="button" aria-label="Reset Pad">
-        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>
-      </button>
-    </div>
-  </div>
+    while !ctx.stop.load(Ordering::Acquire) {
+        let elapsed_ms = ctx.started_at.elapsed().as_millis() as u64;
+        if elapsed_ms >= ctx.deadline_offset_ms.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(req) = read_next_http_request(&mut stream, &mut carry, &ctx.stop) else {
+            break;
+        };
 
-  <div class="stage" id="stage" data-secret="0" data-composing="0" data-ripple="0">
-    <span class="hint" id="hint">{placeholder}</span>
-    <textarea id="pad" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
-    <span class="echo" id="echo"></span>
-  </div>
+        if req.path == "/favicon.ico" {
+            let _ = write_http_response(&mut stream, "204 No Content", "text/plain", req.keep_alive, b"");
+            if !req.keep_alive {
+                break;
+            }
+            continue;
+        }
 
-  <div class="scrub" id="scrub" aria-label="Cursor Trackpad">
-    <svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>
-    <div class="puck" id="puck"></div>
-    <svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>
-  </div>
+        if req.method == "GET" && (req.path == "/" || req.path == "/pair") {
+            if ctx.pin_locked.load(Ordering::Acquire) {
+                let _ = write_http_response(
+                    &mut stream,
+                    "423 Locked",
+                    "text/plain; charset=utf-8",
+                    false,
+                    b"PIN locked after too many failed attempts.",
+                );
+                break;
+            }
+            let _ = write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                req.keep_alive,
+                &ctx.pin_html,
+            );
+            if !req.keep_alive {
+                break;
+            }
+            continue;
+        }
 
-  <div class="dock">
-    <div class="row6">
-      <button class="kbtn" type="button" data-rkey="ArrowLeft" aria-label="Left">
-        <svg viewBox="0 0 24 24"><path d="M19 12H5"/><path d="m11 18-6-6 6-6"/></svg>
-      </button>
-      <button class="kbtn" type="button" data-rkey="ArrowUp" aria-label="Up">
-        <svg viewBox="0 0 24 24"><path d="M12 19V5"/><path d="m6 11 6-6 6 6"/></svg>
-      </button>
-      <button class="kbtn" type="button" data-rkey="ArrowDown" aria-label="Down">
-        <svg viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m18 13-6 6-6-6"/></svg>
-      </button>
-      <button class="kbtn" type="button" data-rkey="ArrowRight" aria-label="Right">
-        <svg viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
-      </button>
-      <button class="kbtn del" type="button" data-rkey="Backspace" aria-label="Backspace">
-        <svg viewBox="0 0 24 24"><path d="M21 5H9l-7 7 7 7h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2z"/><path d="m17 9-6 6"/><path d="m11 9 6 6"/></svg>
-      </button>
-      <button class="kbtn del" type="button" data-rkey="Delete" aria-label="Forward Delete">
-        <svg viewBox="0 0 24 24"><path d="M3 5h12l7 7-7 7H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/><path d="m13 9-6 6"/><path d="m7 9 6 6"/></svg>
-      </button>
-    </div>
-    <div class="row2">
-      <button class="kbtn" type="button" data-rkey="Tab" aria-label="Tab">
-        <svg viewBox="0 0 24 24"><path d="M4 12h12"/><path d="m11 7 5 5-5 5"/><path d="M20 6v12"/></svg>
-      </button>
-      <button class="kbtn submit" id="btnSubmit" type="button" data-rkey="Enter" aria-label="Submit">
-        <svg viewBox="0 0 24 24"><path d="M19 7v5a3 3 0 0 1-3 3H5"/><path d="m9 11-4 4 4 4"/></svg>
-      </button>
-    </div>
-  </div>
-</div>
-<script>
-(() => {{
-  const ACT = {act_json};
-  const PH_NORMAL = {ph_normal};
-  const PH_SECRET = {ph_secret};
-  const SENTINEL = "\u200B";
+        if req.method == "POST" && req.path == "/pair" {
+            if ctx.pin_locked.load(Ordering::Acquire) {
+                let b = serde_json::to_vec(&json!({
+                    "ok": false,
+                    "locked": true,
+                    "remainingAttempts": 0,
+                }))
+                .unwrap_or_default();
+                let _ = write_http_response(&mut stream, "423 Locked", "application/json", false, &b);
+                break;
+            }
+            let parsed: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let candidate = parsed
+                .get("pin")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if ct_eq(candidate.as_bytes(), ctx.pin.as_bytes()) {
+                ctx.pin_fails.store(0, Ordering::Release);
+                let b = serde_json::to_vec(&json!({
+                    "ok": true,
+                    "redirect": format!("/i/{}", ctx.token),
+                }))
+                .unwrap_or_default();
+                let _ = write_http_response(&mut stream, "200 OK", "application/json", req.keep_alive, &b);
+                if !req.keep_alive {
+                    break;
+                }
+                continue;
+            }
+            let fails = ctx.pin_fails.fetch_add(1, Ordering::AcqRel) + 1;
+            if fails >= MAX_PIN_ATTEMPTS {
+                ctx.pin_locked.store(true, Ordering::Release);
+                ctx.stop.store(true, Ordering::Release);
+                let _ = ctx.tx.send(LanInputWorkerEvent::Expired {
+                    session_id: ctx.session_id,
+                });
+                if let Some(w) = ctx.wake.as_ref() {
+                    w.notify();
+                }
+                let b = serde_json::to_vec(&json!({
+                    "ok": false,
+                    "locked": true,
+                    "remainingAttempts": 0,
+                }))
+                .unwrap_or_default();
+                let _ = write_http_response(&mut stream, "423 Locked", "application/json", false, &b);
+                break;
+            }
+            let rem = MAX_PIN_ATTEMPTS.saturating_sub(fails);
+            let b = serde_json::to_vec(&json!({
+                "ok": false,
+                "locked": false,
+                "remainingAttempts": rem,
+            }))
+            .unwrap_or_default();
+            let _ = write_http_response(&mut stream, "403 Forbidden", "application/json", req.keep_alive, &b);
+            if !req.keep_alive {
+                break;
+            }
+            continue;
+        }
 
-  const pad = document.getElementById("pad");
-  const hint = document.getElementById("hint");
-  const stage = document.getElementById("stage");
-  const brand = document.getElementById("brand");
-  const echo = document.getElementById("echo");
-  const btnLock = document.getElementById("btnLock");
-  const icoUnlock = document.getElementById("icoUnlock");
-  const icoLock = document.getElementById("icoLock");
-  const btnPaste = document.getElementById("btnPaste");
-  const btnClear = document.getElementById("btnClear");
-  const scrub = document.getElementById("scrub");
-  const puck = document.getElementById("puck");
+        let Some(rest) = req.path.strip_prefix("/i/") else {
+            let _ = write_http_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", false, b"Not Found");
+            break;
+        };
+        let (cand_tok, sub) = match rest.split_once('/') {
+            Some((t, s)) => (t, s),
+            None => (rest, ""),
+        };
+        if !ct_eq(cand_tok.as_bytes(), ctx.token.as_bytes()) {
+            let _ = write_http_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", false, b"Not Found");
+            break;
+        }
 
-  let isSecret = false;
-  let composing = false;
-  let prevMirror = "";
-  let rippleTimer = 0;
-  let echoTimer = 0;
+        if req.method == "GET" && sub.is_empty() {
+            mark_peer_alive(ctx);
+            let _ = write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                req.keep_alive,
+                &ctx.html,
+            );
+            if !req.keep_alive {
+                break;
+            }
+            continue;
+        }
 
-  // Viewport tracking so mobile keyboard never hides cursor scrub bar or action dock
-  const syncViewport = () => {{
-    const vv = window.visualViewport;
-    if (vv) {{
-      document.documentElement.style.setProperty("--vvh", vv.height + "px");
-      window.scrollTo(0, 0);
-    }}
-  }};
-  if (window.visualViewport) {{
-    window.visualViewport.addEventListener("resize", syncViewport);
-    window.visualViewport.addEventListener("scroll", syncViewport);
-    syncViewport();
-  }}
+        if req.method == "GET" && sub == "config" {
+            mark_peer_alive(ctx);
+            let cfg = {
+                let _guard = ctx.cfg_lock.lock().unwrap_or_else(|e| e.into_inner());
+                read_safe_remote_config(&ctx.paths)
+            };
+            let b = serde_json::to_vec(&json!({ "ok": true, "config": cfg })).unwrap_or_default();
+            let _ = write_http_response(&mut stream, "200 OK", "application/json", req.keep_alive, &b);
+            if !req.keep_alive {
+                break;
+            }
+            continue;
+        }
 
-  // Serialized persistent HTTP/1.1 Keep-Alive action queue
-  const queue = [];
-  let pumping = false;
+        if req.method == "POST" && sub == "config" {
+            let parsed: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        req.keep_alive,
+                        br#"{"ok":false,"error":"Invalid JSON"}"#,
+                    );
+                    if !req.keep_alive {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            mark_peer_alive(ctx);
+            let res = {
+                let _guard = ctx.cfg_lock.lock().unwrap_or_else(|e| e.into_inner());
+                apply_safe_remote_config_patch(&ctx.paths, &parsed)
+            };
+            match res {
+                Ok(cfg) => {
+                    let ops = ctx.ops_count.fetch_add(1, Ordering::AcqRel) + 1;
+                    let _ = ctx.tx.send(LanInputWorkerEvent::ConfigUpdated {
+                        session_id: ctx.session_id,
+                    });
+                    if let Some(w) = ctx.wake.as_ref() {
+                        w.notify();
+                    }
+                    let b = serde_json::to_vec(&json!({
+                        "ok": true,
+                        "opsCount": ops,
+                        "config": cfg,
+                    }))
+                    .unwrap_or_default();
+                    let _ = write_http_response(&mut stream, "200 OK", "application/json", req.keep_alive, &b);
+                }
+                Err(err) => {
+                    let b = serde_json::to_vec(&json!({ "ok": false, "error": err })).unwrap_or_default();
+                    let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", req.keep_alive, &b);
+                }
+            }
+            if !req.keep_alive {
+                break;
+            }
+            continue;
+        }
 
-  const flashEcho = (label) => {{
-    clearTimeout(rippleTimer);
-    stage.setAttribute("data-ripple", "1");
-    rippleTimer = setTimeout(() => stage.setAttribute("data-ripple", "0"), 190);
-    if (!label) return;
-    echo.textContent = isSecret ? "••••" : label;
-    echo.setAttribute("data-show", "1");
-    clearTimeout(echoTimer);
-    echoTimer = setTimeout(() => echo.setAttribute("data-show", "0"), 680);
-  }};
+        if req.method == "POST" && sub == "bye" {
+            ctx.peer_connected.store(false, Ordering::Release);
+            let _ = ctx.tx.send(LanInputWorkerEvent::PeerState {
+                session_id: ctx.session_id,
+                peer_connected: false,
+            });
+            if let Some(w) = ctx.wake.as_ref() {
+                w.notify();
+            }
+            let _ = write_http_response(&mut stream, "200 OK", "application/json", false, br#"{"ok":true}"#);
+            break;
+        }
 
-  const pump = async () => {{
-    if (pumping) return;
-    pumping = true;
-    while (queue.length > 0) {{
-      // Coalesce adjacent pure-append delta packets while in flight for ultra-fast burst typing
-      let pkt = queue.shift();
-      while (
-        queue.length > 0 &&
-        pkt.op === "delta" &&
-        queue[0].op === "delta" &&
-        queue[0].bs === 0 &&
-        pkt.sensitive === queue[0].sensitive
-      ) {{
-        pkt = {{ op: "delta", bs: pkt.bs, text: pkt.text + queue.shift().text, sensitive: pkt.sensitive }};
-      }}
-      try {{
-        const res = await fetch(ACT, {{
-          method: "POST",
-          headers: {{ "Content-Type": "application/json" }},
-          body: JSON.stringify(pkt),
-          keepalive: true,
-        }});
-        if (res.ok) {{
-          brand.setAttribute("data-state", isSecret ? "secret" : "ok");
-        }} else {{
-          brand.setAttribute("data-state", "err");
-        }}
-      }} catch (_) {{
-        brand.setAttribute("data-state", "err");
-      }}
-    }}
-    pumping = false;
-  }};
+        if req.method == "POST" && sub == "act" {
+            let parsed: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        req.keep_alive,
+                        br#"{"ok":false,"error":"Invalid JSON"}"#,
+                    );
+                    if !req.keep_alive {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            mark_peer_alive(ctx);
+            let op = parsed.get("op").and_then(Value::as_str).unwrap_or("");
+            match op {
+                "ping" => {
+                    let b = serde_json::to_vec(&json!({
+                        "ok": true,
+                        "opsCount": ctx.ops_count.load(Ordering::Acquire),
+                    }))
+                    .unwrap_or_default();
+                    let _ = write_http_response(&mut stream, "200 OK", "application/json", req.keep_alive, &b);
+                }
+                "delta" => {
+                    let bs = (parsed.get("bs").and_then(Value::as_u64).unwrap_or(0) as u32).min(512);
+                    let raw_text = parsed.get("text").and_then(Value::as_str).unwrap_or("");
+                    let text: String = raw_text.chars().take(4096).collect();
+                    let sensitive = parsed.get("sensitive").and_then(Value::as_bool).unwrap_or(false);
+                    if bs > 0 || !text.is_empty() {
+                        ctx.ops_count.fetch_add(1, Ordering::AcqRel);
+                        let _ = ctx.tx.send(LanInputWorkerEvent::Delta {
+                            session_id: ctx.session_id,
+                            bs,
+                            text,
+                            sensitive,
+                        });
+                        if let Some(w) = ctx.wake.as_ref() {
+                            w.notify();
+                        }
+                    }
+                    let b = serde_json::to_vec(&json!({
+                        "ok": true,
+                        "opsCount": ctx.ops_count.load(Ordering::Acquire),
+                    }))
+                    .unwrap_or_default();
+                    let _ = write_http_response(&mut stream, "200 OK", "application/json", req.keep_alive, &b);
+                }
+                "key" => {
+                    let key = parsed.get("key").and_then(Value::as_str).unwrap_or("");
+                    if !ALLOWED_KEYS.contains(&key) {
+                        let _ = write_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            req.keep_alive,
+                            br#"{"ok":false,"error":"Unsupported key"}"#,
+                        );
+                    } else {
+                        let count = (parsed.get("count").and_then(Value::as_u64).unwrap_or(1) as u32).clamp(1, 32);
+                        let ops = ctx.ops_count.fetch_add(1, Ordering::AcqRel) + 1;
+                        let _ = ctx.tx.send(LanInputWorkerEvent::Key {
+                            session_id: ctx.session_id,
+                            key: key.to_string(),
+                            count,
+                        });
+                        if let Some(w) = ctx.wake.as_ref() {
+                            w.notify();
+                        }
+                        let b = serde_json::to_vec(&json!({
+                            "ok": true,
+                            "opsCount": ops,
+                        }))
+                        .unwrap_or_default();
+                        let _ = write_http_response(&mut stream, "200 OK", "application/json", req.keep_alive, &b);
+                    }
+                }
+                _ => {
+                    let _ = write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        req.keep_alive,
+                        br#"{"ok":false,"error":"Unknown op"}"#,
+                    );
+                }
+            }
+            if !req.keep_alive {
+                break;
+            }
+            continue;
+        }
 
-  const enqueue = (pkt, echoText) => {{
-    queue.push(pkt);
-    if (echoText !== undefined) flashEcho(echoText);
-    void pump();
-  }};
-
-  const resetMirror = () => {{
-    prevMirror = "";
-    pad.value = SENTINEL;
-    hint.setAttribute("data-hide", "0");
-    try {{ pad.setSelectionRange(1, 1); }} catch (_) {{}}
-  }};
-
-  resetMirror();
-  enqueue({{ op: "hello" }});
-
-  const syncCommittedPad = () => {{
-    if (composing) return;
-    const raw = pad.value;
-    const hasSentinel = raw.startsWith(SENTINEL);
-    let body = hasSentinel ? raw.slice(SENTINEL.length) : raw.replace(/\u200B/g, "");
-
-    // Empty-buffer phone Backspace destroyed the sentinel!
-    if (!hasSentinel && prevMirror.length === 0 && body.length === 0) {{
-      resetMirror();
-      enqueue({{ op: "key", key: "Backspace", count: 1 }}, "⌫");
-      return;
-    }}
-
-    // Phone keyboard Return / Enter pressed -> stream any prefix characters + trigger remote Enter!
-    if (body.includes("\n") || body.includes("\r")) {{
-      const clean = body.replace(/[\r\n]+/g, "");
-      const prevCps = Array.from(prevMirror);
-      const curCps = Array.from(clean);
-      let lcp = 0;
-      const lim = Math.min(prevCps.length, curCps.length);
-      while (lcp < lim && prevCps[lcp] === curCps[lcp]) lcp++;
-      const bs = prevCps.length - lcp;
-      const ins = curCps.slice(lcp).join("");
-      if (bs > 0 || ins.length > 0) {{
-        enqueue({{ op: "delta", bs, text: ins, sensitive: isSecret }}, ins || "⌫");
-      }}
-      resetMirror();
-      enqueue({{ op: "key", key: "Enter", count: 1 }}, "↵");
-      return;
-    }}
-
-    const prevCps = Array.from(prevMirror);
-    const curCps = Array.from(body);
-    let lcp = 0;
-    const lim = Math.min(prevCps.length, curCps.length);
-    while (lcp < lim && prevCps[lcp] === curCps[lcp]) lcp++;
-    const bs = prevCps.length - lcp;
-    const ins = curCps.slice(lcp).join("");
-
-    if (bs > 0 || ins.length > 0) {{
-      enqueue({{ op: "delta", bs, text: ins, sensitive: isSecret }}, ins ? ins.slice(-6) : "⌫");
-    }}
-
-    // Bound local mirror length gracefully
-    if (curCps.length > 240) {{
-      const trimmed = curCps.slice(curCps.length - 120).join("");
-      prevMirror = trimmed;
-      pad.value = SENTINEL + trimmed;
-    }} else {{
-      prevMirror = body;
-      if (!hasSentinel) {{
-        pad.value = SENTINEL + body;
-      }}
-    }}
-    hint.setAttribute("data-hide", prevMirror.length > 0 ? "1" : "0");
-  }};
-
-  pad.addEventListener("compositionstart", () => {{
-    composing = true;
-    stage.setAttribute("data-composing", "1");
-    hint.setAttribute("data-hide", "1");
-  }});
-  pad.addEventListener("compositionend", () => {{
-    composing = false;
-    stage.setAttribute("data-composing", "0");
-    queueMicrotask(syncCommittedPad);
-  }});
-  pad.addEventListener("input", () => {{
-    if (!composing) syncCommittedPad();
-  }});
-  pad.addEventListener("keydown", (ev) => {{
-    if (composing) return;
-    if (ev.key === "Backspace" && prevMirror.length === 0) {{
-      ev.preventDefault();
-      resetMirror();
-      enqueue({{ op: "key", key: "Backspace", count: 1 }}, "⌫");
-    }} else if (ev.key === "Enter" && !ev.shiftKey) {{
-      ev.preventDefault();
-      resetMirror();
-      enqueue({{ op: "key", key: "Enter", count: 1 }}, "↵");
-    }}
-  }});
-
-  // Dual-state Secret Lock toggle
-  btnLock.addEventListener("click", () => {{
-    isSecret = !isSecret;
-    btnLock.setAttribute("data-on", isSecret ? "1" : "0");
-    stage.setAttribute("data-secret", isSecret ? "1" : "0");
-    brand.setAttribute("data-state", isSecret ? "secret" : "ok");
-    icoUnlock.style.display = isSecret ? "none" : "";
-    icoLock.style.display = isSecret ? "" : "none";
-    hint.textContent = isSecret ? PH_SECRET : PH_NORMAL;
-    resetMirror();
-    pad.focus();
-  }});
-
-  // 1-tap Phone Clipboard direct stream
-  btnPaste.addEventListener("click", async () => {{
-    try {{
-      const txt = await navigator.clipboard.readText();
-      if (txt) {{
-        resetMirror();
-        enqueue({{ op: "delta", bs: 0, text: txt, sensitive: isSecret }}, "📋");
-        btnPaste.classList.add("ok-flash");
-        setTimeout(() => btnPaste.classList.remove("ok-flash"), 360);
-      }}
-    }} catch (_) {{
-      pad.focus();
-    }}
-  }});
-
-  btnClear.addEventListener("click", () => {{
-    resetMirror();
-    pad.focus();
-  }});
-
-  // Tactile Cursor Scrubbing Trackpad Strip
-  let scrubId = null;
-  let lastX = 0;
-  let lastAt = 0;
-  let accum = 0;
-  scrub.addEventListener("pointerdown", (ev) => {{
-    ev.preventDefault();
-    scrubId = ev.pointerId;
-    scrub.setPointerCapture?.(ev.pointerId);
-    lastX = ev.clientX;
-    lastAt = performance.now();
-    accum = 0;
-    scrub.setAttribute("data-active", "1");
-    resetMirror();
-  }});
-  scrub.addEventListener("pointermove", (ev) => {{
-    if (ev.pointerId !== scrubId) return;
-    const now = performance.now();
-    const dx = ev.clientX - lastX;
-    const dt = Math.max(1, now - lastAt);
-    lastX = ev.clientX;
-    lastAt = now;
-    puck.style.transform = `translateX(${{Math.max(-52, Math.min(52, accum * 2.2 + dx * 1.8))}}px)`;
-    const speed = (Math.abs(dx) / dt) * 1000;
-    const stepPx = speed >= 460 ? 6.5 : speed <= 120 ? 13.0 : 13.0 - ((speed - 120) / 340) * 6.5;
-    accum += dx;
-    const steps = Math.trunc(accum / stepPx);
-    if (steps !== 0) {{
-      accum -= steps * stepPx;
-      navigator.vibrate?.(5);
-      enqueue({{
-        op: "key",
-        key: steps > 0 ? "ArrowRight" : "ArrowLeft",
-        count: Math.min(16, Math.abs(steps)),
-      }});
-    }}
-  }});
-  const endScrub = (ev) => {{
-    if (ev.pointerId !== scrubId) return;
-    scrubId = null;
-    accum = 0;
-    puck.style.transform = "translateX(0px)";
-    scrub.setAttribute("data-active", "0");
-  }};
-  scrub.addEventListener("pointerup", endScrub);
-  scrub.addEventListener("pointercancel", endScrub);
-
-  // Remote Action Buttons (tap + hold-to-repeat without stealing mobile keyboard focus)
-  for (const btn of document.querySelectorAll("[data-rkey]")) {{
-    const rkey = btn.getAttribute("data-rkey");
-    let delayT = 0;
-    let repT = 0;
-    const stopRep = () => {{
-      clearTimeout(delayT);
-      clearInterval(repT);
-      btn.removeAttribute("data-held");
-    }};
-    const fire = () => {{
-      navigator.vibrate?.(6);
-      resetMirror();
-      enqueue({{ op: "key", key: rkey, count: 1 }}, rkey === "Enter" ? "↵" : undefined);
-    }};
-    btn.addEventListener("pointerdown", (ev) => {{
-      ev.preventDefault();
-      stopRep();
-      btn.setAttribute("data-held", "1");
-      fire();
-      if (rkey !== "Enter" && rkey !== "Tab") {{
-        delayT = setTimeout(() => {{
-          repT = setInterval(fire, 58);
-        }}, 260);
-      }}
-    }});
-    btn.addEventListener("pointerup", stopRep);
-    btn.addEventListener("pointercancel", stopRep);
-    btn.addEventListener("pointerleave", stopRep);
-  }}
-
-  window.addEventListener("pagehide", () => {{
-    try {{
-      navigator.sendBeacon?.(ACT, JSON.stringify({{ op: "bye" }}));
-    }} catch (_) {{}}
-  }});
-}})();
-</script>
-</body>
-</html>
-"##,
-        lang = if is_en { "en" } else { "zh-CN" },
-        title = title,
-        placeholder = placeholder,
-        act_json = serde_json::to_string(&act_url).unwrap_or_else(|_| "\"\"".into()),
-        ph_normal = serde_json::to_string(placeholder).unwrap_or_else(|_| "\"\"".into()),
-        ph_secret = serde_json::to_string(secret_placeholder).unwrap_or_else(|_| "\"\"".into()),
-    )
+        let _ = write_http_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", false, b"Not Found");
+        break;
+    }
 }

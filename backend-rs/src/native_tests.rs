@@ -748,3 +748,170 @@ fn test_lan_input_ephemeral_http_keepalive_delta_and_keys() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn lan_input_v2_pin_pairing_lockdown_and_safe_config_isolation() {
+    use crate::paths::{KBPaths, atomic_write_bytes, load_state};
+    use crate::server::CoreDaemon;
+    use serde_json::{Value, json};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("kb-lan-v2-test-{uniq}"));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let paths = KBPaths::resolve(Some(&tmp));
+
+    // Seed a real voice-secret.json and voice baseUrl to prove 100% physical secret isolation
+    atomic_write_bytes(
+        &paths.voice_secret_file(),
+        br#"{"apiKey":"sk-super-secret-do-not-leak-9999"}"#,
+        0o600,
+    )
+    .unwrap();
+    atomic_write_bytes(
+        &paths.state_file(),
+        serde_json::to_vec_pretty(&json!({
+            "schemaVersion": 1,
+            "enabled": true,
+            "cdnBaseUrl": "https://private-cdn.internal/kb",
+            "voice": {
+                "enabled": false,
+                "mode": "online",
+                "baseUrl": "https://private-asr.internal/v1"
+            }
+        }))
+        .unwrap()
+        .as_slice(),
+        0o600,
+    )
+    .unwrap();
+
+    let mut daemon = CoreDaemon::new(paths.clone(), false);
+    let st = daemon.handle_ipc_request(&json!({
+        "action": "lan_input_start",
+        "bindLocalOnly": true,
+        "ttlSeconds": 120,
+        "locale": "zh-cn",
+    }));
+    assert_eq!(st["ok"], true);
+    let port = st["port"].as_u64().unwrap() as u16;
+    let pin = st["pin"].as_str().unwrap().to_string();
+    assert_eq!(pin.len(), 4);
+    assert!(pin.chars().all(|c| c.is_ascii_digit()));
+
+    let http_call = |method: &str, path: &str, body_opt: Option<Value>| -> (String, String) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let body_bytes = body_opt
+            .map(|v| serde_json::to_vec(&v).unwrap())
+            .unwrap_or_default();
+        let req = if body_bytes.is_empty() {
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_bytes.len()
+            )
+        };
+        s.write_all(req.as_bytes()).unwrap();
+        if !body_bytes.is_empty() {
+            s.write_all(&body_bytes).unwrap();
+        }
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        let (h, b) = raw.split_once("\r\n\r\n").unwrap();
+        (h.to_string(), b.to_string())
+    };
+
+    // 1. GET / serves PIN gate page without leaking token
+    let (h_root, b_root) = http_call("GET", "/", None);
+    assert!(h_root.starts_with("HTTP/1.1 200 OK"));
+    assert!(b_root.contains("pinInput"));
+    assert!(!b_root.contains("/i/"));
+
+    // 2. Correct PIN exchanges for redirect /i/<token>
+    let wrong_pin = if pin == "0000" { "9999" } else { "0000" };
+    let (h_bad1, b_bad1) = http_call("POST", "/pair", Some(json!({"pin": wrong_pin})));
+    assert!(h_bad1.starts_with("HTTP/1.1 403"));
+    let v_bad1: Value = serde_json::from_str(&b_bad1).unwrap();
+    assert_eq!(v_bad1["remainingAttempts"], 4);
+
+    let (h_pair, b_pair) = http_call("POST", "/pair", Some(json!({"pin": pin})));
+    assert!(h_pair.starts_with("HTTP/1.1 200 OK"));
+    let v_pair: Value = serde_json::from_str(&b_pair).unwrap();
+    let tok_path = v_pair["redirect"].as_str().unwrap().to_string();
+    assert!(tok_path.starts_with("/i/"));
+
+    // 3. v2 HTML removes Forward Delete button from UI while offering Live/Draft, 2D pad, Inverted-T, and Tuner
+    let (h_page, b_page) = http_call("GET", &tok_path, None);
+    assert!(h_page.starts_with("HTTP/1.1 200 OK"));
+    assert!(b_page.contains("data-mode=\"live\""));
+    assert!(b_page.contains("data-mode=\"draft\""));
+    assert!(b_page.contains("id=\"pad2d\""));
+    assert!(b_page.contains("id=\"invT\""));
+    assert!(b_page.contains("id=\"viewTuner\""));
+    assert!(!b_page.contains("data-rkey=\"Delete\""));
+
+    // 4. GET & POST /config strictly isolate secrets while hot-updating whitelisted appearance & pillars
+    let (h_cfg0, b_cfg0) = http_call("GET", &format!("{tok_path}/config"), None);
+    assert!(h_cfg0.starts_with("HTTP/1.1 200 OK"));
+    assert!(!b_cfg0.contains("sk-super-secret"));
+    assert!(!b_cfg0.contains("private-asr.internal"));
+    assert!(!b_cfg0.contains("private-cdn.internal"));
+
+    let (h_cfg1, b_cfg1) = http_call(
+        "POST",
+        &format!("{tok_path}/config"),
+        Some(json!({
+            "preset": "phone-compact",
+            "appearance": { "widthPct": 62, "keyHeightPx": 40, "themeId": "kb-slate-glass" },
+            "pillars": { "swipeEnabled": true, "spaceCursorEnabled": false, "voiceEnabled": true },
+            "apiKey": "sk-attacker-overwrite",
+            "cdnBaseUrl": "https://evil.example/payload"
+        })),
+    );
+    assert!(h_cfg1.starts_with("HTTP/1.1 200 OK"));
+    let v_cfg1: Value = serde_json::from_str(&b_cfg1).unwrap();
+    assert_eq!(v_cfg1["config"]["appearance"]["floating"], true);
+    assert_eq!(v_cfg1["config"]["appearance"]["widthPct"], 62);
+    assert_eq!(v_cfg1["config"]["appearance"]["keyHeightPx"], 40);
+    assert_eq!(v_cfg1["config"]["appearance"]["themeId"], "kb-slate-glass");
+    assert_eq!(v_cfg1["config"]["pillars"]["swipeEnabled"], true);
+    assert_eq!(v_cfg1["config"]["pillars"]["spaceCursorEnabled"], false);
+    assert_eq!(v_cfg1["config"]["pillars"]["voiceEnabled"], true);
+
+    // Secret file & sensitive URLs remain 100% untouched
+    let secret_after = std::fs::read_to_string(paths.voice_secret_file()).unwrap();
+    assert_eq!(secret_after, r#"{"apiKey":"sk-super-secret-do-not-leak-9999"}"#);
+    let state_after = load_state(&paths);
+    assert_eq!(state_after["cdnBaseUrl"], "https://private-cdn.internal/kb");
+    assert_eq!(state_after["voice"]["baseUrl"], "https://private-asr.internal/v1");
+    assert_eq!(state_after["voice"]["enabled"], true);
+
+    let evs = daemon.lan_input.drain_events();
+    assert!(evs.iter().any(|e| matches!(e, crate::lan_input::LanInputWorkerEvent::ConfigUpdated { .. })));
+
+    // 5. 5 consecutive wrong PIN guesses lock and shut down the listener immediately
+    for expected_rem in [4, 3, 2, 1, 0] {
+        let (hdr, body) = http_call("POST", "/pair", Some(json!({"pin": wrong_pin})));
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["remainingAttempts"], expected_rem);
+        if expected_rem == 0 {
+            assert!(hdr.starts_with("HTTP/1.1 423"));
+            assert_eq!(v["locked"], true);
+        } else {
+            assert!(hdr.starts_with("HTTP/1.1 403"));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(60));
+    let st_locked = daemon.handle_ipc_request(&json!({"action": "lan_input_status"}));
+    assert_eq!(st_locked["active"], false);
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

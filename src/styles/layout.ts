@@ -898,6 +898,99 @@ export const kbLayoutUtilityStyles = `
   word-break: break-all;
   line-height: 1.35;
 }
+
+.kb-qam-qr-pin-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.kb-qam-qr-pin {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.6px;
+  color: #62d9f5;
+  background: rgba(98, 217, 245, 0.14);
+  border: 1px solid rgba(98, 217, 245, 0.36);
+}
+.kb-sim-dragbar {
+  width: 96px !important;
+}
+.kb-sim-resize-btn {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(235, 243, 252, 0.62);
+  background: rgba(14, 19, 28, 0.42);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  cursor: pointer;
+  pointer-events: auto;
+}
+.kb-sim-resize-btn:hover,
+.kb-sim-dragbar.is-resize-unlocked .kb-sim-resize-btn {
+  color: var(--sim-accent, #62d9f5);
+  background: rgba(12, 17, 25, 0.95);
+  border-color: var(--sim-accent, #62d9f5);
+}
+.kb-sim-osk[data-sim-resize-mode="1"] {
+  box-shadow: 0 0 0 1.5px var(--sim-accent, #62d9f5), 0 16px 42px rgba(0, 0, 0, 0.56) !important;
+}
+.kb-sim-resize-handle {
+  position: absolute;
+  bottom: -4px;
+  width: 24px;
+  height: 24px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 3px;
+  color: var(--sim-accent, #62d9f5);
+  background: rgba(12, 17, 25, 0.92);
+  border: 1.5px solid var(--sim-accent, #62d9f5);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.52);
+  touch-action: none;
+  user-select: none;
+  z-index: 26;
+}
+.kb-sim-resize-handle.is-bl {
+  left: -4px;
+  border-radius: 7px 9px 7px 10px;
+  cursor: nesw-resize;
+}
+.kb-sim-resize-handle.is-br {
+  right: -4px;
+  border-radius: 9px 7px 10px 7px;
+  cursor: nwse-resize;
+}
+.kb-sim-resize-hud {
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--sim-accent, #62d9f5);
+  background: rgba(11, 16, 24, 0.92);
+  border: 1px solid rgba(98, 217, 245, 0.45);
+  pointer-events: none;
+  z-index: 27;
+}
 @media (prefers-reduced-motion: reduce) {
   .kb-ficon.is-on * {
     animation: none !important;

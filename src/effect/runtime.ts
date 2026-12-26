@@ -26,6 +26,7 @@ import {
   type KbRpcService,
   type SoftTriggerListener,
   type SoftTriggerSide,
+  type LanConfigListener,
   type LanInputActionListener,
   type LanInputStateListener,
   type VoiceStateListener,
@@ -146,6 +147,8 @@ export interface KeyboardBuddyApp {
   subscribeLanInputState(listener: LanInputStateListener): () => void;
   subscribeLanInputAction(listener: LanInputActionListener): () => void;
   emitLanInputActionForTest(event: LanInputActionEvent): void;
+  subscribeLanConfig(listener: LanConfigListener): () => void;
+  ingestServerState(nextState: PluginState): void;
 
   createSimulatorController(): SimulatorAsyncController;
   resetForTests(): Promise<void>;
@@ -178,6 +181,8 @@ export function createKeyboardBuddyApp(
   let lanStateScope: Scope.Closeable | null = null;
   const lanActionListeners = new Set<LanInputActionListener>();
   let lanActionScope: Scope.Closeable | null = null;
+  const lanConfigListeners = new Set<LanConfigListener>();
+  let lanConfigScope: Scope.Closeable | null = null;
 
   const activeSessionOwners = new Set<symbol>();
   const activeTriggerLeases = new Set<string>();
@@ -688,6 +693,57 @@ export function createKeyboardBuddyApp(
     };
   };
 
+  const ingestServerState = (nextState: PluginState): void => {
+    if (disposed || !nextState) return;
+    runtime.runSync(FiberHandle.clear(appearanceDebounceHandle));
+    keyVersions = new Map();
+    updateStore(
+      (prev) => ({
+        ...prev,
+        serverState: nextState,
+        pendingAppearancePatch: {},
+        effectiveState: nextState,
+        loading: false,
+        error: "",
+      }),
+      true,
+    );
+  };
+
+  const dispatchLanConfig = (st: PluginState) => {
+    for (const fn of Array.from(lanConfigListeners)) {
+      try {
+        fn(st);
+      } catch {
+        /* isolate subscriber */
+      }
+    }
+  };
+
+  const subscribeLanConfig = (listener: LanConfigListener): (() => void) => {
+    lanConfigListeners.add(listener);
+    if (!disposed && lanConfigScope === null) {
+      const scope = Scope.makeUnsafe();
+      lanConfigScope = scope;
+      runtime.runSync(
+        Effect.gen(function* () {
+          const events = yield* KbEvents;
+          if (events.subscribeLanConfig) {
+            yield* events.subscribeLanConfig(dispatchLanConfig);
+          }
+        }).pipe(Scope.provide(scope)),
+      );
+    }
+    return () => {
+      lanConfigListeners.delete(listener);
+      if (lanConfigScope && lanConfigListeners.size === 0) {
+        const s = lanConfigScope;
+        lanConfigScope = null;
+        runtime.runSync(Scope.close(s, Exit.void));
+      }
+    };
+  };
+
   const subscribeSoftTrigger = (listener: SoftTriggerListener): (() => void) => {
     softTriggerListeners.add(listener);
     ensureTriggerEventScope();
@@ -904,6 +960,8 @@ export function createKeyboardBuddyApp(
     subscribeLanInputState,
     subscribeLanInputAction,
     emitLanInputActionForTest: dispatchLanAction,
+    subscribeLanConfig,
+    ingestServerState,
     createSimulatorController,
     async resetForTests() {
       activeSessionOwners.clear();

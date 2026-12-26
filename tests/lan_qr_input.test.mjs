@@ -168,3 +168,153 @@ test("LanInputController falls back to SteamClient.Input Gamescope control bytes
     await app.dispose();
   }
 });
+
+test("computeCornerResizeStep locks opposite corner and round-trips through computeFloatingPlacement with 0px jump", async () => {
+  const { computeCornerResizeStep, estimateOskKeysBodyHeight } = await import("../src/osk-core/resize-math.ts");
+  const { computeFloatingPlacement } = await import("../src/appearance/themes.ts");
+
+  const vw = 854;
+  const vh = 534;
+  const startWidthPct = 54;
+  const startKeyH = 42;
+  const startBodyH = estimateOskKeysBodyHeight(startKeyH, 4, true, 5);
+  const startPlaced = computeFloatingPlacement({
+    viewportWidth: vw,
+    viewportHeight: vh,
+    panelHeight: startBodyH,
+    widthPct: startWidthPct,
+    anchor: "custom",
+    customX: 0.4,
+    customY: 0.45,
+  });
+
+  // 1. Pulling bottom-right (br) right +120px and down +30px locks top-left (left, bodyTop)
+  const br = computeCornerResizeStep({
+    corner: "br",
+    viewportWidth: vw,
+    viewportHeight: vh,
+    startLeft: startPlaced.left,
+    startBodyTop: startPlaced.top,
+    startWidth: startPlaced.targetWidth,
+    startWidthPct,
+    startKeyHeightPx: startKeyH,
+    dx: 120,
+    dy: 30,
+    keyGapPx: 4,
+    compactLayout: true,
+  });
+  assert.equal(br.left, startPlaced.left);
+  assert.equal(br.bodyTop, startPlaced.top);
+  assert.ok(br.widthPct > startWidthPct);
+  assert.ok(br.keyHeightPx > startKeyH);
+
+  const brPlaced = computeFloatingPlacement({
+    viewportWidth: vw,
+    viewportHeight: vh,
+    panelHeight: br.keysBodyHeight,
+    widthPct: br.widthPct,
+    anchor: br.anchor,
+    customX: br.customX,
+    customY: br.customY,
+  });
+  assert.equal(brPlaced.left, br.left);
+  assert.equal(brPlaced.top, br.bodyTop);
+
+  // 2. Pulling bottom-left (bl) left -95px and up -25px locks top-right (right = left + targetWidth, bodyTop)
+  const startRight = startPlaced.left + startPlaced.targetWidth;
+  const bl = computeCornerResizeStep({
+    corner: "bl",
+    viewportWidth: vw,
+    viewportHeight: vh,
+    startLeft: startPlaced.left,
+    startBodyTop: startPlaced.top,
+    startWidth: startPlaced.targetWidth,
+    startWidthPct,
+    startKeyHeightPx: startKeyH,
+    dx: -95,
+    dy: -25,
+    keyGapPx: 4,
+    compactLayout: true,
+  });
+  assert.ok(Math.abs(bl.left + bl.targetWidth - startRight) <= 4);
+  assert.equal(bl.bodyTop, startPlaced.top);
+  assert.ok(bl.widthPct > startWidthPct);
+  assert.ok(bl.keyHeightPx < startKeyH);
+
+  const blPlaced = computeFloatingPlacement({
+    viewportWidth: vw,
+    viewportHeight: vh,
+    panelHeight: bl.keysBodyHeight,
+    widthPct: bl.widthPct,
+    anchor: bl.anchor,
+    customX: bl.customX,
+    customY: bl.customY,
+  });
+  assert.equal(blPlaced.left, bl.left);
+  assert.equal(blPlaced.top, bl.bodyTop);
+});
+
+test("ingestServerState broadcasts remote LAN Keyboard Tuner updates immediately to effectiveState subscribers", async () => {
+  const app = makeTestApp();
+  const observedWidths = [];
+  const unsub = app.subscribeEffectiveState((st) => {
+    if (st?.appearance?.widthPct) observedWidths.push(st.appearance.widthPct);
+  });
+  try {
+    app.ingestServerState({
+      enabled: true,
+      deployed: true,
+      phraseCount: 0,
+      cdnBaseUrl: "",
+      mirrorPrefix: "",
+      enabledAddons: [],
+      repositories: [],
+      bundles: [],
+      runtime: { installed: true, cdnBaseUrl: "" },
+      ibus: { dropinInstalled: true, serviceActive: true, launcherReady: true },
+      task: { status: "idle", phase: "", message: "", progress: 0 },
+      swipe: { enabled: true, touchEnabled: true, padsEnabled: false, trailEnabled: true, enLexiconInstalled: false, enLexiconEnabled: true, traceRecordingEnabled: false, recordedTracesCount: 0, recordedTracesBytes: 0 },
+      voice: { enabled: true, mode: "local", offlineInstalled: false, provider: "openai_compat", baseUrl: "", model: "", language: "zh", prompt: "", holdKey: "SwitchKeys_Layout", physicalShortcut: "both", waveformEnabled: true, waveformOpacityPct: 38, hasApiKey: false, apiKeyMasked: "", devRecordingEnabled: false, devRecordingsCount: 0, devRecordingsBytes: 0 },
+      cursor: { spaceCursorEnabled: true },
+      appearance: {
+        enabled: true,
+        floating: true,
+        layoutPreset: "custom",
+        compactLayout: true,
+        passiveTouchFocus: true,
+        widthPct: 64,
+        keyHeightPx: 41,
+        scale: 0.64,
+        anchor: "custom",
+        customX: 0.5,
+        customY: 0.85,
+        dragBarEnabled: true,
+        themeId: "kb-slate-glass",
+        customAccentColor: "#62d9f5",
+        customBackplateColor: "#181d26",
+        customKeyColor: "#232a36",
+        bgOpacity: 0.9,
+        keyOpacity: 0.92,
+        pointerOpacity: 0.9,
+        backdropBlurPx: 12,
+        keyRadiusPx: 9,
+        keyGapPx: 4,
+        wallpaperId: "",
+        wallpaperScrim: 0.45,
+        wallpaperBlurPx: 2,
+        wallpaperFit: "cover",
+        wallpaperPosY: 50,
+        trackpadDirectEnabled: true,
+        trackpadScaleX: 1.65,
+        trackpadScaleY: 1.55,
+        trackpadThumbBias: 0.06,
+        trackpadTriggerSoftPullPct: 35,
+        wallpapers: [],
+      },
+    });
+    assert.deepEqual(observedWidths, [64]);
+  } finally {
+    unsub();
+    await app.dispose();
+  }
+});

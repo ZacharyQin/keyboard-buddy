@@ -30,6 +30,7 @@ export type SoftTriggerListener = (side: SoftTriggerSide, isDown: boolean) => vo
 export type VoiceStateListener = (event: VoiceStateEvent) => void;
 export type LanInputStateListener = (state: LanInputSessionState) => void;
 export type LanInputActionListener = (event: LanInputActionEvent) => void;
+export type LanConfigListener = (state: PluginState) => void;
 
 export interface TriggerWatchStatus {
   readonly ok: boolean;
@@ -110,6 +111,9 @@ export interface KbEventsService {
   ) => Effect.Effect<void, never, Scope.Scope>;
   readonly subscribeLanInputAction?: (
     listener: LanInputActionListener,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+  readonly subscribeLanConfig?: (
+    listener: LanConfigListener,
   ) => Effect.Effect<void, never, Scope.Scope>;
 }
 

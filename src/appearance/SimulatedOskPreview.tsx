@@ -4,7 +4,7 @@ import { kbApp } from "../effect/live.ts";
 import { useSimulatorController } from "../effect/react.ts";
 import { getLocale, t } from "../i18n.ts";
 import { KeyboardFeedback, type FeedbackKey } from "../swipe/feedback.ts";
-import { computeTrackpadSpanRatio } from "../osk-core/index.ts";
+import { computeCornerResizeStep, computeTrackpadSpanRatio, type OskResizeCorner } from "../osk-core/index.ts";
 import { isSteamVkmShowing } from "../osk-core/safety-contract.ts";
 import {
   applyClampedDomCursorStep,
@@ -108,6 +108,28 @@ export function SimulatedOskPreview({
   const [wpDataUrl, setWpDataUrl] = useState<string>("");
 
   const [isDraggingBar, setIsDraggingBar] = useState(false);
+  const [simResizeMode, setSimResizeMode] = useState(false);
+  const [isResizingCorner, setIsResizingCorner] = useState(false);
+  const simHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const simResizeIdleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const simCornerOriginRef = useRef<{
+    corner: OskResizeCorner;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    latestX: number;
+    latestY: number;
+    scaleX: number;
+    scaleY: number;
+    startLeft: number;
+    startBodyTop: number;
+    startWidth: number;
+    startWidthPct: number;
+    startKeyHeightPx: number;
+    keyGapPx: number;
+    compactLayout: boolean;
+    panelPadPx: number;
+  } | null>(null);
   const dragOriginRef = useRef<{
     modality: "touch" | "mouse";
     pointerId: number;
@@ -188,6 +210,8 @@ export function SimulatedOskPreview({
       activeFeedbackRef.current = null;
       if (simVoiceHoldTimerRef.current !== null) clearTimeout(simVoiceHoldTimerRef.current);
       if (simSpaceTimerRef.current !== null) clearTimeout(simSpaceTimerRef.current);
+      if (simHoldTimerRef.current !== null) clearTimeout(simHoldTimerRef.current);
+      if (simResizeIdleRef.current !== null) clearTimeout(simResizeIdleRef.current);
       clearVoiceDemoTimers(false);
       voiceRendererRef.current?.dispose();
       voiceRendererRef.current = null;
@@ -592,8 +616,145 @@ export function SimulatedOskPreview({
     return true;
   };
 
+  const armSimResizeIdle = (open: boolean) => {
+    if (simResizeIdleRef.current !== null) {
+      clearTimeout(simResizeIdleRef.current);
+      simResizeIdleRef.current = null;
+    }
+    setSimResizeMode(open);
+    if (open) {
+      simResizeIdleRef.current = setTimeout(() => {
+        if (!simCornerOriginRef.current) setSimResizeMode(false);
+      }, 2200);
+    }
+  };
+
+  useEffect(() => {
+    if (!effFloating && simResizeMode) {
+      armSimResizeIdle(false);
+    }
+  }, [effFloating]);
+
+  const computeSimCornerStepFromClient = (clientX: number, clientY: number) => {
+    const orig = simCornerOriginRef.current;
+    if (!orig) return null;
+    return computeCornerResizeStep({
+      corner: orig.corner,
+      viewportWidth: STEAM_SCREEN_W,
+      viewportHeight: STEAM_SCREEN_H,
+      startLeft: orig.startLeft,
+      startBodyTop: orig.startBodyTop,
+      startWidth: orig.startWidth,
+      startWidthPct: orig.startWidthPct,
+      startKeyHeightPx: orig.startKeyHeightPx,
+      dx: (clientX - orig.startX) / orig.scaleX,
+      dy: (clientY - orig.startY) / orig.scaleY,
+      keyGapPx: orig.keyGapPx,
+      compactLayout: orig.compactLayout,
+      panelPadPx: orig.panelPadPx,
+    });
+  };
+
+  const onSimCornerDown = (corner: OskResizeCorner, e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!effFloating || !simResizeMode) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (simResizeIdleRef.current !== null) {
+      clearTimeout(simResizeIdleRef.current);
+      simResizeIdleRef.current = null;
+    }
+    try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore synthetic/CEF pointerId */ }
+    const virtStart = computeFloatingPlacement({
+      viewportWidth: STEAM_SCREEN_W,
+      viewportHeight: STEAM_SCREEN_H,
+      panelHeight: keysBodyBaseH,
+      widthPct: effWidthPct,
+      anchor: activeAnchor,
+      customX: activeCustomX,
+      customY: activeCustomY,
+    });
+    simCornerOriginRef.current = {
+      corner,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      latestX: e.clientX,
+      latestY: e.clientY,
+      scaleX: Math.max(0.25, simScreenW / STEAM_SCREEN_W),
+      scaleY: Math.max(0.25, unitScale),
+      startLeft: virtStart.left,
+      startBodyTop: virtStart.top,
+      startWidth: virtStart.targetWidth,
+      startWidthPct: effWidthPct,
+      startKeyHeightPx: effKeyHeightPx,
+      keyGapPx: effKeyGapPx,
+      compactLayout: effCompact,
+      panelPadPx: panelPadBase,
+    };
+    setIsResizingCorner(true);
+  };
+
+  useEffect(() => {
+    if (!isResizingCorner) return;
+    const win = stageRef.current?.ownerDocument?.defaultView || (typeof window !== "undefined" ? window : undefined);
+    if (!win) return;
+    const onMove = (ev: PointerEvent) => {
+      const orig = simCornerOriginRef.current;
+      if (!orig || ev.pointerId !== orig.pointerId) return;
+      orig.latestX = ev.clientX;
+      orig.latestY = ev.clientY;
+      const step = computeSimCornerStepFromClient(ev.clientX, ev.clientY);
+      if (step) {
+        onLivePatch(
+          {
+            widthPct: step.widthPct,
+            scale: step.scale,
+            keyHeightPx: step.keyHeightPx,
+            anchor: "custom",
+            layoutPreset: "custom",
+            customX: step.customX,
+            customY: step.customY,
+          },
+          false,
+        );
+      }
+    };
+    const onUp = (ev: PointerEvent) => {
+      const orig = simCornerOriginRef.current;
+      if (!orig || ev.pointerId !== orig.pointerId) return;
+      const step = computeSimCornerStepFromClient(orig.latestX, orig.latestY);
+      simCornerOriginRef.current = null;
+      setIsResizingCorner(false);
+      if (step) {
+        onLivePatch(
+          {
+            widthPct: step.widthPct,
+            scale: step.scale,
+            keyHeightPx: step.keyHeightPx,
+            anchor: "custom",
+            layoutPreset: "custom",
+            customX: step.customX,
+            customY: step.customY,
+          },
+          true,
+        );
+      }
+      armSimResizeIdle(true);
+    };
+    win.addEventListener("pointermove", onMove, true);
+    win.addEventListener("pointerup", onUp, true);
+    win.addEventListener("pointercancel", onUp, true);
+    return () => {
+      win.removeEventListener("pointermove", onMove, true);
+      win.removeEventListener("pointerup", onUp, true);
+      win.removeEventListener("pointercancel", onUp, true);
+    };
+  }, [isResizingCorner]);
+
   const onDragBarDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!effFloating) return;
+    if ((e.target as HTMLElement | null)?.closest?.(".kb-sim-resize-btn")) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
@@ -621,6 +782,15 @@ export function SimulatedOskPreview({
       bodyMinY: localBodyMinY,
       bodyMaxY: localBodyMaxY,
     };
+    if (simHoldTimerRef.current !== null) clearTimeout(simHoldTimerRef.current);
+    simHoldTimerRef.current = setTimeout(() => {
+      simHoldTimerRef.current = null;
+      if (dragOriginRef.current && !dragOriginRef.current.moved) {
+        dragOriginRef.current = null;
+        setIsDraggingBar(false);
+        armSimResizeIdle(!simResizeMode);
+      }
+    }, 320);
     setIsDraggingBar(true);
   };
 
@@ -630,6 +800,10 @@ export function SimulatedOskPreview({
     if (!orig.moved) {
       if (Math.hypot(clientX - orig.startX, clientY - orig.startY) < DRAGBAR_TAP_DEADZONE_PX) return;
       orig.moved = true;
+      if (simHoldTimerRef.current !== null) {
+        clearTimeout(simHoldTimerRef.current);
+        simHoldTimerRef.current = null;
+      }
     }
     orig.latestX = clientX;
     orig.latestY = clientY;
@@ -638,6 +812,10 @@ export function SimulatedOskPreview({
   };
 
   const handleSimDragEnd = (pointerType: string, pointerId: number) => {
+    if (simHoldTimerRef.current !== null) {
+      clearTimeout(simHoldTimerRef.current);
+      simHoldTimerRef.current = null;
+    }
     const orig = dragOriginRef.current;
     if (!orig) return;
     if (orig.modality === "touch" && (pointerType === "mouse" || pointerId !== orig.pointerId)) return;
@@ -849,7 +1027,13 @@ export function SimulatedOskPreview({
     const panelEl = oskRef.current;
     if (!panelEl) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest?.(".kb-sim-dragbar") || target?.closest?.(".kb-sim-ime-shell")) return;
+    if (target?.closest?.(".kb-sim-dragbar, .kb-sim-resize-handle, .kb-sim-ime-shell")) return;
+    if (simResizeMode) {
+      e.preventDefault();
+      e.stopPropagation();
+      armSimResizeIdle(false);
+      return;
+    }
 
     e.preventDefault();
     e.stopPropagation();
@@ -1472,6 +1656,7 @@ export function SimulatedOskPreview({
                 : undefined
           }
           data-sim-space-scrub={isSimSpaceScrubbing ? "1" : undefined}
+          data-sim-resize-mode={simResizeMode && effFloating && !voiceStudio ? "1" : undefined}
           style={{
             ...(effFloating
               ? {
@@ -1500,7 +1685,7 @@ export function SimulatedOskPreview({
             ["--kb-trail-touch" as any]: theme.trailTouchHex,
             ["--kb-trail-left" as any]: theme.trailLeftHex,
             ["--kb-trail-right" as any]: theme.trailRightHex,
-            transition: isDraggingBar
+            transition: isDraggingBar || isResizingCorner
               ? "none"
               : "left 160ms cubic-bezier(0.22, 1, 0.36, 1), width 140ms ease",
           }}
@@ -1562,16 +1747,64 @@ export function SimulatedOskPreview({
             </div>
           )}
 
-          {/* Non-Intrusive Auto-Dimming Top Drag Bar (Appearance Studio only) */}
+          {/* Non-Intrusive Auto-Dimming Top Drag Bar + Dual-Corner Resize Handles (Appearance Studio only) */}
           {!voiceStudio && effFloating && effCfg.dragBarEnabled && (
             <div
-              className={`kb-sim-dragbar${isDraggingBar ? " is-dragging" : ""}`}
+              className={`kb-sim-dragbar${isDraggingBar ? " is-dragging" : ""}${simResizeMode ? " is-resize-unlocked" : ""}`}
               style={{ ["--sim-accent" as any]: theme.accentHex }}
               onPointerDown={onDragBarDown}
               onPointerMove={onDragBarMove}
               onPointerUp={onDragBarUp}
               onPointerCancel={onDragBarUp}
-            />
+            >
+              <div
+                className="kb-sim-resize-btn"
+                role="button"
+                aria-label="Toggle Stage Resize"
+                onPointerDown={(ev) => {
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  armSimResizeIdle(!simResizeMode);
+                }}
+              >
+                <svg width="9" height="9" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M10.5 3.5H12.5V5.5M5.5 12.5H3.5V10.5M12.2 3.8L9.2 6.8M3.8 12.2L6.8 9.2"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </div>
+            </div>
+          )}
+          {!voiceStudio && effFloating && simResizeMode && (
+            <>
+              <div className="kb-sim-resize-hud" aria-hidden="true">
+                {effWidthPct}% · {effKeyHeightPx}px
+              </div>
+              <div
+                className="kb-sim-resize-handle is-bl"
+                role="button"
+                aria-label="Resize Bottom Left"
+                onPointerDown={(ev) => onSimCornerDown("bl", ev)}
+              >
+                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M3.5 6.5V12.5H9.5" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </div>
+              <div
+                className="kb-sim-resize-handle is-br"
+                role="button"
+                aria-label="Resize Bottom Right"
+                onPointerDown={(ev) => onSimCornerDown("br", ev)}
+              >
+                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M12.5 6.5V12.5H6.5" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </div>
+            </>
           )}
 
           {/* Apple iOS-Style 2-Tier Pinyin Lip + Non-Truncating Scroll Ribbon + Expandable Candidate Sheet */}

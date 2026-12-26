@@ -3,8 +3,8 @@ import { Effect, Layer } from "effect";
 import * as backend from "../backend.ts";
 import { KbRpcError } from "./errors.ts";
 import { createKeyboardBuddyApp } from "./runtime.ts";
-import type { LanInputActionEvent, LanInputSessionState, VoiceStateEvent } from "../types.ts";
-import { KbEvents, KbRpc, type LanInputActionListener, type LanInputStateListener, type SoftTriggerListener, type VoiceStateListener } from "./services.ts";
+import type { LanInputActionEvent, LanInputSessionState, PluginState, VoiceStateEvent } from "../types.ts";
+import { KbEvents, KbRpc, type LanConfigListener, type LanInputActionListener, type LanInputStateListener, type SoftTriggerListener, type VoiceStateListener } from "./services.ts";
 
 function wrapRpc<A>(method: string, thunk: () => Promise<A>): Effect.Effect<A, KbRpcError> {
   return Effect.tryPromise({
@@ -154,6 +154,30 @@ export const LiveKbEventsLayer = Layer.succeed(KbEvents, {
         Effect.sync(() => {
           try {
             removeEventListener<[unknown]>("kb_lan_input_action", rawHandler);
+          } catch {
+            /* ignore */
+          }
+        }),
+    ).pipe(Effect.asVoid),
+  subscribeLanConfig: (listener: LanConfigListener) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        const rawHandler = (payload: unknown) => {
+          if (payload && typeof payload === "object" && "enabled" in (payload as Record<string, unknown>)) {
+            listener(payload as PluginState);
+          }
+        };
+        try {
+          addEventListener<[unknown]>("kb_lan_config", rawHandler);
+        } catch {
+          /* safe outside Decky runtime */
+        }
+        return rawHandler;
+      }),
+      (rawHandler) =>
+        Effect.sync(() => {
+          try {
+            removeEventListener<[unknown]>("kb_lan_config", rawHandler);
           } catch {
             /* ignore */
           }

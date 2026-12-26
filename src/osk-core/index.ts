@@ -7,3 +7,4 @@ export * from "./soft-trigger-arbitrator.ts";
 export * from "./long-press-popup.ts";
 export * from "./editable-target.ts";
 export * from "./watcher.ts";
+export * from "./resize-math.ts";

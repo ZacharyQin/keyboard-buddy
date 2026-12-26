@@ -588,7 +588,7 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   top: -22px;
   left: 50%;
   transform: translateX(-50%);
-  width: 120px;
+  width: 132px;
   height: 22px;
   border-radius: 999px;
   background: rgba(15, 20, 29, 0.04);
@@ -636,6 +636,88 @@ body[data-kb-floating-mode="1"] #MouseHoverBlockerHack {
   height: 4px;
   background: var(--kb-accent-color, #62d9f5);
   box-shadow: 0 0 10px var(--kb-accent-color, #62d9f5);
+}
+[data-kb-floating="1"] .kb-osk-resize-btn {
+  position: absolute;
+  right: 2px;
+  top: 1px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(235, 243, 252, 0.56);
+  background: rgba(14, 19, 28, 0.34);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  cursor: pointer;
+  pointer-events: auto;
+  transition: color 140ms ease, background 140ms ease, border-color 140ms ease;
+}
+[data-kb-floating="1"] .kb-osk-resize-btn:hover,
+[data-kb-floating="1"][data-kb-resize-mode="1"] .kb-osk-resize-btn {
+  color: var(--kb-accent-color, #62d9f5);
+  background: rgba(14, 19, 28, 0.94);
+  border-color: var(--kb-accent-color, #62d9f5);
+}
+[data-kb-floating="1"][data-kb-resize-mode="1"] [data-kb-osk-panel="1"] {
+  box-shadow: 0 0 0 1.5px var(--kb-accent-color, #62d9f5), 0 16px 42px rgba(0, 0, 0, 0.56) !important;
+}
+.kb-osk-resize-handle {
+  position: absolute;
+  bottom: -5px;
+  width: 30px;
+  height: 30px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 4px;
+  color: var(--kb-accent-color, #62d9f5);
+  background: rgba(12, 17, 25, 0.88);
+  border: 1.5px solid var(--kb-accent-color, #62d9f5);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.52);
+  opacity: 0;
+  pointer-events: none;
+  touch-action: none;
+  user-select: none;
+  -valve-app-region: no-drag !important;
+  z-index: 26;
+  transition: opacity 140ms ease, transform 120ms ease;
+}
+.kb-osk-resize-handle.is-bl {
+  left: -5px;
+  border-radius: 8px 10px 8px 12px;
+  cursor: nesw-resize;
+}
+.kb-osk-resize-handle.is-br {
+  right: -5px;
+  border-radius: 10px 8px 12px 8px;
+  cursor: nwse-resize;
+}
+[data-kb-floating="1"][data-kb-resize-mode="1"] .kb-osk-resize-handle {
+  opacity: 1;
+  pointer-events: auto;
+}
+.kb-osk-resize-hud {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--kb-accent-color, #62d9f5);
+  background: rgba(11, 16, 24, 0.92);
+  border: 1px solid rgba(98, 217, 245, 0.45);
+  pointer-events: none;
+  opacity: 0;
+  z-index: 27;
+  transition: opacity 130ms ease;
+}
+[data-kb-floating="1"][data-kb-resize-mode="1"] .kb-osk-resize-hud {
+  opacity: 1;
 }
 
 /* Voice Acoustic Border Rim, Keycap Mic Badge & iOS Spacebar Full-Surface Trackpad Scrub Mode */
