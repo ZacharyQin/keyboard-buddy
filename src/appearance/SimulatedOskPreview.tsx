@@ -37,6 +37,9 @@ import {
   resolveOskTheme,
   rgbaString,
   SIM_STAGE_TOP_HUD_PX,
+  STEAM_BOTTOM_FOOTER_BAR_PX,
+  STEAM_SCREEN_H,
+  STEAM_SCREEN_W,
 } from "./themes.ts";
 import { useSimulatedTrackpadBridge } from "./useSimulatedTrackpadBridge.ts";
 
@@ -404,6 +407,7 @@ export function SimulatedOskPreview({
   const effCompact = Boolean(effFloating && effCfg.compactLayout);
   const effWidthPct = effFloating ? effCfg.widthPct : 100;
   const effKeyHeightPx = effFloating ? effCfg.keyHeightPx : 44;
+  const effKeyGapPx = effFloating ? effCfg.keyGapPx : 3;
   const pasteLabel = getLocale() === "en" ? "Paste" : "粘贴";
   const rows = useMemo(
     () => (effCompact ? buildCompactRows(simLang) : buildFullRows(simLang, pasteLabel)),
@@ -426,9 +430,9 @@ export function SimulatedOskPreview({
   const panelPadBase = pureStock ? 2.5 : 5;
   const keysBodyBaseH =
     panelPadBase * 2 +
-    (row0BaseH + effCfg.keyGapPx) +
-    4 * (effKeyHeightPx + effCfg.keyGapPx);
-  const totalWithImeBaseH = keysBodyBaseH + (imeRowBaseH + effCfg.keyGapPx + imeBottomGapBase);
+    (row0BaseH + effKeyGapPx) +
+    4 * (effKeyHeightPx + effKeyGapPx);
+  const totalWithImeBaseH = keysBodyBaseH + (imeRowBaseH + effKeyGapPx + imeBottomGapBase);
 
   const vertMetrics = computeSimStageVerticalMetrics({
     stageW: stageSize.w,
@@ -439,7 +443,7 @@ export function SimulatedOskPreview({
     compactLayout: effCompact,
     pureStock,
     keyHeightPx: effKeyHeightPx,
-    keyGapPx: effCfg.keyGapPx,
+    keyGapPx: effKeyGapPx,
     totalWithImeBaseH,
   });
 
@@ -504,18 +508,16 @@ export function SimulatedOskPreview({
     baseBodySimTop = voiceTopHeadroom;
   } else if (effFloating) {
     const virt = computeFloatingPlacement({
-      viewportWidth: 854,
-      viewportHeight: 534,
+      viewportWidth: STEAM_SCREEN_W,
+      viewportHeight: STEAM_SCREEN_H,
       panelHeight: keysBodyBaseH,
       widthPct: effWidthPct,
       anchor: activeAnchor,
       customX: activeCustomX,
       customY: activeCustomY,
     });
-    const virtMaxX = Math.max(1, 854 - virt.targetWidth - 16);
-    const virtMaxY = Math.max(1, 534 - keysBodyBaseH - 16);
-    const nx = activeAnchor === "custom" ? activeCustomX : Math.max(0, Math.min(1, (virt.left - 8) / virtMaxX));
-    const ny = activeAnchor === "custom" ? activeCustomY : Math.max(0, Math.min(1, (virt.top - 8) / virtMaxY));
+    const nx = activeAnchor === "custom" ? activeCustomX : virt.normX;
+    const ny = activeAnchor === "custom" ? activeCustomY : virt.normY;
     simLeft = Math.round(minX + nx * (maxX - minX));
     baseBodySimTop = Math.round(localBodyMinY + ny * (localBodyMaxY - localBodyMinY));
   }
@@ -1378,11 +1380,11 @@ export function SimulatedOskPreview({
 
         {!voiceStudio && (
           <span className="kb-sim-screen-aspect-tag" aria-hidden="true">
-            16:10 · 854×534
+            854×494
           </span>
         )}
 
-        {/* Scheme A: 1:1 Isotropic 16:10 Virtual Steam Deck Screen Frame */}
+        {/* Scheme A: 1:1 Isotropic Usable Steam Deck Workspace Frame (854x494, excluding 40px top status bar) */}
         <div
           className={`kb-sim-screen-frame${voiceStudio ? " is-voice-frame" : ""}`}
           style={{
@@ -1392,8 +1394,16 @@ export function SimulatedOskPreview({
             height: `${frameHeightPx}px`,
           }}
         >
-        {/* Colorful Mock Steam Workshop Backdrop */}
-        <div className="kb-sim-backdrop" aria-hidden="true">
+        {/* Colorful Mock Steam Workshop Backdrop (854x454 app content zone above 40px bottom system footer) */}
+        <div
+          className="kb-sim-backdrop"
+          aria-hidden="true"
+          style={
+            !voiceStudio
+              ? { bottom: `${Math.max(14, Math.round(STEAM_BOTTOM_FOOTER_BAR_PX * unitScale)) + 6}px` }
+              : undefined
+          }
+        >
           <div className="kb-sim-workshop-card c1">
             <div className="kb-sim-art" />
             <span style={{ width: "74%" }} />
@@ -1410,6 +1420,19 @@ export function SimulatedOskPreview({
             <span style={{ width: "46%" }} />
           </div>
         </div>
+        {!voiceStudio && effFloating && (
+          <div
+            className="kb-sim-footer-bar"
+            aria-hidden="true"
+            style={{ height: `${Math.max(14, Math.round(STEAM_BOTTOM_FOOTER_BAR_PX * unitScale))}px` }}
+          >
+            <span className="kb-sim-footer-pill" />
+            <span className="kb-sim-footer-hints">
+              <i />
+              <i />
+            </span>
+          </div>
+        )}
 
         {/* Upper 3 Snap Anchor Hotspots (2D X-Maintaining Row 1 — Appearance Studio only) */}
         {!voiceStudio && effFloating && (

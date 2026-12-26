@@ -1,4 +1,15 @@
 export const kbLayoutUtilityStyles = `
+/* Fullpage SteamOS chrome safe-area inset: drop 40px bottom footer inset when SteamOS shrinks kb-page above docked OSK */
+.kb-fullpage > .kb-page-frame {
+  box-sizing: border-box;
+  padding: 40px 0px;
+}
+@container kb-page (max-height: 480px) {
+  .kb-fullpage > .kb-page-frame {
+    padding-bottom: 0px;
+  }
+}
+
 /* Scoped zero-drift pixel layout utilities */
 :where(.kb-qam, .kb-fullpage, .kb-modal-shell) .kb-u-row { display: flex; align-items: center; }
 :where(.kb-qam, .kb-fullpage, .kb-modal-shell) .kb-u-between { display: flex; align-items: center; justify-content: space-between; }
@@ -653,6 +664,38 @@ export const kbLayoutUtilityStyles = `
 }
 .kb-fullpage .kb-sim-screen-frame .kb-screen-anchor-row.is-bottom {
   bottom: 6px;
+}
+.kb-fullpage .kb-sim-footer-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  background: rgba(6, 9, 14, 0.72);
+  border-top: 1px solid rgba(255, 255, 255, 0.075);
+  pointer-events: none;
+}
+.kb-fullpage .kb-sim-footer-pill {
+  width: 30px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+}
+.kb-fullpage .kb-sim-footer-hints {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.kb-fullpage .kb-sim-footer-hints > i {
+  display: block;
+  width: 22px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
 }
 .kb-fullpage .kb-sim-screen-aspect-tag {
   position: absolute;

@@ -14,6 +14,9 @@ import {
   DRAGBAR_TAP_DEADZONE_PX,
   isGamescopeCursorParkWarp,
   SIM_STAGE_TOP_HUD_PX,
+  STEAM_SCREEN_W,
+  STEAM_TOP_STATUS_BAR_PX,
+  STEAM_USABLE_WORKSPACE_H,
 } from "../src/appearance/themes.ts";
 
 test("computeFloatingPlacement keeps iPhone-narrow 54% width and all 6 anchors inside 854x534 viewport", () => {
@@ -58,7 +61,8 @@ test("computeFloatingPlacement keeps iPhone-narrow 54% width and all 6 anchors i
     customY: -0.4,
   });
   assert.ok(clamped.left >= 0 && clamped.left + clamped.scaledWidth <= 854);
-  assert.ok(clamped.top >= 0 && clamped.top + clamped.scaledHeight <= 534);
+  assert.ok(clamped.top >= STEAM_TOP_STATUS_BAR_PX + 4 && clamped.top + clamped.scaledHeight <= 534);
+  assert.equal(clamped.normY, 0);
 });
 
 test("resolveOskTheme preserves native colors in native-compat and synchronizes trail colors in custom mode", () => {
@@ -502,9 +506,12 @@ test("Scheme A 16:10 virtual Steam Deck screen frame preserves 1:1 isotropic key
         totalWithImeBaseH: keysBodyBaseH + 36,
       });
 
-      // Virtual screen frame itself is 16:10 (854:534 = 1.599)
+      // Virtual screen frame matches usable workspace below 40px top Steam status bar (854:494 = 1.729)
       const screenAspect = m.simScreenW / m.simScreenH;
-      assert.ok(Math.abs(screenAspect - 854 / 534) < 0.015, `screenAspect=${screenAspect}`);
+      assert.ok(
+        Math.abs(screenAspect - STEAM_SCREEN_W / STEAM_USABLE_WORKSPACE_H) < 0.015,
+        `screenAspect=${screenAspect}`,
+      );
 
       // Simulated keyboard W/H matches real OSK W/H within 3% rounding tolerance across all configs
       const simW = Math.round(m.simScreenW * (widthPct / 100));

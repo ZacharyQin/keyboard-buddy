@@ -32,6 +32,9 @@ test("v2.6 minimal-friction UI invariants: tri-state header, 6 tabs, zero manual
   assert.match(mgr, /statusReconnect/);
   assert.doesNotMatch(mgr, /PreviewPage|RuntimePage/);
   assert.match(mgr, /<main[\s\S]*?kb-content\$\{isPinnedStudio \? " kb-content-studio" : ""\}/);
+  const layoutCss = fs.readFileSync(path.join(rootDir, "src/styles/layout.ts"), "utf8");
+  assert.match(mgr, /padding:\s*"0px"/);
+  assert.match(layoutCss, /@container kb-page \(max-height: 480px\)[\s\S]*?padding-bottom:\s*0px/);
 
   const qam = fs.readFileSync(path.join(rootDir, "src/qam/QuickPanel.tsx"), "utf8");
   assert.match(qam, /bootstrapCoreEngine/);

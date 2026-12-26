@@ -262,8 +262,8 @@ export function computeFloatingPlacement(input: FloatingPlacementInput): Floatin
 
   const minX = Math.min(margin, Math.max(0, (vw - targetWidth) * 0.5));
   const maxX = Math.max(minX, vw - targetWidth - margin);
-  const topSafeMargin = Math.max(margin, 44);
-  const minY = Math.min(margin, Math.max(0, (vh - ph) * 0.5));
+  const topSafeMargin = vh >= 480 ? Math.max(margin, STEAM_TOP_STATUS_BAR_PX + 4) : Math.max(margin, 8);
+  const minY = Math.min(topSafeMargin, Math.max(0, vh - ph - margin));
   const maxY = Math.max(minY, vh - ph - margin);
 
   let targetX = (vw - targetWidth) * 0.5;
@@ -320,6 +320,13 @@ export function computeFloatingPlacement(input: FloatingPlacementInput): Floatin
   };
 }
 
+export const STEAM_SCREEN_W = 854;
+export const STEAM_SCREEN_H = 534;
+export const STEAM_TOP_STATUS_BAR_PX = 40;
+export const STEAM_BOTTOM_FOOTER_BAR_PX = 40;
+export const STEAM_USABLE_WORKSPACE_H = STEAM_SCREEN_H - STEAM_TOP_STATUS_BAR_PX; // 494
+export const STEAM_CONTENT_VIEWPORT_H = STEAM_USABLE_WORKSPACE_H - STEAM_BOTTOM_FOOTER_BAR_PX; // 454
+
 export const SIM_STAGE_TOP_HUD_PX = 28;
 export const SIM_FLOAT_VIRTUAL_SCREEN_H = 360;
 
@@ -374,15 +381,15 @@ export function computeSimStageVerticalMetrics(params: {
   const availH = Math.max(140, stageH - SIM_STAGE_TOP_HUD_PX - bezelPadY * 2);
   const rawHorizScale = stageW / 854;
 
-  // Scheme A: In Appearance Studio (!isVoiceStage), embed an authentic 16:10 (854x534) virtual Steam Deck
-  // screen frame scaled isotropically in X and Y so both screen occupancy and keyboard W/H aspect ratio
-  // match the real OSK 1:1 without anisotropic vertical squishing.
+  // Scheme A: In Appearance Studio (!isVoiceStage), embed the usable Steam Deck workspace (854x494,
+  // excluding the permanent 40px top Steam title/status bar) scaled isotropically in X and Y so both
+  // vertical workspace occupancy and keyboard W/H aspect ratio match the real OSK 1:1.
   const unitScale = isVoiceStage
     ? Number(Math.min(rawHorizScale, 0.86).toFixed(4))
-    : Number(Math.min(availW / 854, availH / 534).toFixed(4));
+    : Number(Math.min(availW / STEAM_SCREEN_W, availH / STEAM_USABLE_WORKSPACE_H).toFixed(4));
 
-  const simScreenW = Math.round(854 * unitScale);
-  const simScreenH = Math.round(534 * unitScale);
+  const simScreenW = Math.round(STEAM_SCREEN_W * unitScale);
+  const simScreenH = Math.round(STEAM_USABLE_WORKSPACE_H * unitScale);
   const simScreenLeft = Math.max(0, Math.round((stageW - simScreenW) * 0.5));
   const simScreenTop = isVoiceStage
     ? SIM_STAGE_TOP_HUD_PX

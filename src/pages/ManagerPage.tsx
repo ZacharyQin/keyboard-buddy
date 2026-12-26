@@ -114,7 +114,7 @@ export function ManagerPage() {
   return (
     <DialogBody
       className="kb-fullpage"
-      style={{ height: "100%", boxSizing: "border-box", padding: "40px 0", overflow: "hidden" }}
+      style={{ height: "100%", boxSizing: "border-box", padding: "0px", overflow: "hidden" }}
     >
       <KeyboardBuddyStyles />
       <Focusable

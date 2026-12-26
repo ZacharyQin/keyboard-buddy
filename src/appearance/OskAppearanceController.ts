@@ -58,6 +58,7 @@ import {
   isPureNativeStockConfig,
   resolveOskTheme,
   rgbaString,
+  STEAM_TOP_STATUS_BAR_PX,
 } from "./themes.ts";
 import { OskWallpaperCache } from "./wallpaper-cache.ts";
 
@@ -1826,11 +1827,15 @@ export class OskAppearanceController {
       const imeExtraH = measureOskImeExtraHeight(panel, this.cfg);
       const keysBodyH = Math.max(120, sh - imeExtraH);
 
+      const topSafeBodyY = vh >= 480 ? STEAM_TOP_STATUS_BAR_PX + 4 : 8;
+      const minPanelFloor = vh >= 480
+        ? Math.max(4, topSafeBodyY - imeExtraH)
+        : (this.cfg.dragBarEnabled ? 22 : 4);
       const minX = Math.min(8, Math.max(0, (vw - sw) * 0.5));
       const maxX = Math.max(minX, vw - sw - 8);
-      const minY = Math.min(22, Math.max(4, vh - sh - 8));
+      const minY = Math.min(minPanelFloor, Math.max(4, vh - sh - 8));
       const maxY = Math.max(minY, vh - sh - 8);
-      const bodyMinY = Math.min(8, Math.max(0, (vh - keysBodyH) * 0.5));
+      const bodyMinY = Math.min(topSafeBodyY, Math.max(0, vh - keysBodyH - 8));
       const bodyMaxY = Math.max(bodyMinY, vh - keysBodyH - 8);
 
       const curLeft = Math.round(rect.left);
