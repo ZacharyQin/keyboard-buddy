@@ -342,3 +342,37 @@ test("LanInputController handles Rime / handwriting inline preedit replacement (
     await app.dispose();
   }
 });
+
+
+test("Corner resize keeps transform:none during drag, resize button is transparent at rest, and 320ms dragbar hold is removed", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { buildOskStyleSheetText } = await import("../src/appearance/osk-stylesheet.ts");
+  const { kbLayoutUtilityStyles } = await import("../src/styles/layout.ts");
+
+  const oskCss = buildOskStyleSheetText();
+  // 1. Corner resize must NOT lose transform: none !important when data-kb-dragging="1" (only position-drag uses transform)
+  assert.ok(
+    oskCss.includes('[data-kb-floating="1"]:not([data-kb-pos-dragging="1"]) [data-kb-osk-panel="1"]'),
+    "OSK stylesheet must keep transform: none !important during corner resize (gated on data-kb-pos-dragging, not data-kb-dragging)",
+  );
+  assert.ok(!oskCss.includes('[data-kb-floating="1"]:not([data-kb-dragging="1"]) [data-kb-osk-panel="1"]'));
+
+  // 2. Resize button at rest has transparent background & border on both Real OSK and Appearance Studio Stage
+  const realBtnBlock = oskCss.split(".kb-osk-resize-btn {")[1]?.split("}")[0] || "";
+  assert.ok(realBtnBlock.includes("background: transparent;"), "Real OSK resize button must be transparent at rest");
+  assert.ok(realBtnBlock.includes("border: 1px solid transparent;"), "Real OSK resize button border must be transparent at rest");
+
+  const simBtnBlock = kbLayoutUtilityStyles.split(".kb-sim-resize-btn {")[1]?.split("}")[0] || "";
+  assert.ok(simBtnBlock.includes("background: transparent;"), "Simulated OSK resize button must be transparent at rest");
+  assert.ok(simBtnBlock.includes("border: 1px solid transparent;"), "Simulated OSK resize button border must be transparent at rest");
+
+  // 3. 320ms dragbar hold-to-resize timer is removed across Real OSK, Simulated Stage, and LAN 16:10 Stage
+  const rootDir = process.cwd();
+  const ctrlSrc = fs.readFileSync(path.join(rootDir, "src/appearance/OskAppearanceController.ts"), "utf8");
+  const simSrc = fs.readFileSync(path.join(rootDir, "src/appearance/SimulatedOskPreview.tsx"), "utf8");
+  const lanPageSrc = fs.readFileSync(path.join(rootDir, "backend-rs/src/lan_input_page.rs"), "utf8");
+  assert.ok(!ctrlSrc.includes("holdUnlockTimer"), "holdUnlockTimer must be removed from OskAppearanceController");
+  assert.ok(!simSrc.includes("simHoldTimerRef"), "simHoldTimerRef must be removed from SimulatedOskPreview");
+  assert.ok(!lanPageSrc.includes("sDrag.hold"), "sDrag.hold must be removed from lan_input_page.rs");
+});

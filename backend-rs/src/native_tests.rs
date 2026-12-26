@@ -921,3 +921,100 @@ fn lan_input_v2_pin_pairing_lockdown_and_safe_config_isolation() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+
+#[test]
+fn lan_input_fixed_port_and_bookmark_persistence_across_sessions() {
+    use crate::paths::{KBPaths, load_state};
+    use crate::server::CoreDaemon;
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("kb-lan-bm-test-{}", unsafe { libc::getpid() }));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let paths = KBPaths::resolve(Some(&tmp));
+    let mut daemon = CoreDaemon::new(paths.clone(), false);
+
+    // Pick a free loopback port >= 1024 to test deterministic fixed-port + bookmark reuse
+    let chosen_port = {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+
+    // Session 1: persistBookmark=true stores 0o600 lan-bookmark.json without polluting state.json
+    let st1 = daemon.handle_ipc_request(&json!({
+        "action": "lan_input_start",
+        "bindLocalOnly": true,
+        "persistBookmark": true,
+        "preferredPort": chosen_port,
+        "ttlSeconds": 120,
+        "locale": "zh-cn"
+    }));
+    assert_eq!(st1["ok"], true);
+    assert_eq!(st1["active"], true);
+    let port1 = st1["port"].as_u64().unwrap() as u16;
+    assert_eq!(port1, chosen_port);
+    let url1 = st1["url"].as_str().unwrap().to_string();
+    let path1 = url1.split(&format!("127.0.0.1:{port1}")).nth(1).unwrap().to_string();
+
+    let bm_meta = std::fs::metadata(paths.lan_bookmark_file()).unwrap();
+    assert_eq!(bm_meta.permissions().mode() & 0o777, 0o600);
+    let state_map = load_state(&paths);
+    assert!(state_map.get("lanInputToken").is_none());
+
+    // Stop session 1 -> socket closes completely (0 open port when QAM toggle is OFF)
+    let st_off = daemon.handle_ipc_request(&json!({"action": "lan_input_stop"}));
+    assert_eq!(st_off["active"], false);
+    assert!(TcpStream::connect(("127.0.0.1", port1)).is_err());
+
+    // Session 2: omit preferredPort -> automatically reuses persisted port & persisted bookmark URL!
+    let st2 = daemon.handle_ipc_request(&json!({
+        "action": "lan_input_start",
+        "bindLocalOnly": true,
+        "persistBookmark": true,
+        "ttlSeconds": 120,
+        "locale": "zh-cn"
+    }));
+    assert_eq!(st2["ok"], true);
+    assert_eq!(st2["port"].as_u64().unwrap() as u16, port1);
+    assert_eq!(st2["url"].as_str().unwrap(), url1);
+
+    // Bookmarked path opens directly with 200 OK and includes localStorage bookmark persistence
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+        let req = format!("GET {path1} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.contains("kb_lan_bookmark_path"));
+        assert!(!resp.contains("320);"));
+    }
+
+    // Session 3: rotateToken=true keeps the same fixed port while invalidating the old token (404 + "/" bounce)
+    let st3 = daemon.handle_ipc_request(&json!({
+        "action": "lan_input_start",
+        "bindLocalOnly": true,
+        "persistBookmark": true,
+        "rotateToken": true,
+        "ttlSeconds": 120,
+        "locale": "zh-cn"
+    }));
+    assert_eq!(st3["port"].as_u64().unwrap() as u16, port1);
+    assert_ne!(st3["url"].as_str().unwrap(), url1);
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+        let req = format!("GET {path1} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found"));
+        assert!(resp.contains(r#"location.replace("/")"#));
+    }
+
+    let _ = daemon.handle_ipc_request(&json!({"action": "lan_input_stop"}));
+    let _ = std::fs::remove_dir_all(&tmp);
+}

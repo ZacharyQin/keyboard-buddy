@@ -933,17 +933,27 @@ export const kbLayoutUtilityStyles = `
   display: flex;
   align-items: center;
   justify-content: center;
-  color: rgba(235, 243, 252, 0.62);
-  background: rgba(14, 19, 28, 0.42);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(235, 243, 252, 0.36);
+  background: transparent;
+  border: 1px solid transparent;
+  box-shadow: none;
   cursor: pointer;
   pointer-events: auto;
+  transition: color 150ms ease, background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
 }
-.kb-sim-resize-btn:hover,
+.kb-sim-dragbar:hover:not(.is-dragging) .kb-sim-resize-btn {
+  color: rgba(235, 243, 252, 0.68);
+}
+.kb-sim-resize-btn:hover {
+  color: var(--sim-accent, #62d9f5);
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(98, 217, 245, 0.32);
+}
 .kb-sim-dragbar.is-resize-unlocked .kb-sim-resize-btn {
   color: var(--sim-accent, #62d9f5);
-  background: rgba(12, 17, 25, 0.95);
-  border-color: var(--sim-accent, #62d9f5);
+  background: rgba(98, 217, 245, 0.14);
+  border-color: rgba(98, 217, 245, 0.44);
+  box-shadow: 0 0 8px rgba(98, 217, 245, 0.22);
 }
 .kb-sim-osk[data-sim-resize-mode="1"] {
   box-shadow: 0 0 0 1.5px var(--sim-accent, #62d9f5), 0 16px 42px rgba(0, 0, 0, 0.56) !important;

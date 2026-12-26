@@ -1393,7 +1393,25 @@ impl CoreDaemon {
                 let ttl = req.get("ttlSeconds").and_then(Value::as_u64).unwrap_or(600);
                 let locale = req.get("locale").and_then(Value::as_str).unwrap_or("zh-cn");
                 let local_only = req.get("bindLocalOnly").and_then(Value::as_bool).unwrap_or(false);
-                let status = self.lan_input.start(&self.paths, local_only, ttl, locale);
+                let persist_bookmark = req
+                    .get("persistBookmark")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!local_only);
+                let preferred_port = req
+                    .get("preferredPort")
+                    .and_then(Value::as_u64)
+                    .filter(|&p| (1024..=65535).contains(&p))
+                    .map(|p| p as u16);
+                let rotate_token = req.get("rotateToken").and_then(Value::as_bool).unwrap_or(false);
+                let status = self.lan_input.start_with_options(
+                    &self.paths,
+                    local_only,
+                    ttl,
+                    locale,
+                    persist_bookmark,
+                    preferred_port,
+                    rotate_token,
+                );
                 self.broadcast_event_json(&json!({
                     "event": "lan_input_state",
                     "state": status,

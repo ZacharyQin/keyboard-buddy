@@ -866,8 +866,6 @@ export class OskAppearanceController {
 
     if (!this.focusGuardCleanups.has(panel)) {
       const onMouseDownPreventFocus = (ev: MouseEvent) => {
-        const target = ev.target as HTMLElement | null;
-        if (target?.closest?.(".kb-osk-dragbar, .kb-osk-resize-handle")) return;
         ev.preventDefault();
       };
       panel.addEventListener("mousedown", onMouseDownPreventFocus, true);
@@ -1826,11 +1824,12 @@ export class OskAppearanceController {
     if (!win) return;
 
     let resizeIdleTimer = 0;
-    let holdUnlockTimer = 0;
     let activeCornerResize:
       | {
           corner: OskResizeCorner;
+          modality: "touch" | "mouse";
           pointerId: number | null;
+          touchIdentifier: number | null;
           startClientX: number;
           startClientY: number;
           latestClientX: number;
@@ -1838,6 +1837,7 @@ export class OskAppearanceController {
           vw: number;
           vh: number;
           startLeft: number;
+          startTop: number;
           startBodyTop: number;
           startWidth: number;
           startWidthPct: number;
@@ -1846,13 +1846,6 @@ export class OskAppearanceController {
           rafId: number;
         }
       | undefined;
-
-    const clearHoldUnlockTimer = () => {
-      if (holdUnlockTimer) {
-        win.clearTimeout(holdUnlockTimer);
-        holdUnlockTimer = 0;
-      }
-    };
     const clearResizeIdleTimer = () => {
       if (resizeIdleTimer) {
         win.clearTimeout(resizeIdleTimer);
@@ -1951,6 +1944,7 @@ export class OskAppearanceController {
       panel.style.setProperty("top", `${curTop}px`, "important");
       panel.style.setProperty("transform", "translate3d(0px, 0px, 0px)", "important");
       kbRoot.setAttribute("data-kb-dragging", "1");
+      kbRoot.setAttribute("data-kb-pos-dragging", "1");
       bar.classList.add("is-dragging");
 
       dragState = {
@@ -1977,13 +1971,6 @@ export class OskAppearanceController {
         bodyMaxY,
         rafId: 0,
       };
-      clearHoldUnlockTimer();
-      holdUnlockTimer = win.setTimeout(() => {
-        if (dragState && !dragState.moved) {
-          endDrag();
-          setResizeMode(kbRoot.getAttribute("data-kb-resize-mode") !== "1");
-        }
-      }, 320);
       this.reconcileAdaptiveQamLift(inst, doc, panel, true);
     };
 
@@ -2029,7 +2016,6 @@ export class OskAppearanceController {
           return;
         }
         dragState.moved = true;
-        clearHoldUnlockTimer();
       }
       dragState.latestClientX = clientX;
       dragState.latestClientY = clientY;
@@ -2039,11 +2025,10 @@ export class OskAppearanceController {
     };
 
     const endDrag = () => {
-      clearHoldUnlockTimer();
       bar.classList.remove("is-dragging");
       if (!dragState) {
         kbRoot.removeAttribute("data-kb-dragging");
-    kbRoot.removeAttribute("data-kb-resize-mode");
+        kbRoot.removeAttribute("data-kb-pos-dragging");
         return;
       }
       if (dragState.rafId) {
@@ -2053,6 +2038,7 @@ export class OskAppearanceController {
       const st = dragState;
       dragState = undefined;
       kbRoot.removeAttribute("data-kb-dragging");
+      kbRoot.removeAttribute("data-kb-pos-dragging");
 
       if (!st.moved) {
         panel.style.removeProperty("transform");
@@ -2221,31 +2207,73 @@ export class OskAppearanceController {
         dy: st.latestClientY - st.startClientY,
         keyGapPx: this.cfg.keyGapPx,
         compactLayout: this.cfg.compactLayout,
+        topSafeBodyY: st.vh >= 480 ? STEAM_TOP_STATUS_BAR_PX + 4 : 8,
       });
+
+    const applyLiveCornerStepToDom = (st: NonNullable<typeof activeCornerResize>) => {
+      const step = computeCurrentCornerStep(st);
+      const margin = 8;
+      let effKeyH = step.keyHeightPx;
+      kbRoot.style.setProperty("--kb-key-height", `${effKeyH}px`);
+      panel.style.setProperty("width", `${step.targetWidth}px`, "important");
+      panel.style.setProperty("transform", "none", "important");
+      const spanRatio = computeTrackpadSpanRatio(step.targetWidth, st.vw);
+      kbRoot.style.setProperty("--kb-pad-span-pct", `${Number((spanRatio * 100).toFixed(2))}%`);
+
+      let actualHeight = panel.offsetHeight || step.keysBodyHeight + st.imeExtraH;
+      let liveImeExtraH = measureOskImeExtraHeight(panel, this.cfg);
+      while (effKeyH > 30 && st.startBodyTop + Math.max(120, actualHeight - liveImeExtraH) > st.vh - margin) {
+        effKeyH -= 1;
+        kbRoot.style.setProperty("--kb-key-height", `${effKeyH}px`);
+        actualHeight = panel.offsetHeight || step.keysBodyHeight + st.imeExtraH;
+        liveImeExtraH = measureOskImeExtraHeight(panel, this.cfg);
+      }
+
+      const liveKeysBodyH = Math.max(120, actualHeight - liveImeExtraH);
+      const ph = Math.max(120, Math.min(st.vh - margin * 2, liveKeysBodyH));
+      const minX = Math.min(margin, Math.max(0, (st.vw - step.targetWidth) * 0.5));
+      const maxX = Math.max(minX, st.vw - step.targetWidth - margin);
+      const topSafeY = st.vh >= 480 ? Math.max(margin, STEAM_TOP_STATUS_BAR_PX + 4) : Math.max(margin, 8);
+      const bodyMinY = Math.min(topSafeY, Math.max(0, st.vh - ph - margin));
+      const bodyMaxY = Math.max(bodyMinY, st.vh - ph - margin);
+      const clampedBodyTop = Math.round(Math.max(bodyMinY, Math.min(bodyMaxY, st.startBodyTop)));
+      const topFloor = this.cfg.dragBarEnabled ? 22 : 4;
+      const stableTop = Math.max(
+        topFloor,
+        Math.min(Math.max(topFloor, st.vh - actualHeight - 4), clampedBodyTop - liveImeExtraH),
+      );
+      const liveCustomX =
+        maxX <= minX ? 0.5 : Number(Math.max(0, Math.min(1, (step.left - minX) / Math.max(1, maxX - minX))).toFixed(4));
+      const liveCustomY =
+        bodyMaxY <= bodyMinY
+          ? 0.96
+          : Number(Math.max(0, Math.min(1, (clampedBodyTop - bodyMinY) / Math.max(1, bodyMaxY - bodyMinY))).toFixed(4));
+
+      panel.style.setProperty("left", `${step.left}px`, "important");
+      panel.style.setProperty("top", `${stableTop}px`, "important");
+      updateResizeHudText(step.widthPct, effKeyH);
+
+      return {
+        ...step,
+        keyHeightPx: effKeyH,
+        customX: liveCustomX,
+        customY: liveCustomY,
+        stableTop,
+      };
+    };
 
     const flushCornerResizeFrame = () => {
       if (!activeCornerResize) return;
       activeCornerResize.rafId = 0;
-      const step = computeCurrentCornerStep(activeCornerResize);
-      const topFloor = this.cfg.dragBarEnabled ? 22 : 4;
-      const nextPanelTop = Math.max(topFloor, step.bodyTop - activeCornerResize.imeExtraH);
-      panel.style.setProperty("width", `${step.targetWidth}px`, "important");
-      panel.style.setProperty("left", `${step.left}px`, "important");
-      panel.style.setProperty("top", `${nextPanelTop}px`, "important");
-      panel.style.removeProperty("transform");
-      kbRoot.style.setProperty("--kb-key-height", `${step.keyHeightPx}px`);
-      const spanRatio = computeTrackpadSpanRatio(step.targetWidth, activeCornerResize.vw);
-      kbRoot.style.setProperty("--kb-pad-span-pct", `${Number((spanRatio * 100).toFixed(2))}%`);
-      updateResizeHudText(step.widthPct, step.keyHeightPx);
-
-      this.cfg.widthPct = step.widthPct;
-      this.cfg.scale = step.scale;
-      this.cfg.keyHeightPx = step.keyHeightPx;
+      const applied = applyLiveCornerStepToDom(activeCornerResize);
+      this.cfg.widthPct = applied.widthPct;
+      this.cfg.scale = applied.scale;
+      this.cfg.keyHeightPx = applied.keyHeightPx;
       this.cfg.anchor = "custom";
       this.cfg.layoutPreset = "custom";
-      this.cfg.customX = step.customX;
-      this.cfg.customY = step.customY;
-      this.liveCustomPos = { x: step.customX, y: step.customY };
+      this.cfg.customX = applied.customX;
+      this.cfg.customY = applied.customY;
+      this.liveCustomPos = { x: applied.customX, y: applied.customY };
       this.reconcileAdaptiveQamLift(inst, doc, panel, true);
     };
 
@@ -2253,7 +2281,9 @@ export class OskAppearanceController {
       corner: OskResizeCorner,
       clientX: number,
       clientY: number,
+      modality: "touch" | "mouse",
       pointerId: number | null,
+      touchIdentifier: number | null,
       ev: Event,
     ) => {
       if (kbRoot.getAttribute("data-kb-resize-mode") !== "1") return;
@@ -2263,14 +2293,21 @@ export class OskAppearanceController {
       const rect = panel.getBoundingClientRect();
       const vw = win.innerWidth || 854;
       const vh = win.innerHeight || 534;
-      const sw = rect.width || panel.offsetWidth || 460;
+      const sw = Math.round(rect.width || panel.offsetWidth || 460);
       const imeExtraH = measureOskImeExtraHeight(panel, this.cfg);
       const startLeft = Math.round(rect.left);
-      const startBodyTop = Math.round(rect.top) + imeExtraH;
+      const startTop = Math.round(rect.top);
+      const startBodyTop = startTop + imeExtraH;
+      kbRoot.removeAttribute("data-kb-pos-dragging");
       kbRoot.setAttribute("data-kb-dragging", "1");
+      panel.style.setProperty("left", `${startLeft}px`, "important");
+      panel.style.setProperty("top", `${startTop}px`, "important");
+      panel.style.setProperty("transform", "none", "important");
       activeCornerResize = {
         corner,
+        modality,
         pointerId,
+        touchIdentifier,
         startClientX: clientX,
         startClientY: clientY,
         latestClientX: clientX,
@@ -2278,6 +2315,7 @@ export class OskAppearanceController {
         vw,
         vh,
         startLeft,
+        startTop,
         startBodyTop,
         startWidth: sw,
         startWidthPct: this.cfg.widthPct,
@@ -2290,6 +2328,19 @@ export class OskAppearanceController {
 
     const moveCornerResize = (clientX: number, clientY: number, ev: Event) => {
       if (!activeCornerResize) return;
+      if (
+        activeCornerResize.modality === "mouse" &&
+        isGamescopeCursorParkWarp(
+          clientX,
+          clientY,
+          activeCornerResize.latestClientX,
+          activeCornerResize.latestClientY,
+          activeCornerResize.vw,
+          activeCornerResize.vh,
+        )
+      ) {
+        return;
+      }
       ev.preventDefault();
       ev.stopPropagation();
       activeCornerResize.latestClientX = clientX;
@@ -2307,50 +2358,98 @@ export class OskAppearanceController {
       }
       const st = activeCornerResize;
       activeCornerResize = undefined;
+      const applied = applyLiveCornerStepToDom(st);
       kbRoot.removeAttribute("data-kb-dragging");
-      const step = computeCurrentCornerStep(st);
-      this.cfg.widthPct = step.widthPct;
-      this.cfg.scale = step.scale;
-      this.cfg.keyHeightPx = step.keyHeightPx;
+      panel.style.removeProperty("transform");
+      this.cfg.widthPct = applied.widthPct;
+      this.cfg.scale = applied.scale;
+      this.cfg.keyHeightPx = applied.keyHeightPx;
       this.cfg.anchor = "custom";
       this.cfg.layoutPreset = "custom";
-      this.cfg.customX = step.customX;
-      this.cfg.customY = step.customY;
+      this.cfg.customX = applied.customX;
+      this.cfg.customY = applied.customY;
       this.liveCustomPos = undefined;
 
       this.reconcileAll();
       triggerKeyboardGeometryScan();
       this.schedulePersist({
-        widthPct: step.widthPct,
-        scale: step.scale,
-        keyHeightPx: step.keyHeightPx,
+        widthPct: applied.widthPct,
+        scale: applied.scale,
+        keyHeightPx: applied.keyHeightPx,
         anchor: "custom",
         layoutPreset: "custom",
-        customX: step.customX,
-        customY: step.customY,
+        customX: applied.customX,
+        customY: applied.customY,
       });
       setResizeMode(true);
     };
 
     const bindCornerEvents = (handleEl: HTMLElement, corner: OskResizeCorner) => {
       const onHPointerDown = (e: PointerEvent) => {
-        if (e.pointerType === "mouse" && e.button !== 0) return;
+        if (e.pointerType !== "mouse") {
+          lastTouchEventAt = nowMs();
+          try {
+            handleEl.setPointerCapture?.(e.pointerId);
+          } catch {
+            /* ignore synthetic pointerId */
+          }
+          if (activeCornerResize) {
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+          }
+          beginCornerResize(corner, e.clientX, e.clientY, "touch", e.pointerId, null, e);
+          return;
+        }
+        if (e.button !== 0 || nowMs() - lastTouchEventAt < 650) return;
+        const vw = win.innerWidth || 854;
+        const vh = win.innerHeight || 534;
+        if (e.clientX >= vw - 3 && e.clientY >= vh - 3) return;
+        if (activeCornerResize) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
         try {
           handleEl.setPointerCapture?.(e.pointerId);
         } catch {
           /* ignore synthetic pointerId */
         }
-        beginCornerResize(corner, e.clientX, e.clientY, e.pointerId, e);
+        beginCornerResize(corner, e.clientX, e.clientY, "mouse", e.pointerId, null, e);
       };
       const onHTouchStart = (e: TouchEvent) => {
-        if (activeCornerResize || e.touches.length !== 1) return;
-        beginCornerResize(corner, e.touches[0].clientX, e.touches[0].clientY, null, e);
+        lastTouchEventAt = nowMs();
+        if (activeCornerResize) {
+          if (activeCornerResize.modality === "touch" && activeCornerResize.touchIdentifier === null && e.touches.length >= 1) {
+            activeCornerResize.touchIdentifier = e.touches[0].identifier;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        if (e.touches.length === 1) {
+          beginCornerResize(corner, e.touches[0].clientX, e.touches[0].clientY, "touch", null, e.touches[0].identifier, e);
+        }
+      };
+      const onHMouseDown = (e: MouseEvent) => {
+        if (nowMs() - lastTouchEventAt < 650 || e.button !== 0) return;
+        if (activeCornerResize) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        const vw = win.innerWidth || 854;
+        const vh = win.innerHeight || 534;
+        if (e.clientX >= vw - 3 && e.clientY >= vh - 3) return;
+        beginCornerResize(corner, e.clientX, e.clientY, "mouse", null, null, e);
       };
       handleEl.addEventListener("pointerdown", onHPointerDown, { capture: true });
       handleEl.addEventListener("touchstart", onHTouchStart, { capture: true, passive: false });
+      handleEl.addEventListener("mousedown", onHMouseDown, { capture: true });
       return () => {
         handleEl.removeEventListener("pointerdown", onHPointerDown, true);
         handleEl.removeEventListener("touchstart", onHTouchStart, true);
+        handleEl.removeEventListener("mousedown", onHMouseDown, true);
       };
     };
     const unbindBl = bindCornerEvents(handleBl, "bl");
@@ -2358,21 +2457,59 @@ export class OskAppearanceController {
 
     const onWinResizePointerMove = (e: PointerEvent) => {
       if (!activeCornerResize) return;
+      if (activeCornerResize.modality === "touch") {
+        if (e.pointerType === "mouse") return;
+        if (activeCornerResize.pointerId !== null && e.pointerId !== activeCornerResize.pointerId) return;
+        lastTouchEventAt = nowMs();
+        moveCornerResize(e.clientX, e.clientY, e);
+        return;
+      }
+      if (e.pointerType !== "mouse") return;
       if (activeCornerResize.pointerId !== null && e.pointerId !== activeCornerResize.pointerId) return;
       moveCornerResize(e.clientX, e.clientY, e);
     };
     const onWinResizePointerUp = (e: PointerEvent) => {
       if (!activeCornerResize) return;
+      if (activeCornerResize.modality === "touch") {
+        if (e.pointerType === "mouse") return;
+        if (activeCornerResize.pointerId !== null && e.pointerId !== activeCornerResize.pointerId) return;
+        lastTouchEventAt = nowMs();
+        endCornerResize();
+        return;
+      }
+      if (e.pointerType !== "mouse") return;
       if (activeCornerResize.pointerId !== null && e.pointerId !== activeCornerResize.pointerId) return;
       endCornerResize();
     };
     const onWinResizeTouchMove = (e: TouchEvent) => {
-      if (!activeCornerResize || activeCornerResize.pointerId !== null || e.touches.length === 0) return;
-      moveCornerResize(e.touches[0].clientX, e.touches[0].clientY, e);
+      lastTouchEventAt = nowMs();
+      if (!activeCornerResize || activeCornerResize.modality !== "touch") return;
+      const t =
+        activeCornerResize.touchIdentifier !== null
+          ? Array.from(e.touches).find((item) => item.identifier === activeCornerResize?.touchIdentifier)
+          : e.touches[0];
+      if (t) moveCornerResize(t.clientX, t.clientY, e);
     };
     const onWinResizeTouchEnd = (e: TouchEvent) => {
-      if (!activeCornerResize || activeCornerResize.pointerId !== null) return;
-      if (e.touches.length === 0) endCornerResize();
+      lastTouchEventAt = nowMs();
+      if (!activeCornerResize || activeCornerResize.modality !== "touch") return;
+      if (
+        activeCornerResize.touchIdentifier !== null
+          ? !Array.from(e.touches).some((item) => item.identifier === activeCornerResize?.touchIdentifier)
+          : e.touches.length === 0
+      ) {
+        endCornerResize();
+      }
+    };
+    const onWinResizeMouseMove = (e: MouseEvent) => {
+      if (!activeCornerResize || activeCornerResize.modality !== "mouse") return;
+      if (nowMs() - lastTouchEventAt < 650) return;
+      moveCornerResize(e.clientX, e.clientY, e);
+    };
+    const onWinResizeMouseUp = () => {
+      if (!activeCornerResize || activeCornerResize.modality !== "mouse") return;
+      if (nowMs() - lastTouchEventAt < 650) return;
+      endCornerResize();
     };
 
     // While unlocked in resize mode, tap on keycaps or outside panel cleanly locks back to typing without misfiring keys/swipes
@@ -2406,6 +2543,8 @@ export class OskAppearanceController {
     win.addEventListener("touchmove", onWinResizeTouchMove, { capture: true, passive: false });
     win.addEventListener("touchend", onWinResizeTouchEnd, true);
     win.addEventListener("touchcancel", onWinResizeTouchEnd, true);
+    win.addEventListener("mousemove", onWinResizeMouseMove, true);
+    win.addEventListener("mouseup", onWinResizeMouseUp, true);
 
     bar.addEventListener("pointerdown", onPointerDown, { capture: true });
     win.addEventListener("pointermove", onPointerMove, { capture: true });
@@ -2425,13 +2564,13 @@ export class OskAppearanceController {
     win.addEventListener("blur", onWinBlurAll);
 
     this.dragCleanups.set(panel, () => {
-      clearHoldUnlockTimer();
       clearResizeIdleTimer();
       if (dragState?.rafId) win.cancelAnimationFrame(dragState.rafId);
       if (activeCornerResize?.rafId) win.cancelAnimationFrame(activeCornerResize.rafId);
       dragState = undefined;
       activeCornerResize = undefined;
       kbRoot.removeAttribute("data-kb-dragging");
+      kbRoot.removeAttribute("data-kb-pos-dragging");
       kbRoot.removeAttribute("data-kb-resize-mode");
       unbindBl();
       unbindBr();
@@ -2450,6 +2589,8 @@ export class OskAppearanceController {
       win.removeEventListener("touchmove", onWinResizeTouchMove, true);
       win.removeEventListener("touchend", onWinResizeTouchEnd, true);
       win.removeEventListener("touchcancel", onWinResizeTouchEnd, true);
+      win.removeEventListener("mousemove", onWinResizeMouseMove, true);
+      win.removeEventListener("mouseup", onWinResizeMouseUp, true);
       bar.removeEventListener("pointerdown", onPointerDown, true);
       win.removeEventListener("pointermove", onPointerMove, true);
       win.removeEventListener("pointerup", onPointerUp, true);
@@ -2532,6 +2673,8 @@ export class OskAppearanceController {
     kbRoot.removeAttribute("data-kb-no-focus");
     kbRoot.removeAttribute("data-kb-custom-colors");
     kbRoot.removeAttribute("data-kb-dragging");
+    kbRoot.removeAttribute("data-kb-pos-dragging");
+    kbRoot.removeAttribute("data-kb-resize-mode");
     for (const prop of KB_ROOT_VAR_NAMES) {
       kbRoot.style.removeProperty(prop);
     }

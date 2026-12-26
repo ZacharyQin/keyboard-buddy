@@ -37,6 +37,15 @@ body{{margin:0;min-height:100dvh;display:flex;align-items:center;justify-content
 </form>
 <script>
 (()=>{{
+  try{{
+    const saved=localStorage.getItem("kb_lan_bookmark_path");
+    if(saved&&saved.charAt(0)==="/"&&saved.length>10){{
+      fetch(saved+"/config",{{cache:"no-store"}}).then(r=>{{
+        if(r.ok)location.replace(saved);
+        else localStorage.removeItem("kb_lan_bookmark_path");
+      }}).catch(()=>{{}});
+    }}
+  }}catch(_e){{}}
   const form=document.getElementById("pinForm");
   const inp=document.getElementById("pinInput");
   const btn=document.getElementById("pinBtn");
@@ -185,8 +194,8 @@ body{{margin:0;min-height:100dvh;background:var(--kb-bg);color:var(--kb-txt);fon
 .kb-stage-osk.is-resizing{{box-shadow:0 0 0 1.5px var(--kb-cyan),0 12px 30px rgba(0,0,0,.6)}}
 .kb-stage-bar{{position:absolute;top:-15px;left:50%;transform:translateX(-50%);width:86px;height:15px;border-radius:999px;background:rgba(14,19,28,.72);border:1px solid rgba(255,255,255,.16);display:flex;align-items:center;justify-content:center;cursor:grab;touch-action:none}}
 .kb-stage-bar::after{{content:"";width:28px;height:3px;border-radius:999px;background:rgba(235,243,252,.65)}}
-.kb-stage-rbtn{{position:absolute;right:2px;top:1px;width:12px;height:12px;border-radius:50%;display:flex;align-items:center;justify-content:center;color:rgba(235,243,252,.75);background:rgba(12,17,25,.85);font-size:8px;cursor:pointer}}
-.kb-stage-osk.is-resizing .kb-stage-rbtn{{color:var(--kb-cyan);border:1px solid var(--kb-cyan)}}
+.kb-stage-rbtn{{position:absolute;right:2px;top:1px;width:12px;height:12px;border-radius:50%;display:flex;align-items:center;justify-content:center;color:rgba(235,243,252,.45);background:transparent;border:1px solid transparent;font-size:8px;cursor:pointer}}
+.kb-stage-osk.is-resizing .kb-stage-rbtn{{color:var(--kb-cyan);background:rgba(98,217,245,.15);border-color:rgba(98,217,245,.45)}}
 .kb-stage-rh{{position:absolute;bottom:-4px;width:22px;height:22px;background:rgba(12,17,25,.92);border:1.5px solid var(--kb-cyan);color:var(--kb-cyan);display:none;align-items:center;justify-content:center;z-index:10;touch-action:none}}
 .kb-stage-osk.is-resizing .kb-stage-rh{{display:flex}}
 .kb-stage-rh.bl{{left:-4px;border-radius:6px 8px 6px 10px;cursor:nesw-resize}}
@@ -378,6 +387,7 @@ fn render_companion_script(token: &str, ph_live: &str, ph_draft: &str) -> String
         r##"<script>
 (()=>{{
   const BASE="/i/"+{tok:?};
+  try{{localStorage.setItem("kb_lan_bookmark_path",BASE);}}catch(_e){{}}
   const ACT_URL=BASE+"/act";
   const CFG_URL=BASE+"/config";
   const BYE_URL=BASE+"/bye";
@@ -851,15 +861,7 @@ fn render_companion_script(token: &str, ph_live: &str, ph_draft: &str) -> String
     stageDragBar.setPointerCapture?.(e.pointerId);
     const sr=deckStage.getBoundingClientRect();
     const or=stageOsk.getBoundingClientRect();
-    const hold=setTimeout(()=>{{
-      if(sDrag&&!sDrag.moved){{
-        sDrag=null;
-        stageResizeUnlocked=!stageResizeUnlocked;
-        stageOsk.classList.toggle("is-resizing",stageResizeUnlocked);
-        vib(10);
-      }}
-    }},320);
-    sDrag={{kind:"move",pid:e.pointerId,sx:e.clientX,sy:e.clientY,sl:or.left-sr.left,st:or.top-sr.top,ow:or.width,oh:or.height,sw:sr.width,sh:sr.height,moved:false,hold}};
+    sDrag={{kind:"move",pid:e.pointerId,sx:e.clientX,sy:e.clientY,sl:or.left-sr.left,st:or.top-sr.top,ow:or.width,oh:or.height,sw:sr.width,sh:sr.height,moved:false}};
   }});
 
   ["bl","br"].forEach(corner=>{{
@@ -885,7 +887,7 @@ fn render_companion_script(token: &str, ph_live: &str, ph_draft: &str) -> String
     const pad=5,hudH=24;
     if(sDrag.kind==="move"){{
       if(!sDrag.moved&&Math.hypot(dx,dy)<4)return;
-      sDrag.moved=true;clearTimeout(sDrag.hold);
+      sDrag.moved=true;
       const minX=pad,maxX=Math.max(minX,sDrag.sw-sDrag.ow-pad);
       const minY=hudH+16,maxY=Math.max(minY,sDrag.sh-sDrag.oh-pad);
       const nl=Math.max(minX,Math.min(maxX,sDrag.sl+dx));
@@ -910,7 +912,6 @@ fn render_companion_script(token: &str, ph_live: &str, ph_draft: &str) -> String
   }});
   const endStageDrag=(e)=>{{
     if(!sDrag||e.pointerId!==sDrag.pid)return;
-    clearTimeout(sDrag.hold);
     sDrag=null;
   }};
   window.addEventListener("pointerup",endStageDrag);

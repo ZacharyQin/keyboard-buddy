@@ -49,7 +49,10 @@ body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
   overflow: visible !important;
   contain: layout style;
 }
-[data-kb-floating="1"]:not([data-kb-dragging="1"]) [data-kb-osk-panel="1"] {
+[data-kb-floating="1"] {
+  transform: none !important;
+}
+[data-kb-floating="1"]:not([data-kb-pos-dragging="1"]) [data-kb-osk-panel="1"] {
   transform: none !important;
 }
 
@@ -59,7 +62,7 @@ body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
 [data-kb-osk-panel="1"][data-kb-pad-active="1"] [data-kb-keycap="1"] {
   transition: none !important;
 }
-[data-kb-dragging="1"] [data-kb-osk-panel="1"] {
+[data-kb-pos-dragging="1"] [data-kb-osk-panel="1"] {
   will-change: transform !important;
 }
 [data-kb-dragging="1"] .kb-osk-underlay-stack {
@@ -647,18 +650,27 @@ body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: rgba(235, 243, 252, 0.56);
-  background: rgba(14, 19, 28, 0.34);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: rgba(235, 243, 252, 0.36);
+  background: transparent;
+  border: 1px solid transparent;
+  box-shadow: none;
   cursor: pointer;
   pointer-events: auto;
-  transition: color 140ms ease, background 140ms ease, border-color 140ms ease;
+  transition: color 150ms ease, background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
 }
-[data-kb-floating="1"] .kb-osk-resize-btn:hover,
+[data-kb-floating="1"] .kb-osk-dragbar:hover:not(.is-dragging):not(:active) .kb-osk-resize-btn {
+  color: rgba(235, 243, 252, 0.68);
+}
+[data-kb-floating="1"] .kb-osk-resize-btn:hover {
+  color: var(--kb-accent-color, #62d9f5);
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(98, 217, 245, 0.32);
+}
 [data-kb-floating="1"][data-kb-resize-mode="1"] .kb-osk-resize-btn {
   color: var(--kb-accent-color, #62d9f5);
-  background: rgba(14, 19, 28, 0.94);
-  border-color: var(--kb-accent-color, #62d9f5);
+  background: rgba(98, 217, 245, 0.14);
+  border-color: rgba(98, 217, 245, 0.44);
+  box-shadow: 0 0 8px rgba(98, 217, 245, 0.24);
 }
 [data-kb-floating="1"][data-kb-resize-mode="1"] [data-kb-osk-panel="1"] {
   box-shadow: 0 0 0 1.5px var(--kb-accent-color, #62d9f5), 0 16px 42px rgba(0, 0, 0, 0.56) !important;

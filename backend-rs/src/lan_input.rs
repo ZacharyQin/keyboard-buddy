@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub const DEFAULT_LAN_INPUT_PORT: u16 = 39871;
 const DEFAULT_TTL_SECS: u64 = 600;
 const MIN_TTL_SECS: u64 = 15;
 const MAX_TTL_SECS: u64 = 3600;
@@ -700,9 +701,52 @@ impl LanInputEngine {
         ttl_seconds: u64,
         locale: &str,
     ) -> Value {
+        self.start_with_options(paths, bind_local_only, ttl_seconds, locale, !bind_local_only, None, false)
+    }
+
+    pub fn start_with_options(
+        &mut self,
+        paths: &KBPaths,
+        bind_local_only: bool,
+        ttl_seconds: u64,
+        locale: &str,
+        persist_bookmark: bool,
+        preferred_port: Option<u16>,
+        rotate_token: bool,
+    ) -> Value {
         self.stop();
-        let bind_addr = if bind_local_only { "127.0.0.1:0" } else { "0.0.0.0:0" };
-        let listener = match TcpListener::bind(bind_addr) {
+        let bind_host = if bind_local_only { "127.0.0.1" } else { "0.0.0.0" };
+        let bm_path = paths.lan_bookmark_file();
+        let bm_map: Map<String, Value> = if persist_bookmark {
+            std::fs::read(&bm_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default()
+        } else {
+            Map::new()
+        };
+        let saved_port = bm_map
+            .get("port")
+            .and_then(Value::as_u64)
+            .filter(|&p| (1024..=65535).contains(&p))
+            .map(|p| p as u16);
+        let desired_port = preferred_port
+            .filter(|&p| p >= 1024)
+            .or(if persist_bookmark {
+                Some(saved_port.unwrap_or(DEFAULT_LAN_INPUT_PORT))
+            } else {
+                None
+            })
+            .unwrap_or(0);
+
+        let listener = match TcpListener::bind((bind_host, desired_port)).or_else(|e| {
+            if desired_port != 0 {
+                TcpListener::bind((bind_host, 0))
+            } else {
+                Err(e)
+            }
+        }) {
             Ok(l) => l,
             Err(e) => {
                 return json!({
@@ -730,6 +774,33 @@ impl LanInputEngine {
             }
         };
 
+        let token = if persist_bookmark {
+            let existing = if rotate_token {
+                None
+            } else {
+                bm_map
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(ToOwned::to_owned)
+            };
+            let chosen = existing.unwrap_or_else(random_token_128);
+            let port_changed = saved_port != Some(port);
+            let tok_changed = bm_map.get("token").and_then(Value::as_str) != Some(chosen.as_str());
+            if port_changed || tok_changed {
+                let payload = json!({
+                    "port": port,
+                    "token": chosen,
+                });
+                if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+                    let _ = atomic_write_bytes(&bm_path, &bytes, 0o600);
+                }
+            }
+            chosen
+        } else {
+            random_token_128()
+        };
+
         let lan_ip = if bind_local_only {
             Ipv4Addr::LOCALHOST
         } else {
@@ -742,7 +813,6 @@ impl LanInputEngine {
         };
         let ttl = ttl_seconds.clamp(MIN_TTL_SECS, MAX_TTL_SECS);
         let ttl_ms = ttl * 1000;
-        let token = random_token_128();
         let pin = random_pin_4();
         let url = format!("http://{lan_ip}:{port}/i/{token}");
         let pin_url = format!("http://{lan_ip}:{port}/");
@@ -1145,7 +1215,17 @@ fn handle_lan_client(mut stream: TcpStream, ctx: &ClientCtx) {
             None => (rest, ""),
         };
         if !ct_eq(cand_tok.as_bytes(), ctx.token.as_bytes()) {
-            let _ = write_http_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", false, b"Not Found");
+            if req.method == "GET" && sub.is_empty() {
+                let _ = write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/html; charset=utf-8",
+                    false,
+                    br#"<!DOCTYPE html><meta charset="utf-8"><script>try{localStorage.removeItem("kb_lan_bookmark_path");}catch(_e){}location.replace("/");</script><a href="/">PIN Pairing</a>"#,
+                );
+            } else {
+                let _ = write_http_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", false, b"Not Found");
+            }
             break;
         }
 

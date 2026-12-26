@@ -110,7 +110,6 @@ export function SimulatedOskPreview({
   const [isDraggingBar, setIsDraggingBar] = useState(false);
   const [simResizeMode, setSimResizeMode] = useState(false);
   const [isResizingCorner, setIsResizingCorner] = useState(false);
-  const simHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const simResizeIdleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const simCornerOriginRef = useRef<{
     corner: OskResizeCorner;
@@ -210,7 +209,6 @@ export function SimulatedOskPreview({
       activeFeedbackRef.current = null;
       if (simVoiceHoldTimerRef.current !== null) clearTimeout(simVoiceHoldTimerRef.current);
       if (simSpaceTimerRef.current !== null) clearTimeout(simSpaceTimerRef.current);
-      if (simHoldTimerRef.current !== null) clearTimeout(simHoldTimerRef.current);
       if (simResizeIdleRef.current !== null) clearTimeout(simResizeIdleRef.current);
       clearVoiceDemoTimers(false);
       voiceRendererRef.current?.dispose();
@@ -782,15 +780,6 @@ export function SimulatedOskPreview({
       bodyMinY: localBodyMinY,
       bodyMaxY: localBodyMaxY,
     };
-    if (simHoldTimerRef.current !== null) clearTimeout(simHoldTimerRef.current);
-    simHoldTimerRef.current = setTimeout(() => {
-      simHoldTimerRef.current = null;
-      if (dragOriginRef.current && !dragOriginRef.current.moved) {
-        dragOriginRef.current = null;
-        setIsDraggingBar(false);
-        armSimResizeIdle(!simResizeMode);
-      }
-    }, 320);
     setIsDraggingBar(true);
   };
 
@@ -800,10 +789,6 @@ export function SimulatedOskPreview({
     if (!orig.moved) {
       if (Math.hypot(clientX - orig.startX, clientY - orig.startY) < DRAGBAR_TAP_DEADZONE_PX) return;
       orig.moved = true;
-      if (simHoldTimerRef.current !== null) {
-        clearTimeout(simHoldTimerRef.current);
-        simHoldTimerRef.current = null;
-      }
     }
     orig.latestX = clientX;
     orig.latestY = clientY;
@@ -812,10 +797,6 @@ export function SimulatedOskPreview({
   };
 
   const handleSimDragEnd = (pointerType: string, pointerId: number) => {
-    if (simHoldTimerRef.current !== null) {
-      clearTimeout(simHoldTimerRef.current);
-      simHoldTimerRef.current = null;
-    }
     const orig = dragOriginRef.current;
     if (!orig) return;
     if (orig.modality === "touch" && (pointerType === "mouse" || pointerId !== orig.pointerId)) return;
