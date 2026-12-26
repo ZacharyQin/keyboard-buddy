@@ -25,6 +25,7 @@ import {
 import { getLocale, t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
 import { openManager } from "../navigation";
+import { canEnableSwipeInput, isCoreLexiconActive, isEnglishSwipeLexiconActive, isSwipeEffectivelyActive } from "../oskState";
 import { normalizePageId } from "../pages/ManagerPage";
 import { encodeQrMatrix, qrToSvgPath } from "../qr/qrCode";
 import { KeyboardBuddyStyles } from "../styles";
@@ -80,10 +81,9 @@ export function QuickPanel() {
 
   const active = state?.repositories.find((repo) => repo.id === state.activeRepoId);
   const coreReady = Boolean(state?.runtime.installed && state?.activeRepoId && state?.deployed);
-  const enReady = Boolean(state?.swipe?.enLexiconInstalled);
-  const enActive = Boolean(enReady && state?.swipe?.enLexiconEnabled);
-  const coreActive = Boolean(coreReady && state?.enabled);
-  const swipeReady = Boolean(enReady || coreReady);
+  const enActive = isEnglishSwipeLexiconActive(state);
+  const coreActive = isCoreLexiconActive(state);
+  const swipeUnlockable = canEnableSwipeInput(state);
 
   const voiceMode = state?.voice?.mode || (state?.voice?.offlineInstalled ? "local" : "online");
   const onlineConfigured = Boolean(
@@ -98,7 +98,7 @@ export function QuickPanel() {
   const isFloating = Boolean(state?.appearance?.floating);
   const isSpaceCursor = state?.cursor?.spaceCursorEnabled ?? true;
   const isVoiceOn = Boolean(voiceReady && (state?.voice?.enabled ?? true));
-  const isSwipeOn = Boolean(swipeReady && state?.swipe?.enabled);
+  const isSwipeOn = isSwipeEffectivelyActive(state);
   const isLexiconOn = Boolean(coreReady && state?.enabled);
   const isQrActive = Boolean(lanSession?.active);
   const isQrConnected = Boolean(lanSession?.active && lanSession?.peerConnected);
@@ -236,40 +236,31 @@ export function QuickPanel() {
             </div>
           )}
 
-          {swipeReady ? (
-            <ToggleRow
-              icon={<SwipeTrailIcon active={isSwipeOn} />}
-              title={t("qamShortSwipe")}
-              badge={isSwipeOn && swipeModeTag ? <span className="kb-mono-tag">{swipeModeTag}</span> : undefined}
-              checked={isSwipeOn}
-              onChange={(next) =>
-                void runAction(() =>
-                  setSwipeConfig(
-                    next,
-                    state.swipe?.touchEnabled ?? true,
-                    state.swipe?.padsEnabled ?? false,
-                    state.swipe?.trailEnabled ?? true,
-                    state.swipe?.enLexiconEnabled ?? enReady,
-                  ),
-                )
-              }
-            />
-          ) : (
-            <div className="kb-qam-action-row">
-              <div style={{ minWidth: 0, display: "flex", alignItems: "center", gap: 9, flex: 1 }}>
-                <span className="kb-tile-icon is-off">
-                  <SwipeTrailIcon active={false} />
-                </span>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
-                  <span className="kb-list-title">{t("qamShortSwipe")}</span>
-                  <span className="kb-mono-tag">{t("qamTagNoDict")}</span>
-                </div>
-              </div>
-              <ActionButton onClick={() => openManager("swipe", true)}>
-                {t("qamConfigureBtn")}
-              </ActionButton>
-            </div>
-          )}
+          <ToggleRow
+            icon={<SwipeTrailIcon active={isSwipeOn} />}
+            title={t("qamShortSwipe")}
+            badge={
+              !swipeUnlockable ? (
+                <span className="kb-mono-tag">{t("qamTagNeedLexicon")}</span>
+              ) : isSwipeOn && swipeModeTag ? (
+                <span className="kb-mono-tag">{swipeModeTag}</span>
+              ) : undefined
+            }
+            checked={isSwipeOn}
+            disabled={!swipeUnlockable || taskRunning}
+            onChange={(next) => {
+              if (!swipeUnlockable) return;
+              void runAction(() =>
+                setSwipeConfig(
+                  next,
+                  state.swipe?.touchEnabled ?? true,
+                  state.swipe?.padsEnabled ?? false,
+                  state.swipe?.trailEnabled ?? true,
+                  enActive,
+                ),
+              );
+            }}
+          />
 
           {coreReady ? (
             <ToggleRow

@@ -117,6 +117,7 @@ pub fn render_companion_html(token: &str, locale: &str) -> String {
     let p_phone = if is_en { "Compact" } else { "紧凑悬浮" };
     let p_bal = if is_en { "Balanced" } else { "均衡悬浮" };
     let p_dock = if is_en { "Docked" } else { "原生停靠" };
+    let need_lex_lbl = if is_en { "Need Lexicon" } else { "需开词库" };
     let t_native = if is_en { "Native" } else { "原生暗色" };
     let t_slate = if is_en { "Slate Glass" } else { "毛玻璃" };
     let t_custom = if is_en { "Custom" } else { "自定义" };
@@ -209,6 +210,7 @@ body{{margin:0;min-height:100dvh;background:var(--kb-bg);color:var(--kb-txt);fon
 .kb-ic-badge{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:9.5px;color:var(--kb-sub)}}
 .kb-iconic-card.active .kb-ic-badge{{color:var(--kb-mint)}}
 .kb-trow{{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:11px;background:rgba(255,255,255,.028);border:1px solid rgba(255,255,255,.07);cursor:pointer;transition:background .15s,border-color .15s}}
+.kb-trow.is-disabled{{opacity:.45;cursor:not-allowed}}
 .kb-trow:active{{transform:scale(.992)}}
 .kb-trow-l{{display:flex;align-items:center;gap:10px;min-width:0}}
 .kb-tile-icon{{width:32px;height:32px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;border:1px solid rgba(255,255,255,.09);background:rgba(255,255,255,.038);color:rgba(149,165,186,.72)}}
@@ -365,7 +367,7 @@ body{{margin:0;min-height:100dvh;background:var(--kb-bg);color:var(--kb-txt);fon
       </div>
       <div class="kb-trow" data-toggle="swipeEnabled">
         <div class="kb-trow-l"><span class="kb-tile-icon" data-ico="swipeEnabled"></span><span class="kb-trow-title">{f_swipe}</span></div>
-        <div class="kb-trow-r"><span class="kb-switch"></span></div>
+        <div class="kb-trow-r"><span id="swipeLockBadge" class="kb-mono-tag" style="display:none">{need_lex_lbl}</span><span class="kb-switch"></span></div>
       </div>
       <div class="kb-trow" data-toggle="voiceEnabled">
         <div class="kb-trow-l"><span class="kb-tile-icon" data-ico="voiceEnabled"></span><span class="kb-trow-title">{f_voice}</span></div>
@@ -773,9 +775,14 @@ fn render_companion_script(token: &str, ph_live: &str, ph_draft: &str) -> String
     const preset=!ap.floating?"native-docked":(ap.layoutPreset||"custom");
     document.querySelectorAll("[data-preset]").forEach(b=>b.classList.toggle("active",b.dataset.preset===preset));
     document.querySelectorAll("[data-theme]").forEach(b=>b.classList.toggle("active",b.dataset.theme===ap.themeId));
+    const swipeOk=pi.swipeCanEnable!==false;
+    const swRow=document.querySelector('[data-toggle="swipeEnabled"]');
+    const swBadge=document.getElementById("swipeLockBadge");
+    if(swRow)swRow.classList.toggle("is-disabled",!swipeOk);
+    if(swBadge)swBadge.style.display=swipeOk?"none":"inline-block";
     setToggleIcon("floating",!!ap.floating);
     setToggleIcon("spaceCursorEnabled",!!pi.spaceCursorEnabled);
-    setToggleIcon("swipeEnabled",!!pi.swipeEnabled);
+    setToggleIcon("swipeEnabled",swipeOk&&!!pi.swipeEnabled);
     setToggleIcon("voiceEnabled",!!pi.voiceEnabled);
     renderStageGeometry(ap);
   }}
@@ -841,6 +848,7 @@ fn render_companion_script(token: &str, ph_live: &str, ph_draft: &str) -> String
         postCfg({{appearance:{{floating:next}}}});
       }}
     }}else{{
+      if(k==="swipeEnabled"&&curCfg.pillars&&curCfg.pillars.swipeCanEnable===false)return;
       const next=!(curCfg.pillars&&curCfg.pillars[k]);
       postCfg({{pillars:{{[k]:next}}}});
     }}

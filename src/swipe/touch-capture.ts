@@ -16,6 +16,7 @@ export interface TouchCaptureOptions {
   feedback?: CaptureFeedback | (() => CaptureFeedback | undefined);
   longPressDelayMs?: number;
   isPinyinMode?: () => boolean;
+  isLayoutActive?: () => boolean;
   syncGeometry?: () => SwipeGeometry | undefined;
   onComplete(trace: InputTrace): void;
 }
@@ -117,6 +118,7 @@ export class NativeTouchCapture {
 
   private onTouchStart = (event: TouchEvent): void => {
     if (this.disposed) return;
+    if (this.options.isLayoutActive && !this.options.isLayoutActive()) return;
     if (this.sequence) {
       if (!this.sequence.claimed && event.touches.length > 1) {
         this.clearSeqTimer();

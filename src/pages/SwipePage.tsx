@@ -4,7 +4,7 @@ import { DualPadIcon, EnglishLexiconIcon, NeuralEncoderIcon, SwipeTrailIcon, Tou
 import { installBundle, removeBundle, setBundleEnabled, setSwipeConfig } from "../backend";
 import { ActionButton, Card, confirmDestructive, FocusGrid, StatusPill, ToggleRow } from "../components";
 import { t } from "../i18n";
-import { formatBytes } from "../oskState";
+import { canEnableSwipeInput, formatBytes, isCoreLexiconActive, isEnglishSwipeLexiconActive, isSwipeEffectivelyActive } from "../oskState";
 import type { PluginState } from "../types";
 
 const EN_BUNDLE_ID = "swipe-en-lexicon";
@@ -24,12 +24,14 @@ export function SwipePage({
   const taskRunning = state?.task?.status === "running";
 
   const enInstalled = Boolean(enBundle?.installed ?? swipe?.enLexiconInstalled);
-  const enEnabled = Boolean(enInstalled && (enBundle?.enabled ?? swipe?.enLexiconEnabled ?? false));
+  const enEnabled = isEnglishSwipeLexiconActive(state);
 
   const ctcInstalled = Boolean(ctcBundle?.installed ?? swipe?.ctcEncoderInstalled);
   const ctcEnabled = Boolean(ctcInstalled && (ctcBundle?.enabled ?? swipe?.ctcEncoderEnabled ?? false));
 
-  const rimeActive = Boolean(state?.enabled && state?.runtime.installed && state?.activeRepoId && state?.deployed);
+  const rimeActive = isCoreLexiconActive(state);
+  const swipeUnlockable = canEnableSwipeInput(state);
+  const effectiveSwipeOn = isSwipeEffectivelyActive(state);
 
   const runBundle = (targetId: string, fn: () => Promise<PluginState | void>) => {
     setPendingBundle(targetId);
@@ -101,36 +103,40 @@ export function SwipePage({
       >
         <FocusGrid className="kb-studio-grid-2" focusable={Boolean(state)}>
           <ToggleRow
-            icon={<SwipeTrailIcon active={Boolean(swipe?.enabled)} />}
+            icon={<SwipeTrailIcon active={effectiveSwipeOn} />}
             title={t("swipeMaster")}
-            description={t("swipeMasterDesc")}
-            checked={Boolean(swipe?.enabled)}
-            disabled={!state}
-            onChange={(next) => update(next)}
+            badge={!swipeUnlockable ? <span className="kb-mono-tag">{t("qamTagNeedLexicon")}</span> : undefined}
+            description={swipeUnlockable ? t("swipeMasterDesc") : t("swipeMasterLockedDesc")}
+            checked={effectiveSwipeOn}
+            disabled={!state || !swipeUnlockable || taskRunning}
+            onChange={(next) => {
+              if (!swipeUnlockable) return;
+              update(next);
+            }}
           />
           <ToggleRow
-            icon={<TouchGlideIcon active={Boolean(swipe?.enabled && swipe?.touchEnabled)} />}
+            icon={<TouchGlideIcon active={Boolean(effectiveSwipeOn && swipe?.touchEnabled)} />}
             title={t("swipeTouch")}
             description={t("swipeTouchDesc")}
-            checked={Boolean(swipe?.touchEnabled)}
-            disabled={!state || !swipe?.enabled}
-            onChange={(next) => update(Boolean(swipe?.enabled), next)}
+            checked={Boolean(effectiveSwipeOn && swipe?.touchEnabled)}
+            disabled={!state || !effectiveSwipeOn || taskRunning}
+            onChange={(next) => update(effectiveSwipeOn, next)}
           />
           <ToggleRow
-            icon={<DualPadIcon active={Boolean(swipe?.enabled && swipe?.padsEnabled)} />}
+            icon={<DualPadIcon active={Boolean(effectiveSwipeOn && swipe?.padsEnabled)} />}
             title={t("swipePads")}
             description={t("swipePadsDesc")}
-            checked={Boolean(swipe?.padsEnabled)}
-            disabled={!state || !swipe?.enabled}
-            onChange={(next) => update(Boolean(swipe?.enabled), undefined, next)}
+            checked={Boolean(effectiveSwipeOn && swipe?.padsEnabled)}
+            disabled={!state || !effectiveSwipeOn || taskRunning}
+            onChange={(next) => update(effectiveSwipeOn, undefined, next)}
           />
           <ToggleRow
             icon={<FaMagic />}
             title={t("swipeTrail")}
             description={t("swipeTrailDesc")}
-            checked={Boolean(swipe?.trailEnabled)}
-            disabled={!state || !swipe?.enabled}
-            onChange={(next) => update(Boolean(swipe?.enabled), undefined, undefined, next)}
+            checked={Boolean(effectiveSwipeOn && swipe?.trailEnabled)}
+            disabled={!state || !effectiveSwipeOn || taskRunning}
+            onChange={(next) => update(effectiveSwipeOn, undefined, undefined, next)}
           />
         </FocusGrid>
       </Card>
@@ -231,8 +237,11 @@ export function SwipePage({
                   onChange={(next) =>
                     runBundle(EN_BUNDLE_ID, async () => {
                       await setBundleEnabled(EN_BUNDLE_ID, next);
+                      const nextSwipeEnabled = next
+                        ? Boolean(swipe?.enabled ?? true)
+                        : rimeActive && Boolean(swipe?.enabled);
                       return setSwipeConfig(
-                        Boolean(swipe?.enabled ?? true),
+                        nextSwipeEnabled,
                         swipe?.touchEnabled ?? true,
                         swipe?.padsEnabled ?? false,
                         swipe?.trailEnabled ?? true,

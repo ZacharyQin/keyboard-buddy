@@ -1,3 +1,5 @@
+import type { PluginState } from "./types";
+
 export interface CandidateWindow {
   entries: string[];
   cursorPos: number;
@@ -35,4 +37,36 @@ export function runtimeNeedsUpdate(installedOrRuntime: boolean | { installed: bo
     return Boolean(runtime.expectedVersion && runtime.version && runtime.expectedVersion !== runtime.version);
   }
   return !installedOrRuntime || Boolean(expectedSha256 && installedSha256.toLowerCase() !== expectedSha256.toLowerCase());
+}
+
+/** True iff the Rime Chinese/bilingual IBus engine (`pinyin`) is installed, deployed, and enabled. */
+export function isCoreLexiconActive(state?: PluginState | null): boolean {
+  return Boolean(
+    state?.enabled &&
+      state?.runtime?.installed &&
+      state?.activeRepoId &&
+      state?.deployed,
+  );
+}
+
+/** True iff the standalone English 10k swipe lexicon (`xkb:us::eng`) is installed and enabled. */
+export function isEnglishSwipeLexiconActive(state?: PluginState | null): boolean {
+  if (!state) return false;
+  const bundle = state.bundles?.find((b) => b.id === "swipe-en-lexicon");
+  const installed = Boolean(bundle?.installed ?? state.swipe?.enLexiconInstalled);
+  const enabled = Boolean(bundle?.enabled ?? state.swipe?.enLexiconEnabled);
+  return installed && enabled;
+}
+
+/**
+ * True iff at least one swipe-capable IBus lexicon engine (`pinyin` or `xkb:us::eng`) is currently active.
+ * Without an active lexicon engine, SteamOS OSK cannot mount `.Row_IME` candidates for swipe decoding.
+ */
+export function canEnableSwipeInput(state?: PluginState | null): boolean {
+  return isCoreLexiconActive(state) || isEnglishSwipeLexiconActive(state);
+}
+
+/** True iff swipe decoding + `.Row_IME` candidate bar is effectively active right now. */
+export function isSwipeEffectivelyActive(state?: PluginState | null): boolean {
+  return Boolean(state?.swipe?.enabled && canEnableSwipeInput(state));
 }

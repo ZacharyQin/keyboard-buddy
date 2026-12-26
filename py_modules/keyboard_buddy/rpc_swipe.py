@@ -120,6 +120,10 @@ async def set_bundle_enabled(host: HostContext, bundle_id: str, enabled: bool = 
     elif not want:
         cur = [item for item in cur if item != bundle_id]
     updates: dict[str, Any] = {"enabledBundles": cur}
+    if bundle_id == "swipe-en-lexicon" and not want:
+        rime_on = bool(st.get("enabled")) and paths.librime_so.is_file() and (paths.rime_user_dir / "build" / "default.yaml").is_file()
+        if not rime_on and st.get("swipeEnabled"):
+            updates["swipeEnabled"] = False
     if bundle_id == "voice-zh-offline":
         voice_raw = dict(st.get("voice") or {}) if isinstance(st.get("voice"), dict) else {}
         if want:
@@ -168,7 +172,7 @@ async def install_bundle(host: HostContext, bundle_id: str, custom_url: str = ""
                 _progress,
             )
             enable_bundle_flag(paths, bundle_id)
-            if bundle_id in ("swipe-en-lexicon", "swipe-ctc-encoder") and not load_state(paths).get("swipeEnabled"):
+            if bundle_id == "swipe-en-lexicon" and not load_state(paths).get("swipeEnabled"):
                 save_state(paths, {"swipeEnabled": True})
             await host.reconcile_ibus(
                 paths,
@@ -209,7 +213,12 @@ async def remove_bundle(host: HostContext, bundle_id: str) -> None:
     remove_bundle(paths, bundle_id)
     state = load_state(paths)
     enabled_bundles = [item for item in (state.get("enabledBundles") or []) if item != bundle_id]
-    save_state(paths, {"enabledBundles": enabled_bundles})
+    rm_updates: dict[str, Any] = {"enabledBundles": enabled_bundles}
+    if bundle_id == "swipe-en-lexicon":
+        rime_on = bool(state.get("enabled")) and paths.librime_so.is_file() and (paths.rime_user_dir / "build" / "default.yaml").is_file()
+        if not rime_on and state.get("swipeEnabled"):
+            rm_updates["swipeEnabled"] = False
+    save_state(paths, rm_updates)
     await host.reconcile_ibus(
         paths,
         force_restart=bundle_id in ("voice-zh-offline", "swipe-ctc-encoder"),

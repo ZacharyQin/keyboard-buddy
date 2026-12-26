@@ -35,7 +35,13 @@ async def set_enabled(host: HostContext, enabled: bool) -> None:
         save_state(paths, {"enabled": True})
         await host.reconcile_ibus(paths, force_restart=True)
     else:
-        save_state(paths, {"enabled": False})
+        st = load_state(paths)
+        bundles = {str(x) for x in (st.get("enabledBundles") or []) if isinstance(x, str)}
+        en_on = ("swipe-en-lexicon" in bundles) and (paths.bundles_dir / "swipe-en-lexicon" / "en.json").is_file()
+        off_updates: dict[str, Any] = {"enabled": False}
+        if not en_on and st.get("swipeEnabled"):
+            off_updates["swipeEnabled"] = False
+        save_state(paths, off_updates)
         await host.reconcile_ibus(paths, force_restart=True)
 
 

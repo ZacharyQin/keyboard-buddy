@@ -41,6 +41,7 @@ export interface PadCaptureOptions {
   handoffGraceMs?: number;
   longPressDelayMs?: number;
   isPinyinMode?: () => boolean;
+  isLayoutActive?: () => boolean;
   syncGeometry?: () => SwipeGeometry | undefined;
   onComplete(trace: InputTrace): void;
 }
@@ -444,6 +445,7 @@ export class DualPadSwipeCapture {
 
   private onVgpButtonDown = (event: Event): void => {
     if (this.disposed) return;
+    if (this.options.isLayoutActive && !this.options.isLayoutActive()) return;
     const detail = asRecord((event as CustomEvent).detail);
     const source = detail?.source;
     const rawTarget = event.target as HTMLElement | null;
@@ -563,6 +565,7 @@ export class DualPadSwipeCapture {
     const pHand = this.pressHand(normalized.button);
     if (pHand) {
       if (down) {
+        if (this.options.isLayoutActive && !this.options.isLayoutActive()) return;
         if (!this.handPressed[pHand]) {
           const padState = pHand === "left" ? this.binding.keyboard.m_leftTrackpad : this.binding.keyboard.m_rightTrackpad;
           const lastEl = padState?.lastElement;

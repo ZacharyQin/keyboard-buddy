@@ -1,5 +1,6 @@
 import { kbApp } from "../effect/live.ts";
 import { closeScopeSync, makeCloseableScope, registerScopeFinalizer } from "../effect/services.ts";
+import { isCoreLexiconActive, isEnglishSwipeLexiconActive, isSwipeEffectivelyActive } from "../oskState.ts";
 import type { PluginState } from "../types";
 import { cleanupSharedSwipeFeedback, KeyboardFeedback, type FeedbackKey } from "./feedback.ts";
 import {
@@ -50,9 +51,9 @@ export class InputCoordinator {
   setState(state?: PluginState): void {
     if (this.disposed) return;
     this.state = state;
-    if (!state?.swipe?.enabled) {
+    if (!isSwipeEffectivelyActive(state)) {
       this.teardown();
-    cleanupSharedSwipeFeedback();
+      cleanupSharedSwipeFeedback();
       return;
     }
     if (!this.watcher) this.startWatcher();
@@ -148,16 +149,19 @@ export class InputCoordinator {
 
   private reconcileEntry(entry: BindingEntry): void {
     const swipe = this.state?.swipe;
-    if (!swipe?.enabled) {
+    if (!isSwipeEffectivelyActive(this.state) || !swipe) {
       this.disposeEntry(entry);
       return;
     }
     const isPinyinMode = () => isPinyinKeyboardLayout(entry.binding, entry.cachedLanguage);
+    const isLayoutActive = () =>
+      isPinyinMode() ? isCoreLexiconActive(this.state) : isEnglishSwipeLexiconActive(this.state);
     const syncGeometry = () => this.syncEntryGeometry(entry);
     if (swipe.touchEnabled && !entry.touch) {
       entry.touch = new NativeTouchCapture(entry.binding, entry.geometry, {
         feedback: this.feedbackFactory(entry),
         isPinyinMode,
+        isLayoutActive,
         syncGeometry,
         onComplete: trace => void this.complete(entry, trace),
       });
@@ -169,6 +173,7 @@ export class InputCoordinator {
       entry.pads = new DualPadSwipeCapture(entry.binding, entry.geometry, {
         feedback: this.feedbackFactory(entry),
         isPinyinMode,
+        isLayoutActive,
         syncGeometry,
         onComplete: trace => void this.complete(entry, trace),
       });

@@ -158,3 +158,60 @@ test("decoupled frontend osk-core/controller & python rpc domain boundaries", ()
     assert.doesNotMatch(pyText, pyCrossRe, `${modName} must not cross-import sibling rpc_* modules`);
   }
 });
+
+
+test("Swipe Input toggle is strictly locked OFF in QAM and Settings until either Rime Lexicon or English Swipe Lexicon is enabled", async () => {
+  const { canEnableSwipeInput, isSwipeEffectivelyActive } = await import("../src/oskState.ts");
+
+  const baseState = {
+    enabled: false,
+    activeRepoId: null,
+    deployed: false,
+    runtime: { installed: false },
+    bundles: [],
+    swipe: {
+      enabled: true,
+      touchEnabled: true,
+      padsEnabled: false,
+      trailEnabled: true,
+      enLexiconInstalled: false,
+      enLexiconEnabled: false,
+    },
+  };
+
+  // 1. Neither lexicon installed/enabled -> locked even if swipe.enabled was true in state.json
+  assert.equal(canEnableSwipeInput(baseState), false);
+  assert.equal(isSwipeEffectivelyActive(baseState), false);
+
+  // 2. Installed on disk, but BOTH switches are OFF -> still locked!
+  const installedButOff = {
+    ...baseState,
+    enabled: false,
+    activeRepoId: "rime-ice",
+    deployed: true,
+    runtime: { installed: true },
+    swipe: { ...baseState.swipe, enLexiconInstalled: true, enLexiconEnabled: false },
+  };
+  assert.equal(canEnableSwipeInput(installedButOff), false);
+  assert.equal(isSwipeEffectivelyActive(installedButOff), false);
+
+  // 3. Turning ON Chinese Lexicon switch unlocks Swipe Input
+  const rimeOn = { ...installedButOff, enabled: true };
+  assert.equal(canEnableSwipeInput(rimeOn), true);
+  assert.equal(isSwipeEffectivelyActive(rimeOn), true);
+
+  // 4. Turning ON standalone English Swipe Lexicon (with Chinese Lexicon OFF) also unlocks Swipe Input
+  const enOnlyOn = {
+    ...installedButOff,
+    enabled: false,
+    swipe: { ...installedButOff.swipe, enLexiconEnabled: true },
+  };
+  assert.equal(canEnableSwipeInput(enOnlyOn), true);
+  assert.equal(isSwipeEffectivelyActive(enOnlyOn), true);
+
+  // 5. Verify both QAM (QuickPanel.tsx) and Settings (SwipePage.tsx) gate the Swipe toggle on swipeUnlockable
+  const qam = fs.readFileSync(path.join(rootDir, "src/qam/QuickPanel.tsx"), "utf8");
+  const swipePage = fs.readFileSync(path.join(rootDir, "src/pages/SwipePage.tsx"), "utf8");
+  assert.match(qam, /disabled=\{!swipeUnlockable \|\| taskRunning\}/);
+  assert.match(swipePage, /disabled=\{!state \|\| !swipeUnlockable \|\| taskRunning\}/);
+});

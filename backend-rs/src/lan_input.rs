@@ -307,6 +307,16 @@ pub fn read_safe_remote_config(paths: &KBPaths) -> Value {
     );
 
     let swipe_enabled = st.get("swipeEnabled").and_then(Value::as_bool).unwrap_or(false);
+    let rime_active = st.get("enabled").and_then(Value::as_bool).unwrap_or(false)
+        && paths.librime_so().is_file()
+        && paths.rime_user_dir().join("build/default.yaml").is_file();
+    let en_active = st
+        .get("enabledBundles")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().any(|v| v.as_str() == Some("swipe-en-lexicon")))
+        .unwrap_or(false)
+        && paths.bundles_dir().join("swipe-en-lexicon/en.json").is_file();
+    let swipe_can_enable = rime_active || en_active;
     let space_cursor_enabled = st
         .get("cursor")
         .and_then(Value::as_object)
@@ -342,6 +352,7 @@ pub fn read_safe_remote_config(paths: &KBPaths) -> Value {
         },
         "pillars": {
             "swipeEnabled": swipe_enabled,
+            "swipeCanEnable": swipe_can_enable,
             "spaceCursorEnabled": space_cursor_enabled,
             "voiceEnabled": voice_enabled,
         }

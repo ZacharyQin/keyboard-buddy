@@ -313,6 +313,8 @@ export const zhCn: Record<MessageKey, string> = {
   qamTagOnline: "在线",
   qamTagUnset: "未配置",
   qamTagNoDict: "无词表",
+  qamTagNeedLexicon: "需开词库",
+  swipeMasterLockedDesc: "需先开启「词库」，或在下方启用「英文滑行词库」后方可开启",
   qamTagBilingual: "中/EN",
   qamTagPinyin: "拼音",
   qamShortQr: "手机扫码输入",

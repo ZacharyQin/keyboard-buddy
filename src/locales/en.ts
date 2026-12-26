@@ -471,6 +471,8 @@ export const en = {
   qamTagOnline: "Online",
   qamTagUnset: "Unset",
   qamTagNoDict: "No dict",
+  qamTagNeedLexicon: "Need Lexicon",
+  swipeMasterLockedDesc: "Turn on Lexicon first, or enable the English Swipe Lexicon below",
   qamTagBilingual: "ZH/EN",
   qamTagPinyin: "Pinyin",
   qamShortQr: "Phone QR Input",
