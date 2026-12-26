@@ -23,6 +23,15 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
+export function formatCompactSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  const mb = bytes / (1024 * 1024);
+  return `${mb >= 10 ? mb.toFixed(1) : mb.toFixed(2)} MB`;
+}
+
 export function isValidSha256(value: string): boolean {
   return /^[a-f0-9]{64}$/i.test(value.trim());
 }

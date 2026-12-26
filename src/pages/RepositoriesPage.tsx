@@ -33,7 +33,7 @@ import {
   RimeWorkspaceIcon,
 } from "../FeatureIcons";
 import { t } from "../i18n";
-import { formatBytes } from "../oskState";
+import { formatCompactSize } from "../oskState";
 import type { PhraseItem, PluginState, RepoItem } from "../types";
 
 export function RepositoriesPage({
@@ -137,7 +137,7 @@ export function RepositoriesPage({
   };
 
   const renderAddon = (repo: RepoItem) => {
-    const sizeText = repo.estimatedSize ? formatBytes(repo.estimatedSize) : "";
+    const sizeText = repo.estimatedSize ? formatCompactSize(repo.estimatedSize) : "";
     const isThisBusy = taskRunning && (pendingTarget === repo.id || state.task.message.includes(repo.name));
     const confirmRemove = () =>
       confirmDestructive({
@@ -151,7 +151,7 @@ export function RepositoriesPage({
     if (!repo.installed) {
       return (
         <div className="kb-bento-tile" key={repo.id}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
             <div className="kb-u-minw0" style={{ flex: 1, display: "flex", alignItems: "center", gap: 10 }}>
               <span className={`kb-tile-icon ${isThisBusy ? "is-on" : "is-off"}`}>
                 <MoegirlAddonIcon active={isThisBusy} />
@@ -160,6 +160,7 @@ export function RepositoriesPage({
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                   <span className="kb-list-title">{repo.name}</span>
                   {repo.recommended && <span className="kb-preset-badge">{t("repoRecommended")}</span>}
+                  {sizeText && <span className="kb-mono-tag">{sizeText}</span>}
                   <span className="kb-mono-tag">{repo.license}</span>
                 </div>
                 <div className="kb-list-desc" style={{ marginTop: 3 }}>
@@ -172,8 +173,7 @@ export function RepositoriesPage({
               disabled={taskRunning}
               onClick={() => runTracked(repo.id, () => installAndActivateRepo(repo.id))}
             >
-              <FaDownload aria-hidden="true" />{" "}
-              {sizeText ? t("assetDownloadBtn", { size: sizeText }) : t("assetDownloadPlainBtn")}
+              <FaDownload aria-hidden="true" /> {isThisBusy ? t("assetDownloading") : t("assetDownloadPlainBtn")}
             </ActionButton>
           </div>
           {isThisBusy && renderProgressBlock()}
@@ -204,7 +204,7 @@ export function RepositoriesPage({
   };
 
   const renderSchema = (repo: RepoItem) => {
-    const sizeText = repo.estimatedSize ? formatBytes(repo.estimatedSize) : "";
+    const sizeText = repo.estimatedSize ? formatCompactSize(repo.estimatedSize) : "";
     const isThisBusy = taskRunning && (pendingTarget === repo.id || state.task.message.includes(repo.name));
     const confirmRemove = () =>
       confirmDestructive({
@@ -218,7 +218,7 @@ export function RepositoriesPage({
     const schemaVisualOn = Boolean((repo.active && state.enabled) || isThisBusy);
     return (
       <div className={`kb-bento-tile${repo.active ? " highlight" : ""}`} key={repo.id}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
           <div className="kb-u-minw0" style={{ flex: 1, display: "flex", alignItems: "center", gap: 10 }}>
             <span className={`kb-tile-icon ${schemaVisualOn ? "is-on" : "is-off"}`}>
               <RimeSchemaIcon repoId={repo.id} active={schemaVisualOn} />
@@ -227,6 +227,7 @@ export function RepositoriesPage({
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <span className="kb-list-title">{repo.name}</span>
                 {repo.recommended && <span className="kb-preset-badge">{t("repoRecommended")}</span>}
+                {sizeText && <span className="kb-mono-tag">{sizeText}</span>}
                 <span className="kb-mono-tag">{repo.license}</span>
               </div>
               <div className="kb-list-desc" style={{ marginTop: 3 }}>
@@ -242,8 +243,7 @@ export function RepositoriesPage({
                 disabled={taskRunning}
                 onClick={() => runTracked(repo.id, () => installAndActivateRepo(repo.id))}
               >
-                <FaDownload aria-hidden="true" />{" "}
-                {sizeText ? t("assetDownloadBtn", { size: sizeText }) : t("assetDownloadPlainBtn")}
+                <FaDownload aria-hidden="true" /> {isThisBusy ? t("assetDownloading") : t("assetDownloadPlainBtn")}
               </ActionButton>
             ) : repo.active ? (
               <StatusPill ok>{t("repoActive")}</StatusPill>
@@ -256,7 +256,7 @@ export function RepositoriesPage({
                 >
                   {t("assetSwitchBtn")}
                 </ActionButton>
-                <ActionButton variant="danger" disabled={taskRunning} onClick={confirmRemove}>
+                <ActionButton variant="danger" disabled={taskRunning} onClick={confirmRemove} ariaLabel={t("assetDeleteBtn")}>
                   <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
                 </ActionButton>
               </>
@@ -326,10 +326,7 @@ export function RepositoriesPage({
 
       <Card title={t("engineSchemasTitle")}>
         {schemaPacks.length ? (
-          <FocusGrid
-            className={schemaPacks.length > 1 ? "kb-studio-grid-2" : undefined}
-            style={schemaPacks.length === 1 ? { display: "flex", flexDirection: "column", gap: 8 } : undefined}
-          >
+          <FocusGrid style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             {schemaPacks.map(renderSchema)}
           </FocusGrid>
         ) : (

@@ -4,7 +4,7 @@ import { DualPadIcon, EnglishLexiconIcon, NeuralEncoderIcon, SwipeTrailIcon, Tou
 import { installBundle, removeBundle, setBundleEnabled, setSwipeConfig } from "../backend";
 import { ActionButton, Card, confirmDestructive, FocusGrid, StatusPill, ToggleRow } from "../components";
 import { t } from "../i18n";
-import { canEnableSwipeInput, formatBytes, isCoreLexiconActive, isEnglishSwipeLexiconActive, isSwipeEffectivelyActive } from "../oskState";
+import { canEnableSwipeInput, formatCompactSize, isCoreLexiconActive, isEnglishSwipeLexiconActive, isSwipeEffectivelyActive } from "../oskState";
 import type { PluginState } from "../types";
 
 const EN_BUNDLE_ID = "swipe-en-lexicon";
@@ -64,8 +64,8 @@ export function SwipePage({
       onConfirm: () => runBundle(CTC_BUNDLE_ID, () => removeBundle(CTC_BUNDLE_ID)),
     });
 
-  const enSizeLabel = formatBytes(enBundle?.expectedSize || 78401);
-  const ctcSizeLabel = formatBytes(ctcBundle?.expectedSize || 1735153);
+  const enSizeLabel = formatCompactSize(enBundle?.expectedSize || 78401);
+  const ctcSizeLabel = formatCompactSize(ctcBundle?.expectedSize || 1735153);
 
   const renderProgress = () => {
     if (!taskRunning) return null;
@@ -159,8 +159,9 @@ export function SwipePage({
                 <div className="kb-u-minw0" style={{ flex: 1 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     <span className="kb-list-title">{t("swipeCtcName")}</span>
-                  <span className="kb-mono-tag">{ctcBundle?.license || "BSD-3-Clause AND MIT"}</span>
-                </div>
+                    {ctcSizeLabel && <span className="kb-mono-tag">{ctcSizeLabel}</span>}
+                    <span className="kb-mono-tag">{ctcBundle?.license || "BSD-3-Clause AND MIT"}</span>
+                  </div>
                   <div className="kb-list-desc" style={{ marginTop: 3 }}>
                     {t("swipeCtcDesc")}
                   </div>
@@ -171,8 +172,7 @@ export function SwipePage({
                 disabled={!state || taskRunning}
                 onClick={() => runBundle(CTC_BUNDLE_ID, () => installBundle(CTC_BUNDLE_ID))}
               >
-                <FaDownload aria-hidden="true" />{" "}
-                {isCtcBusy ? t("assetDownloading") : t("assetDownloadBtn", { size: ctcSizeLabel })}
+                <FaDownload aria-hidden="true" /> {isCtcBusy ? t("assetDownloading") : t("assetDownloadPlainBtn")}
               </ActionButton>
             </FocusGrid>
             {isCtcBusy && renderProgress()}
@@ -215,9 +215,10 @@ export function SwipePage({
                 </span>
                 <div className="kb-u-minw0" style={{ flex: 1 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <span className="kb-list-title">{enBundle?.name || t("swipeEnglishTitle")}</span>
-                  <span className="kb-mono-tag">CC-BY-SA-4.0</span>
-                </div>
+                    <span className="kb-list-title">{t("swipeEnglishTitle")}</span>
+                    {enSizeLabel && <span className="kb-mono-tag">{enSizeLabel}</span>}
+                    <span className="kb-mono-tag">CC-BY-SA-4.0</span>
+                  </div>
                   <div className="kb-list-desc" style={{ marginTop: 3 }}>
                     {t("swipeStandaloneDesc")}
                   </div>
@@ -228,8 +229,7 @@ export function SwipePage({
                 disabled={!state || taskRunning}
                 onClick={() => runBundle(EN_BUNDLE_ID, () => installBundle(EN_BUNDLE_ID))}
               >
-                <FaDownload aria-hidden="true" />{" "}
-                {isEnBusy ? t("assetDownloading") : t("assetDownloadBtn", { size: enSizeLabel })}
+                <FaDownload aria-hidden="true" /> {isEnBusy ? t("assetDownloading") : t("assetDownloadPlainBtn")}
               </ActionButton>
             </FocusGrid>
             {isEnBusy && renderProgress()}
