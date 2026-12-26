@@ -101,7 +101,6 @@ function makeTestLayer(handlers = {}) {
     installBundle: notImpl("installBundle"),
     importLocalBundle: notImpl("importLocalBundle"),
     removeBundle: notImpl("removeBundle"),
-    getSwipeLexicon: notImpl("getSwipeLexicon"),
     swipeDecodeTrace: handlers.swipeDecodeTrace ?? notImpl("swipeDecodeTrace"),
     previewSwipeDecode: handlers.previewSwipeDecode ?? notImpl("previewSwipeDecode"),
     swipeInjectPinyin: notImpl("swipeInjectPinyin"),

@@ -1,4 +1,5 @@
 use crate::engine_state::{EnglishEngineInstance, PinyinEngineInstance, UiAction};
+use crate::lan_input::{LanInputEngine, LanInputWorkerEvent};
 use crate::ibus_dbus::{
     ENGINE_INTROSPECT_XML, FACTORY_INTROSPECT_XML, IBUS_CONFIG_IFACE, IBUS_ENGINE_IFACE,
     IBUS_FACTORY_IFACE, IBUS_FACTORY_PATH, IBUS_SERVICE_IFACE, build_ui_signal, connect_ibus_channel,
@@ -45,6 +46,7 @@ pub struct CoreDaemon {
     pub recorder: AsyncTraceRecorder,
     pub trigger: NeptuneTriggerMonitor,
     pub voice: VoiceEngine,
+    pub lan_input: LanInputEngine,
     pinyin_engines: Vec<PinyinEngineInstance>,
     english_engines: Vec<EnglishEngineInstance>,
     focused: FocusedKind,
@@ -104,6 +106,7 @@ impl CoreDaemon {
             recorder: AsyncTraceRecorder::new(),
             trigger: NeptuneTriggerMonitor::new(soft_pull),
             voice: VoiceEngine::new(),
+            lan_input: LanInputEngine::new(),
             pinyin_engines: Vec::new(),
             english_engines: Vec::new(),
             focused: FocusedKind::None,
@@ -297,6 +300,65 @@ impl CoreDaemon {
                         "event": "voice_state",
                         "phase": "idle",
                         "sessionId": session_id,
+                    }));
+                }
+            }
+        }
+    }
+
+    pub fn pump_lan_input_events(&mut self) {
+        let events = self.lan_input.drain_events();
+        for ev in events {
+            match ev {
+                LanInputWorkerEvent::PeerState {
+                    session_id: _,
+                    peer_connected: _,
+                } => {
+                    let status = self.lan_input.status();
+                    self.broadcast_event_json(&json!({
+                        "event": "lan_input_state",
+                        "state": status,
+                    }));
+                }
+                LanInputWorkerEvent::Expired { session_id: _ } => {
+                    let status = self.lan_input.status();
+                    self.broadcast_event_json(&json!({
+                        "event": "lan_input_state",
+                        "state": status,
+                    }));
+                }
+                LanInputWorkerEvent::Delta {
+                    session_id,
+                    bs,
+                    text,
+                    sensitive,
+                } => {
+                    let via_ibus = if bs == 0 && !text.is_empty() {
+                        self.try_commit_focused_ibus_text(&text)
+                    } else {
+                        false
+                    };
+                    self.broadcast_event_json(&json!({
+                        "event": "lan_input_action",
+                        "sessionId": session_id,
+                        "kind": "delta",
+                        "bs": bs,
+                        "text": text,
+                        "sensitive": sensitive,
+                        "committedViaIbus": via_ibus,
+                    }));
+                }
+                LanInputWorkerEvent::Key {
+                    session_id,
+                    key,
+                    count,
+                } => {
+                    self.broadcast_event_json(&json!({
+                        "event": "lan_input_action",
+                        "sessionId": session_id,
+                        "kind": "key",
+                        "key": key,
+                        "count": count,
                     }));
                 }
             }
@@ -1325,6 +1387,29 @@ impl CoreDaemon {
                 test_voice_endpoint_http(&cfg)
             }
 
+            "lan_input_start" => {
+                let ttl = req.get("ttlSeconds").and_then(Value::as_u64).unwrap_or(600);
+                let locale = req.get("locale").and_then(Value::as_str).unwrap_or("zh-cn");
+                let local_only = req.get("bindLocalOnly").and_then(Value::as_bool).unwrap_or(false);
+                let status = self.lan_input.start(local_only, ttl, locale);
+                self.broadcast_event_json(&json!({
+                    "event": "lan_input_state",
+                    "state": status,
+                }));
+                status
+            }
+
+            "lan_input_stop" => {
+                let status = self.lan_input.stop();
+                self.broadcast_event_json(&json!({
+                    "event": "lan_input_state",
+                    "state": status,
+                }));
+                status
+            }
+
+            "lan_input_status" => self.lan_input.status(),
+
             "set_trigger_watch" => {
                 let active = req.get("active").and_then(Value::as_bool).unwrap_or(false);
                 let pct = req.get("thresholdPct").and_then(Value::as_i64).map(|v| v as i32);
@@ -1533,6 +1618,18 @@ impl CoreDaemon {
                 None
             };
 
+            let lan_idx = if let Some(lfd) = self.lan_input.wake_fd() {
+                let idx = pfds.len();
+                pfds.push(libc::pollfd {
+                    fd: lfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                Some(idx)
+            } else {
+                None
+            };
+
             // When trigger lease is active, wake at least every 500ms to check lease timeout; otherwise 30s idle sleep (0% CPU!)
             let timeout_ms = if trig_idx.is_some() { 500 } else { 30_000 };
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
@@ -1555,6 +1652,11 @@ impl CoreDaemon {
                 && (pfds[vidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
             {
                 self.pump_voice_events();
+            }
+            if let Some(lidx) = lan_idx
+                && (pfds[lidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+            {
+                self.pump_lan_input_events();
             }
 
             // 2. IBus D-Bus channel pump

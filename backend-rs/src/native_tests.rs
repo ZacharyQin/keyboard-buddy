@@ -610,3 +610,141 @@ fn test_voice_input_context_punctuation_normalization() {
     );
     assert!(!VoiceInputContext::Prose.skips_offline_punc());
 }
+
+
+#[test]
+fn test_lan_input_ephemeral_http_keepalive_delta_and_keys() {
+    use crate::paths::KBPaths;
+    use crate::server::CoreDaemon;
+    use serde_json::{Value, json};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("kb-lan-test-{}", unsafe { libc::getpid() }));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let paths = KBPaths::resolve(Some(&tmp));
+    let mut daemon = CoreDaemon::new(paths, false);
+
+    // 1. Initially 0 active session / 0 listening port
+    let st0 = daemon.handle_ipc_request(&json!({"action": "lan_input_status"}));
+    assert_eq!(st0["active"], false);
+    assert_eq!(st0["port"], 0);
+
+    // 2. Start ephemeral local-bound LAN session
+    let st1 = daemon.handle_ipc_request(&json!({
+        "action": "lan_input_start",
+        "bindLocalOnly": true,
+        "ttlSeconds": 120,
+        "locale": "zh-cn"
+    }));
+    assert_eq!(st1["ok"], true);
+    assert_eq!(st1["active"], true);
+    let port = st1["port"].as_u64().unwrap() as u16;
+    assert!(port > 0);
+    let url = st1["url"].as_str().unwrap().to_string();
+    let token_path = url.split(&format!("127.0.0.1:{port}")).nth(1).unwrap().to_string();
+
+    // 3. Wrong token returns 404 Not Found
+    {
+        let mut bad = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        bad.write_all(b"GET /i/00000000000000000000000000000000 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        bad.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 404"));
+    }
+
+    // 4. Persistent HTTP/1.1 Keep-Alive connection: GET page + stream sequential deltas & keys on ONE TCP socket!
+    {
+        let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+        let read_one_http = |s: &mut TcpStream| -> (String, Vec<u8>) {
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                s.read_exact(&mut byte).unwrap();
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let hdr = String::from_utf8_lossy(&buf).to_string();
+            let clen = hdr
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let mut body = vec![0u8; clen];
+            if clen > 0 {
+                s.read_exact(&mut body).unwrap();
+            }
+            (hdr, body)
+        };
+
+        // GET companion HTML
+        let get_req = format!("GET {token_path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n");
+        conn.write_all(get_req.as_bytes()).unwrap();
+        let (hdr_html, body_html) = read_one_http(&mut conn);
+        assert!(hdr_html.starts_with("HTTP/1.1 200 OK"));
+        let html_str = String::from_utf8(body_html).unwrap();
+        assert!(html_str.contains("compositionend"));
+        assert!(html_str.contains("data-rkey=\"Enter\""));
+
+        // Stream 4 actions back-to-back over the exact same TCP socket
+        let payloads = [
+            json!({"op": "delta", "bs": 0, "text": "你", "sensitive": false}),
+            json!({"op": "delta", "bs": 0, "text": "好", "sensitive": false}),
+            json!({"op": "key", "key": "ArrowLeft", "count": 2}),
+            json!({"op": "key", "key": "Backspace", "count": 1}),
+            json!({"op": "key", "key": "Enter", "count": 1}),
+        ];
+        for p in &payloads {
+            let b = serde_json::to_vec(p).unwrap();
+            let post = format!(
+                "POST {token_path}/act HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                b.len()
+            );
+            conn.write_all(post.as_bytes()).unwrap();
+            conn.write_all(&b).unwrap();
+            let (h, rb) = read_one_http(&mut conn);
+            assert!(h.starts_with("HTTP/1.1 200 OK"));
+            let rv: Value = serde_json::from_slice(&rb).unwrap();
+            assert_eq!(rv["ok"], true);
+        }
+    }
+
+    // Verify FIFO event queue & peerConnected status
+    let st2 = daemon.handle_ipc_request(&json!({"action": "lan_input_status"}));
+    assert_eq!(st2["peerConnected"], true);
+    assert_eq!(st2["opsCount"], 5);
+
+    let evs = daemon.lan_input.drain_events();
+    let summary: Vec<String> = evs
+        .into_iter()
+        .filter_map(|e| match e {
+            crate::lan_input::LanInputWorkerEvent::Delta { bs, text, .. } => Some(format!("D:{bs}:{text}")),
+            crate::lan_input::LanInputWorkerEvent::Key { key, count, .. } => Some(format!("K:{key}:{count}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec!["D:0:你", "D:0:好", "K:ArrowLeft:2", "K:Backspace:1", "K:Enter:1"]
+    );
+
+    // 5. Stop session immediately closes listening port
+    let st3 = daemon.handle_ipc_request(&json!({"action": "lan_input_stop"}));
+    assert_eq!(st3["active"], false);
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

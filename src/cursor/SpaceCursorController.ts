@@ -80,7 +80,7 @@ export class SpaceCursorController {
   setState(state?: PluginState): void {
     if (this.disposed) return;
     this.state = state;
-    const enabled = state?.voice?.spaceCursorEnabled ?? true;
+    const enabled = state?.cursor?.spaceCursorEnabled ?? true;
     if (!enabled) {
       this.teardown();
       return;
@@ -91,7 +91,7 @@ export class SpaceCursorController {
   }
 
   private get enabled(): boolean {
-    return this.state?.voice?.spaceCursorEnabled ?? true;
+    return this.state?.cursor?.spaceCursorEnabled ?? true;
   }
 
   private startWatcher(): void {

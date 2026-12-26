@@ -7,7 +7,9 @@ import type {
   PreviewResult,
   SwipeDecodeResult,
   SwipeInjectResult,
-  SwipeLexiconPayload,
+  CursorConfigPatch,
+  LanInputActionEvent,
+  LanInputSessionState,
   VoiceConfigPatch,
   VoiceInputContext,
   VoiceStateEvent,
@@ -26,6 +28,8 @@ import { KbRpcError } from "./errors.ts";
 export type SoftTriggerSide = "left" | "right";
 export type SoftTriggerListener = (side: SoftTriggerSide, isDown: boolean) => void;
 export type VoiceStateListener = (event: VoiceStateEvent) => void;
+export type LanInputStateListener = (state: LanInputSessionState) => void;
+export type LanInputActionListener = (event: LanInputActionEvent) => void;
 
 export interface TriggerWatchStatus {
   readonly ok: boolean;
@@ -63,7 +67,6 @@ export interface KbRpcService {
   readonly installBundle: (bundleId: string, customUrl?: string, customSha256?: string) => Effect.Effect<PluginState, KbRpcError>;
   readonly importLocalBundle: (bundleId: string, archivePath: string) => Effect.Effect<PluginState, KbRpcError>;
   readonly removeBundle: (bundleId: string) => Effect.Effect<PluginState, KbRpcError>;
-  readonly getSwipeLexicon: (language: "en" | "pinyin") => Effect.Effect<SwipeLexiconPayload, KbRpcError>;
   readonly swipeDecodeTrace: (
     language: "en" | "pinyin" | "auto",
     trace: Record<string, unknown>,
@@ -87,6 +90,10 @@ export interface KbRpcService {
   readonly voiceStart?: (source?: string, sensitive?: boolean, inputContext?: VoiceInputContext) => Effect.Effect<{ ok: boolean; sessionId?: number; phase?: string; inputContext?: VoiceInputContext; error?: string }, KbRpcError>;
   readonly voiceStop?: () => Effect.Effect<{ ok: boolean; sessionId?: number; stopping?: boolean; error?: string }, KbRpcError>;
   readonly voiceCancel?: () => Effect.Effect<{ ok: boolean; sessionId?: number; canceled?: boolean }, KbRpcError>;
+  readonly setCursorConfig?: (patch: CursorConfigPatch) => Effect.Effect<PluginState, KbRpcError>;
+  readonly lanInputStart?: (ttlSeconds?: number, locale?: string, bindLocalOnly?: boolean) => Effect.Effect<LanInputSessionState, KbRpcError>;
+  readonly lanInputStop?: () => Effect.Effect<LanInputSessionState, KbRpcError>;
+  readonly lanInputStatus?: () => Effect.Effect<LanInputSessionState, KbRpcError>;
 }
 
 export class KbRpc extends Context.Service<KbRpc, KbRpcService>()("KbRpc") {}
@@ -97,6 +104,12 @@ export interface KbEventsService {
   ) => Effect.Effect<void, never, Scope.Scope>;
   readonly subscribeVoiceState?: (
     listener: VoiceStateListener,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+  readonly subscribeLanInputState?: (
+    listener: LanInputStateListener,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+  readonly subscribeLanInputAction?: (
+    listener: LanInputActionListener,
   ) => Effect.Effect<void, never, Scope.Scope>;
 }
 

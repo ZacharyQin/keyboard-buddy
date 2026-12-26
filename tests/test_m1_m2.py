@@ -11,13 +11,11 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "py_modules"))
-sys.path.insert(0, str(REPO_ROOT / "ibus"))
 
 from keyboard_buddy.ibus_service import render_dropin_content, sync_ibus_assets
 from keyboard_buddy.paths import KBPaths, clean_subprocess_env, save_state
-from keyboard_buddy.rime_api import CandidateItem, RimeLibrary
+from keyboard_buddy.rime_api import RimeLibrary
 from keyboard_buddy.version import __version__
-import engine as ibus_engine
 
 
 class TestM1M2(unittest.TestCase):
@@ -27,7 +25,7 @@ class TestM1M2(unittest.TestCase):
             paths = KBPaths.resolve(Path(td) / "kb-data")
             sync_ibus_assets(REPO_ROOT, paths)
             self.assertIn(f"<version>{__version__}</version>", paths.ibus_component_xml.read_text(encoding="utf-8"))
-            self.assertTrue((paths.ibus_dir / "py_modules" / "keyboard_buddy" / "version.py").is_file())
+            self.assertTrue(paths.ibus_core_binary.is_file())
 
     def test_clean_subprocess_env_strips_pyinstaller_mei(self):
         old = os.environ.get("LD_LIBRARY_PATH")
@@ -43,24 +41,6 @@ class TestM1M2(unittest.TestCase):
                 os.environ.pop("LD_LIBRARY_PATH", None)
             else:
                 os.environ["LD_LIBRARY_PATH"] = old
-
-    def test_steam_osk_lookup_window_paging_math(self):
-        cands = [CandidateItem(w) for w in ["一", "二", "三", "四", "五"]]
-        # Page 0, has next page
-        entries, cursor = ibus_engine.compute_steam_lookup_window(cands, page_no=0, is_last_page=False, highlighted_index=0)
-        self.assertEqual(entries, ["一", "二", "三", "四", "五"])
-        self.assertEqual(cursor, 0)
-        # Page 1, highlighted slot 2 -> cursor_pos=7 so Steam OSK enables LeftBumper (cursor >= 5) and slices [5:10]
-        entries2, cursor2 = ibus_engine.compute_steam_lookup_window(cands, page_no=1, is_last_page=False, highlighted_index=2)
-        self.assertEqual(entries2[:5], ["", "", "", "", ""])
-        self.assertEqual(entries2[5:10], ["一", "二", "三", "四", "五"])
-        self.assertEqual(cursor2, 7)
-        # Last page with 3 items -> len - P = 3 < 5 so Steam OSK hides RightBumper
-        last_cands = [CandidateItem(w) for w in ["甲", "乙", "丙"]]
-        entries3, cursor3 = ibus_engine.compute_steam_lookup_window(last_cands, page_no=2, is_last_page=True, highlighted_index=0)
-        self.assertEqual(len(entries3), 13)
-        self.assertEqual(entries3[10:], ["甲", "乙", "丙"])
-        self.assertEqual(cursor3, 10)
 
     def test_launcher_execs_native_fallback_when_disabled_or_missing_runtime(self):
         with tempfile.TemporaryDirectory() as td:

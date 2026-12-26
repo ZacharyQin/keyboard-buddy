@@ -1,6 +1,6 @@
-import { asRecord, isEditableTextTarget, resolveFocusedEditableElement } from "../osk-core/index.ts";
+import { applyClampedDomCursorStep, isEditableTextTarget, resolveFocusedEditableElement } from "../osk-core/index.ts";
 
-export { isEditableTextTarget, resolveFocusedEditableElement };
+export { applyClampedDomCursorStep, isEditableTextTarget, resolveFocusedEditableElement };
 
 export const SPACE_CURSOR_HOLD_MS = 230;
 export const SPACE_CURSOR_EARLY_DRAG_PX = 12;
@@ -120,75 +120,4 @@ export class SpacebarCursorScrubber {
     this.accumPx = 0;
     this.lastDir = 0;
   }
-}
-
-export function applyClampedDomCursorStep(
-  el: unknown,
-  steps: number,
-  shifted = false,
-): "handled" | "unhandled" {
-  if (!isEditableTextTarget(el)) return "unhandled";
-  const rec = asRecord(el)!;
-  const tag = String(rec.nodeName ?? rec.tagName ?? "").toUpperCase();
-
-  if (tag === "INPUT" || tag === "TEXTAREA") {
-    try {
-      if (typeof rec.selectionStart === "number" && typeof rec.setSelectionRange === "function") {
-        const val = typeof rec.value === "string" ? rec.value : "";
-        const len = val.length;
-        const start = Math.max(0, Math.min(len, rec.selectionStart));
-        const end = Math.max(
-          start,
-          Math.min(len, typeof rec.selectionEnd === "number" ? rec.selectionEnd : start),
-        );
-        if (steps === 0) return "handled";
-
-        if (!shifted) {
-          const target =
-            steps < 0
-              ? start !== end
-                ? Math.max(0, start + steps + 1)
-                : Math.max(0, start + steps)
-              : start !== end
-                ? Math.min(len, end + steps - 1)
-                : Math.min(len, end + steps);
-          if (target !== start || target !== end) {
-            rec.setSelectionRange(target, target, "none");
-          }
-          return "handled";
-        }
-
-        const dir = rec.selectionDirection === "backward" ? "backward" : "forward";
-        const anchor = start === end ? start : dir === "backward" ? end : start;
-        const active = start === end ? end : dir === "backward" ? start : end;
-        const nextActive = Math.max(0, Math.min(len, active + steps));
-        const nextStart = Math.min(anchor, nextActive);
-        const nextEnd = Math.max(anchor, nextActive);
-        const nextDir = nextActive < anchor ? "backward" : nextActive > anchor ? "forward" : "none";
-        if (nextStart !== start || nextEnd !== end || nextDir !== rec.selectionDirection) {
-          rec.setSelectionRange(nextStart, nextEnd, nextDir);
-        }
-        return "handled";
-      }
-    } catch {
-      /* fall through to Selection.modify */
-    }
-  }
-
-  try {
-    const sel = asRecord(asRecord(rec.ownerDocument)?.defaultView)?.getSelection?.();
-    if (sel && typeof sel.modify === "function") {
-      const count = Math.min(16, Math.abs(steps));
-      const alter = shifted ? "extend" : "move";
-      const direction = steps < 0 ? "backward" : "forward";
-      for (let i = 0; i < count; i++) {
-        sel.modify(alter, direction, "character");
-      }
-      return "handled";
-    }
-  } catch {
-    /* fall through */
-  }
-
-  return "unhandled";
 }

@@ -156,3 +156,38 @@ export function EnglishLexiconIcon({ active }: { active: boolean }) {
     </svg>
   );
 }
+
+
+export function QrCompanionIcon({ active, connected = false }: { active: boolean; connected?: boolean }) {
+  if (active && connected) {
+    return (
+      <svg className="kb-ficon is-on" width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <rect x="3.4" y="1.8" width="8.6" height="14.4" rx="2" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.35" />
+        <line x1="6.6" y1="14" x2="8.8" y2="14" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+        <circle className="kb-ico-sparkle" cx="14.3" cy="5.1" r="2.2" fill="currentColor" />
+        <path className="kb-ico-wave-r" d="M12.2 9.4C13.7 9.4 14.9 8.2 14.9 6.7" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (active) {
+    return (
+      <svg className="kb-ficon is-on" width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <rect x="2.2" y="2.2" width="4.8" height="4.8" rx="1.1" stroke="currentColor" strokeWidth="1.35" />
+        <rect x="11" y="2.2" width="4.8" height="4.8" rx="1.1" stroke="currentColor" strokeWidth="1.35" />
+        <rect x="2.2" y="11" width="4.8" height="4.8" rx="1.1" stroke="currentColor" strokeWidth="1.35" />
+        <rect x="11.2" y="11.2" width="2.1" height="2.1" rx="0.5" fill="currentColor" />
+        <rect x="13.9" y="13.7" width="2.1" height="2.1" rx="0.5" fill="currentColor" />
+        <line className="kb-ico-qr-beam" x1="1.6" y1="9" x2="16.4" y2="9" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  return (
+    <svg className="kb-ficon is-off" width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <rect x="2.2" y="2.2" width="4.8" height="4.8" rx="1.1" stroke="currentColor" strokeOpacity="0.6" strokeWidth="1.25" />
+      <rect x="11" y="2.2" width="4.8" height="4.8" rx="1.1" stroke="currentColor" strokeOpacity="0.6" strokeWidth="1.25" />
+      <rect x="2.2" y="11" width="4.8" height="4.8" rx="1.1" stroke="currentColor" strokeOpacity="0.6" strokeWidth="1.25" />
+      <rect x="11.3" y="11.3" width="1.9" height="1.9" rx="0.4" fill="currentColor" fillOpacity="0.5" />
+      <rect x="13.9" y="13.8" width="1.9" height="1.9" rx="0.4" fill="currentColor" fillOpacity="0.5" />
+    </svg>
+  );
+}

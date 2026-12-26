@@ -3,8 +3,8 @@ import { Effect, Layer } from "effect";
 import * as backend from "../backend.ts";
 import { KbRpcError } from "./errors.ts";
 import { createKeyboardBuddyApp } from "./runtime.ts";
-import type { VoiceStateEvent } from "../types.ts";
-import { KbEvents, KbRpc, type SoftTriggerListener, type VoiceStateListener } from "./services.ts";
+import type { LanInputActionEvent, LanInputSessionState, VoiceStateEvent } from "../types.ts";
+import { KbEvents, KbRpc, type LanInputActionListener, type LanInputStateListener, type SoftTriggerListener, type VoiceStateListener } from "./services.ts";
 
 function wrapRpc<A>(method: string, thunk: () => Promise<A>): Effect.Effect<A, KbRpcError> {
   return Effect.tryPromise({
@@ -41,7 +41,6 @@ export const LiveKbRpcLayer = Layer.succeed(KbRpc, {
   installBundle: (id, url, sha) => wrapRpc("install_bundle", () => backend.installBundle(id, url, sha)),
   importLocalBundle: (id, p) => wrapRpc("import_local_bundle", () => backend.importLocalBundle(id, p)),
   removeBundle: (id) => wrapRpc("remove_bundle", () => backend.removeBundle(id)),
-  getSwipeLexicon: (lang) => wrapRpc("get_swipe_lexicon", () => backend.getSwipeLexicon(lang)),
   swipeDecodeTrace: (lang, tr, keys) => wrapRpc("swipe_decode_trace", () => backend.swipeDecodeTrace(lang, tr, keys)),
   previewSwipeDecode: (lang, tr, keys) => wrapRpc("preview_swipe_decode", () => backend.previewSwipeDecode(lang, tr, keys)),
   swipeInjectPinyin: (py) => wrapRpc("swipe_inject_pinyin", () => backend.swipeInjectPinyin(py)),
@@ -57,6 +56,10 @@ export const LiveKbRpcLayer = Layer.succeed(KbRpc, {
   voiceStart: (src, sens, ctx) => wrapRpc("voice_start", () => backend.voiceStart(src, sens, ctx)),
   voiceStop: () => wrapRpc("voice_stop", () => backend.voiceStop()),
   voiceCancel: () => wrapRpc("voice_cancel", () => backend.voiceCancel()),
+  setCursorConfig: (patch) => wrapRpc("set_cursor_config", () => backend.setCursorConfig(patch)),
+  lanInputStart: (ttl, loc, local) => wrapRpc("lan_input_start", () => backend.lanInputStart(ttl, loc, local)),
+  lanInputStop: () => wrapRpc("lan_input_stop", () => backend.lanInputStop()),
+  lanInputStatus: () => wrapRpc("lan_input_status", () => backend.lanInputStatus()),
 });
 
 export const LiveKbEventsLayer = Layer.succeed(KbEvents, {
@@ -103,6 +106,54 @@ export const LiveKbEventsLayer = Layer.succeed(KbEvents, {
         Effect.sync(() => {
           try {
             removeEventListener<[unknown]>("kb_voice_state", rawHandler);
+          } catch {
+            /* ignore */
+          }
+        }),
+    ).pipe(Effect.asVoid),
+  subscribeLanInputState: (listener: LanInputStateListener) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        const rawHandler = (payload: unknown) => {
+          if (payload && typeof payload === "object" && "active" in (payload as Record<string, unknown>)) {
+            listener(payload as LanInputSessionState);
+          }
+        };
+        try {
+          addEventListener<[unknown]>("kb_lan_input_state", rawHandler);
+        } catch {
+          /* safe outside Decky runtime */
+        }
+        return rawHandler;
+      }),
+      (rawHandler) =>
+        Effect.sync(() => {
+          try {
+            removeEventListener<[unknown]>("kb_lan_input_state", rawHandler);
+          } catch {
+            /* ignore */
+          }
+        }),
+    ).pipe(Effect.asVoid),
+  subscribeLanInputAction: (listener: LanInputActionListener) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        const rawHandler = (payload: unknown) => {
+          if (payload && typeof payload === "object" && "kind" in (payload as Record<string, unknown>)) {
+            listener(payload as LanInputActionEvent);
+          }
+        };
+        try {
+          addEventListener<[unknown]>("kb_lan_input_action", rawHandler);
+        } catch {
+          /* safe outside Decky runtime */
+        }
+        return rawHandler;
+      }),
+      (rawHandler) =>
+        Effect.sync(() => {
+          try {
+            removeEventListener<[unknown]>("kb_lan_input_action", rawHandler);
           } catch {
             /* ignore */
           }

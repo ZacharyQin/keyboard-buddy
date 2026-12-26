@@ -82,26 +82,35 @@ test("decoupled frontend osk-core/controller & python rpc domain boundaries", ()
       .filter((f) => f.endsWith(".ts") || f.endsWith(".tsx"))
       .map((f) => path.join(rootDir, relDir, f));
 
-  // 1. Legacy tangled files must remain removed
-  assert.equal(fs.existsSync(path.join(rootDir, "src/swipe/native-osk.ts")), false);
-  assert.equal(fs.existsSync(path.join(rootDir, "src/swipe/voice-cursor-controller.ts")), false);
-  assert.equal(fs.existsSync(path.join(rootDir, "src/appearance/voice-waveform.ts")), false);
+  // 1. Legacy tangled & retired Python fallback files must remain removed
+  for (const retired of [
+    "src/swipe/native-osk.ts",
+    "src/swipe/voice-cursor-controller.ts",
+    "src/appearance/voice-waveform.ts",
+    "py_modules/keyboard_buddy/swipe_decoder.py",
+    "py_modules/keyboard_buddy/swipe_lexicon.py",
+    "py_modules/keyboard_buddy/swipe_trace_recorder.py",
+    "ibus/engine.py",
+  ]) {
+    assert.equal(fs.existsSync(path.join(rootDir, retired)), false, `${retired} must remain retired`);
+  }
 
-  // 2. Shared foundations (src/osk-core & src/effect) must have zero upward imports into feature pillars
-  for (const file of [...listTsFiles("src/osk-core"), ...listTsFiles("src/effect")]) {
+  // 2. Shared foundations (src/osk-core, src/effect, src/qr) must have zero upward imports into feature pillars
+  for (const file of [...listTsFiles("src/osk-core"), ...listTsFiles("src/effect"), ...listTsFiles("src/qr")]) {
     const src = fs.readFileSync(file, "utf8");
     assert.doesNotMatch(
       src,
-      /from\s+["']\.\.\/(?:swipe|voice|cursor|appearance)(?:\/|$|["'])/,
+      /from\s+["']\.\.\/(?:swipe|voice|cursor|appearance|lan)(?:\/|$|["'])/,
       `Foundation file ${path.relative(rootDir, file)} must not import feature pillar modules`,
     );
   }
 
-  // 3. Runtime pillar controllers must never cross-import sibling feature pillars
+  // 3. All 5 runtime pillar controllers must never cross-import sibling feature pillars
   const pillarRules = [
-    { dir: "src/swipe", forbidden: ["voice", "cursor", "appearance"] },
-    { dir: "src/voice", forbidden: ["swipe", "cursor", "appearance"] },
-    { dir: "src/cursor", forbidden: ["swipe", "voice", "appearance"] },
+    { dir: "src/swipe", forbidden: ["voice", "cursor", "appearance", "lan"] },
+    { dir: "src/voice", forbidden: ["swipe", "cursor", "appearance", "lan"] },
+    { dir: "src/cursor", forbidden: ["swipe", "voice", "appearance", "lan"] },
+    { dir: "src/lan", forbidden: ["swipe", "voice", "cursor", "appearance"] },
   ];
   for (const { dir, forbidden } of pillarRules) {
     const re = new RegExp(`from\\s+["']\\.\\.\\/(?:${forbidden.join("|")})(?:\\/|$|["'])`);
@@ -116,16 +125,30 @@ test("decoupled frontend osk-core/controller & python rpc domain boundaries", ()
   );
   assert.doesNotMatch(
     oskAppearanceCtrl,
-    /from\s+["']\.\.\/(?:swipe|voice|cursor)(?:\/|$|["'])/,
-    "OskAppearanceController.ts must not import swipe, voice, or cursor modules",
+    /from\s+["']\.\.\/(?:swipe|voice|cursor|lan)(?:\/|$|["'])/,
+    "OskAppearanceController.ts must not import swipe, voice, cursor, or lan modules",
   );
 
-  // 4. Python plugin.py stays a thin facade (< 260 lines) delegating across orthogonal rpc_* domain modules
+  // 4. Cursor domain promotion & QAM QR Companion icon/matrix integration
+  const qam = fs.readFileSync(path.join(rootDir, "src/qam/QuickPanel.tsx"), "utf8");
+  assert.match(qam, /QrCompanionIcon/);
+  assert.match(qam, /encodeQrMatrix/);
+  assert.match(qam, /setCursorConfig/);
+  assert.match(qam, /state\?\.cursor\?\.spaceCursorEnabled/);
+
+  // 5. Python plugin.py stays a thin facade (< 260 lines) delegating across 6 orthogonal rpc_* domain modules
   const pluginPy = fs.readFileSync(path.join(rootDir, "py_modules/keyboard_buddy/plugin.py"), "utf8");
   const pluginLines = pluginPy.trimEnd().split("\n").length;
   assert.ok(pluginLines < 260, `Expected plugin.py < 260 lines, got ${pluginLines}`);
 
-  const domainModules = ["rpc_lexicon.py", "rpc_swipe.py", "rpc_voice.py", "rpc_appearance.py"];
+  const domainModules = [
+    "rpc_lexicon.py",
+    "rpc_swipe.py",
+    "rpc_voice.py",
+    "rpc_cursor.py",
+    "rpc_appearance.py",
+    "rpc_lan.py",
+  ];
   for (const modName of domainModules) {
     const modPath = path.join(rootDir, "py_modules/keyboard_buddy", modName);
     assert.equal(fs.existsSync(modPath), true, `Missing ${modName}`);

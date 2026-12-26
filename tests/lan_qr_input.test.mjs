@@ -1,0 +1,170 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Effect, Layer } from "effect";
+
+import { encodeQrMatrix, qrToSvgPath } from "../src/qr/qrCode.ts";
+import { LanInputController } from "../src/lan/LanInputController.ts";
+import { createKeyboardBuddyApp } from "../src/effect/runtime.ts";
+import { KbEvents, KbRpc } from "../src/effect/services.ts";
+
+function makeFakeInput(initialValue = "", selectionStart = initialValue.length) {
+  let val = initialValue;
+  const events = [];
+  let submitted = 0;
+  const el = {
+    nodeName: "INPUT",
+    tagName: "INPUT",
+    type: "text",
+    disabled: false,
+    isConnected: true,
+    selectionStart,
+    selectionEnd: selectionStart,
+    selectionDirection: "none",
+    form: {
+      requestSubmit() {
+        submitted += 1;
+      },
+    },
+    get value() {
+      return val;
+    },
+    set value(next) {
+      val = String(next);
+    },
+    setSelectionRange(s, e, d = "none") {
+      this.selectionStart = s;
+      this.selectionEnd = e;
+      this.selectionDirection = d;
+    },
+    dispatchEvent(ev) {
+      events.push(ev.type);
+      return true;
+    },
+    getSubmittedCount() {
+      return submitted;
+    },
+    getEvents() {
+      return events;
+    },
+  };
+  return el;
+}
+
+function makeTestApp() {
+  const rpcLayer = Layer.succeed(KbRpc, /** @type {any} */ ({ setTriggerWatch: () => Effect.succeed({ ok: true, active: false, thresholdPct: 35, device: null }) }));
+  const eventsLayer = Layer.succeed(KbEvents, {
+    subscribeSoftTrigger: () => Effect.void,
+  });
+  return createKeyboardBuddyApp(Layer.mergeAll(rpcLayer, eventsLayer));
+}
+
+test("encodeQrMatrix & qrToSvgPath generate deterministic ISO/IEC 18004 SVG paths for LAN companion URLs", () => {
+  const url = "http://192.168.31.88:51420/i/9a3f01c8e74b2d19a4f80193c2b7e6d5";
+  const m1 = encodeQrMatrix(url);
+  const m2 = encodeQrMatrix(url);
+  assert.equal(m1.size, m2.size);
+  assert.ok(m1.version >= 3 && m1.version <= 6);
+  const svg = qrToSvgPath(m1, 2);
+  assert.equal(svg.viewBoxSize, m1.size + 4);
+  assert.match(svg.d, /^M\d+ \d+h\d+v1h-\d+z/);
+  assert.equal(svg.d, qrToSvgPath(m2, 2).d);
+});
+
+test("LanInputController streams live character deltas, autocorrect backspaces, clamped caret scrub, delete, and submit on DOM inputs", async () => {
+  const app = makeTestApp();
+  const input = makeFakeInput("", 0);
+  const doc = /** @type {any} */ ({
+    activeElement: input,
+    hasFocus: () => true,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  });
+
+  const ctrl = new LanInputController(app, {
+    getDocuments: () => [doc],
+    getActiveVkm: () => undefined,
+    getSteamInput: () => undefined,
+  });
+
+  try {
+    // 1. Character-by-character live stream ("你" -> "好" -> "世" -> "界")
+    for (const ch of ["你", "好", "世", "界"]) {
+      app.emitLanInputActionForTest({ sessionId: 1, kind: "delta", bs: 0, text: ch });
+    }
+    assert.equal(input.value, "你好世界");
+    assert.equal(input.selectionStart, 4);
+
+    // 2. Dedup when already committed via IBus D-Bus (bs === 0 && committedViaIbus === true)
+    app.emitLanInputActionForTest({
+      sessionId: 1,
+      kind: "delta",
+      bs: 0,
+      text: "重复",
+      committedViaIbus: true,
+    });
+    assert.equal(input.value, "你好世界");
+
+    // 3. Phone autocorrect / delta replacement (bs: 2, text: "朋友" -> "你好朋友")
+    app.emitLanInputActionForTest({ sessionId: 1, kind: "delta", bs: 2, text: "朋友" });
+    assert.equal(input.value, "你好朋友");
+
+    // 4. Remote cursor scrubbing left 2 chars + clamped boundary overshoot protection
+    app.emitLanInputActionForTest({ sessionId: 1, kind: "key", key: "ArrowLeft", count: 2 });
+    assert.equal(input.selectionStart, 2);
+
+    // Insert mid-sentence at moved caret!
+    app.emitLanInputActionForTest({ sessionId: 1, kind: "delta", bs: 0, text: "新" });
+    assert.equal(input.value, "你好新朋友");
+    assert.equal(input.selectionStart, 3);
+
+    // Remote Backspace deletes "新" before caret; remote Forward Delete deletes "朋" after caret
+    app.emitLanInputActionForTest({ sessionId: 1, kind: "key", key: "Backspace", count: 1 });
+    assert.equal(input.value, "你好朋友");
+    app.emitLanInputActionForTest({ sessionId: 1, kind: "key", key: "Delete", count: 1 });
+    assert.equal(input.value, "你好友");
+
+    // Clamp massive ArrowLeft overshoot at 0 without throwing or escaping
+    app.emitLanInputActionForTest({ sessionId: 1, kind: "key", key: "ArrowLeft", count: 16 });
+    assert.equal(input.selectionStart, 0);
+    app.emitLanInputActionForTest({ sessionId: 1, kind: "key", key: "End", count: 1 });
+    assert.equal(input.selectionStart, 3);
+
+    // 5. Remote Enter triggers form submit!
+    app.emitLanInputActionForTest({ sessionId: 1, kind: "key", key: "Enter", count: 1 });
+    assert.equal(input.getSubmittedCount(), 1);
+  } finally {
+    ctrl.dispose();
+    await app.dispose();
+  }
+});
+
+test("LanInputController falls back to SteamClient.Input Gamescope control bytes & HID usage keys when OSK is closed in 3D games", async () => {
+  const app = makeTestApp();
+  const sentWire = [];
+  const hidEvents = [];
+
+  const ctrl = new LanInputController(app, {
+    getDocuments: () => [],
+    getActiveVkm: () => undefined,
+    getSteamInput: () => ({
+      ControllerKeyboardSendText: (s) => sentWire.push(s),
+      ControllerKeyboardSetKeyState: (k, down) => hidEvents.push([k, down]),
+    }),
+  });
+
+  try {
+    app.emitLanInputActionForTest({ sessionId: 2, kind: "delta", bs: 1, text: "gg" });
+    app.emitLanInputActionForTest({ sessionId: 2, kind: "key", key: "ArrowLeft", count: 2 });
+    app.emitLanInputActionForTest({ sessionId: 2, kind: "key", key: "Delete", count: 1 });
+    app.emitLanInputActionForTest({ sessionId: 2, kind: "key", key: "Enter", count: 1 });
+
+    assert.deepEqual(sentWire, ["\x02", "gg", "\x03", "\x03", "\x01"]);
+    assert.deepEqual(hidEvents, [
+      [76, true],
+      [76, false],
+    ]);
+  } finally {
+    ctrl.dispose();
+    await app.dispose();
+  }
+});

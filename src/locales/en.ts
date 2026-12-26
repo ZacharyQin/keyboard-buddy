@@ -473,6 +473,9 @@ export const en = {
   qamTagNoDict: "No dict",
   qamTagBilingual: "ZH/EN",
   qamTagPinyin: "Pinyin",
+  qamShortQr: "Phone QR Input",
+  qamQrLive: "LIVE",
+  qamQrScan: "SCAN",
 } as const;
 
 export type MessageKey = keyof typeof en;

@@ -7,7 +7,7 @@ if TYPE_CHECKING:
     from typing import Any
     from .paths import KBPaths
 
-from . import rpc_appearance, rpc_lexicon, rpc_swipe, rpc_voice
+from . import rpc_appearance, rpc_cursor, rpc_lan, rpc_lexicon, rpc_swipe, rpc_voice
 from .ibus_service import async_query_ibus_status
 from .paths import load_state
 from .rpc_host import HostContext
@@ -24,9 +24,6 @@ class Plugin:
 
     async def _ensure_core_daemon(self, paths: KBPaths) -> bool:
         return await self._host.ensure_core_daemon_impl(paths)
-
-    def _local_decode_fallback(self, paths: KBPaths, lang: str, trace: dict[str, Any], keys: list[dict[str, Any]]) -> dict[str, Any]:
-        return rpc_swipe.local_decode_fallback(self._host, paths, lang, trace, keys)
 
     async def _main(self) -> None:
         self._host.stopping = False
@@ -85,6 +82,7 @@ class Plugin:
             "swipe": swipe_st,
             "appearance": app_state,
             "voice": rpc_voice.normalize_voice_state(paths, st),
+            "cursor": rpc_cursor.normalize_cursor_state(st),
         }
 
     # --- Domain 1: Lexicon & Rime ---
@@ -147,7 +145,7 @@ class Plugin:
     async def get_licenses(self) -> dict[str, Any]:
         return await rpc_lexicon.get_licenses(self._host)
 
-    # --- Domain 2: Swipe, Opt-in Bundles & Neptune Trigger ---
+    # --- Domain 2: Swipe & Opt-in Bundles ---
     async def set_bundle_enabled(self, bundle_id: str, enabled: bool = True) -> dict[str, Any]:
         await rpc_swipe.set_bundle_enabled(self._host, bundle_id, enabled)
         return await self.get_state()
@@ -181,9 +179,6 @@ class Plugin:
         await rpc_swipe.clear_swipe_traces(self._host)
         return await self.get_state()
 
-    async def get_swipe_lexicon(self, language: str) -> dict[str, Any]:
-        return await rpc_swipe.get_swipe_lexicon(self._host, language)
-
     async def swipe_decode_trace(self, language: str, trace: dict[str, Any], keys: list[dict[str, Any]]) -> dict[str, Any]:
         return await rpc_swipe.swipe_decode_trace(self._host, language, trace, keys)
 
@@ -199,8 +194,7 @@ class Plugin:
     async def ibus_clear_composition(self) -> dict[str, Any]:
         return await rpc_swipe.ibus_clear_composition(self._host)
 
-
-    # --- Domain 3: Appearance & Wallpapers ---
+    # --- Domain 3: Appearance, Wallpapers & Neptune Soft-Trigger Watch ---
     async def set_appearance_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         await rpc_appearance.set_appearance_config(self._host, patch)
         return await self.get_state()
@@ -219,7 +213,7 @@ class Plugin:
     async def set_trigger_watch(self, active: bool, threshold_pct: int | None = None) -> dict[str, Any]:
         return await rpc_appearance.set_trigger_watch(self._host, active, threshold_pct)
 
-    # --- Domain 4: Voice Dictation & Cursor Config ---
+    # --- Domain 4: Voice Dictation ---
     async def set_voice_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         await rpc_voice.set_voice_config(self._host, patch)
         return await self.get_state()
@@ -242,3 +236,18 @@ class Plugin:
 
     async def voice_cancel(self) -> dict[str, Any]:
         return await rpc_voice.voice_cancel(self._host)
+
+    # --- Domain 5: Spacebar Cursor ---
+    async def set_cursor_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        await rpc_cursor.set_cursor_config(self._host, patch)
+        return await self.get_state()
+
+    # --- Domain 6: LAN Phone QR Real-Time Companion Input ---
+    async def lan_input_start(self, ttl_seconds: int = 600, locale: str = "zh-cn", bind_local_only: bool = False) -> dict[str, Any]:
+        return await rpc_lan.lan_input_start(self._host, ttl_seconds, locale, bind_local_only)
+
+    async def lan_input_stop(self) -> dict[str, Any]:
+        return await rpc_lan.lan_input_stop(self._host)
+
+    async def lan_input_status(self) -> dict[str, Any]:
+        return await rpc_lan.lan_input_status(self._host)

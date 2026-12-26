@@ -76,7 +76,7 @@ function summarizeActiveModules(state: PluginState): string {
     tags.push(t("railTagFloat"));
   }
   if (tags.length > 0) return tags.join(" · ");
-  if (state.voice?.spaceCursorEnabled ?? true) return t("railTagCursor");
+  if (state.cursor?.spaceCursorEnabled ?? true) return t("railTagCursor");
   return t("railModeStock");
 }
 

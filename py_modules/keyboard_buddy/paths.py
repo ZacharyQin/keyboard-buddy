@@ -55,13 +55,14 @@ def resolve_target_user() -> UserIdentity:
 class KBPaths:
     user: UserIdentity
     data_dir: Path
+    is_custom_data_dir: bool = False
 
     @classmethod
     def resolve(cls, data_dir: Path | str | None = None) -> "KBPaths":
         user = resolve_target_user()
         override = data_dir or os.environ.get("KB_DATA_DIR")
         base = Path(override) if override else (user.home / ".local" / "share" / "keyboard-buddy")
-        return cls(user=user, data_dir=base)
+        return cls(user=user, data_dir=base, is_custom_data_dir=bool(override))
 
     @property
     def state_file(self) -> Path:
@@ -188,6 +189,8 @@ class KBPaths:
         override = os.environ.get("KB_RUNTIME_SOCK_DIR")
         if override:
             return Path(override)
+        if self.is_custom_data_dir:
+            return self.data_dir / "run"
         runtime_dir = Path(f"/run/user/{self.user.uid}")
         if runtime_dir.is_dir():
             return runtime_dir / "keyboard-buddy"

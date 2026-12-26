@@ -36,6 +36,7 @@ import {
   listVoiceModels,
   removeBundle,
   setBundleEnabled,
+  setCursorConfig,
   setVoiceConfig,
   testVoiceConnection,
 } from "../backend";
@@ -105,7 +106,7 @@ export function VoicePage({
   const waveformEnabled = voice?.waveformEnabled ?? true;
   const holdKey: VoiceHoldKeyId = voice?.holdKey ?? "SwitchKeys_Layout";
   const physicalShortcut: VoicePhysicalShortcutId = voice?.physicalShortcut ?? "both";
-  const spaceCursorEnabled = voice?.spaceCursorEnabled ?? true;
+  const spaceCursorEnabled = state?.cursor?.spaceCursorEnabled ?? true;
   const offlineBundle = state?.bundles?.find((b) => b.id === "voice-zh-offline");
   const offlineInstalled = Boolean(voice?.offlineInstalled ?? offlineBundle?.installed);
   const voiceMode: VoiceModeId =
@@ -587,7 +588,7 @@ export function VoicePage({
       onToggle: () => {
         const next = !spaceCursorEnabled;
         triggerStageDemo("idle", next ? "space_cursor" : "none");
-        void runAction(() => setVoiceConfig({ spaceCursorEnabled: next }));
+        void runAction(() => setCursorConfig({ spaceCursorEnabled: next }));
       },
     },
   ];
@@ -952,7 +953,7 @@ export function VoicePage({
               onPreviewFocus={() => triggerStageDemo("idle", "space_cursor")}
               onChange={(next) => {
                 triggerStageDemo("idle", next ? "space_cursor" : "none");
-                void runAction(() => setVoiceConfig({ spaceCursorEnabled: next }));
+                void runAction(() => setCursorConfig({ spaceCursorEnabled: next }));
               }}
             />
           </FocusGrid>

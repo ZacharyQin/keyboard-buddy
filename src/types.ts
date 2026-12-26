@@ -83,13 +83,6 @@ export interface SwipeSettingsState {
   traceFilePath?: string;
 }
 
-export interface SwipeLexiconPayload {
-  language: "en" | "pinyin";
-  ready: boolean;
-  version: string;
-  entries: Array<[string, number]>;
-}
-
 export interface SwipeInjectResult {
   ok: boolean;
   via: "ipc" | "none";
@@ -200,7 +193,6 @@ export interface VoiceSettingsState {
   physicalShortcut: VoicePhysicalShortcutId;
   waveformEnabled: boolean;
   waveformOpacityPct?: number;
-  spaceCursorEnabled: boolean;
   hasApiKey: boolean;
   apiKeyPreview: string;
   devRecordingEnabled?: boolean;
@@ -221,7 +213,6 @@ export interface VoiceConfigPatch {
   physicalShortcut?: VoicePhysicalShortcutId;
   waveformEnabled?: boolean;
   waveformOpacityPct?: number;
-  spaceCursorEnabled?: boolean;
   devRecordingEnabled?: boolean;
 }
 
@@ -256,6 +247,53 @@ export interface VoiceStateEvent {
   error?: string;
 }
 
+export interface CursorSettingsState {
+  spaceCursorEnabled: boolean;
+}
+
+export interface CursorConfigPatch {
+  spaceCursorEnabled?: boolean;
+}
+
+export interface LanInputSessionState {
+  ok: boolean;
+  active: boolean;
+  sessionId: number;
+  url: string;
+  lanIp: string;
+  port: number;
+  locale: string;
+  peerConnected: boolean;
+  ttlSeconds: number;
+  remainingSeconds: number;
+  opsCount: number;
+  error?: string;
+}
+
+export type RemoteControlKeyId =
+  | "ArrowLeft"
+  | "ArrowRight"
+  | "ArrowUp"
+  | "ArrowDown"
+  | "Backspace"
+  | "Delete"
+  | "Enter"
+  | "Tab"
+  | "Home"
+  | "End";
+
+export interface LanInputActionEvent {
+  event?: "lan_input_action";
+  sessionId: number;
+  kind: "delta" | "key";
+  bs?: number;
+  text?: string;
+  sensitive?: boolean;
+  committedViaIbus?: boolean;
+  key?: RemoteControlKeyId | string;
+  count?: number;
+}
+
 export interface PluginState {
   enabled: boolean;
   activeRepoId: string | null;
@@ -273,6 +311,7 @@ export interface PluginState {
   swipe?: SwipeSettingsState;
   appearance?: AppearanceState;
   voice?: VoiceSettingsState;
+  cursor?: CursorSettingsState;
 }
 
 export interface PhraseItem {

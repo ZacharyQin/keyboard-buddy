@@ -315,4 +315,7 @@ export const zhCn: Record<MessageKey, string> = {
   qamTagNoDict: "无词表",
   qamTagBilingual: "中/EN",
   qamTagPinyin: "拼音",
+  qamShortQr: "手机扫码输入",
+  qamQrLive: "已连接",
+  qamQrScan: "待扫码",
 };

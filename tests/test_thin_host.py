@@ -28,9 +28,7 @@ os.environ["DECKY_USER"] = os.environ.get("USER", "deck")
 import main
 
 FORBIDDEN = [
-    "keyboard_buddy.swipe_decoder",
     "keyboard_buddy.rime_api",
-    "keyboard_buddy.swipe_trace_recorder",
     "urllib",
     "urllib.request",
     "http",
@@ -70,6 +68,9 @@ async def exercise_hot_path():
     await p.set_appearance_config({"theme": "kb-slate-glass"})
     await p.set_swipe_config({"enabled": True})
     await p.get_custom_phrases()
+    cst = await p.set_cursor_config({"spaceCursorEnabled": False})
+    assert cst["cursor"]["spaceCursorEnabled"] is False
+    assert "spaceCursorEnabled" not in cst["voice"]
     vst = await p.set_voice_config({'provider': 'openai_compat', 'baseUrl': 'https://asr.example.com/v1', 'model': 'whisper-large-v3', 'apiKey': 'sk-custom-secret-9876'})
     assert vst['voice']['hasApiKey'] is True
     assert vst['voice']['waveformOpacityPct'] == 38

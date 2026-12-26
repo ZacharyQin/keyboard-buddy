@@ -15,6 +15,8 @@ import type {
   PluginState,
   PreviewResult,
   SwipeDecodeResult,
+  LanInputActionEvent,
+  LanInputSessionState,
   VoiceStateEvent,
 } from "../types.ts";
 import { formatKbError, KbRpcError } from "./errors.ts";
@@ -24,6 +26,8 @@ import {
   type KbRpcService,
   type SoftTriggerListener,
   type SoftTriggerSide,
+  type LanInputActionListener,
+  type LanInputStateListener,
   type VoiceStateListener,
 } from "./services.ts";
 
@@ -139,6 +143,9 @@ export interface KeyboardBuddyApp {
   teardownSoftTrigger(): Promise<void>;
   subscribeVoiceState(listener: VoiceStateListener): () => void;
   emitVoiceStateForTest(event: VoiceStateEvent): void;
+  subscribeLanInputState(listener: LanInputStateListener): () => void;
+  subscribeLanInputAction(listener: LanInputActionListener): () => void;
+  emitLanInputActionForTest(event: LanInputActionEvent): void;
 
   createSimulatorController(): SimulatorAsyncController;
   resetForTests(): Promise<void>;
@@ -167,6 +174,10 @@ export function createKeyboardBuddyApp(
   const softTriggerListeners = new Set<SoftTriggerListener>();
   const voiceStateListeners = new Set<VoiceStateListener>();
   let voiceEventScope: Scope.Closeable | null = null;
+  const lanStateListeners = new Set<LanInputStateListener>();
+  let lanStateScope: Scope.Closeable | null = null;
+  const lanActionListeners = new Set<LanInputActionListener>();
+  let lanActionScope: Scope.Closeable | null = null;
 
   const activeSessionOwners = new Set<symbol>();
   const activeTriggerLeases = new Set<string>();
@@ -609,6 +620,74 @@ export function createKeyboardBuddyApp(
     };
   };
 
+  const dispatchLanState = (st: LanInputSessionState) => {
+    for (const fn of Array.from(lanStateListeners)) {
+      try {
+        fn(st);
+      } catch {
+        /* isolate subscriber */
+      }
+    }
+  };
+
+  const subscribeLanInputState = (listener: LanInputStateListener): (() => void) => {
+    lanStateListeners.add(listener);
+    if (!disposed && lanStateScope === null) {
+      const scope = Scope.makeUnsafe();
+      lanStateScope = scope;
+      runtime.runSync(
+        Effect.gen(function* () {
+          const events = yield* KbEvents;
+          if (events.subscribeLanInputState) {
+            yield* events.subscribeLanInputState(dispatchLanState);
+          }
+        }).pipe(Scope.provide(scope)),
+      );
+    }
+    return () => {
+      lanStateListeners.delete(listener);
+      if (lanStateScope && lanStateListeners.size === 0) {
+        const s = lanStateScope;
+        lanStateScope = null;
+        runtime.runSync(Scope.close(s, Exit.void));
+      }
+    };
+  };
+
+  const dispatchLanAction = (evt: LanInputActionEvent) => {
+    for (const fn of Array.from(lanActionListeners)) {
+      try {
+        fn(evt);
+      } catch {
+        /* isolate subscriber */
+      }
+    }
+  };
+
+  const subscribeLanInputAction = (listener: LanInputActionListener): (() => void) => {
+    lanActionListeners.add(listener);
+    if (!disposed && lanActionScope === null) {
+      const scope = Scope.makeUnsafe();
+      lanActionScope = scope;
+      runtime.runSync(
+        Effect.gen(function* () {
+          const events = yield* KbEvents;
+          if (events.subscribeLanInputAction) {
+            yield* events.subscribeLanInputAction(dispatchLanAction);
+          }
+        }).pipe(Scope.provide(scope)),
+      );
+    }
+    return () => {
+      lanActionListeners.delete(listener);
+      if (lanActionScope && lanActionListeners.size === 0) {
+        const s = lanActionScope;
+        lanActionScope = null;
+        runtime.runSync(Scope.close(s, Exit.void));
+      }
+    };
+  };
+
   const subscribeSoftTrigger = (listener: SoftTriggerListener): (() => void) => {
     softTriggerListeners.add(listener);
     ensureTriggerEventScope();
@@ -822,6 +901,9 @@ export function createKeyboardBuddyApp(
     teardownSoftTrigger,
     subscribeVoiceState,
     emitVoiceStateForTest: dispatchVoiceState,
+    subscribeLanInputState,
+    subscribeLanInputAction,
+    emitLanInputActionForTest: dispatchLanAction,
     createSimulatorController,
     async resetForTests() {
       activeSessionOwners.clear();

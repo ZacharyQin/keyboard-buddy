@@ -1,27 +1,83 @@
 import { Focusable } from "@decky/ui";
+import { useEffect, useMemo, useState } from "react";
 import { FaCog, FaDownload, FaSyncAlt } from "react-icons/fa";
 import { buildLayoutPresetPatch } from "../appearance/themes";
-import { bootstrapCoreEngine, setEnabled, setSwipeConfig, setVoiceConfig } from "../backend";
+import {
+  bootstrapCoreEngine,
+  lanInputStart,
+  lanInputStatus,
+  lanInputStop,
+  setCursorConfig,
+  setEnabled,
+  setSwipeConfig,
+  setVoiceConfig,
+} from "../backend";
 import { ActionButton, Card, ErrorBanner, ToggleRow } from "../components";
 import { kbApp } from "../effect/live.ts";
 import {
   FloatingOskIcon,
   LexiconSparkIcon,
+  QrCompanionIcon,
   SpaceCursorIcon,
   SwipeTrailIcon,
   VoiceWaveIcon,
 } from "../FeatureIcons";
-import { t, useLocale } from "../i18n";
+import { getLocale, t, useLocale } from "../i18n";
 import { LocaleSwitcher } from "../LocaleSwitcher";
 import { openManager } from "../navigation";
 import { normalizePageId } from "../pages/ManagerPage";
+import { encodeQrMatrix, qrToSvgPath } from "../qr/qrCode";
 import { KeyboardBuddyStyles } from "../styles";
+import type { LanInputSessionState } from "../types";
 import { useManagerState } from "../useManagerState";
 import { getView } from "../viewState";
+
+function formatTtl(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+}
 
 export function QuickPanel() {
   useLocale();
   const { state, error, loading, refresh, runAction } = useManagerState();
+  const [lanSession, setLanSession] = useState<LanInputSessionState | null>(null);
+  const [lanBusy, setLanBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    lanInputStatus()
+      .then((st) => {
+        if (alive && st) setLanSession(st);
+      })
+      .catch(() => {});
+    const unsub = kbApp.subscribeLanInputState((st) => {
+      if (alive) setLanSession(st);
+    });
+    const tick = setInterval(() => {
+      setLanSession((prev) => {
+        if (!prev || !prev.active) return prev;
+        if (prev.remainingSeconds <= 1) return { ...prev, active: false, remainingSeconds: 0 };
+        return { ...prev, remainingSeconds: prev.remainingSeconds - 1 };
+      });
+    }, 1000);
+    return () => {
+      alive = false;
+      unsub();
+      clearInterval(tick);
+    };
+  }, []);
+
+  const qrSvg = useMemo(() => {
+    if (!lanSession?.active || !lanSession.url) return null;
+    try {
+      return qrToSvgPath(encodeQrMatrix(lanSession.url), 2);
+    } catch {
+      return null;
+    }
+  }, [lanSession?.active, lanSession?.url]);
+
   const active = state?.repositories.find((repo) => repo.id === state.activeRepoId);
   const coreReady = Boolean(state?.runtime.installed && state?.activeRepoId && state?.deployed);
   const enReady = Boolean(state?.swipe?.enLexiconInstalled);
@@ -40,14 +96,29 @@ export function QuickPanel() {
   const taskRunning = state?.task?.status === "running";
 
   const isFloating = Boolean(state?.appearance?.floating);
-  const isSpaceCursor = state?.voice?.spaceCursorEnabled ?? true;
+  const isSpaceCursor = state?.cursor?.spaceCursorEnabled ?? true;
   const isVoiceOn = Boolean(voiceReady && (state?.voice?.enabled ?? true));
   const isSwipeOn = Boolean(swipeReady && state?.swipe?.enabled);
   const isLexiconOn = Boolean(coreReady && state?.enabled);
+  const isQrActive = Boolean(lanSession?.active);
+  const isQrConnected = Boolean(lanSession?.active && lanSession?.peerConnected);
 
   const shortSchemaName = active?.name ? active.name.replace(/\s*[（(].*?[)）]/g, "") : "";
   const swipeModeTag =
     enActive && coreActive ? t("qamTagBilingual") : enActive ? "EN" : coreActive ? t("qamTagPinyin") : "";
+
+  const toggleQrSession = async (next: boolean) => {
+    if (lanBusy) return;
+    setLanBusy(true);
+    try {
+      const res = next ? await lanInputStart(600, getLocale(), false) : await lanInputStop();
+      if (res) setLanSession(res);
+    } catch {
+      /* handled by status fallback */
+    } finally {
+      setLanBusy(false);
+    }
+  };
 
   return (
     <Focusable className="kb-qam" flow-children="column">
@@ -75,6 +146,42 @@ export function QuickPanel() {
       ) : (
         <Card>
           <ToggleRow
+            icon={<QrCompanionIcon active={isQrActive} connected={isQrConnected} />}
+            title={t("qamShortQr")}
+            badge={
+              isQrActive ? (
+                <span className="kb-mono-tag">
+                  {isQrConnected ? t("qamQrLive") : formatTtl(lanSession?.remainingSeconds ?? 0)}
+                </span>
+              ) : undefined
+            }
+            checked={isQrActive}
+            disabled={lanBusy}
+            onChange={(next) => void toggleQrSession(next)}
+          />
+
+          {isQrActive && qrSvg && lanSession && (
+            <div className={`kb-qam-qr-box${isQrConnected ? " is-live" : ""}`}>
+              <svg
+                className="kb-qam-qr-svg"
+                viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}
+                role="img"
+                aria-label={t("qamShortQr")}
+              >
+                <path d={qrSvg.d} fill="#0b1018" />
+              </svg>
+              <div className="kb-qam-qr-meta">
+                <span className="kb-qam-qr-pill">
+                  {isQrConnected ? t("qamQrLive") : t("qamQrScan")} · {formatTtl(lanSession.remainingSeconds)}
+                </span>
+                <div className="kb-qam-qr-addr">
+                  {lanSession.lanIp}:{lanSession.port}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <ToggleRow
             icon={<FloatingOskIcon active={isFloating} />}
             title={t("qamShortFloat")}
             badge={isFloating ? <span className="kb-mono-tag">{state.appearance?.widthPct ?? 54}%</span> : undefined}
@@ -94,7 +201,7 @@ export function QuickPanel() {
             icon={<SpaceCursorIcon active={isSpaceCursor} />}
             title={t("qamShortCursor")}
             checked={isSpaceCursor}
-            onChange={(next) => void runAction(() => setVoiceConfig({ spaceCursorEnabled: next }))}
+            onChange={(next) => void runAction(() => setCursorConfig({ spaceCursorEnabled: next }))}
           />
 
           {voiceReady ? (

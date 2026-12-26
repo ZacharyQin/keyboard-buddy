@@ -1,13 +1,14 @@
 import { callable } from "@decky/api";
 import type {
+  AppearanceConfig,
+  CursorConfigPatch,
+  LanInputSessionState,
   LicenseInfo,
   PhraseItem,
   PluginState,
   PreviewResult,
   SwipeDecodeResult,
   SwipeInjectResult,
-  AppearanceConfig,
-  SwipeLexiconPayload,
   VoiceConfigPatch,
   VoiceInputContext,
   VoiceTestResult,
@@ -48,7 +49,6 @@ export const clearSwipeTraces = callable<[], PluginState>("clear_swipe_traces");
 export const installBundle = callable<[bundle_id: string, custom_url?: string, custom_sha256?: string], PluginState>("install_bundle");
 export const importLocalBundle = callable<[bundle_id: string, archive_path: string], PluginState>("import_local_bundle");
 export const removeBundle = callable<[bundle_id: string], PluginState>("remove_bundle");
-export const getSwipeLexicon = callable<[language: "en" | "pinyin"], SwipeLexiconPayload>("get_swipe_lexicon");
 export const swipeDecodeTrace = callable<
   [
     language: "en" | "pinyin" | "auto",
@@ -88,5 +88,13 @@ export const voiceStart = callable<
 >("voice_start");
 export const voiceStop = callable<[], { ok: boolean; sessionId?: number; stopping?: boolean; error?: string }>("voice_stop");
 export const voiceCancel = callable<[], { ok: boolean; sessionId?: number; canceled?: boolean }>("voice_cancel");
-
 export const clearVoiceRecordings = callable<[], PluginState>("clear_voice_recordings");
+
+export const setCursorConfig = callable<[patch: CursorConfigPatch], PluginState>("set_cursor_config");
+
+export const lanInputStart = callable<
+  [ttl_seconds?: number, locale?: string, bind_local_only?: boolean],
+  LanInputSessionState
+>("lan_input_start");
+export const lanInputStop = callable<[], LanInputSessionState>("lan_input_stop");
+export const lanInputStatus = callable<[], LanInputSessionState>("lan_input_status");

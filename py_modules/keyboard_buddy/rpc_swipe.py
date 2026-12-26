@@ -272,83 +272,6 @@ async def clear_swipe_traces(host: HostContext) -> None:
                 pass
 
 
-async def get_swipe_lexicon(host: HostContext, language: str) -> dict[str, Any]:
-    lang = str(language or "").strip().lower()
-    if lang == "en":
-        from .bundles import load_english_swipe_lexicon
-
-        paths = host.paths()
-        st = load_state(paths)
-        enabled_bundles = {str(item) for item in (st.get("enabledBundles") or []) if isinstance(item, str)}
-        if "swipe-en-lexicon" not in enabled_bundles:
-            return {"language": "en", "ready": False, "version": "", "entries": []}
-        version, entries = load_english_swipe_lexicon(paths)
-        return {"language": "en", "ready": bool(entries), "version": version, "entries": entries}
-    if lang == "pinyin":
-        from .swipe_lexicon import get_pinyin_swipe_entries
-
-        version, entries = await run_ephemeral_worker(get_pinyin_swipe_entries, host.paths())
-        return {"language": "pinyin", "ready": bool(entries), "version": version, "entries": entries}
-    raise ValueError("language must be en or pinyin")
-
-
-def local_decode_fallback(
-    host: HostContext,
-    paths: KBPaths,
-    lang: str,
-    trace: dict[str, Any],
-    keys: list[dict[str, Any]],
-) -> dict[str, Any]:
-    from .bundles import load_english_swipe_lexicon
-    from .swipe_decoder import SwipeDecoder
-    from .swipe_lexicon import get_pinyin_phrase_skeletons
-    from .swipe_trace_recorder import record_swipe_trace
-
-    if host.fallback_decoder is None:
-        host.fallback_decoder = SwipeDecoder.for_paths(paths)
-    dec = host.fallback_decoder
-    if lang == "en":
-        st = load_state(paths)
-        enabled_bundles = {str(item) for item in (st.get("enabledBundles") or []) if isinstance(item, str)}
-        if "swipe-en-lexicon" not in enabled_bundles:
-            return {"ok": False, "via": "none", "language": "en", "committed": False, "candidates": [], "error": "English swipe lexicon is disabled"}
-        ver, entries = load_english_swipe_lexicon(paths)
-        if not entries:
-            return {"ok": False, "via": "none", "language": "en", "committed": False, "candidates": [], "error": "English swipe lexicon is not installed"}
-        dec.set_english_lexicon(ver or "v1", entries)
-        cands = dec.decode_english(trace, keys, top_k=8)
-        words = [c.text for c in cands]
-        if not words:
-            record_swipe_trace(paths, language="en", trace=trace, keys=keys, candidates=[], accept_via="unmatched")
-            return {"ok": False, "via": "none", "language": "en", "committed": False, "candidates": [], "error": "No matching English swipe word"}
-        record_swipe_trace(
-            paths,
-            language="en",
-            trace=trace,
-            keys=keys,
-            candidates=words,
-            accepted_word=words[0],
-            accepted_skeleton=words[0].lower(),
-            accepted_slot=0,
-            accept_via="local_fallback",
-        )
-        return {"ok": True, "via": "local", "language": "en", "committed": False, "word": words[0], "candidates": words}
-    if lang == "pinyin":
-        try:
-            if not (dec.has_native_ptrie and dec.set_mandarin_dict_sources(paths)):
-                ver_zh, phrases_zh, bigrams_zh = get_pinyin_phrase_skeletons(paths)
-                dec.set_mandarin_lexicon(ver_zh, phrases_zh, bigrams_zh)
-        except Exception:
-            pass
-        cands = dec.decode_pinyin(trace, keys, top_k=6)
-        paths_list = [c.text for c in cands]
-        if not paths_list:
-            record_swipe_trace(paths, language="pinyin", trace=trace, keys=keys, candidates=[], decoded_pinyin="", decoded_paths=[], accept_via="unmatched")
-            return {"ok": False, "via": "none", "language": "pinyin", "committed": False, "candidates": [], "error": "No valid Pinyin swipe path"}
-        record_swipe_trace(paths, language="pinyin", trace=trace, keys=keys, candidates=[], decoded_pinyin=paths_list[0], decoded_paths=paths_list, accept_via="local_fallback")
-        return {"ok": True, "via": "local", "language": "pinyin", "committed": False, "pinyin": paths_list[0], "paths": paths_list, "candidates": []}
-    return {"ok": False, "via": "none", "language": lang, "committed": False, "candidates": [], "error": "Unsupported language"}
-
 
 async def swipe_decode_trace(
     host: HostContext,
@@ -361,41 +284,30 @@ async def swipe_decode_trace(
     if not isinstance(trace, dict) or not isinstance(keys, list):
         return {"ok": False, "via": "none", "language": lang, "committed": False, "candidates": [], "error": "Invalid trace"}
 
-    if is_ibus_socket_ready(paths.ibus_socket_file):
-        res = await async_send_ibus_command(
-            paths.ibus_socket_file,
-            {"action": "decode_swipe", "language": lang, "trace": trace, "keys": keys},
-        )
-        if res.get("ok"):
-            return {
-                "ok": True,
-                "via": "ipc",
-                "language": str(res.get("language") or lang),
-                "committed": bool(res.get("committed", False)),
-                "word": str(res.get("word") or ""),
-                "pinyin": str(res.get("pinyin") or ""),
-                "paths": [str(x) for x in (res.get("paths") or [])],
-                "candidates": [str(x) for x in (res.get("candidates") or [])],
-            }
-        err_msg = str(res.get("error") or "")
-        if not res.get("transportError") and "not active" not in err_msg:
-            return {
-                "ok": False,
-                "via": "ipc",
-                "language": str(res.get("language") or lang),
-                "committed": False,
-                "candidates": [],
-                **({"error": err_msg} if err_msg else {}),
-            }
-
-    return await run_ephemeral_worker(
-        local_decode_fallback,
-        host,
+    res = await host.call_core_ipc(
         paths,
-        "en" if lang == "auto" else lang,
-        trace,
-        keys,
+        {"action": "decode_swipe", "language": lang, "trace": trace, "keys": keys},
     )
+    if res.get("ok"):
+        return {
+            "ok": True,
+            "via": "ipc",
+            "language": str(res.get("language") or lang),
+            "committed": bool(res.get("committed", False)),
+            "word": str(res.get("word") or ""),
+            "pinyin": str(res.get("pinyin") or ""),
+            "paths": [str(x) for x in (res.get("paths") or [])],
+            "candidates": [str(x) for x in (res.get("candidates") or [])],
+        }
+    err_msg = str(res.get("error") or "")
+    return {
+        "ok": False,
+        "via": "ipc" if not res.get("transportError") else "none",
+        "language": str(res.get("language") or lang),
+        "committed": False,
+        "candidates": [],
+        **({"error": err_msg} if err_msg else {}),
+    }
 
 
 async def preview_swipe_decode(
@@ -409,47 +321,29 @@ async def preview_swipe_decode(
     if not isinstance(trace, dict) or not isinstance(keys, list):
         return {"ok": False, "via": "none", "language": lang, "committed": False, "candidates": [], "error": "Invalid trace"}
 
-    if await host.ensure_core_daemon(paths):
-        res = await async_send_ibus_command(
-            paths.ibus_socket_file,
-            {"action": "preview_swipe", "language": lang, "trace": trace, "keys": keys},
-        )
-        if res.get("ok") and res.get("candidates"):
-            return {
-                "ok": True,
-                "via": "ipc",
-                "language": lang,
-                "committed": False,
-                "word": str(res.get("word") or res["candidates"][0]),
-                "pinyin": str(res.get("pinyin") or ""),
-                "paths": [str(x) for x in (res.get("paths") or [])],
-                "candidates": [str(x) for x in (res.get("candidates") or [])],
-            }
-        if not res.get("transportError"):
-            return {
-                "ok": False,
-                "via": "ipc",
-                "language": lang,
-                "committed": False,
-                "candidates": [],
-                **({"error": str(res["error"])} if res.get("error") else {}),
-            }
-
-    fb = await run_ephemeral_worker(local_decode_fallback, host, paths, lang, trace, keys)
-    cands = [str(x) for x in (fb.get("candidates") or [])]
-    if not fb.get("ok"):
-        return {"ok": False, "via": "local", "language": lang, "committed": False, "candidates": []}
+    res = await host.call_core_ipc(
+        paths,
+        {"action": "preview_swipe", "language": lang, "trace": trace, "keys": keys},
+    )
+    if res.get("ok") and res.get("candidates"):
+        return {
+            "ok": True,
+            "via": "ipc",
+            "language": lang,
+            "committed": False,
+            "word": str(res.get("word") or res["candidates"][0]),
+            "pinyin": str(res.get("pinyin") or ""),
+            "paths": [str(x) for x in (res.get("paths") or [])],
+            "candidates": [str(x) for x in (res.get("candidates") or [])][:5],
+        }
     return {
-        "ok": True,
-        "via": "local",
+        "ok": False,
+        "via": "ipc" if not res.get("transportError") else "none",
         "language": lang,
         "committed": False,
-        "word": cands[0] if cands else str(fb.get("pinyin") or ""),
-        "pinyin": str(fb.get("pinyin") or ""),
-        "paths": [str(x) for x in (fb.get("paths") or [])],
-        "candidates": cands[:5],
+        "candidates": [],
+        **({"error": str(res["error"])} if res.get("error") else {}),
     }
-
 
 async def swipe_inject_pinyin(host: HostContext, pinyin: str) -> dict[str, Any]:
     result = await async_send_ibus_command(

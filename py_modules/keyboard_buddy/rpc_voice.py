@@ -1,4 +1,4 @@
-"""Voice dictation (offline 5-stage & online ASR) + Spacebar cursor config RPC handlers."""
+"""Voice dictation (offline 5-stage & online ASR) RPC handlers."""
 from __future__ import annotations
 
 import json
@@ -106,7 +106,6 @@ def normalize_voice_state(paths: KBPaths, state: dict[str, Any]) -> dict[str, An
         "physicalShortcut": shortcut,
         "waveformEnabled": bool(v.get("waveformEnabled", True)),
         "waveformOpacityPct": waveform_opacity_pct,
-        "spaceCursorEnabled": bool(v.get("spaceCursorEnabled", True)),
         "hasApiKey": has_key,
         "apiKeyPreview": preview,
         "devRecordingEnabled": bool(v.get("devRecordingEnabled", False)),
@@ -141,9 +140,10 @@ async def set_voice_config(host: HostContext, patch: dict[str, Any]) -> None:
                 if "model" not in p:
                     merged["model"] = ""
 
-    for bool_k in ("enabled", "waveformEnabled", "spaceCursorEnabled", "devRecordingEnabled"):
+    for bool_k in ("enabled", "waveformEnabled", "devRecordingEnabled"):
         if bool_k in p:
             merged[bool_k] = bool(p[bool_k])
+    merged.pop("spaceCursorEnabled", None)
     for str_k in ("baseUrl", "model", "language"):
         if str_k in p and p[str_k] is not None:
             merged[str_k] = str(p[str_k]).strip()[:512]
@@ -161,7 +161,11 @@ async def set_voice_config(host: HostContext, patch: dict[str, Any]) -> None:
         raw_key = str(p["apiKey"]).strip()
         atomic_write_json(paths.voice_secret_file, {"apiKey": raw_key}, paths.user, mode=0o600)
 
-    save_state(paths, {"voice": merged})
+    updates: dict[str, Any] = {"voice": merged}
+    if "spaceCursorEnabled" in p:
+        cur_c = st.get("cursor") if isinstance(st.get("cursor"), dict) else {}
+        updates["cursor"] = {**cur_c, "spaceCursorEnabled": bool(p["spaceCursorEnabled"])}
+    save_state(paths, updates)
     await host.notify_core_reload(paths)
 
 

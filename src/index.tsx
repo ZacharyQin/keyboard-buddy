@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { FaKeyboard } from "react-icons/fa";
 import { OskAppearanceController, registerAppearanceController } from "./appearance/OskAppearanceController.ts";
 import { SpaceCursorController } from "./cursor/SpaceCursorController.ts";
+import { LanInputController } from "./lan/LanInputController.ts";
 import { kbApp } from "./effect/live.ts";
 import { closeScopeSync, makeCloseableScope, registerScopeFinalizer } from "./effect/services.ts";
 import { MANAGER_ROUTE } from "./navigation.ts";
@@ -50,6 +51,11 @@ export default definePlugin(() => {
   const spaceCursorController = new SpaceCursorController();
   registerScopeFinalizer(pluginScope, () => {
     spaceCursorController.dispose();
+  });
+
+  const lanInputController = new LanInputController(kbApp);
+  registerScopeFinalizer(pluginScope, () => {
+    lanInputController.dispose();
   });
 
   const appearanceController = new OskAppearanceController();

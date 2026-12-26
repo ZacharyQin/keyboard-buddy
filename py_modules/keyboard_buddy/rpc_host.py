@@ -41,7 +41,6 @@ class HostContext:
         }
         self._bg_lock: asyncio.Lock | None = None
         self._bg_lock_loop: asyncio.AbstractEventLoop | None = None
-        self.fallback_decoder: Any = None
         self.fallback_trigger: Any = None
         self._daemon_proc: asyncio.subprocess.Process | None = None
         self._event_task: asyncio.Task[None] | None = None
@@ -85,8 +84,6 @@ class HostContext:
         if is_ibus_socket_ready(sock):
             self.ensure_event_subscriber()
             return True
-        if self.data_dir_override is not None and not os.environ.get("KB_RUNTIME_SOCK_DIR"):
-            return False
         core_bin = self.core_binary_path()
         if not core_bin.is_file() or not os.access(core_bin, os.X_OK):
             return False
@@ -185,6 +182,12 @@ class HostContext:
                         await self.emit_soft_trigger(side, is_down)
                     elif evt.get("event") == "voice_state":
                         await self.emit_voice_state(evt)
+                    elif evt.get("event") == "lan_input_state":
+                        st_obj = evt.get("state")
+                        if isinstance(st_obj, dict):
+                            await self.emit_lan_input_state(st_obj)
+                    elif evt.get("event") == "lan_input_action":
+                        await self.emit_lan_input_action(evt)
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -210,6 +213,22 @@ class HostContext:
             import decky  # type: ignore[import-not-found]
 
             await decky.emit("kb_voice_state", payload)
+        except Exception:
+            pass
+
+    async def emit_lan_input_state(self, payload: dict[str, Any]) -> None:
+        try:
+            import decky  # type: ignore[import-not-found]
+
+            await decky.emit("kb_lan_input_state", payload)
+        except Exception:
+            pass
+
+    async def emit_lan_input_action(self, payload: dict[str, Any]) -> None:
+        try:
+            import decky  # type: ignore[import-not-found]
+
+            await decky.emit("kb_lan_input_action", payload)
         except Exception:
             pass
 
@@ -269,4 +288,8 @@ class HostContext:
             try:
                 proc.terminate()
             except OSError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.5)
+            except Exception:
                 pass

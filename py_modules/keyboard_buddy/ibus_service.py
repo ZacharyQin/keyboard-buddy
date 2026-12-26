@@ -40,18 +40,7 @@ _ENGLISH_ENGINE_XML = """    <engine>
       <symbol>EN</symbol>
     </engine>"""
 
-_SYNCED_MODULES: tuple[str, ...] = (
-    "__init__.py",
-    "paths.py",
-    "version.py",
-    "rime_api.py",
-    "ibus_ipc.py",
-    "runtime.py",
-    "bundles.py",
-    "swipe_lexicon.py",
-    "swipe_decoder.py",
-    "swipe_trace_recorder.py",
-)
+
 
 
 def desired_ibus_engines(paths: KBPaths, state: dict[str, Any] | None = None) -> tuple[str, ...]:
@@ -137,8 +126,6 @@ def _sync_ibus_assets_with_diff(
     engine_names: Sequence[str] | None = None,
 ) -> tuple[str, bool]:
     paths.ibus_component_dir.mkdir(parents=True, exist_ok=True)
-    pkg_dst = paths.ibus_dir / "py_modules" / "keyboard_buddy"
-    pkg_dst.mkdir(parents=True, exist_ok=True)
 
     changed = False
     core_bin_src = plugin_dir / "bin" / "keyboard-buddy-core"
@@ -154,17 +141,15 @@ def _sync_ibus_assets_with_diff(
     if _copy_file_track_change(plugin_dir / "ibus" / "launcher.py", paths.ibus_launcher):
         changed = True
     paths.ibus_launcher.chmod(0o755)
-    if (plugin_dir / "ibus" / "engine.py").is_file():
-        if _copy_file_track_change(plugin_dir / "ibus" / "engine.py", paths.ibus_engine):
-            changed = True
-        paths.ibus_engine.chmod(0o755)
 
-    pkg_src = plugin_dir / "py_modules" / "keyboard_buddy"
-    for mod in _SYNCED_MODULES:
-        src_file = pkg_src / mod
-        dst_file = pkg_dst / mod
-        if src_file.is_file() and _copy_file_track_change(src_file, dst_file):
-            changed = True
+    # Prune retired pre-Rust Python fallback artifacts if upgrading from an earlier build
+    stale_engine = paths.ibus_dir / "engine.py"
+    if stale_engine.is_file() and not stale_engine.is_symlink():
+        stale_engine.unlink(missing_ok=True)
+    stale_pkg = paths.ibus_dir / "py_modules"
+    if stale_pkg.is_dir() and not stale_pkg.is_symlink():
+        import shutil as _shutil
+        _shutil.rmtree(stale_pkg, ignore_errors=True)
 
     active_names = tuple(engine_names) if engine_names is not None else desired_ibus_engines(paths)
     tpl = (plugin_dir / "ibus" / "component.xml.in").read_text(encoding="utf-8")

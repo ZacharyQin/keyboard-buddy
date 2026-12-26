@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Fail-safe IBus launcher for Keyboard Buddy (Rime Pinyin + English QuickPath).
+"""Fail-safe IBus launcher for Keyboard Buddy (delegating to native keyboard-buddy-core).
 
 Falls back to native /usr/lib/ibus/ibus-engine-pinyin (or ibus-engine-simple when
 running in English-only swipe mode) via execv whenever:
+- Native keyboard-buddy-core binary is unavailable
 - Neither Rime enhancement nor Opt-in English swipe is enabled and ready
 - Engine experienced a recent startup crash loop
 """
@@ -103,28 +104,8 @@ def main() -> None:
     data_dir = resolve_data_dir()
     rime_ready, en_ready = check_modes(data_dir)
     prefer_simple = en_ready and not rime_ready
-    if not (rime_ready or en_ready):
-        fallback_to_native(prefer_simple=prefer_simple)
-
-    recent = check_crash_guard(prefer_simple=prefer_simple)
-    started_at = time.monotonic()
-
-    here = Path(__file__).resolve().parent
-    if str(here) not in sys.path:
-        sys.path.insert(0, str(here))
-    repo_root = here.parent
-    if (repo_root / "py_modules").is_dir() and str(repo_root / "py_modules") not in sys.path:
-        sys.path.insert(0, str(repo_root / "py_modules"))
-
-    try:
-        import engine  # type: ignore
-
-        engine.run_ibus_engine(data_dir=data_dir, ibus_mode=("--ibus" in sys.argv))
-    except Exception:
-        if time.monotonic() - started_at < 5.0:
-            record_crash(recent)
-            fallback_to_native(prefer_simple=prefer_simple)
-        raise
+    check_crash_guard(prefer_simple=prefer_simple)
+    fallback_to_native(prefer_simple=prefer_simple)
 
 
 if __name__ == "__main__":
