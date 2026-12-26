@@ -31,6 +31,7 @@ test("v2.6 minimal-friction UI invariants: tri-state header, 6 tabs, zero manual
   assert.match(mgr, /statusDisconnected/);
   assert.match(mgr, /statusReconnect/);
   assert.doesNotMatch(mgr, /PreviewPage|RuntimePage/);
+  assert.match(mgr, /<main[\s\S]*?kb-content\$\{isPinnedStudio \? " kb-content-studio" : ""\}/);
 
   const qam = fs.readFileSync(path.join(rootDir, "src/qam/QuickPanel.tsx"), "utf8");
   assert.match(qam, /bootstrapCoreEngine/);

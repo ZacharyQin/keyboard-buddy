@@ -215,11 +215,14 @@ export function ManagerPage() {
             </div>
           )}
 
-          <ErrorBanner error={error} />
-
-          <div className={isPinnedStudio ? "kb-studio-viewport" : "kb-scroll-body"}>
+          <main
+            className={`kb-content${isPinnedStudio ? " kb-content-studio" : ""}`}
+            tabIndex={-1}
+            style={{ touchAction: "pan-y", overscrollBehaviorY: "contain" }}
+          >
+            <ErrorBanner error={error} />
             {pageContent(page, state, loading, refresh, runAction)}
-          </div>
+          </main>
         </Focusable>
       </Focusable>
     </DialogBody>
