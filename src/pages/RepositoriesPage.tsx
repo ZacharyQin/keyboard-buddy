@@ -23,7 +23,15 @@ import {
   TextInputField,
   ToggleRow,
 } from "../components";
-import { LexiconSparkIcon } from "../FeatureIcons";
+import {
+  CustomPhraseIcon,
+  LexiconSparkIcon,
+  MoegirlAddonIcon,
+  RimeCoreBootstrapIcon,
+  RimeRuntimeChipIcon,
+  RimeSchemaIcon,
+  RimeWorkspaceIcon,
+} from "../FeatureIcons";
 import { t } from "../i18n";
 import { formatBytes } from "../oskState";
 import type { PhraseItem, PluginState, RepoItem } from "../types";
@@ -144,14 +152,19 @@ export function RepositoriesPage({
       return (
         <div className="kb-bento-tile" key={repo.id}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-            <div className="kb-u-minw0" style={{ flex: 1 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                <span className="kb-list-title">{repo.name}</span>
-                {repo.recommended && <span className="kb-preset-badge">{t("repoRecommended")}</span>}
-                <span className="kb-mono-tag">{repo.license}</span>
-              </div>
-              <div className="kb-list-desc" style={{ marginTop: 3 }}>
-                {repo.description}
+            <div className="kb-u-minw0" style={{ flex: 1, display: "flex", alignItems: "center", gap: 10 }}>
+              <span className={`kb-tile-icon ${isThisBusy ? "is-on" : "is-off"}`}>
+                <MoegirlAddonIcon active={isThisBusy} />
+              </span>
+              <div className="kb-u-minw0" style={{ flex: 1 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <span className="kb-list-title">{repo.name}</span>
+                  {repo.recommended && <span className="kb-preset-badge">{t("repoRecommended")}</span>}
+                  <span className="kb-mono-tag">{repo.license}</span>
+                </div>
+                <div className="kb-list-desc" style={{ marginTop: 3 }}>
+                  {repo.description}
+                </div>
               </div>
             </div>
             <ActionButton
@@ -173,6 +186,7 @@ export function RepositoriesPage({
         <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <ToggleRow
+              icon={<MoegirlAddonIcon active={Boolean(repo.active)} />}
               title={repo.name}
               description={repo.description}
               checked={Boolean(repo.active)}
@@ -201,17 +215,23 @@ export function RepositoriesPage({
         onConfirm: () => runTracked(repo.id, () => uninstallRepo(repo.id)),
       });
 
+    const schemaVisualOn = Boolean((repo.active && state.enabled) || isThisBusy);
     return (
       <div className={`kb-bento-tile${repo.active ? " highlight" : ""}`} key={repo.id}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-          <div className="kb-u-minw0" style={{ flex: 1 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <span className="kb-list-title">{repo.name}</span>
-              {repo.recommended && <span className="kb-preset-badge">{t("repoRecommended")}</span>}
-              <span className="kb-mono-tag">{repo.license}</span>
-            </div>
-            <div className="kb-list-desc" style={{ marginTop: 3 }}>
-              {repo.description}
+          <div className="kb-u-minw0" style={{ flex: 1, display: "flex", alignItems: "center", gap: 10 }}>
+            <span className={`kb-tile-icon ${schemaVisualOn ? "is-on" : "is-off"}`}>
+              <RimeSchemaIcon repoId={repo.id} active={schemaVisualOn} />
+            </span>
+            <div className="kb-u-minw0" style={{ flex: 1 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <span className="kb-list-title">{repo.name}</span>
+                {repo.recommended && <span className="kb-preset-badge">{t("repoRecommended")}</span>}
+                <span className="kb-mono-tag">{repo.license}</span>
+              </div>
+              <div className="kb-list-desc" style={{ marginTop: 3 }}>
+                {repo.description}
+              </div>
             </div>
           </div>
 
@@ -257,10 +277,15 @@ export function RepositoriesPage({
         >
           <div className="kb-bento-tile highlight">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-              <div className="kb-u-minw0" style={{ flex: "1 1 260px" }}>
-                <div className="kb-list-title">{t("engineBootstrapItems")}</div>
-                <div className="kb-list-desc" style={{ marginTop: 4 }}>
-                  {t("engineBootstrapDesc")}
+              <div className="kb-u-minw0" style={{ flex: "1 1 260px", display: "flex", alignItems: "center", gap: 10 }}>
+                <span className="kb-tile-icon is-on">
+                  <RimeCoreBootstrapIcon active={true} />
+                </span>
+                <div className="kb-u-minw0" style={{ flex: 1 }}>
+                  <div className="kb-list-title">{t("engineBootstrapItems")}</div>
+                  <div className="kb-list-desc" style={{ marginTop: 4 }}>
+                    {t("engineBootstrapDesc")}
+                  </div>
                 </div>
               </div>
               <ActionButton
@@ -373,13 +398,18 @@ export function RepositoriesPage({
               <div
                 className="kb-bento-tile"
                 key={`${item.code}:${item.word}`}
-                style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
+                style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}
               >
-                <div className="kb-u-minw0">
-                  <div className="kb-list-title">{item.word}</div>
-                  <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 4, flexWrap: "wrap" }}>
-                    <span className="kb-mono-tag">{item.code}</span>
-                    <span className="kb-muted">{tierLabel(item.weight)}</span>
+                <div className="kb-u-minw0" style={{ display: "flex", alignItems: "center", gap: 9, flex: 1 }}>
+                  <span className={`kb-tile-icon ${coreReady && state.enabled ? "is-on" : "is-off"}`}>
+                    <CustomPhraseIcon active={Boolean(coreReady && state.enabled)} />
+                  </span>
+                  <div className="kb-u-minw0">
+                    <div className="kb-list-title">{item.word}</div>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 4, flexWrap: "wrap" }}>
+                      <span className="kb-mono-tag">{item.code}</span>
+                      <span className="kb-muted">{tierLabel(item.weight)}</span>
+                    </div>
                   </div>
                 </div>
                 <ActionButton variant="danger" onClick={() => removePhrase(item)}>
@@ -407,9 +437,14 @@ export function RepositoriesPage({
             <Card title={t("engineMaintenanceToggle")}>
               <FocusGrid className="kb-studio-grid-2" style={{ alignItems: "center" }}>
                 <div className="kb-bento-tile" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <div className="kb-u-minw0">
-                    <div className="kb-list-title">{t("repoWorkspaceTile")}</div>
-                    <div className="kb-muted">{t("repoWorkspaceDesc")}</div>
+                  <div className="kb-u-minw0" style={{ display: "flex", alignItems: "center", gap: 9, flex: 1 }}>
+                    <span className={`kb-tile-icon ${state.deployed ? "is-on" : "is-off"}`}>
+                      <RimeWorkspaceIcon active={Boolean(state.deployed)} />
+                    </span>
+                    <div className="kb-u-minw0">
+                      <div className="kb-list-title">{t("repoWorkspaceTile")}</div>
+                      <div className="kb-muted">{t("repoWorkspaceDesc")}</div>
+                    </div>
                   </div>
                   <ActionButton
                     disabled={taskRunning}
@@ -419,9 +454,14 @@ export function RepositoriesPage({
                   </ActionButton>
                 </div>
                 <div className="kb-bento-tile" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <div className="kb-u-minw0">
-                    <div className="kb-list-title">{t("qamRuntime")}</div>
-                    <div className="kb-muted">librime {state.runtime.librimeVersion || t("commonUnknown")}</div>
+                  <div className="kb-u-minw0" style={{ display: "flex", alignItems: "center", gap: 9, flex: 1 }}>
+                    <span className={`kb-tile-icon ${state.runtime.installed ? "is-on" : "is-off"}`}>
+                      <RimeRuntimeChipIcon active={Boolean(state.runtime.installed)} />
+                    </span>
+                    <div className="kb-u-minw0">
+                      <div className="kb-list-title">{t("qamRuntime")}</div>
+                      <div className="kb-muted">librime {state.runtime.librimeVersion || t("commonUnknown")}</div>
+                    </div>
                   </div>
                   <ActionButton
                     variant="danger"

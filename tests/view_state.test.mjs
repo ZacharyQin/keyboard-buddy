@@ -215,3 +215,32 @@ test("Swipe Input toggle is strictly locked OFF in QAM and Settings until either
   assert.match(qam, /disabled=\{!swipeUnlockable \|\| taskRunning\}/);
   assert.match(swipePage, /disabled=\{!state \|\| !swipeUnlockable \|\| taskRunning\}/);
 });
+
+
+test("Lexicon, Swipe, and Voice pages render unified dual-state SVG icons across uninstalled download tiles, schemas, addons, and switches", () => {
+  const swipeSrc = fs.readFileSync(path.join(rootDir, "src/pages/SwipePage.tsx"), "utf8");
+  const reposSrc = fs.readFileSync(path.join(rootDir, "src/pages/RepositoriesPage.tsx"), "utf8");
+  const voiceSrc = fs.readFileSync(path.join(rootDir, "src/pages/VoicePage.tsx"), "utf8");
+  const iconsSrc = fs.readFileSync(path.join(rootDir, "src/FeatureIcons.tsx"), "utf8");
+
+  // 1. SwipePage uses dual-state TrailGlowIcon (zero static FaMagic) and shows NeuralEncoderIcon & EnglishLexiconIcon in both uninstalled & installed states
+  assert.doesNotMatch(swipeSrc, /FaMagic/);
+  assert.match(swipeSrc, /TrailGlowIcon/);
+  assert.equal((swipeSrc.match(/<NeuralEncoderIcon\b/g) || []).length, 2, "NeuralEncoderIcon must appear in both uninstalled and installed cards");
+  assert.equal((swipeSrc.match(/<EnglishLexiconIcon\b/g) || []).length, 2, "EnglishLexiconIcon must appear in both uninstalled and installed cards");
+
+  // 2. RepositoriesPage renders dedicated icons for bootstrap, all 3 Rime schemas (rime-ice / rime-wanxiang / rime-frost), Moegirl addon, custom phrases, and maintenance tiles
+  assert.match(reposSrc, /RimeCoreBootstrapIcon/);
+  assert.match(reposSrc, /RimeSchemaIcon/);
+  assert.equal((reposSrc.match(/<MoegirlAddonIcon\b/g) || []).length, 2, "MoegirlAddonIcon must appear in both uninstalled and installed addon cards");
+  assert.match(reposSrc, /CustomPhraseIcon/);
+  assert.match(reposSrc, /RimeWorkspaceIcon/);
+  assert.match(reposSrc, /RimeRuntimeChipIcon/);
+  assert.match(iconsSrc, /repoId === "rime-ice"/);
+  assert.match(iconsSrc, /repoId === "rime-wanxiang"/);
+  assert.match(iconsSrc, /repoId === "rime-frost"/);
+
+  // 3. VoicePage renders OfflineVoiceEngineIcon & OfflineStageGlyph on the local offline workflow card and 5-stage pipeline
+  assert.match(voiceSrc, /OfflineVoiceEngineIcon/);
+  assert.match(voiceSrc, /OfflineStageGlyph/);
+});

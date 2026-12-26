@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { FaDownload, FaMagic, FaTrashAlt } from "react-icons/fa";
-import { DualPadIcon, EnglishLexiconIcon, NeuralEncoderIcon, SwipeTrailIcon, TouchGlideIcon } from "../FeatureIcons";
+import { FaDownload, FaTrashAlt } from "react-icons/fa";
+import { DualPadIcon, EnglishLexiconIcon, NeuralEncoderIcon, SwipeTrailIcon, TouchGlideIcon, TrailGlowIcon } from "../FeatureIcons";
 import { installBundle, removeBundle, setBundleEnabled, setSwipeConfig } from "../backend";
 import { ActionButton, Card, confirmDestructive, FocusGrid, StatusPill, ToggleRow } from "../components";
 import { t } from "../i18n";
@@ -131,7 +131,7 @@ export function SwipePage({
             onChange={(next) => update(effectiveSwipeOn, undefined, next)}
           />
           <ToggleRow
-            icon={<FaMagic />}
+            icon={<TrailGlowIcon active={Boolean(effectiveSwipeOn && swipe?.trailEnabled)} />}
             title={t("swipeTrail")}
             description={t("swipeTrailDesc")}
             checked={Boolean(effectiveSwipeOn && swipe?.trailEnabled)}
@@ -152,13 +152,18 @@ export function SwipePage({
         {!ctcInstalled ? (
           <div className="kb-bento-tile">
             <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-              <div className="kb-u-minw0" style={{ flex: 1 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <span className="kb-list-title">{t("swipeCtcName")}</span>
+              <div className="kb-u-minw0" style={{ flex: 1, display: "flex", alignItems: "center", gap: 10 }}>
+                <span className={`kb-tile-icon ${isCtcBusy ? "is-on" : "is-off"}`}>
+                  <NeuralEncoderIcon active={isCtcBusy} />
+                </span>
+                <div className="kb-u-minw0" style={{ flex: 1 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span className="kb-list-title">{t("swipeCtcName")}</span>
                   <span className="kb-mono-tag">{ctcBundle?.license || "BSD-3-Clause AND MIT"}</span>
                 </div>
-                <div className="kb-list-desc" style={{ marginTop: 3 }}>
-                  {t("swipeCtcDesc")}
+                  <div className="kb-list-desc" style={{ marginTop: 3 }}>
+                    {t("swipeCtcDesc")}
+                  </div>
                 </div>
               </div>
               <ActionButton
@@ -204,13 +209,18 @@ export function SwipePage({
         {!enInstalled ? (
           <div className="kb-bento-tile">
             <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-              <div className="kb-u-minw0" style={{ flex: 1 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <span className="kb-list-title">{enBundle?.name || t("swipeEnglishTitle")}</span>
+              <div className="kb-u-minw0" style={{ flex: 1, display: "flex", alignItems: "center", gap: 10 }}>
+                <span className={`kb-tile-icon ${isEnBusy ? "is-on" : "is-off"}`}>
+                  <EnglishLexiconIcon active={isEnBusy} />
+                </span>
+                <div className="kb-u-minw0" style={{ flex: 1 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span className="kb-list-title">{enBundle?.name || t("swipeEnglishTitle")}</span>
                   <span className="kb-mono-tag">CC-BY-SA-4.0</span>
                 </div>
-                <div className="kb-list-desc" style={{ marginTop: 3 }}>
-                  {t("swipeStandaloneDesc")}
+                  <div className="kb-list-desc" style={{ marginTop: 3 }}>
+                    {t("swipeStandaloneDesc")}
+                  </div>
                 </div>
               </div>
               <ActionButton

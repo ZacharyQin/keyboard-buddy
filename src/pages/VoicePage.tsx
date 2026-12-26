@@ -49,6 +49,7 @@ import {
   ToggleRow,
 } from "../components";
 import { kbApp } from "../effect/live.ts";
+import { OfflineStageGlyph, OfflineVoiceEngineIcon } from "../FeatureIcons";
 import { t } from "../i18n";
 import type {
   AppearanceConfig,
@@ -1030,7 +1031,10 @@ export function VoicePage({
                       key={stg.num}
                       className={`kb-offline-node${offlineInstalled ? " is-ready" : ""}`}
                     >
-                      <span className="kb-offline-step-num">{stg.num}</span>
+                      <span className="kb-offline-step-num" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <OfflineStageGlyph stage={stg.num} />
+                        <span>{stg.num}</span>
+                      </span>
                       <span className="kb-offline-step-title">{t(stg.titleKey)}</span>
                       <span className="kb-offline-step-desc">{t(stg.descKey)}</span>
                     </div>
@@ -1038,12 +1042,26 @@ export function VoicePage({
                 </div>
 
                 <div className={`kb-offline-status-card${offlineInstalled ? " is-ready" : ""}`}>
-                  <div className="kb-u-minw0" style={{ flex: "1 1 240px" }}>
-                    <div className="kb-list-title" style={{ fontSize: "11px" }}>
-                      {offlineInstalled
-                        ? t("voiceLocalReadyTitle")
-                        : t("voiceLocalUninstalledTitle")}
-                    </div>
+                  <div className="kb-u-minw0" style={{ flex: "1 1 240px", display: "flex", alignItems: "center", gap: 10 }}>
+                    <span
+                      className={`kb-tile-icon ${
+                        (offlineInstalled && voiceEnabled && (offlineBundle?.enabled ?? true)) || taskRunning
+                          ? "is-on"
+                          : "is-off"
+                      }`}
+                    >
+                      <OfflineVoiceEngineIcon
+                        active={Boolean(
+                          (offlineInstalled && voiceEnabled && (offlineBundle?.enabled ?? true)) || taskRunning,
+                        )}
+                      />
+                    </span>
+                    <div className="kb-u-minw0" style={{ flex: 1 }}>
+                      <div className="kb-list-title" style={{ fontSize: "11px" }}>
+                        {offlineInstalled
+                          ? t("voiceLocalReadyTitle")
+                          : t("voiceLocalUninstalledTitle")}
+                      </div>
                     <div
                       style={{
                         fontSize: "10px",
@@ -1057,18 +1075,19 @@ export function VoicePage({
                         : t("voiceLocalUninstalledDesc")}
                     </div>
                     {taskRunning && (
-                      <div style={{ marginTop: 5 }}>
-                        <div style={{ fontSize: "9.8px", color: "var(--kb-cyan)" }}>
-                          {state?.task?.message || t("voiceLocalDownloading")}
+                        <div style={{ marginTop: 5 }}>
+                          <div style={{ fontSize: "9.8px", color: "var(--kb-cyan)" }}>
+                            {state?.task?.message || t("voiceLocalDownloading")}
+                          </div>
+                          <div className="kb-offline-prog-track">
+                            <div
+                              className="kb-offline-prog-fill"
+                              style={{ width: `${Math.max(5, state?.task?.progress ?? 10)}%` }}
+                            />
+                          </div>
                         </div>
-                        <div className="kb-offline-prog-track">
-                          <div
-                            className="kb-offline-prog-fill"
-                            style={{ width: `${Math.max(5, state?.task?.progress ?? 10)}%` }}
-                          />
-                        </div>
-                      </div>
-                    )}
+                      )}
+                    </div>
                   </div>
 
                   <FocusGrid
