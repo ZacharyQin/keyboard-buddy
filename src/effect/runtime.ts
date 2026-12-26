@@ -181,6 +181,10 @@ export function createKeyboardBuddyApp(
   let triggerLastAck: { active: boolean; thresholdPct: number } | null = null;
   let triggerDrainPromise: Promise<void> = Promise.resolve();
 
+  const MAX_CONSECUTIVE_RPC_FAILURES = 3;
+  let consecutiveRpcFailures = 0;
+  let rpcCircuitOpen = false;
+
   let actionInFlight = false;
   let refreshInFlightPromise: Promise<PluginState | null> | null = null;
   let appearanceFlushPromise: Promise<void> = Promise.resolve();
@@ -219,6 +223,8 @@ export function createKeyboardBuddyApp(
 
   const receiveServerState = (next: PluginState) => {
     if (disposed) return;
+    consecutiveRpcFailures = 0;
+    rpcCircuitOpen = false;
     updateStore(
       (prev) => ({
         ...prev,
@@ -239,19 +245,37 @@ export function createKeyboardBuddyApp(
   }).pipe(
     Effect.catch((err: KbRpcError) =>
       Effect.sync(() => {
-        updateStore((prev) => ({
-          ...prev,
-          loading: false,
-          error: formatKbError(err),
-        }));
+        consecutiveRpcFailures += 1;
+        if (consecutiveRpcFailures >= MAX_CONSECUTIVE_RPC_FAILURES) {
+          rpcCircuitOpen = true;
+        }
+        updateStore(
+          (prev) => ({
+            ...prev,
+            serverState: rpcCircuitOpen ? null : prev.serverState,
+            effectiveState: rpcCircuitOpen ? null : prev.effectiveState,
+            loading: false,
+            error: formatKbError(err),
+          }),
+          rpcCircuitOpen,
+        );
         return null;
       }),
     ),
   );
 
+  const autoPollStateEffect = Effect.suspend(() =>
+    rpcCircuitOpen ? Effect.succeed<PluginState | null>(null) : pullStateEffect,
+  );
+
   const refreshNow = (): Promise<PluginState | null> => {
     if (disposed) return Promise.resolve(null);
     if (refreshInFlightPromise) return refreshInFlightPromise;
+    // Manual reconnect probe: allow single probe; if still broken, 1 failure re-trips circuit immediately.
+    if (rpcCircuitOpen) {
+      rpcCircuitOpen = false;
+      consecutiveRpcFailures = MAX_CONSECUTIVE_RPC_FAILURES - 1;
+    }
     const p = runtime.runPromise(pullStateEffect).finally(() => {
       if (refreshInFlightPromise === p) {
         refreshInFlightPromise = null;
@@ -359,8 +383,8 @@ export function createKeyboardBuddyApp(
     updateStore((prev) => ({ ...prev, busy: true, error: "" }));
     const fastPollMs = Math.max(80, Math.min(350, intervals.pollMs));
     const progressTimer = setInterval(() => {
-      if (!disposed && actionInFlight) {
-        void refreshNow();
+      if (!disposed && actionInFlight && !rpcCircuitOpen && !refreshInFlightPromise) {
+        void runtime.runPromise(autoPollStateEffect);
       }
     }, fastPollMs);
     try {
@@ -387,18 +411,22 @@ export function createKeyboardBuddyApp(
     }
   };
 
-  // Session-refcounted background polling fiber (runs ONLY while QAM or ManagerPage is open)
+  // Session-refcounted polling fiber (runs ONLY while QAM or ManagerPage is open, halts on 3-strike RPC circuit open)
   const sessionPollingEffect = Effect.scoped(
     Effect.gen(function* () {
-      yield* pullStateEffect;
+      yield* autoPollStateEffect;
       const dynamicDelay = Effect.suspend(() => {
+        if (rpcCircuitOpen) {
+          return Effect.sleep(Duration.millis(intervals.pollMs));
+        }
         const snap = SubscriptionRef.getUnsafe(storeRef);
         const activeTask = actionInFlight || snap.busy || snap.serverState?.task?.status === "running";
-        const ms = activeTask ? Math.max(80, Math.min(350, intervals.pollMs)) : intervals.pollMs;
-        return Effect.sleep(Duration.millis(ms));
+        const baseMs = activeTask ? Math.max(80, Math.min(350, intervals.pollMs)) : intervals.pollMs;
+        const backoffFactor = consecutiveRpcFailures > 0 ? Math.min(8, 2 ** consecutiveRpcFailures) : 1;
+        return Effect.sleep(Duration.millis(baseMs * backoffFactor));
       });
       const loop = dynamicDelay.pipe(
-        Effect.andThen(pullStateEffect),
+        Effect.andThen(autoPollStateEffect),
         Effect.forever,
       );
       yield* Effect.forkScoped(loop);
@@ -421,8 +449,16 @@ export function createKeyboardBuddyApp(
 
   const setSessionActive = (owner: symbol, active: boolean) => {
     if (disposed && active) return;
-    if (active) activeSessionOwners.add(owner);
-    else activeSessionOwners.delete(owner);
+    const wasEmpty = activeSessionOwners.size === 0;
+    if (active) {
+      activeSessionOwners.add(owner);
+      if (wasEmpty && rpcCircuitOpen) {
+        rpcCircuitOpen = false;
+        consecutiveRpcFailures = MAX_CONSECUTIVE_RPC_FAILURES - 1;
+      }
+    } else {
+      activeSessionOwners.delete(owner);
+    }
     reconcileSessionPolling();
   };
 
@@ -458,6 +494,7 @@ export function createKeyboardBuddyApp(
   };
 
   const scheduleTriggerWatchSync = (forcePush = false) => {
+    if (rpcCircuitOpen) return;
     if (forcePush) triggerLastAck = null;
     triggerNeedsSync = true;
     if (triggerSyncInFlight) return;
@@ -478,11 +515,24 @@ export function createKeyboardBuddyApp(
           }
           const res = yield* rpc
             .setTriggerWatch(wantActive, wantThreshold)
-            .pipe(Effect.catch(() => Effect.succeed(null)));
+            .pipe(
+              Effect.catch(() =>
+                Effect.sync(() => {
+                  consecutiveRpcFailures += 1;
+                  if (consecutiveRpcFailures >= MAX_CONSECUTIVE_RPC_FAILURES) {
+                    rpcCircuitOpen = true;
+                  }
+                  return null;
+                }),
+              ),
+            );
           if (res && res.ok) {
+            consecutiveRpcFailures = 0;
+            rpcCircuitOpen = false;
             triggerLastAck = { active: wantActive, thresholdPct: wantThreshold };
           } else {
             triggerLastAck = null;
+            if (rpcCircuitOpen) break;
           }
         }
       }).pipe(
@@ -778,6 +828,8 @@ export function createKeyboardBuddyApp(
       reconcileSessionPolling();
       await teardownSoftTrigger();
       runtime.runSync(FiberHandle.clear(appearanceDebounceHandle));
+      consecutiveRpcFailures = 0;
+      rpcCircuitOpen = false;
       pendingPatchVersion = 0;
       keyVersions = new Map();
       triggerLastAck = null;

@@ -134,8 +134,6 @@ export class OskAppearanceController {
   private qamOpenedAt = 0;
   private lastVkmShownAt = 0;
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
-  private tickCount = 0;
-  private syncInFlight = false;
   private readonly safetyFuse = new OskSafetyFuse();
 
   constructor() {
@@ -145,31 +143,12 @@ export class OskAppearanceController {
       }
     });
     if (typeof window !== "undefined") {
+      // Pure local DOM reconciliation only (0 background Decky RPC calls; state arrives via subscribeEffectiveState).
       this.scanTimer = window.setInterval(() => {
-        this.tickCount++;
-        const holdActive = nowMs() < this.livePatchHoldUntil;
-        if (
-          this.tickCount % 2 === 0 &&
-          !this.syncInFlight &&
-          this.saveTimer === undefined &&
-          !this.liveCustomPos &&
-          !holdActive
-        ) {
-          this.syncInFlight = true;
-          void kbApp.refreshNow()
-            .then((st) => {
-              if (!this.disposed && nowMs() >= this.livePatchHoldUntil) {
-                this.setState(st ?? undefined);
-              }
-            })
-            .catch(() => undefined)
-            .finally(() => {
-              this.syncInFlight = false;
-            });
-        } else {
+        if (!this.disposed) {
           this.reconcileAll();
         }
-      }, 1200);
+      }, 1800);
     }
   }
 

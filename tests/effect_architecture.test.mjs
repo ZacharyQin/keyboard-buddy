@@ -372,3 +372,65 @@ test("Effect ScopedSafety hooks restore NavTree and callback interceptors in str
     "first-acquired-last-released",
   ]);
 });
+
+
+test("Zero background RPC polling in OskAppearanceController & 3-strike RPC circuit breaker prevents Decky log-storm freeze", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const oskSrc = fs.readFileSync(path.join(rootDir, "src/appearance/OskAppearanceController.ts"), "utf8");
+  assert.doesNotMatch(
+    oskSrc,
+    /refreshNow\s*\(|getState\s*\(/,
+    "OskAppearanceController must never poll get_state in the background",
+  );
+
+  let backendAlive = false;
+  let getStateCalls = 0;
+
+  const { layer } = makeTestLayer({
+    getState: () =>
+      Effect.suspend(() => {
+        getStateCalls += 1;
+        if (!backendAlive) {
+          return Effect.fail(new KbRpcError({ method: "get_state", message: "ConnectionResetError" }));
+        }
+        return Effect.succeed(makeMockPluginState());
+      }),
+  });
+
+  const app = createKeyboardBuddyApp(layer, {
+    pollMs: 25,
+    appearanceDebounceMs: 20,
+    triggerThresholdDebounceMs: 20,
+    triggerHeartbeatMs: 60,
+  });
+
+  try {
+    const owner = Symbol("broken-backend-session");
+    app.setSessionActive(owner, true);
+
+    // Wait long enough for >10 polls; exponential backoff (0 + 50 + 100 = 150ms) + 3-strike breaker halts strictly at 3!
+    await new Promise((r) => setTimeout(r, 420));
+    assert.equal(getStateCalls, 3, "Polling must halt strictly after 3 consecutive get_state failures");
+    assert.equal(app.getStore().effectiveState, null);
+    assert.match(app.getStore().error, /ConnectionResetError/);
+
+    // Manual Reconnect button while still dead sends ONLY 1 probe and immediately re-opens circuit
+    await app.refreshNow();
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(getStateCalls, 4, "Manual reconnect while still dead must fire only 1 probe and stay halted");
+
+    // Once backend recovers, manual Reconnect succeeds and normal state restores
+    backendAlive = true;
+    const recovered = await app.refreshNow();
+    assert.ok(recovered?.runtime.installed, "Manual reconnect must recover state once backend is alive");
+    assert.equal(app.getStore().error, "");
+
+    app.setSessionActive(owner, false);
+  } finally {
+    await app.dispose();
+  }
+});
