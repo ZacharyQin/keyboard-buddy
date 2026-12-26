@@ -196,9 +196,213 @@ pub fn is_offline_voice_bundle_ready(paths: &KBPaths) -> bool {
     model_ok && tokens_ok
 }
 
+pub const KB_VOICE_FLAG_SKIP_PUNC: u32 = 1 << 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceInputContext {
+    Prose,
+    Search,
+    Literal,
+    Browser,
+}
+
+impl VoiceInputContext {
+    pub fn from_wire(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("search") => Self::Search,
+            Some("literal") => Self::Literal,
+            Some("browser") => Self::Browser,
+            _ => Self::Prose,
+        }
+    }
+
+    pub fn from_ibus_purpose(purpose: u32) -> Self {
+        // IBusInputPurpose: DIGITS=2, NUMBER=3, PHONE=4, URL=5, EMAIL=6, NAME=7, TERMINAL=10
+        match purpose {
+            2..=6 | 10 => Self::Literal,
+            7 => Self::Search,
+            _ => Self::Prose,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prose => "prose",
+            Self::Search => "search",
+            Self::Literal => "literal",
+            Self::Browser => "browser",
+        }
+    }
+
+    pub fn skips_offline_punc(self) -> bool {
+        matches!(self, Self::Search | Self::Literal)
+    }
+}
+
+fn ends_with_ascii_initialism_dot(chars: &[char]) -> bool {
+    let n = chars.len();
+    n >= 4 && chars[n - 1] == '.' && chars[n - 2].is_ascii_alphabetic() && chars[n - 3] == '.'
+}
+
+fn is_cjk_char(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{3400}'..='\u{4dbf}').contains(&c)
+}
+
+pub fn normalize_voice_text_for_context(raw: &str, ctx: VoiceInputContext) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match ctx {
+        VoiceInputContext::Prose => trimmed.to_string(),
+        VoiceInputContext::Search => {
+            let mut chars: Vec<char> = trimmed.chars().collect();
+            while let Some(&first) = chars.first() {
+                if first.is_whitespace()
+                    || matches!(
+                        first,
+                        '。' | '？' | '！' | '，' | '、' | '；' | '：' | '…' | '?' | '!' | ',' | ';' | ':'
+                    )
+                {
+                    chars.remove(0);
+                } else {
+                    break;
+                }
+            }
+            while let Some(&last) = chars.last() {
+                if last.is_whitespace()
+                    || matches!(
+                        last,
+                        '。' | '？' | '！' | '，' | '、' | '；' | '：' | '…' | '?' | '!' | ',' | ';' | ':'
+                    )
+                {
+                    chars.pop();
+                } else if last == '.' && !ends_with_ascii_initialism_dot(&chars) {
+                    chars.pop();
+                } else {
+                    break;
+                }
+            }
+            let mut out = String::with_capacity(chars.len());
+            let mut prev_space = false;
+            for i in 0..chars.len() {
+                let ch = chars[i];
+                let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+                let next = chars.get(i + 1).copied();
+                let is_thousands_comma = ch == ','
+                    && prev.is_some_and(|c| c.is_ascii_digit())
+                    && next.is_some_and(|c| c.is_ascii_digit());
+                let is_pause_sep = !is_thousands_comma
+                    && matches!(
+                        ch,
+                        '，' | '、' | '；' | '。' | '？' | '！' | '…' | ',' | ';' | '?' | '!'
+                    );
+                if ch.is_whitespace() || is_pause_sep {
+                    if !out.is_empty() && !prev_space {
+                        out.push(' ');
+                        prev_space = true;
+                    }
+                } else {
+                    out.push(ch);
+                    prev_space = false;
+                }
+            }
+            out.trim().to_string()
+        }
+        VoiceInputContext::Literal => {
+            let mut chars: Vec<char> = trimmed.chars().collect();
+            while let Some(&last) = chars.last() {
+                if last.is_whitespace()
+                    || matches!(
+                        last,
+                        '。' | '？' | '！' | '，' | '、' | '；' | '…' | '?' | '!' | ',' | ';'
+                    )
+                {
+                    chars.pop();
+                } else if last == '.' && !ends_with_ascii_initialism_dot(&chars) {
+                    chars.pop();
+                } else {
+                    break;
+                }
+            }
+            let mut out = String::with_capacity(chars.len());
+            let mut prev_space = false;
+            for i in 0..chars.len() {
+                let ch = chars[i];
+                let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+                let next = chars.get(i + 1).copied();
+                if matches!(ch, '。' | '．')
+                    && prev.is_some_and(|c| c.is_ascii_alphanumeric())
+                    && next.is_some_and(|c| c.is_ascii_alphanumeric())
+                {
+                    out.push('.');
+                    prev_space = false;
+                } else if ch == '：'
+                    && prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == ']')
+                {
+                    out.push(':');
+                    prev_space = false;
+                } else if ch.is_whitespace()
+                    || matches!(ch, '，' | '、' | '；' | '。' | '？' | '！' | '…')
+                {
+                    if !out.is_empty() && !prev_space {
+                        out.push(' ');
+                        prev_space = true;
+                    }
+                } else {
+                    out.push(ch);
+                    prev_space = false;
+                }
+            }
+            out.trim().to_string()
+        }
+        VoiceInputContext::Browser => {
+            let chars: Vec<char> = trimmed.chars().collect();
+            let last = *chars.last().unwrap();
+            let strip_last = last == '。' || (last == '.' && !ends_with_ascii_initialism_dot(&chars));
+            if !strip_last {
+                return trimmed.to_string();
+            }
+            let stem_chars = &chars[..chars.len() - 1];
+            if stem_chars.is_empty() {
+                return String::new();
+            }
+            let has_internal_clause = stem_chars.iter().any(|&c| {
+                matches!(
+                    c,
+                    '，' | '、' | '；' | '。' | '？' | '！' | '：' | ',' | ';' | '?' | '!' | '\n' | '\r'
+                )
+            });
+            if has_internal_clause {
+                return trimmed.to_string();
+            }
+            let stem: String = stem_chars.iter().collect();
+            let stem_trimmed = stem.trim();
+            if stem_trimmed.chars().any(is_cjk_char) {
+                let non_ws_len = stem_trimmed.chars().filter(|c| !c.is_whitespace()).count();
+                let conversational_tail = stem_trimmed
+                    .chars()
+                    .last()
+                    .is_some_and(|c| matches!(c, '吗' | '呢' | '吧' | '啊' | '呀' | '哦' | '嘛' | '了' | '的'));
+                if non_ws_len <= 8 && !conversational_tail {
+                    return stem_trimmed.to_string();
+                }
+            } else {
+                let words = stem_trimmed.split_whitespace().count();
+                if words <= 3 && stem_trimmed.len() <= 24 {
+                    return stem_trimmed.to_string();
+                }
+            }
+            trimmed.to_string()
+        }
+    }
+}
+
 type OfflineCreateFn = unsafe extern "C" fn(*const u8, usize, usize) -> *mut c_void;
 type OfflineDestroyFn = unsafe extern "C" fn(*mut c_void);
 type OfflineTranscribeFn = unsafe extern "C" fn(*const c_void, *const i16, usize, *mut u8, usize) -> isize;
+type OfflineTranscribeExFn =
+    unsafe extern "C" fn(*const c_void, *const i16, usize, u32, *mut u8, usize) -> isize;
 type OfflineSelfTestFn = unsafe extern "C" fn(*const c_void, *mut u8, usize) -> isize;
 
 struct OfflineVoiceRuntime {
@@ -208,6 +412,7 @@ struct OfflineVoiceRuntime {
     engine_handle: *mut c_void,
     destroy_fn: OfflineDestroyFn,
     transcribe_fn: OfflineTranscribeFn,
+    transcribe_ex_fn: Option<OfflineTranscribeExFn>,
     self_test_fn: OfflineSelfTestFn,
 }
 
@@ -288,6 +493,14 @@ impl OfflineVoiceRuntime {
                 }
             };
 
+            let ex_cname = CString::new("kb_offline_voice_transcribe_pcm16_ex").unwrap();
+            let ex_p = libc::dlsym(lib, ex_cname.as_ptr());
+            let transcribe_ex_fn: Option<OfflineTranscribeExFn> = if ex_p.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute(ex_p))
+            };
+
             let create_fn: OfflineCreateFn = std::mem::transmute(create_p);
             let destroy_fn: OfflineDestroyFn = std::mem::transmute(destroy_p);
             let transcribe_fn: OfflineTranscribeFn = std::mem::transmute(transcribe_p);
@@ -307,6 +520,7 @@ impl OfflineVoiceRuntime {
                 engine_handle: eng,
                 destroy_fn,
                 transcribe_fn,
+                transcribe_ex_fn,
                 self_test_fn,
             })
         }
@@ -322,40 +536,40 @@ impl OfflineVoiceRuntime {
         (meta.mtime(), meta.mtime_nsec()) == self.so_stamp
     }
 
-    fn transcribe_pcm16(&self, samples: &[i16]) -> Result<String, String> {
-        let mut buf = vec![0u8; 32768];
-        let n = unsafe {
-            (self.transcribe_fn)(
-                self.engine_handle,
-                samples.as_ptr(),
-                samples.len(),
-                buf.as_mut_ptr(),
-                buf.len(),
-            )
-        };
-        if n == -2 {
-            let needed = unsafe {
+    fn invoke_transcribe_raw(&self, samples: &[i16], flags: u32, out_ptr: *mut u8, out_cap: usize) -> isize {
+        unsafe {
+            if let Some(ex_fn) = self.transcribe_ex_fn {
+                ex_fn(
+                    self.engine_handle,
+                    samples.as_ptr(),
+                    samples.len(),
+                    flags,
+                    out_ptr,
+                    out_cap,
+                )
+            } else {
                 (self.transcribe_fn)(
                     self.engine_handle,
                     samples.as_ptr(),
                     samples.len(),
-                    std::ptr::null_mut(),
-                    0,
+                    out_ptr,
+                    out_cap,
                 )
-            };
+            }
+        }
+    }
+
+    fn transcribe_pcm16(&self, samples: &[i16], skip_punc: bool) -> Result<String, String> {
+        let flags = if skip_punc { KB_VOICE_FLAG_SKIP_PUNC } else { 0 };
+        let mut buf = vec![0u8; 32768];
+        let n = self.invoke_transcribe_raw(samples, flags, buf.as_mut_ptr(), buf.len());
+        if n == -2 {
+            let needed = self.invoke_transcribe_raw(samples, flags, std::ptr::null_mut(), 0);
             if needed <= 0 {
                 return Ok(String::new());
             }
             let mut big = vec![0u8; (needed as usize) + 16];
-            let n2 = unsafe {
-                (self.transcribe_fn)(
-                    self.engine_handle,
-                    samples.as_ptr(),
-                    samples.len(),
-                    big.as_mut_ptr(),
-                    big.len(),
-                )
-            };
+            let n2 = self.invoke_transcribe_raw(samples, flags, big.as_mut_ptr(), big.len());
             if n2 < 0 {
                 return Err("本地离线语音识别执行失败".to_string());
             }
@@ -1154,6 +1368,7 @@ pub fn record_dev_voice_utterance(
     paths: &KBPaths,
     cfg: &ResolvedVoiceConfig,
     session_id: u64,
+    input_ctx: VoiceInputContext,
     audio_ms: u64,
     sample_count: usize,
     wav_bytes: &[u8],
@@ -1220,6 +1435,7 @@ pub fn record_dev_voice_utterance(
     let entry = json!({
         "ts": now_ms,
         "sessionId": session_id,
+        "inputContext": input_ctx.as_str(),
         "mode": cfg.mode,
         "provider": eff_provider,
         "model": eff_model,
@@ -1417,6 +1633,7 @@ impl VoiceEngine {
         &mut self,
         paths: &KBPaths,
         sensitive: bool,
+        input_ctx: VoiceInputContext,
         synthetic_pcm: Option<Vec<i16>>,
     ) -> Value {
         if sensitive {
@@ -1581,11 +1798,14 @@ impl VoiceEngine {
             };
 
             let t_req = Instant::now();
-            let result = if cfg.mode == "local" {
+            let raw_result = if cfg.mode == "local" {
                 unsafe {
                     let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
                 }
-                let res = with_offline_runtime(&offline_slot, &paths_clone, |rt| rt.transcribe_pcm16(&captured));
+                let skip_punc = input_ctx.skips_offline_punc();
+                let res = with_offline_runtime(&offline_slot, &paths_clone, |rt| {
+                    rt.transcribe_pcm16(&captured, skip_punc)
+                });
                 drop(captured);
                 res
             } else {
@@ -1593,6 +1813,7 @@ impl VoiceEngine {
                 let wav_ref = dev_wav.as_deref().unwrap_or(&[]);
                 transcribe_wav_http(&cfg, &runtime_dir, sid, wav_ref)
             };
+            let result = raw_result.map(|txt| normalize_voice_text_for_context(&txt, input_ctx));
             let latency_ms = t_req.elapsed().as_millis() as u64;
 
             if let Some(wav_bytes) = dev_wav.as_deref() {
@@ -1600,6 +1821,7 @@ impl VoiceEngine {
                     &paths_clone,
                     &cfg,
                     sid,
+                    input_ctx,
                     audio_ms,
                     sample_count,
                     wav_bytes,
@@ -1629,6 +1851,7 @@ impl VoiceEngine {
             "ok": true,
             "sessionId": sid,
             "phase": "listening",
+            "inputContext": input_ctx.as_str(),
         })
     }
 

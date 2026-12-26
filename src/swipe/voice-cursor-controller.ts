@@ -4,6 +4,7 @@ import type { KeyboardBuddyApp } from "../effect/runtime.ts";
 import type {
   PluginState,
   VoiceHoldKeyId,
+  VoiceInputContext,
   VoicePhysicalShortcutId,
   VoiceStateEvent,
 } from "../types.ts";
@@ -381,20 +382,236 @@ export function resolveFocusedEditableElement(
   const directInput = asRecord(mgr?.m_ActiveElementProps)?.m_elInput;
   if (isEditableTextTarget(directInput)) return directInput as Element;
 
-  const candidateDocs = new Set<Document>();
-  if (panel?.ownerDocument?.nodeType === 9) candidateDocs.add(panel.ownerDocument);
-  if (binding.root?.ownerDocument?.nodeType === 9) candidateDocs.add(binding.root.ownerDocument);
+  // Prefer the VirtualKeyboardManager's own window document first, then focused SteamUI windows,
+  // before falling back to unfocused background documents (which may retain stale activeElements).
+  const primaryDocs = new Set<Document>();
   const ownerDoc = asRecord(mgr?.m_ownerWindow)?.document as Document | undefined;
-  if (ownerDoc?.nodeType === 9) candidateDocs.add(ownerDoc);
+  if (ownerDoc?.nodeType === 9) primaryDocs.add(ownerDoc);
+  if (panel?.ownerDocument?.nodeType === 9) primaryDocs.add(panel.ownerDocument);
+  if (binding.root?.ownerDocument?.nodeType === 9) primaryDocs.add(binding.root.ownerDocument);
+
+  const secondaryFocusedDocs = new Set<Document>();
+  const fallbackUnfocusedDocs = new Set<Document>();
   for (const d of discoverDocuments()) {
-    candidateDocs.add(d);
+    if (primaryDocs.has(d)) continue;
+    let focused = false;
+    try {
+      focused = typeof d.hasFocus === "function" && d.hasFocus();
+    } catch {
+      focused = false;
+    }
+    if (focused) secondaryFocusedDocs.add(d);
+    else fallbackUnfocusedDocs.add(d);
   }
 
-  for (const d of candidateDocs) {
-    const active = unwrapDeepActiveElement(d);
-    if (isEditableTextTarget(active)) return active;
+  for (const group of [primaryDocs, secondaryFocusedDocs, fallbackUnfocusedDocs]) {
+    for (const d of group) {
+      const active = unwrapDeepActiveElement(d);
+      if (isEditableTextTarget(active)) return active;
+    }
   }
   return undefined;
+}
+
+const SEARCH_HINT_RE =
+  /(?:^|[^a-z0-9])(search|filter|query|find|lookup)(?:$|[^a-z0-9])|搜索|查找|筛选|过滤|检索|#searchenterkeylabel|#searchplaceholder/i;
+const PROSE_EXCLUSION_RE =
+  /(?:^|[^a-z0-9])(chat|message|comment|reply|note|review|post|say|whisper|bio|summary)(?:$|[^a-z0-9])|聊天|消息|发送|评论|回复|留言|笔记|评测|简介|签名|发言/i;
+const LITERAL_HINT_RE =
+  /(?:^|[^a-z0-9])(url|uri|ip|ipv4|ipv6|host|hostname|port|endpoint|domain|email|apikey|token)(?:$|[^a-z0-9])|https?:\/\/|网址|地址栏|域名|端口/i;
+const SEARCH_ENTER_LABEL_RE = /^(search|find|filter|搜索|查找|筛选|#searchenterkeylabel)$/i;
+const DEDICATED_SEARCH_URL_RE =
+  /\/(search|find)(\/|$|\?|#)|[?&](term|q|query|searchtext|keywords|filter)=|steamcommunity\.com\/market\/search/i;
+
+function readAttrSafe(rec: Record<string, any>, name: string): string {
+  try {
+    if (typeof rec.getAttribute === "function") {
+      const v = rec.getAttribute(name);
+      if (typeof v === "string") return v;
+    }
+  } catch {
+    /* ignore cross-frame DOM errors */
+  }
+  return "";
+}
+
+function findMatchingBrowserViewUrl(
+  binding: KeyboardBinding,
+  candidateWindows: Iterable<Record<string, any>>,
+): { matched: boolean; url: string } {
+  const mgr = asRecord(binding.manager);
+  const activeRef = mgr?.m_currentVirtualKeyboardRef;
+  if (!activeRef) return { matched: false, url: "" };
+
+  for (const win of candidateWindows) {
+    const list = win?.BrowserAndBackstackInstances;
+    if (!Array.isArray(list)) continue;
+    for (const rawInst of list) {
+      const inst = asRecord(rawInst);
+      if (!inst) continue;
+      if (inst.m_refKeyboard && inst.m_refKeyboard === activeRef) {
+        const url = String(inst.DisplayURL ?? inst.m_URLRequested ?? inst.URL ?? inst.m_URL ?? "").trim();
+        return { matched: true, url };
+      }
+    }
+  }
+  return { matched: false, url: "" };
+}
+
+/**
+ * Classifies the active SteamOS virtual keyboard target into one of four voice post-processing profiles:
+ * - `"search"`: Native React search/filter bars (`type="search"`, `strEnterKeyLabel="Search"/"搜索"`, `/search` route, dedicated search URLs) -> skip offline FireRedPunc + strip trailing sentence punctuation + space-separate internal pauses.
+ * - `"literal"`: URL, IP, port, email, numeric, or endpoint inputs -> skip offline FireRedPunc + normalize fullwidth `.`/`:` between ASCII tokens.
+ * - `"browser"`: Out-of-process embedded `BrowserView` pages (Steam Store / Community / Profile webviews) or single-line `GameAPIOSK` prompts -> strip trailing period ONLY on isolated short terms while keeping full punctuation on multi-clause reviews/comments.
+ * - `"prose"`: Friends Chat, Group Chat, Notes, `<textarea>`, `[contenteditable]`, and full-sentence dictation -> full punctuation preserved.
+ */
+export function detectVoiceInputContext(
+  binding: KeyboardBinding,
+  panel?: HTMLElement,
+): VoiceInputContext {
+  try {
+    const mgr = asRecord(binding.manager);
+    const activeProps = asRecord(mgr?.m_ActiveElementProps);
+
+    const candidateWindows = new Set<Record<string, any>>();
+    const ownerWin = asRecord(mgr?.m_ownerWindow);
+    if (ownerWin) candidateWindows.add(ownerWin);
+    const rootWin = asRecord(binding.root?.ownerDocument?.defaultView);
+    if (rootWin) candidateWindows.add(rootWin);
+    const panelWin = asRecord(panel?.ownerDocument?.defaultView);
+    if (panelWin) candidateWindows.add(panelWin);
+    if (typeof window !== "undefined") candidateWindows.add(asRecord(window)!);
+    for (const d of discoverDocuments()) {
+      const w = asRecord(d.defaultView);
+      if (w) candidateWindows.add(w);
+    }
+
+    // 1. Authoritative VirtualKeyboardRef match against embedded CEF BrowserView instances (Store / Profile / Community)
+    const bv = findMatchingBrowserViewUrl(binding, candidateWindows);
+    if (bv.matched) {
+      if (bv.url && DEDICATED_SEARCH_URL_RE.test(bv.url)) {
+        return "search";
+      }
+      return "browser";
+    }
+
+    // 2. Explicit VirtualKeyboardManager active element props (strEnterKeyLabel / inputType)
+    const enterLabel = String(
+      (typeof mgr?.GetEnterKeyLabel === "function" ? mgr.GetEnterKeyLabel() : undefined) ??
+        activeProps?.strEnterKeyLabel ??
+        "",
+    ).trim();
+    if (
+      enterLabel &&
+      (SEARCH_ENTER_LABEL_RE.test(enterLabel) || enterLabel.toLowerCase().includes("searchenterkeylabel"))
+    ) {
+      return "search";
+    }
+    const propType = String(
+      activeProps?.type ?? activeProps?.inputType ?? activeProps?.strInputType ?? "",
+    )
+      .trim()
+      .toLowerCase();
+    if (propType === "search") return "search";
+    if (propType === "url" || propType === "email" || propType === "tel" || propType === "number") {
+      return "literal";
+    }
+
+    // 3. Focused editable DOM element inspection
+    const editable = resolveFocusedEditableElement(binding, panel);
+    if (editable) {
+      const rec = asRecord(editable)!;
+      const tag = String(rec.nodeName ?? rec.tagName ?? "").toUpperCase();
+      const hasCeAttr =
+        typeof rec.hasAttribute === "function" ? Boolean(rec.hasAttribute("contenteditable")) : false;
+      const ceAttr = readAttrSafe(rec, "contenteditable").trim().toLowerCase();
+      const isMultiline =
+        tag === "TEXTAREA" ||
+        rec.isContentEditable === true ||
+        (hasCeAttr && (ceAttr === "" || ceAttr === "true" || ceAttr === "plaintext-only")) ||
+        ceAttr === "true" ||
+        ceAttr === "plaintext-only" ||
+        readAttrSafe(rec, "aria-multiline").trim().toLowerCase() === "true";
+      if (isMultiline) {
+        return "prose";
+      }
+
+      const rawType = String(rec.type ?? readAttrSafe(rec, "type") ?? "").trim().toLowerCase();
+      const role = readAttrSafe(rec, "role").trim().toLowerCase();
+      const inputMode = String(rec.inputMode ?? readAttrSafe(rec, "inputmode") ?? "").trim().toLowerCase();
+      const enterHint = String(rec.enterKeyHint ?? readAttrSafe(rec, "enterkeyhint") ?? "").trim().toLowerCase();
+
+      if (rawType === "search" || role === "searchbox" || enterHint === "search" || inputMode === "search") {
+        return "search";
+      }
+      try {
+        if (typeof rec.closest === "function" && rec.closest('[role="search"]')) {
+          return "search";
+        }
+      } catch {
+        /* ignore */
+      }
+
+      if (
+        rawType === "url" ||
+        rawType === "email" ||
+        rawType === "tel" ||
+        rawType === "number" ||
+        inputMode === "url" ||
+        inputMode === "email" ||
+        inputMode === "numeric" ||
+        inputMode === "decimal" ||
+        inputMode === "tel"
+      ) {
+        return "literal";
+      }
+
+      const hintBlob = [
+        rec.placeholder,
+        readAttrSafe(rec, "placeholder"),
+        readAttrSafe(rec, "aria-label"),
+        rec.name,
+        readAttrSafe(rec, "name"),
+        rec.id,
+        readAttrSafe(rec, "id"),
+        activeProps?.placeholder,
+      ]
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .join(" ");
+
+      if (hintBlob) {
+        const hasProse = PROSE_EXCLUSION_RE.test(hintBlob);
+        if (!hasProse && SEARCH_HINT_RE.test(hintBlob)) return "search";
+        if (!hasProse && LITERAL_HINT_RE.test(hintBlob)) return "literal";
+        if (hasProse) return "prose";
+      }
+    }
+
+    // 4. SteamUI active window route (/search vs /gameapiosk single-line dialog)
+    const routeWin = ownerWin ?? rootWin;
+    const loc = asRecord(routeWin?.location);
+    const pathname = String(loc?.pathname ?? "").trim().toLowerCase();
+    const hash = String(loc?.hash ?? "").trim().toLowerCase();
+    if (
+      /^\/(library\/)?search(\/|$)/i.test(pathname) ||
+      /^#?\/(library\/)?search(\/|$)/i.test(hash)
+    ) {
+      return "search";
+    }
+
+    const isGameApiOsk = /gameapiosk/i.test(pathname) || /gameapiosk/i.test(hash);
+    if (isGameApiOsk && mgr?.m_bDismissOnEnter === true) {
+      const ownerBodyText = String(
+        asRecord(asRecord(routeWin?.document)?.body)?.textContent ?? "",
+      ).slice(0, 320);
+      if (PROSE_EXCLUSION_RE.test(ownerBodyText)) return "prose";
+      if (SEARCH_HINT_RE.test(ownerBodyText)) return "search";
+      return "browser";
+    }
+  } catch {
+    /* default safely to full prose punctuation */
+  }
+  return "prose";
 }
 
 const VOICE_CURSOR_DOC_CSS = `
@@ -589,13 +806,17 @@ export class VoiceAndCursorController {
     if (!this.voiceEnabled || this.pttHeld) return;
     const sensitive = isSensitiveInputContext(binding);
     if (sensitive) return;
+    const panel = this.attached.get(binding.id)?.panel;
+    const inputContext = detectVoiceInputContext(binding, panel);
     this.pttHeld = true;
     this.activeVoiceBinding = binding;
     if (this.waveformEnabled) {
       this.waveform.onVoiceEvent({ phase: "listening", sessionId: 0, level: 0.08 }, true);
     }
     void this.app.runRpc((rpc) =>
-      rpc.voiceStart ? rpc.voiceStart(source, false) : Effect.succeed({ ok: false, error: "voiceStart unavailable" }),
+      rpc.voiceStart
+        ? rpc.voiceStart(source, false, inputContext)
+        : Effect.succeed({ ok: false, error: "voiceStart unavailable" }),
     ).then((res) => {
       if (res && !res.ok) {
         this.pttHeld = false;

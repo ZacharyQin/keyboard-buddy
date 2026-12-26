@@ -882,5 +882,35 @@ class TestM5M6(unittest.TestCase):
             remove_bundle(paths, "voice-zh-offline")
             self.assertFalse(is_voice_offline_bundle_ready(paths.bundles_dir / "voice-zh-offline"))
 
+
+    def test_voice_start_forwards_and_sanitizes_input_context(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plug = Plugin(plugin_dir=REPO_ROOT, data_dir=root / "data")
+            captured: list[dict] = []
+
+            async def fake_ensure(_paths):
+                return True
+
+            async def fake_send(_sock, payload, _timeout=2.0):
+                captured.append(dict(payload))
+                return {"ok": True, "sessionId": 9, "inputContext": payload.get("inputContext")}
+
+            with mock.patch.object(plug, "_ensure_core_daemon", side_effect=fake_ensure), mock.patch(
+                "keyboard_buddy.plugin.async_send_ibus_command", side_effect=fake_send
+            ):
+                r1 = asyncio.run(plug.voice_start("osk_touch", False, "search"))
+                self.assertTrue(r1["ok"])
+                self.assertEqual(captured[-1]["inputContext"], "search")
+
+                r2 = asyncio.run(plug.voice_start("osk_pad_key", False, "BROWSER"))
+                self.assertEqual(captured[-1]["inputContext"], "browser")
+
+                r3 = asyncio.run(plug.voice_start("gamepad_chord", False, "invalid_unknown"))
+                self.assertEqual(captured[-1]["inputContext"], "prose")
+
+
 if __name__ == "__main__":
     unittest.main()

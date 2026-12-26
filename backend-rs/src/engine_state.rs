@@ -242,6 +242,7 @@ pub struct PinyinEngineInstance {
     pub standalone_page_no: usize,
     pub last_swipe_committed_ascii: bool,
     pub sensitive_context: bool,
+    pub content_purpose: u32,
     pending_trace_id: Option<String>,
     pending_trace_skeletons: HashMap<String, String>,
     pending_trace_pinyin: String,
@@ -266,6 +267,7 @@ impl PinyinEngineInstance {
             standalone_page_no: 0,
             last_swipe_committed_ascii: false,
             sensitive_context: false,
+            content_purpose: 0,
             pending_trace_id: None,
             pending_trace_skeletons: HashMap::new(),
             pending_trace_pinyin: String::new(),
@@ -702,6 +704,7 @@ impl PinyinEngineInstance {
 
     pub fn on_set_content_type(&mut self, purpose: u32, hints: u32) {
         self.sensitive_context = is_ibus_content_sensitive(purpose, hints);
+        self.content_purpose = purpose;
     }
 
     pub fn on_enable(
@@ -744,6 +747,7 @@ impl PinyinEngineInstance {
             lib.clear_composition(self.session_id);
         }
         self.sensitive_context = false;
+        self.content_purpose = 0;
         self.clear_trace_tracking();
         self.clear_swipe_flags();
         self.last_swipe_committed_ascii = false;
@@ -991,6 +995,7 @@ pub struct EnglishEngineInstance {
     pub path: String,
     pub session: EnglishSwipeSession,
     pub sensitive_context: bool,
+    pub content_purpose: u32,
     pending_trace_id: Option<String>,
     last_committed_trace_id: Option<String>,
 }
@@ -1002,6 +1007,7 @@ impl EnglishEngineInstance {
             path,
             session: EnglishSwipeSession::new(STEAM_OSK_PAGE_SIZE),
             sensitive_context: false,
+            content_purpose: 0,
             pending_trace_id: None,
             last_committed_trace_id: None,
         }
@@ -1113,6 +1119,7 @@ impl EnglishEngineInstance {
 
     pub fn on_set_content_type(&mut self, purpose: u32, hints: u32) {
         self.sensitive_context = is_ibus_content_sensitive(purpose, hints);
+        self.content_purpose = purpose;
     }
 
     pub fn on_enable(&mut self, actions: &mut Vec<UiAction>) {
@@ -1134,6 +1141,7 @@ impl EnglishEngineInstance {
 
     pub fn on_disable(&mut self, actions: &mut Vec<UiAction>) {
         self.sensitive_context = false;
+        self.content_purpose = 0;
         self.clear_trace_tracking();
         self.session.reset();
         hide_all_actions(actions);

@@ -24,6 +24,7 @@ import {
   SPACE_CURSOR_HOLD_MS,
   SpacebarCursorScrubber,
 } from "../src/swipe/voice-cursor-controller.ts";
+import { detectVoiceInputContext } from "../src/swipe/voice-cursor-controller.ts";
 
 test("SpacebarCursorScrubber preserves quick Spacebar tap and latches full-surface cursor scrubbing on hold or horizontal slide", () => {
   const scrub = new SpacebarCursorScrubber();
@@ -627,4 +628,121 @@ test("Voice Studio Service dock supports dual-scheme Local 5-Stage Offline Workf
   assert.match(voicePageSrc, /installBundle\("voice-zh-offline"\)/);
   assert.match(voicePageSrc, /removeBundle\("voice-zh-offline"\)/);
   assert.match(voicePageSrc, /kb-voice-subproto-bar/);
+});
+
+
+test("detectVoiceInputContext classifies Steam Native Search, Library Filter, URL/IP Literal, BrowserView, GameAPIOSK, Friends Chat, and STEAM+X blind overlay", () => {
+  const makeInputEl = (tag, props = {}, attrs = {}) => ({
+    nodeType: 1,
+    nodeName: tag.toUpperCase(),
+    tagName: tag.toUpperCase(),
+    ...props,
+    hasAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(attrs, k);
+    },
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+    },
+  });
+
+  const makeBinding = ({ activeEl = null, activeProps = null, activeRef = null, dismissOnEnter = false, pathname = "/library/home", browserInstances = [] } = {}) => {
+    const ownerDoc = {
+      nodeType: 9,
+      activeElement: activeEl,
+      body: { textContent: "" },
+    };
+    const ownerWin = {
+      document: ownerDoc,
+      location: { pathname, hash: "" },
+      BrowserAndBackstackInstances: browserInstances,
+    };
+    ownerDoc.defaultView = ownerWin;
+    if (activeEl) activeEl.ownerDocument = ownerDoc;
+
+    const root = { ownerDocument: ownerDoc };
+    return {
+      id: 1,
+      root,
+      keyboard: { m_keyboardDiv: root },
+      padButtons: { left: 19, right: 21 },
+      manager: {
+        m_ownerWindow: ownerWin,
+        m_ActiveElementProps: activeProps,
+        m_currentVirtualKeyboardRef: activeRef,
+        m_bDismissOnEnter: dismissOnEnter,
+        GetEnterKeyLabel() {
+          return activeProps?.strEnterKeyLabel;
+        },
+        HandleVirtualKeyDown() {},
+      },
+    };
+  };
+
+  // 1. Native Steam Global Search (<input type="search"> + strEnterKeyLabel="搜索")
+  const globalSearchInput = makeInputEl("input", { type: "search", placeholder: "搜索游戏、个人资料" }, { type: "search" });
+  assert.equal(
+    detectVoiceInputContext(
+      makeBinding({
+        activeEl: globalSearchInput,
+        activeProps: { strEnterKeyLabel: "搜索", m_elInput: globalSearchInput },
+        pathname: "/search/all",
+      }),
+    ),
+    "search",
+  );
+
+  // 2. Library Collection Filter (<input type="text" placeholder="按名称筛选">)
+  const filterInput = makeInputEl("input", { type: "text", placeholder: "按名称筛选" }, { type: "text", placeholder: "按名称筛选" });
+  assert.equal(detectVoiceInputContext(makeBinding({ activeEl: filterInput })), "search");
+
+  // 3. Friends Chat (<textarea> and single-line chat message input) -> strictly "prose"
+  const chatTextarea = makeInputEl("textarea", { value: "", placeholder: "发送消息…" });
+  assert.equal(detectVoiceInputContext(makeBinding({ activeEl: chatTextarea })), "prose");
+
+  const chatContentEditable = makeInputEl("div", { isContentEditable: true }, { contenteditable: "true" });
+  assert.equal(detectVoiceInputContext(makeBinding({ activeEl: chatContentEditable })), "prose");
+
+  // 4. URL / IP / Endpoint input -> "literal"
+  const urlInput = makeInputEl("input", { type: "url", value: "" }, { type: "url" });
+  assert.equal(detectVoiceInputContext(makeBinding({ activeEl: urlInput })), "literal");
+
+  const ipInput = makeInputEl("input", { type: "text", placeholder: "输入局域网 IP 与端口" }, { placeholder: "输入局域网 IP 与端口" });
+  assert.equal(detectVoiceInputContext(makeBinding({ activeEl: ipInput })), "literal");
+
+  // 5. Embedded CEF BrowserView: dedicated search URL -> "search", general Store/Profile page -> "browser"
+  const bvRef = { ShowVirtualKeyboard() {} };
+  assert.equal(
+    detectVoiceInputContext(
+      makeBinding({
+        activeRef: bvRef,
+        browserInstances: [{ m_refKeyboard: bvRef, DisplayURL: "https://store.steampowered.com/search/?term=wukong" }],
+      }),
+    ),
+    "search",
+  );
+  assert.equal(
+    detectVoiceInputContext(
+      makeBinding({
+        activeRef: bvRef,
+        // Even if ownerDoc had an old stale textarea, authoritative m_refKeyboard === bvRef wins!
+        activeEl: chatTextarea,
+        browserInstances: [{ m_refKeyboard: bvRef, DisplayURL: "https://store.steampowered.com/app/2358720/" }],
+      }),
+    ),
+    "browser",
+  );
+
+  // 6. GameAPIOSK single-line dialog -> "browser" (or "search" if dialog prompt mentions search)
+  const gameSingleInput = makeInputEl("input", { type: "text", value: "" }, { type: "text" });
+  const gameBinding = makeBinding({
+    activeEl: gameSingleInput,
+    dismissOnEnter: true,
+    pathname: "/gameapiosk",
+  });
+  assert.equal(detectVoiceInputContext(gameBinding), "browser");
+  gameBinding.manager.m_ownerWindow.document.body.textContent = "搜索背包物品";
+  assert.equal(detectVoiceInputContext(gameBinding), "search");
+
+  // 7. STEAM + X raw X11 in-game overlay (no editable DOM, no BrowserView) -> "prose"
+  assert.equal(detectVoiceInputContext(makeBinding({})), "prose");
 });

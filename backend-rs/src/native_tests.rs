@@ -394,7 +394,7 @@ fn test_voice_spectrum_wav_and_gateway_compat_openai_multipart_pipeline() {
 
     // 5. Privacy fuse blocks voice_start in sensitive password fields
     let mut eng = VoiceEngine::new();
-    let blocked = eng.start_session(&paths, true, None);
+    let blocked = eng.start_session(&paths, true, crate::voice::VoiceInputContext::Prose, None);
     assert_eq!(blocked.get("ok").and_then(|v| v.as_bool()), Some(false));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -418,7 +418,7 @@ fn test_offline_voice_dual_mode_guard_and_live_bundle_if_present() {
     assert!(!is_offline_voice_bundle_ready(&paths));
 
     let mut eng = VoiceEngine::new();
-    let missing_res = eng.start_session(&paths, false, Some(vec![0i16; 3200]));
+    let missing_res = eng.start_session(&paths, false, crate::voice::VoiceInputContext::Search, Some(vec![0i16; 3200]));
     assert_eq!(missing_res.get("ok").and_then(|v| v.as_bool()), Some(false));
     let st_err = eng.test_offline_workflow(&paths);
     assert_eq!(st_err.get("ok").and_then(|v| v.as_bool()), Some(false));
@@ -478,19 +478,21 @@ fn test_dev_voice_raw_wav_recording_and_prerelease_cleanup() {
         &paths,
         &cfg,
         77,
+        crate::voice::VoiceInputContext::Search,
         250,
         pcm.len(),
         &wav,
         145,
-        &Ok("测试开发期原始语音留存。".to_string()),
+        &Ok("测试开发期原始语音留存".to_string()),
     );
 
     let st1 = get_dev_voice_recording_stats(&paths);
     assert_eq!(st1.get("count").and_then(|v| v.as_u64()), Some(1));
     assert!(st1.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0) > 8000);
     let manifest_txt = std::fs::read_to_string(paths.voice_dev_manifest_file()).expect("voice-recordings-v1.jsonl");
-    assert!(manifest_txt.contains("测试开发期原始语音留存。"));
+    assert!(manifest_txt.contains("测试开发期原始语音留存"));
     assert!(manifest_txt.contains("\"sessionId\":77"));
+    assert!(manifest_txt.contains("\"inputContext\":\"search\""));
 
     clear_dev_voice_recordings(&paths);
     let st2 = get_dev_voice_recording_stats(&paths);
@@ -522,4 +524,86 @@ fn test_gateway_compat_transcription_models_discovery_payload() {
     );
     assert_eq!(models[1]["id"], "acme-speech/transcribe-raw");
     assert_eq!(models[1]["audioTagged"], true);
+}
+
+
+#[test]
+fn test_voice_input_context_punctuation_normalization() {
+    use crate::voice::{VoiceInputContext, normalize_voice_text_for_context};
+
+    // 1. Search mode: strips trailing periods/question marks, converts internal pauses to spaces, keeps titles/numbers intact
+    assert_eq!(
+        normalize_voice_text_for_context("黑神话悟空。", VoiceInputContext::Search),
+        "黑神话悟空"
+    );
+    assert_eq!(
+        normalize_voice_text_for_context("艾尔登法环，黄金树幽影。", VoiceInputContext::Search),
+        "艾尔登法环 黄金树幽影"
+    );
+    assert_eq!(
+        normalize_voice_text_for_context("Warhammer 40,000.", VoiceInputContext::Search),
+        "Warhammer 40,000"
+    );
+    assert_eq!(
+        normalize_voice_text_for_context("S.T.A.L.K.E.R.", VoiceInputContext::Search),
+        "S.T.A.L.K.E.R."
+    );
+    assert_eq!(
+        normalize_voice_text_for_context("赛博朋克2077？", VoiceInputContext::Search),
+        "赛博朋克2077"
+    );
+    assert!(VoiceInputContext::Search.skips_offline_punc());
+
+    // 2. Literal mode: fixes Chinese fullwidth dot/colon between ASCII tokens and strips sentence-final punctuation
+    assert_eq!(
+        normalize_voice_text_for_context("192。168。1。1：8080。", VoiceInputContext::Literal),
+        "192.168.1.1:8080"
+    );
+    assert_eq!(
+        normalize_voice_text_for_context("https：//github。com/ValveSoftware。", VoiceInputContext::Literal),
+        "https://github.com/ValveSoftware"
+    );
+    assert!(VoiceInputContext::Literal.skips_offline_punc());
+
+    // 3. Browser mode: strips trailing period ONLY on isolated short search terms, preserving prose reviews & chat
+    assert_eq!(
+        normalize_voice_text_for_context("黑神话悟空。", VoiceInputContext::Browser),
+        "黑神话悟空"
+    );
+    assert_eq!(
+        normalize_voice_text_for_context("博德之门3。", VoiceInputContext::Browser),
+        "博德之门3"
+    );
+    assert_eq!(
+        normalize_voice_text_for_context("Elden Ring.", VoiceInputContext::Browser),
+        "Elden Ring"
+    );
+    assert_eq!(
+        normalize_voice_text_for_context("这个游戏优化很好，在掌机上能稳定六十帧。", VoiceInputContext::Browser),
+        "这个游戏优化很好，在掌机上能稳定六十帧。"
+    );
+    assert_eq!(
+        normalize_voice_text_for_context("好玩吗？", VoiceInputContext::Browser),
+        "好玩吗？"
+    );
+    assert_eq!(
+        normalize_voice_text_for_context("我已经通关了。", VoiceInputContext::Browser),
+        "我已经通关了。"
+    );
+    assert_eq!(
+        normalize_voice_text_for_context("好的。", VoiceInputContext::Browser),
+        "好的。"
+    );
+    assert!(!VoiceInputContext::Browser.skips_offline_punc());
+
+    // 4. Prose mode: preserves full punctuation untouched
+    assert_eq!(
+        normalize_voice_text_for_context("好的。", VoiceInputContext::Prose),
+        "好的。"
+    );
+    assert_eq!(
+        normalize_voice_text_for_context("走，上号开黑。", VoiceInputContext::Prose),
+        "走，上号开黑。"
+    );
+    assert!(!VoiceInputContext::Prose.skips_offline_punc());
 }

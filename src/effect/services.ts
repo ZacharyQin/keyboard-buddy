@@ -9,6 +9,7 @@ import type {
   SwipeInjectResult,
   SwipeLexiconPayload,
   VoiceConfigPatch,
+  VoiceInputContext,
   VoiceStateEvent,
   VoiceTestResult,
   WallpaperDataPayload,
@@ -83,7 +84,7 @@ export interface KbRpcService {
   readonly setTriggerWatch: (active: boolean, thresholdPct?: number) => Effect.Effect<TriggerWatchStatus, KbRpcError>;
   readonly setVoiceConfig?: (patch: VoiceConfigPatch) => Effect.Effect<PluginState, KbRpcError>;
   readonly testVoiceConnection?: (override?: VoiceConfigPatch) => Effect.Effect<VoiceTestResult, KbRpcError>;
-  readonly voiceStart?: (source?: string, sensitive?: boolean) => Effect.Effect<{ ok: boolean; sessionId?: number; phase?: string; error?: string }, KbRpcError>;
+  readonly voiceStart?: (source?: string, sensitive?: boolean, inputContext?: VoiceInputContext) => Effect.Effect<{ ok: boolean; sessionId?: number; phase?: string; inputContext?: VoiceInputContext; error?: string }, KbRpcError>;
   readonly voiceStop?: () => Effect.Effect<{ ok: boolean; sessionId?: number; stopping?: boolean; error?: string }, KbRpcError>;
   readonly voiceCancel?: () => Effect.Effect<{ ok: boolean; sessionId?: number; canceled?: boolean }, KbRpcError>;
 }

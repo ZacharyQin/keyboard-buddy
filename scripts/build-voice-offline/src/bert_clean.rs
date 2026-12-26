@@ -1260,8 +1260,15 @@ impl SpeechCleaner {
     }
 
     pub fn clean(&self, text: &str) -> String {
+        self.clean_with_options(text, true)
+    }
+
+    pub fn clean_with_options(&self, text: &str, restore_punc: bool) -> String {
         self.pool.install(|| {
             let repaired = self.repair(text);
+            if !restore_punc {
+                return strip_copular_echo(&repaired).trim().to_string();
+            }
             let seeded = self.restore_punc_if_missing(&repaired);
             let puncted = punctuate_rules(&seeded);
             strip_copular_echo(&puncted)

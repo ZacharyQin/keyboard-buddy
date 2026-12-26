@@ -238,6 +238,8 @@ export interface VoiceTestResult {
   sampleOut?: string;
 }
 
+export type VoiceInputContext = "prose" | "search" | "literal" | "browser";
+
 export interface VoiceStateEvent {
   event?: "voice_state";
   phase: VoiceLivePhase;

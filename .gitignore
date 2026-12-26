@@ -10,3 +10,4 @@ artifacts/
 *.zip
 .DS_Store
 traces/
+scripts/build-voice-offline/target/

@@ -254,12 +254,22 @@ class Plugin:
                 self._ensure_event_subscriber()
             return ok
 
-        env = clean_subprocess_env(
-            {
-                "KB_DATA_DIR": str(paths.data_dir),
-                "KB_IBUS_SOCKET": str(sock),
-            }
-        )
+        extra_env: dict[str, str] = {
+            "KB_DATA_DIR": str(paths.data_dir),
+            "KB_IBUS_SOCKET": str(sock),
+            "HOME": str(paths.user.home),
+        }
+        run_dir = Path(f"/run/user/{paths.user.uid}")
+        if run_dir.is_dir():
+            extra_env.setdefault("XDG_RUNTIME_DIR", str(run_dir))
+            extra_env.setdefault("PIPEWIRE_RUNTIME_DIR", str(run_dir))
+            if (run_dir / "pulse").is_dir():
+                extra_env.setdefault("PULSE_RUNTIME_PATH", str(run_dir / "pulse"))
+        env = clean_subprocess_env(extra_env)
+        priv_kwargs: dict[str, Any] = {}
+        if os.geteuid() == 0 and paths.user.uid > 0:
+            priv_kwargs["user"] = paths.user.uid
+            priv_kwargs["group"] = paths.user.gid
         try:
             self._daemon_proc = await asyncio.create_subprocess_exec(
                 str(core_bin),
@@ -270,6 +280,7 @@ class Plugin:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
+                **priv_kwargs,
             )
         except OSError:
             return False
@@ -1251,40 +1262,73 @@ class Plugin:
         await self._notify_core_reload(paths)
         return await self.get_state()
 
+    async def _call_core_ipc(
+        self,
+        paths: KBPaths,
+        payload: dict[str, Any],
+        timeout: float = 2.0,
+    ) -> dict[str, Any]:
+        if not await self._ensure_core_daemon(paths):
+            return {"ok": False, "error": "Native core daemon is not running"}
+        res = await async_send_ibus_command(paths.ibus_socket_file, payload, timeout)
+        if res.get("transportError"):
+            try:
+                paths.ibus_socket_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if self._daemon_proc is not None and self._daemon_proc.returncode is not None:
+                self._daemon_proc = None
+            if await self._ensure_core_daemon(paths):
+                res = await async_send_ibus_command(paths.ibus_socket_file, payload, timeout)
+        return res
+
     async def test_voice_connection(self, override: dict[str, Any] | None = None) -> dict[str, Any]:
         paths = self._paths()
-        if await self._ensure_core_daemon(paths):
-            cmd: dict[str, Any] = {"action": "voice_test"}
-            if isinstance(override, dict) and override:
-                cmd["override"] = override
-            return await async_send_ibus_command(paths.ibus_socket_file, cmd, 9.0)
-        return {"ok": False, "status": 0, "latencyMs": 0, "message": "Native core daemon is not running", "models": []}
+        cmd: dict[str, Any] = {"action": "voice_test"}
+        if isinstance(override, dict) and override:
+            cmd["override"] = override
+        res = await self._call_core_ipc(paths, cmd, 9.0)
+        if not res.get("ok") and "status" not in res:
+            return {"ok": False, "status": 0, "latencyMs": 0, "message": str(res.get("error") or "Native core daemon is not running"), "models": []}
+        return res
 
     async def list_voice_models(self, override: dict[str, Any] | None = None) -> dict[str, Any]:
         paths = self._paths()
-        if await self._ensure_core_daemon(paths):
-            cmd: dict[str, Any] = {"action": "voice_models"}
-            if isinstance(override, dict) and override:
-                cmd["override"] = override
-            return await async_send_ibus_command(paths.ibus_socket_file, cmd, 9.0)
-        return {"ok": False, "status": 0, "latencyMs": 0, "message": "Native core daemon is not running", "models": []}
+        cmd: dict[str, Any] = {"action": "voice_models"}
+        if isinstance(override, dict) and override:
+            cmd["override"] = override
+        res = await self._call_core_ipc(paths, cmd, 9.0)
+        if not res.get("ok") and "status" not in res:
+            return {"ok": False, "status": 0, "latencyMs": 0, "message": str(res.get("error") or "Native core daemon is not running"), "models": []}
+        return res
 
-    async def voice_start(self, source: str = "osk", sensitive: bool = False) -> dict[str, Any]:
+    async def voice_start(
+        self,
+        source: str = "osk",
+        sensitive: bool = False,
+        input_context: str = "prose",
+    ) -> dict[str, Any]:
         paths = self._paths()
         if bool(sensitive):
             return {"ok": False, "error": "Voice dictation disabled in sensitive fields"}
-        if await self._ensure_core_daemon(paths):
-            return await async_send_ibus_command(
-                paths.ibus_socket_file,
-                {"action": "voice_start", "source": str(source or "osk"), "sensitive": bool(sensitive)},
-                2.0,
-            )
-        return {"ok": False, "error": "Native core daemon is not running"}
+        ctx = str(input_context or "prose").strip().lower()
+        if ctx not in ("prose", "search", "literal", "browser"):
+            ctx = "prose"
+        return await self._call_core_ipc(
+            paths,
+            {
+                "action": "voice_start",
+                "source": str(source or "osk"),
+                "sensitive": bool(sensitive),
+                "inputContext": ctx,
+            },
+            2.0,
+        )
 
     async def voice_stop(self) -> dict[str, Any]:
         paths = self._paths()
         if is_ibus_socket_ready(paths.ibus_socket_file):
-            return await async_send_ibus_command(paths.ibus_socket_file, {"action": "voice_stop"}, 2.0)
+            return await self._call_core_ipc(paths, {"action": "voice_stop"}, 2.0)
         return {"ok": False, "error": "Native core daemon is not running"}
 
 

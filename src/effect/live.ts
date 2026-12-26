@@ -54,7 +54,7 @@ export const LiveKbRpcLayer = Layer.succeed(KbRpc, {
   setTriggerWatch: (active, pct) => wrapRpc("set_trigger_watch", () => backend.setTriggerWatch(active, pct)),
   setVoiceConfig: (patch) => wrapRpc("set_voice_config", () => backend.setVoiceConfig(patch)),
   testVoiceConnection: (ov) => wrapRpc("test_voice_connection", () => backend.testVoiceConnection(ov)),
-  voiceStart: (src, sens) => wrapRpc("voice_start", () => backend.voiceStart(src, sens)),
+  voiceStart: (src, sens, ctx) => wrapRpc("voice_start", () => backend.voiceStart(src, sens, ctx)),
   voiceStop: () => wrapRpc("voice_stop", () => backend.voiceStop()),
   voiceCancel: () => wrapRpc("voice_cancel", () => backend.voiceCancel()),
 });

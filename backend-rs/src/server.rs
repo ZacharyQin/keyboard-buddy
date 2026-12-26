@@ -13,7 +13,7 @@ use crate::trace_recorder::{
     AsyncTraceRecorder, clear_recorded_traces, get_trace_recording_stats,
 };
 use crate::trigger::NeptuneTriggerMonitor;
-use crate::voice::{ResolvedVoiceConfig, VoiceEngine, VoiceWorkerEvent, clear_dev_voice_recordings, get_dev_voice_recording_stats, test_voice_endpoint_http};
+use crate::voice::{ResolvedVoiceConfig, VoiceEngine, VoiceInputContext, VoiceWorkerEvent, clear_dev_voice_recordings, get_dev_voice_recording_stats, test_voice_endpoint_http};
 use dbus::arg::messageitem::MessageItem;
 use dbus::channel::{Channel, default_reply};
 use dbus::strings::Path as DbusPath;
@@ -1254,12 +1254,37 @@ impl CoreDaemon {
             }
 
             "voice_start" => {
-                let sensitive = req.get("sensitive").and_then(Value::as_bool).unwrap_or(false);
+                let ibus_sens = match self.focused {
+                    FocusedKind::Pinyin(id) => self
+                        .pinyin_engines
+                        .iter()
+                        .find(|e| e.id == id)
+                        .map(|e| (e.sensitive_context, e.content_purpose))
+                        .unwrap_or((false, 0)),
+                    FocusedKind::English(id) => self
+                        .english_engines
+                        .iter()
+                        .find(|e| e.id == id)
+                        .map(|e| (e.sensitive_context, e.content_purpose))
+                        .unwrap_or((false, 0)),
+                    FocusedKind::None => (false, 0),
+                };
+                let sensitive = req.get("sensitive").and_then(Value::as_bool).unwrap_or(false) || ibus_sens.0;
+                let wire_ctx = VoiceInputContext::from_wire(
+                    req.get("inputContext")
+                        .or_else(|| req.get("input_context"))
+                        .and_then(Value::as_str),
+                );
+                let eff_ctx = if wire_ctx == VoiceInputContext::Prose && ibus_sens.1 != 0 {
+                    VoiceInputContext::from_ibus_purpose(ibus_sens.1)
+                } else {
+                    wire_ctx
+                };
                 let synth = req
                     .get("syntheticPcm")
                     .and_then(Value::as_array)
                     .map(|arr| arr.iter().filter_map(|v| v.as_i64().map(|n| n as i16)).collect::<Vec<i16>>());
-                self.voice.start_session(&self.paths, sensitive, synth)
+                self.voice.start_session(&self.paths, sensitive, eff_ctx, synth)
             }
 
             "voice_stop" => self.voice.stop_session(),
@@ -1415,14 +1440,9 @@ impl CoreDaemon {
 
     pub fn run_event_loop(&mut self, listener: UnixListener) {
         let sock_watch_path = self.paths.ibus_socket_file();
-        let bound_ino = unsafe {
-            let mut st: libc::stat = std::mem::zeroed();
-            if libc::fstat(listener.as_raw_fd(), &mut st) == 0 {
-                Some((st.st_dev, st.st_ino))
-            } else {
-                None
-            }
-        };
+        let bound_ino = fs::metadata(&sock_watch_path)
+            .map(|m| (m.dev(), m.ino()))
+            .ok();
         // Pre-warm mmap PTrie & English lexicon once right after socket & D-Bus registration
         // (with pinyin-ptrie-v5.bin mmap cache this takes ~0.05 ms!)
         let _ = self.swipe.sync_mandarin(&self.paths);
@@ -1573,6 +1593,13 @@ impl CoreDaemon {
         }
 
         self.recorder.flush();
-        let _ = fs::remove_file(self.paths.ibus_socket_file());
+        if let Some(b_id) = bound_ino
+            && fs::metadata(&sock_watch_path)
+                .map(|m| (m.dev(), m.ino()))
+                .ok()
+                == Some(b_id)
+        {
+            let _ = fs::remove_file(&sock_watch_path);
+        }
     }
 }

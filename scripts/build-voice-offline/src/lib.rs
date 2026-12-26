@@ -165,6 +165,10 @@ impl KbOfflineVoice {
     }
 
     pub fn transcribe_pcm16(&self, samples: &[i16]) -> Result<String, String> {
+        self.transcribe_pcm16_with_flags(samples, 0)
+    }
+
+    pub fn transcribe_pcm16_with_flags(&self, samples: &[i16], flags: u32) -> Result<String, String> {
         if samples.len() < 1600 {
             return Ok(String::new());
         }
@@ -201,7 +205,8 @@ impl KbOfflineVoice {
         }
 
         let en_fixed = restore_paraformer_english(&raw_text);
-        let cleaned = self.cleaner.clean(&en_fixed);
+        let restore_punc = (flags & KB_VOICE_FLAG_SKIP_PUNC) == 0;
+        let cleaned = self.cleaner.clean_with_options(&en_fixed, restore_punc);
         Ok(cleaned.trim().to_string())
     }
 
@@ -275,6 +280,35 @@ pub extern "C" fn kb_offline_voice_destroy(h: *mut KbOfflineVoice) {
     }
 }
 
+pub const KB_VOICE_FLAG_SKIP_PUNC: u32 = 1 << 0;
+
+#[no_mangle]
+pub extern "C" fn kb_offline_voice_transcribe_pcm16_ex(
+    h: *const KbOfflineVoice,
+    samples: *const i16,
+    n_samples: usize,
+    flags: u32,
+    out_utf8: *mut u8,
+    out_cap: usize,
+) -> isize {
+    if h.is_null() || (samples.is_null() && n_samples > 0) {
+        return -1;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let eng = unsafe { &*h };
+        let pcm = if n_samples == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(samples, n_samples) }
+        };
+        match eng.transcribe_pcm16_with_flags(pcm, flags) {
+            Ok(txt) => write_out_bytes(txt.as_bytes(), out_utf8, out_cap),
+            Err(_) => -1,
+        }
+    }));
+    res.unwrap_or(-1)
+}
+
 #[no_mangle]
 pub extern "C" fn kb_offline_voice_transcribe_pcm16(
     h: *const KbOfflineVoice,
@@ -338,7 +372,9 @@ mod tests {
         for p in probes {
             let en = restore_paraformer_english(p);
             let out = eng.cleaner.clean(&en);
-            println!("PROBE: {p}\n   -> {out}");
+            let out_no_punc = eng.cleaner.clean_with_options(&en, false);
+            println!("PROBE: {p}\n   -> {out}\n   -> (skip_punc) {out_no_punc}");
+            assert!(!out_no_punc.ends_with('。') && !out_no_punc.ends_with('？') && !out_no_punc.contains('，'));
         }
     }
 }

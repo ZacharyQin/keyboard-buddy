@@ -9,6 +9,7 @@ import type {
   AppearanceConfig,
   SwipeLexiconPayload,
   VoiceConfigPatch,
+  VoiceInputContext,
   VoiceTestResult,
   WallpaperDataPayload,
 } from "./types";
@@ -79,8 +80,8 @@ export const setVoiceConfig = callable<[patch: VoiceConfigPatch], PluginState>("
 export const testVoiceConnection = callable<[override?: VoiceConfigPatch], VoiceTestResult>("test_voice_connection");
 export const listVoiceModels = callable<[override?: VoiceConfigPatch], VoiceTestResult>("list_voice_models");
 export const voiceStart = callable<
-  [source?: string, sensitive?: boolean],
-  { ok: boolean; sessionId?: number; phase?: string; error?: string }
+  [source?: string, sensitive?: boolean, input_context?: VoiceInputContext],
+  { ok: boolean; sessionId?: number; phase?: string; inputContext?: VoiceInputContext; error?: string }
 >("voice_start");
 export const voiceStop = callable<[], { ok: boolean; sessionId?: number; stopping?: boolean; error?: string }>("voice_stop");
 export const voiceCancel = callable<[], { ok: boolean; sessionId?: number; canceled?: boolean }>("voice_cancel");
