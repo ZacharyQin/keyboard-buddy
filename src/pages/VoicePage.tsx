@@ -30,7 +30,7 @@ import {
   VoiceHoldKeyGlyph,
 } from "../appearance/StudioIcons";
 import { DEFAULT_APPEARANCE_CONFIG } from "../appearance/themes";
-import { DEFAULT_VOICE_WAVEFORM_OPACITY_PCT } from "../appearance/voice-waveform";
+import { DEFAULT_VOICE_WAVEFORM_OPACITY_PCT } from "../voice/voice-waveform";
 import {
   installBundle,
   listVoiceModels,

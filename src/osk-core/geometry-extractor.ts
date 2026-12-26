@@ -1,4 +1,4 @@
-import type { FeedbackKey } from "./feedback.ts";
+import type { FeedbackKey } from "./types.ts";
 
 export interface KeyGeometry {
   key: string;

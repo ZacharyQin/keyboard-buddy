@@ -3,18 +3,18 @@ import { closeScopeSync, makeCloseableScope, registerScopeFinalizer } from "../e
 import type { PluginState } from "../types";
 import { cleanupSharedSwipeFeedback, KeyboardFeedback, type FeedbackKey } from "./feedback.ts";
 import {
-  DualPadSwipeCapture,
   extractSwipeGeometry,
-  refreshSwipeGeometryIfMoved,
   isPinyinKeyboardLayout,
   isSensitiveInputContext,
-  NativeTouchCapture,
+  refreshSwipeGeometryIfMoved,
   watchKeyboards,
   type InputTrace,
   type KeyboardBinding,
   type NativeWatcher,
   type SwipeGeometry,
-} from "./native-osk.ts";
+} from "../osk-core/index.ts";
+import { DualPadSwipeCapture } from "./dual-pad-capture.ts";
+import { NativeTouchCapture } from "./touch-capture.ts";
 
 interface BindingEntry {
   binding: KeyboardBinding;

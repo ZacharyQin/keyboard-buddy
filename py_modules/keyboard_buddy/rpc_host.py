@@ -1,0 +1,272 @@
+"""Shared single-threaded asyncio host runtime & Rust daemon IPC bridge."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Callable
+
+from .ibus_ipc import async_send_ibus_command, is_ibus_socket_ready
+from .ibus_service import async_reconcile_ibus_deployment, desired_ibus_engines, sync_ibus_assets
+from .paths import KBPaths, clean_subprocess_env
+
+
+async def run_ephemeral_worker(fn: Callable[..., Any], *args: Any) -> Any:
+    """Run rare blocking archive/network work in a 1-thread pool that immediately exits afterward."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    loop = asyncio.get_running_loop()
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kb-task") as pool:
+        return await loop.run_in_executor(pool, fn, *args)
+
+
+class HostContext:
+    def __init__(
+        self,
+        plugin_dir: Path,
+        data_dir_override: Path | None = None,
+        ensure_daemon_hook: Callable[[KBPaths], Any] | None = None,
+    ):
+        self.plugin_dir: Path = plugin_dir
+        self.data_dir_override: Path | None = data_dir_override
+        self._ensure_daemon_hook = ensure_daemon_hook
+        self.task: dict[str, Any] = {
+            "status": "idle",
+            "phase": "",
+            "message": "",
+            "progress": 0,
+        }
+        self._bg_lock: asyncio.Lock | None = None
+        self._bg_lock_loop: asyncio.AbstractEventLoop | None = None
+        self.fallback_decoder: Any = None
+        self.fallback_trigger: Any = None
+        self._daemon_proc: asyncio.subprocess.Process | None = None
+        self._event_task: asyncio.Task[None] | None = None
+        self.stopping: bool = False
+
+    def lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._bg_lock is None or self._bg_lock_loop is not loop:
+            self._bg_lock = asyncio.Lock()
+            self._bg_lock_loop = loop
+        return self._bg_lock
+
+    def paths(self) -> KBPaths:
+        return KBPaths.resolve(self.data_dir_override)
+
+    def core_binary_path(self) -> Path:
+        for cand in (
+            self.plugin_dir / "bin" / "keyboard-buddy-core",
+            self.plugin_dir / "ibus" / "keyboard-buddy-core",
+            self.paths().ibus_core_binary,
+        ):
+            if cand.is_file():
+                return cand
+        return self.plugin_dir / "bin" / "keyboard-buddy-core"
+
+    def set_task(self, status: str, phase: str = "", message: str = "", progress: int = 0) -> None:
+        self.task = {
+            "status": status,
+            "phase": phase,
+            "message": message,
+            "progress": max(0, min(100, int(progress))),
+        }
+
+    async def ensure_core_daemon(self, paths: KBPaths) -> bool:
+        if self._ensure_daemon_hook is not None:
+            return bool(await self._ensure_daemon_hook(paths))
+        return await self.ensure_core_daemon_impl(paths)
+
+    async def ensure_core_daemon_impl(self, paths: KBPaths) -> bool:
+        sock = paths.ibus_socket_file
+        if is_ibus_socket_ready(sock):
+            self.ensure_event_subscriber()
+            return True
+        if self.data_dir_override is not None and not os.environ.get("KB_RUNTIME_SOCK_DIR"):
+            return False
+        core_bin = self.core_binary_path()
+        if not core_bin.is_file() or not os.access(core_bin, os.X_OK):
+            return False
+        if self._daemon_proc is not None and self._daemon_proc.returncode is None:
+            for _ in range(10):
+                if is_ibus_socket_ready(sock):
+                    self.ensure_event_subscriber()
+                    return True
+                await asyncio.sleep(0.025)
+            ok = is_ibus_socket_ready(sock)
+            if ok:
+                self.ensure_event_subscriber()
+            return ok
+
+        extra_env: dict[str, str] = {
+            "KB_DATA_DIR": str(paths.data_dir),
+            "KB_IBUS_SOCKET": str(sock),
+            "HOME": str(paths.user.home),
+        }
+        run_dir = Path(f"/run/user/{paths.user.uid}")
+        if run_dir.is_dir():
+            extra_env.setdefault("XDG_RUNTIME_DIR", str(run_dir))
+            extra_env.setdefault("PIPEWIRE_RUNTIME_DIR", str(run_dir))
+            if (run_dir / "pulse").is_dir():
+                extra_env.setdefault("PULSE_RUNTIME_PATH", str(run_dir / "pulse"))
+        env = clean_subprocess_env(extra_env)
+        priv_kwargs: dict[str, Any] = {}
+        if os.geteuid() == 0 and paths.user.uid > 0:
+            priv_kwargs["user"] = paths.user.uid
+            priv_kwargs["group"] = paths.user.gid
+        try:
+            self._daemon_proc = await asyncio.create_subprocess_exec(
+                str(core_bin),
+                "--daemon",
+                "--data-dir",
+                str(paths.data_dir),
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                **priv_kwargs,
+            )
+        except OSError:
+            return False
+
+        for _ in range(18):
+            if is_ibus_socket_ready(sock):
+                self.ensure_event_subscriber()
+                return True
+            if self._daemon_proc.returncode is not None:
+                break
+            await asyncio.sleep(0.025)
+        ok = is_ibus_socket_ready(sock)
+        if ok:
+            self.ensure_event_subscriber()
+        return ok
+
+    def ensure_event_subscriber(self) -> None:
+        if self.stopping:
+            return
+        if self._event_task is not None and not self._event_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._event_task = loop.create_task(self._event_subscriber_loop())
+
+    async def _event_subscriber_loop(self) -> None:
+        while not self.stopping:
+            paths = self.paths()
+            sock = paths.ibus_socket_file
+            if not sock.exists():
+                await asyncio.sleep(0.4)
+                continue
+            writer: asyncio.StreamWriter | None = None
+            try:
+                reader, writer = await asyncio.open_unix_connection(str(sock))
+                writer.write(b'{"action":"subscribe_events"}\n')
+                await writer.drain()
+                ack_line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+                if not ack_line:
+                    await asyncio.sleep(0.3)
+                    continue
+                while not self.stopping:
+                    raw = await reader.readline()
+                    if not raw:
+                        break
+                    try:
+                        evt = json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        continue
+                    if evt.get("event") == "soft_trigger":
+                        side = str(evt.get("side") or "right")
+                        is_down = bool(evt.get("isDown", False))
+                        await self.emit_soft_trigger(side, is_down)
+                    elif evt.get("event") == "voice_state":
+                        await self.emit_voice_state(evt)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                await asyncio.sleep(0.3)
+            finally:
+                if writer is not None:
+                    try:
+                        writer.close()
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+
+    async def emit_soft_trigger(self, side: str, is_down: bool) -> None:
+        try:
+            import decky  # type: ignore[import-not-found]
+
+            await decky.emit("kb_soft_trigger", side, bool(is_down))
+        except Exception:
+            pass
+
+    async def emit_voice_state(self, payload: dict[str, Any]) -> None:
+        try:
+            import decky  # type: ignore[import-not-found]
+
+            await decky.emit("kb_voice_state", payload)
+        except Exception:
+            pass
+
+    async def notify_core_reload(self, paths: KBPaths) -> None:
+        if is_ibus_socket_ready(paths.ibus_socket_file):
+            await async_send_ibus_command(paths.ibus_socket_file, {"action": "reload_state"}, 1.5)
+
+    async def pause_core_before_rime_deploy(self, paths: KBPaths) -> None:
+        if is_ibus_socket_ready(paths.ibus_socket_file):
+            await async_send_ibus_command(paths.ibus_socket_file, {"action": "shutdown"}, 1.5)
+            await asyncio.sleep(0.05)
+
+    async def reconcile_ibus(self, paths: KBPaths, force_restart: bool = False) -> None:
+        engines = desired_ibus_engines(paths)
+        if self.data_dir_override is not None:
+            sync_ibus_assets(self.plugin_dir, paths, engine_names=engines)
+            return
+        need_restart = force_restart or (bool(engines) and not is_ibus_socket_ready(paths.ibus_socket_file))
+        await async_reconcile_ibus_deployment(self.plugin_dir, paths, need_restart)
+        await self.ensure_core_daemon(paths)
+        await self.notify_core_reload(paths)
+
+    async def call_core_ipc(
+        self,
+        paths: KBPaths,
+        payload: dict[str, Any],
+        timeout: float = 2.0,
+    ) -> dict[str, Any]:
+        if not await self.ensure_core_daemon(paths):
+            return {"ok": False, "error": "Native core daemon is not running"}
+        res = await async_send_ibus_command(paths.ibus_socket_file, payload, timeout)
+        if res.get("transportError"):
+            try:
+                paths.ibus_socket_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if self._daemon_proc is not None and self._daemon_proc.returncode is not None:
+                self._daemon_proc = None
+            if await self.ensure_core_daemon(paths):
+                res = await async_send_ibus_command(paths.ibus_socket_file, payload, timeout)
+        return res
+
+    async def unload(self) -> None:
+        self.stopping = True
+        if self._event_task is not None:
+            self._event_task.cancel()
+            self._event_task = None
+        if self.fallback_trigger is not None:
+            self.fallback_trigger.close()
+            self.fallback_trigger = None
+        proc = self._daemon_proc
+        self._daemon_proc = None
+        if proc is not None and proc.returncode is None:
+            paths = self.paths()
+            if is_ibus_socket_ready(paths.ibus_socket_file):
+                await async_send_ibus_command(paths.ibus_socket_file, {"action": "shutdown"}, 0.8)
+            try:
+                proc.terminate()
+            except OSError:
+                pass

@@ -130,6 +130,8 @@ test("Zero-Hash & Blink O(1) RuleSet selector performance guard across src/ and 
 
   const oskCssGuardFiles = [
     ...walk(path.join(rootDir, "src/appearance")).map((f) => path.relative(rootDir, f)),
+    ...walk(path.join(rootDir, "src/voice")).map((f) => path.relative(rootDir, f)),
+    ...walk(path.join(rootDir, "src/cursor")).map((f) => path.relative(rootDir, f)),
     "src/swipe/feedback.ts",
   ];
   for (const rel of oskCssGuardFiles) {

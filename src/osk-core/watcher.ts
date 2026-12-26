@@ -1,98 +1,4 @@
-import type { CaptureFeedback } from "./feedback.ts";
-import { installSafeCallbackInterceptor, type SafeInterceptorHandle } from "./safety-contract.ts";
-import {
-  asRecord,
-  BIMANUAL_HANDOFF_MS,
-  BUTTON_LPAD_CLICK,
-  BUTTON_RPAD_CLICK,
-  BUTTON_TRIGGER_LEFT,
-  BUTTON_TRIGGER_RIGHT,
-  clamp,
-  discoverDocuments,
-  ENGLISH_EXTENDED_LONG_PRESS_MS,
-  EXTENDED_LONG_PRESS_MS,
-  findKeyboard,
-  findPadButtons,
-  isSensitiveInputContext,
-  normalizePadButtonArgs,
-  TRACKPAD_POPUP_BREAKOUT_RAW_Y,
-  unregisterSubscription,
-  VZ_LPAD,
-  VZ_RPAD,
-  VZ_TOUCH,
-  type InputContext,
-  type InputTrace,
-  type KeyboardBinding,
-  type KeyboardManager,
-  type NativeKeyboard,
-  type NormalizedPadButtonEvent,
-  type PadButtonCallbackArg,
-  type PadButtonEvent,
-  type Subscription,
-  type TrackpadInput,
-} from "./fiber-probe.ts";
-import {
-  computeCoordinateScales,
-  extractSwipeGeometry,
-  refreshSwipeGeometryIfMoved,
-  type KeyGeometry,
-  type SwipeGeometry,
-  type SwipeGeometryResult,
-} from "./geometry-extractor.ts";
-import {
-  computeImeInvariantTrackpadY,
-  computeTrackpadSpanRatio,
-  measureKeyboardPanelAndSpan,
-  projectTrackpadAnalog,
-  resolveKeyboardPanelElement,
-  STEAM_DECK_PAD_HALF_MM,
-  STEAM_DECK_PAD_SIZE_MM,
-  TrackpadDirectMapper,
-  type TrackpadDirectConfig,
-  type TrackpadDirectStepResult,
-  type TrackpadVerticalAnchor,
-} from "./trackpad-mapper.ts";
-import {
-  SoftTriggerArbitrator,
-  type SoftTriggerArbitratorOptions,
-  type SoftTriggerSide,
-} from "./soft-trigger-arbitrator.ts";
-
-export {
-  computeCoordinateScales,
-  computeImeInvariantTrackpadY,
-  computeTrackpadSpanRatio,
-  ENGLISH_EXTENDED_LONG_PRESS_MS,
-  EXTENDED_LONG_PRESS_MS,
-  extractSwipeGeometry,
-  isSensitiveInputContext,
-  normalizePadButtonArgs,
-  projectTrackpadAnalog,
-  refreshSwipeGeometryIfMoved,
-  SoftTriggerArbitrator,
-  STEAM_DECK_PAD_HALF_MM,
-  STEAM_DECK_PAD_SIZE_MM,
-  TRACKPAD_POPUP_BREAKOUT_RAW_Y,
-  TrackpadDirectMapper,
-  type InputContext,
-  type InputTrace,
-  type KeyboardBinding,
-  type KeyboardManager,
-  type KeyGeometry,
-  type NativeKeyboard,
-  type NormalizedPadButtonEvent,
-  type PadButtonCallbackArg,
-  type PadButtonEvent,
-  type SoftTriggerArbitratorOptions,
-  type SoftTriggerSide,
-  type Subscription,
-  type SwipeGeometry,
-  type SwipeGeometryResult,
-  type TrackpadDirectConfig,
-  type TrackpadDirectStepResult,
-  type TrackpadInput,
-  type TrackpadVerticalAnchor,
-};
+import { asRecord, discoverDocuments, findKeyboard, findPadButtons, type KeyboardBinding } from "./fiber-probe.ts";
 
 const activeWatcherScans = new Set<() => void>();
 
@@ -152,7 +58,7 @@ export function watchKeyboards(
         }
         return false;
       };
-      const observer = new MutationObserver(mutations => {
+      const observer = new MutationObserver((mutations) => {
         for (const m of mutations) {
           for (let i = 0; i < m.addedNodes.length; i++) {
             if (!isIgnorableTransientNode(m.addedNodes[i])) {
@@ -183,7 +89,7 @@ export function watchKeyboards(
     if (stopped) return;
     const docs = discoverDocuments();
     observeDocuments(docs);
-    const roots = new Set(docs.flatMap(owner => Array.from(owner.querySelectorAll<HTMLElement>('[id="virtual keyboard"]'))));
+    const roots = new Set(docs.flatMap((owner) => Array.from(owner.querySelectorAll<HTMLElement>('[id="virtual keyboard"]'))));
 
     for (const root of roots) {
       const old = bindings.get(root);
@@ -287,7 +193,6 @@ export function isPinyinKeyboardLayout(
   const std = asRecord(binding.keyboard.state?.standardLayout);
   if (std) {
     const layoutId = std.layout;
-    // SteamUI LY map: layout 2 = Simplified Chinese Pinyin, layout 3 = Traditional Chinese Pinyin
     if (layoutId === 2 || layoutId === 3) return true;
     const token = String(std.locToken ?? std.name ?? "");
     if (/pinyin|chinese_simplified|chinese_traditional/i.test(token)) return true;
@@ -295,18 +200,3 @@ export function isPinyinKeyboardLayout(
   }
   return fallbackLanguage === "pinyin";
 }
-
-export {
-  acquireLongPressDelayHook,
-  findExtendedPopupElement,
-  hitKeyAt,
-  isPadClampedToExtendedPopup,
-  openNativeExtendedMenuNow,
-  outsideRectWithMargin,
-  purgeLongPressSlots,
-  purgeNativeTouchState,
-  resolveKeyElement,
-  resolvePopupElementAt,
-} from "./long-press-popup.ts";
-export { NativeTouchCapture, type TouchCaptureOptions } from "./touch-capture.ts";
-export { DualPadSwipeCapture, type PadCaptureOptions } from "./dual-pad-capture.ts";

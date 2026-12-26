@@ -6,8 +6,8 @@ import {
   SoftTriggerArbitrator,
   TrackpadDirectMapper,
   type PadButtonCallbackArg,
-} from "../swipe/native-osk.ts";
-import { isSteamVkmShowing } from "../swipe/safety-contract.ts";
+} from "../osk-core/index.ts";
+import { isSteamVkmShowing } from "../osk-core/safety-contract.ts";
 import { setSoftTriggerLease, subscribeSoftTrigger } from "./softTriggerBridge.ts";
 
 export type SimSwipePt = { x: number; y: number; t: number; seg: number };

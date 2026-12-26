@@ -1,4 +1,4 @@
-import type { Hand, TracePoint } from "./feedback.ts";
+import type { Hand, TracePoint } from "./types.ts";
 
 export interface InputTrace {
   bindingId: number;

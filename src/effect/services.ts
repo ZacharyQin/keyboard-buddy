@@ -20,7 +20,7 @@ import {
   probePassiveFocusContract,
   type SafeDispatchHandler,
   type SafeInterceptorHandle,
-} from "../swipe/safety-contract.ts";
+} from "../osk-core/safety-contract.ts";
 import { KbRpcError } from "./errors.ts";
 
 export type SoftTriggerSide = "left" | "right";

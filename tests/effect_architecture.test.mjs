@@ -24,7 +24,7 @@ import {
   kbStyles,
   kbTokenStyles,
 } from "../src/styles/index.ts";
-import { OskSafetyFuse } from "../src/swipe/safety-contract.ts";
+import { OskSafetyFuse } from "../src/osk-core/safety-contract.ts";
 
 function makeMockPluginState(overrides = {}) {
   return {

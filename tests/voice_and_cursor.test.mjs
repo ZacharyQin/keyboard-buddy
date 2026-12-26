@@ -11,20 +11,22 @@ import {
   sampleRoundedRectPerimeter,
   VOICE_COMMIT_SWEEP_MS,
   VoiceBorderWaveformRenderer,
-} from "../src/appearance/voice-waveform.ts";
+} from "../src/voice/voice-waveform.ts";
 import { createKeyboardBuddyApp } from "../src/effect/runtime.ts";
 import { KbEvents, KbRpc } from "../src/effect/services.ts";
 import {
+  applyClampedDomCursorStep,
+  SPACE_CURSOR_HOLD_MS,
+  SpacebarCursorScrubber,
+} from "../src/cursor/SpacebarCursorScrubber.ts";
+import {
+  detectVoiceInputContext,
   PAD_BTN_BUMPER_LEFT,
   PAD_BTN_BUMPER_RIGHT,
   PAD_BTN_RSTICK_CLICK,
   PhysicalVoiceChordTracker,
-  applyClampedDomCursorStep,
   resolveVoiceHoldKeyElement,
-  SPACE_CURSOR_HOLD_MS,
-  SpacebarCursorScrubber,
-} from "../src/swipe/voice-cursor-controller.ts";
-import { detectVoiceInputContext } from "../src/swipe/voice-cursor-controller.ts";
+} from "../src/voice/context-detector.ts";
 
 test("SpacebarCursorScrubber preserves quick Spacebar tap and latches full-surface cursor scrubbing on hold or horizontal slide", () => {
   const scrub = new SpacebarCursorScrubber();

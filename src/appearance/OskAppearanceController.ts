@@ -8,7 +8,7 @@ import {
   TrackpadDirectMapper,
   triggerKeyboardGeometryScan,
   type PadButtonCallbackArg,
-} from "../swipe/native-osk.ts";
+} from "../osk-core/index.ts";
 import {
   installSafeCallbackInterceptor,
   isSteamVkmShowing,
@@ -16,7 +16,7 @@ import {
   probePassiveFocusContract,
   probeTrackpadPipelineContract,
   type SafeInterceptorHandle,
-} from "../swipe/safety-contract.ts";
+} from "../osk-core/safety-contract.ts";
 import type { AppearanceConfig, OskAnchorPreset, PluginState } from "../types.ts";
 import {
   ALL_SIX_LOCATIONS,

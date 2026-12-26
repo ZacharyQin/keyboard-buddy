@@ -20,10 +20,10 @@ import {
   type KeyboardBinding,
   type PadButtonCallbackArg,
   type Subscription,
-} from "./fiber-probe.ts";
-import { refreshSwipeGeometryIfMoved, type KeyGeometry, type SwipeGeometry } from "./geometry-extractor.ts";
-import { SoftTriggerArbitrator } from "./soft-trigger-arbitrator.ts";
-import { measureKeyboardPanelAndSpan, projectTrackpadAnalog } from "./trackpad-mapper.ts";
+} from "../osk-core/fiber-probe.ts";
+import { refreshSwipeGeometryIfMoved, type KeyGeometry, type SwipeGeometry } from "../osk-core/geometry-extractor.ts";
+import { SoftTriggerArbitrator } from "../osk-core/soft-trigger-arbitrator.ts";
+import { measureKeyboardPanelAndSpan, projectTrackpadAnalog } from "../osk-core/trackpad-mapper.ts";
 import {
   acquireLongPressDelayHook,
   findExtendedPopupElement,
@@ -34,7 +34,7 @@ import {
   purgeLongPressSlots,
   resolveKeyElement,
   resolvePopupElementAt,
-} from "./long-press-popup.ts";
+} from "../osk-core/long-press-popup.ts";
 
 export interface PadCaptureOptions {
   feedback?: CaptureFeedback | (() => CaptureFeedback | undefined);

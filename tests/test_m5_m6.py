@@ -899,7 +899,7 @@ class TestM5M6(unittest.TestCase):
                 return {"ok": True, "sessionId": 9, "inputContext": payload.get("inputContext")}
 
             with mock.patch.object(plug, "_ensure_core_daemon", side_effect=fake_ensure), mock.patch(
-                "keyboard_buddy.plugin.async_send_ibus_command", side_effect=fake_send
+                "keyboard_buddy.rpc_host.async_send_ibus_command", side_effect=fake_send
             ):
                 r1 = asyncio.run(plug.voice_start("osk_touch", False, "search"))
                 self.assertTrue(r1["ok"])

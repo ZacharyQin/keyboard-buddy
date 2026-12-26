@@ -74,3 +74,64 @@ test("v2.7 orthogonal 4-pillar & 5-tab Lexicon UI invariants", () => {
   assert.match(lexicon, /removeCustomPhrase/);
   assert.doesNotMatch(lexicon, /swipe-ctc-encoder|importLocalRuntime|runtimeDirect/);
 });
+
+
+test("decoupled frontend osk-core/controller & python rpc domain boundaries", () => {
+  const listTsFiles = (relDir) =>
+    fs.readdirSync(path.join(rootDir, relDir))
+      .filter((f) => f.endsWith(".ts") || f.endsWith(".tsx"))
+      .map((f) => path.join(rootDir, relDir, f));
+
+  // 1. Legacy tangled files must remain removed
+  assert.equal(fs.existsSync(path.join(rootDir, "src/swipe/native-osk.ts")), false);
+  assert.equal(fs.existsSync(path.join(rootDir, "src/swipe/voice-cursor-controller.ts")), false);
+  assert.equal(fs.existsSync(path.join(rootDir, "src/appearance/voice-waveform.ts")), false);
+
+  // 2. Shared foundations (src/osk-core & src/effect) must have zero upward imports into feature pillars
+  for (const file of [...listTsFiles("src/osk-core"), ...listTsFiles("src/effect")]) {
+    const src = fs.readFileSync(file, "utf8");
+    assert.doesNotMatch(
+      src,
+      /from\s+["']\.\.\/(?:swipe|voice|cursor|appearance)(?:\/|$|["'])/,
+      `Foundation file ${path.relative(rootDir, file)} must not import feature pillar modules`,
+    );
+  }
+
+  // 3. Runtime pillar controllers must never cross-import sibling feature pillars
+  const pillarRules = [
+    { dir: "src/swipe", forbidden: ["voice", "cursor", "appearance"] },
+    { dir: "src/voice", forbidden: ["swipe", "cursor", "appearance"] },
+    { dir: "src/cursor", forbidden: ["swipe", "voice", "appearance"] },
+  ];
+  for (const { dir, forbidden } of pillarRules) {
+    const re = new RegExp(`from\\s+["']\\.\\.\\/(?:${forbidden.join("|")})(?:\\/|$|["'])`);
+    for (const file of listTsFiles(dir)) {
+      const src = fs.readFileSync(file, "utf8");
+      assert.doesNotMatch(src, re, `Pillar file ${path.relative(rootDir, file)} cross-imports sibling pillar`);
+    }
+  }
+  const oskAppearanceCtrl = fs.readFileSync(
+    path.join(rootDir, "src/appearance/OskAppearanceController.ts"),
+    "utf8",
+  );
+  assert.doesNotMatch(
+    oskAppearanceCtrl,
+    /from\s+["']\.\.\/(?:swipe|voice|cursor)(?:\/|$|["'])/,
+    "OskAppearanceController.ts must not import swipe, voice, or cursor modules",
+  );
+
+  // 4. Python plugin.py stays a thin facade (< 260 lines) delegating across orthogonal rpc_* domain modules
+  const pluginPy = fs.readFileSync(path.join(rootDir, "py_modules/keyboard_buddy/plugin.py"), "utf8");
+  const pluginLines = pluginPy.trimEnd().split("\n").length;
+  assert.ok(pluginLines < 260, `Expected plugin.py < 260 lines, got ${pluginLines}`);
+
+  const domainModules = ["rpc_lexicon.py", "rpc_swipe.py", "rpc_voice.py", "rpc_appearance.py"];
+  for (const modName of domainModules) {
+    const modPath = path.join(rootDir, "py_modules/keyboard_buddy", modName);
+    assert.equal(fs.existsSync(modPath), true, `Missing ${modName}`);
+    const pyText = fs.readFileSync(modPath, "utf8");
+    const siblings = domainModules.filter((m) => m !== modName).map((m) => m.replace(".py", ""));
+    const pyCrossRe = new RegExp(`(?:from\\s+\\.\\s+import[^\\n]*(?:${siblings.join("|")})|from\\s+\\.(?:${siblings.join("|")})\\s+import)`);
+    assert.doesNotMatch(pyText, pyCrossRe, `${modName} must not cross-import sibling rpc_* modules`);
+  }
+});

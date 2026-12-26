@@ -4,14 +4,14 @@ import { kbApp } from "../effect/live.ts";
 import { useSimulatorController } from "../effect/react.ts";
 import { getLocale, t } from "../i18n.ts";
 import { KeyboardFeedback, type FeedbackKey } from "../swipe/feedback.ts";
-import { computeTrackpadSpanRatio } from "../swipe/native-osk.ts";
-import { isSteamVkmShowing } from "../swipe/safety-contract.ts";
+import { computeTrackpadSpanRatio } from "../osk-core/index.ts";
+import { isSteamVkmShowing } from "../osk-core/safety-contract.ts";
 import {
   applyClampedDomCursorStep,
   SPACE_CURSOR_HOLD_MS,
   SpacebarCursorScrubber,
-  VOICE_KEY_HOLD_MS,
-} from "../swipe/voice-cursor-controller.ts";
+} from "../cursor/SpacebarCursorScrubber.ts";
+import { VOICE_KEY_HOLD_MS } from "../voice/context-detector.ts";
 import type {
   AppearanceConfig,
   OskAnchorPreset,
@@ -19,7 +19,7 @@ import type {
   VoicePhysicalShortcutId,
 } from "../types.ts";
 import { SimKeyIcon } from "./SimKeyIcon.tsx";
-import { VoiceBorderWaveformRenderer } from "./voice-waveform.ts";
+import { VoiceBorderWaveformRenderer } from "../voice/voice-waveform.ts";
 import {
   appendCommittedWord,
   BOTTOM_ANCHOR_HOTSPOTS,

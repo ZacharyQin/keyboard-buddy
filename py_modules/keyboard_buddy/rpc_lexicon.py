@@ -1,0 +1,433 @@
+"""Lexicon (Rime runtime, schemas, dictionary add-ons, custom_phrase, licenses & CDN settings) RPC handlers."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+    from .rpc_host import HostContext
+
+from .ibus_ipc import async_send_ibus_command
+from .paths import async_run_as_target_user, load_state, save_state
+from .rpc_host import run_ephemeral_worker
+from .version import __version__ as PLUGIN_VERSION
+
+
+async def set_cdn_base_url(host: HostContext, cdn_base_url: str) -> None:
+    save_state(host.paths(), {"cdnBaseUrl": (cdn_base_url or "").strip()})
+
+
+async def set_mirror_prefix(host: HostContext, mirror_prefix: str = "") -> None:
+    from .cdn_fetch import validate_mirror_prefix
+
+    cleaned = validate_mirror_prefix(mirror_prefix)
+    save_state(host.paths(), {"mirrorPrefix": cleaned})
+
+
+async def set_enabled(host: HostContext, enabled: bool) -> None:
+    paths = host.paths()
+    if bool(enabled):
+        if not paths.librime_so.is_file():
+            raise ValueError("请先下载或导入 librime 运行时")
+        if not (paths.rime_user_dir / "build" / "default.yaml").is_file():
+            raise ValueError("请先安装并部署至少一个 Rime 词库方案（推荐雾凇拼音）")
+        save_state(paths, {"enabled": True})
+        await host.reconcile_ibus(paths, force_restart=True)
+    else:
+        save_state(paths, {"enabled": False})
+        await host.reconcile_ibus(paths, force_restart=True)
+
+
+async def install_runtime(host: HostContext, custom_url: str = "", custom_sha256: str = "") -> None:
+    from .runtime import download_and_install_runtime
+
+    async with host.lock():
+        paths = host.paths()
+        host.set_task("running", "downloading", "正在下载并校验 librime 运行时...", 5)
+
+        def _progress(done: int, total: int) -> None:
+            pct = int(done * 90 / total) if total > 0 else 50
+            host.set_task("running", "downloading", f"正在下载 librime 运行时 ({done // 1024} KiB)...", pct)
+
+        try:
+            await run_ephemeral_worker(
+                download_and_install_runtime,
+                host.plugin_dir,
+                paths,
+                custom_url.strip() or None,
+                _progress,
+                custom_sha256.strip() or None,
+            )
+            host.set_task("idle", "done", "librime 运行时安装完成", 100)
+        except Exception as e:
+            host.set_task("error", "error", str(e), 0)
+            raise
+
+
+async def import_local_runtime(host: HostContext, archive_path: str) -> None:
+    from .runtime import get_runtime_status, install_runtime_archive
+
+    async with host.lock():
+        paths = host.paths()
+        host.set_task("running", "verifying", "正在校验并导入本地 librime 运行时...", 40)
+        try:
+            rt = get_runtime_status(host.plugin_dir, paths)
+            await run_ephemeral_worker(
+                install_runtime_archive,
+                Path(archive_path.strip()),
+                paths,
+                rt.get("expectedSha256") or "",
+                rt.get("expectedVersion") or "local",
+            )
+            host.set_task("idle", "done", "本地 librime 运行时导入完成", 100)
+        except Exception as e:
+            host.set_task("error", "error", str(e), 0)
+            raise
+
+
+async def remove_runtime_bundle(host: HostContext) -> None:
+    from .runtime import remove_runtime
+
+    paths = host.paths()
+    st = load_state(paths)
+    if st.get("enabled"):
+        save_state(paths, {"enabled": False})
+        await host.reconcile_ibus(paths, force_restart=True)
+    await run_ephemeral_worker(remove_runtime, paths)
+
+
+async def bootstrap_core_engine(host: HostContext, repo_id: str = "rime-ice") -> None:
+    """1-click pure Lexicon setup: install librime runtime + main Rime schema, deploy, and auto-enable lexicon enhancement."""
+    from .repos import assemble_rime_workspace, download_repo, load_recommended_repos, run_rime_deploy_subprocess
+    from .runtime import download_and_install_runtime, get_runtime_status
+
+    target_repo = (repo_id or "rime-ice").strip() or "rime-ice"
+    async with host.lock():
+        paths = host.paths()
+        catalog = {r["id"]: r for r in load_recommended_repos(host.plugin_dir)}
+        if target_repo not in catalog or catalog[target_repo].get("kind") != "schema-pack":
+            raise ValueError(f"未知主力词库方案：{target_repo}")
+        meta = catalog[target_repo]
+
+        try:
+            rt_st = get_runtime_status(host.plugin_dir, paths)
+            if not rt_st["installed"] or rt_st["needsUpdate"]:
+                host.set_task("running", "downloading", "正在下载 librime 运行时...", 4)
+
+                def _rt_prog(done: int, total: int) -> None:
+                    pct = 4 + (int(done * 28 / total) if total > 0 else 14)
+                    mb = done / (1024 * 1024)
+                    tmb = total / (1024 * 1024) if total > 0 else 4.5
+                    host.set_task("running", "downloading", f"正在下载 librime 运行时 ({mb:.1f} / {tmb:.1f} MiB)...", pct)
+
+                await run_ephemeral_worker(
+                    download_and_install_runtime,
+                    host.plugin_dir,
+                    paths,
+                    None,
+                    _rt_prog,
+                    None,
+                )
+
+            if not (paths.repos_dir / target_repo).is_dir():
+                host.set_task("running", "downloading", f"正在下载 {meta['name']}...", 34)
+
+                def _repo_prog(done: int, total: int) -> None:
+                    pct = 34 + (int(done * 44 / total) if total > 0 else 22)
+                    mb = done / (1024 * 1024)
+                    if total > 0:
+                        tmb = total / (1024 * 1024)
+                        host.set_task("running", "downloading", f"正在下载 {meta['name']} ({mb:.1f} / {tmb:.1f} MiB)...", pct)
+                    else:
+                        host.set_task("running", "downloading", f"正在下载 {meta['name']} ({mb:.1f} MiB)...", pct)
+
+                await run_ephemeral_worker(download_repo, host.plugin_dir, paths, target_repo, None, _repo_prog)
+
+            save_state(
+                paths,
+                {
+                    "activeRepoId": target_repo,
+                    "activeSchema": meta.get("defaultSchema") or "rime_ice",
+                },
+            )
+
+            host.set_task("running", "deploying", f"正在编译部署 {meta['name']}...", 80)
+            await host.pause_core_before_rime_deploy(paths)
+            await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
+            await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
+            save_state(paths, {"enabled": True})
+            await host.reconcile_ibus(paths, force_restart=True)
+            host.set_task("idle", "done", f"{meta['name']} 已就绪并自动启用", 100)
+        except Exception as e:
+            host.set_task("error", "error", str(e), 0)
+            raise
+
+
+async def install_and_activate_repo(host: HostContext, repo_id: str) -> None:
+    from .repos import assemble_rime_workspace, download_repo, load_recommended_repos, run_rime_deploy_subprocess
+    from .runtime import download_and_install_runtime
+
+    async with host.lock():
+        paths = host.paths()
+        catalog = {r["id"]: r for r in load_recommended_repos(host.plugin_dir)}
+        if repo_id not in catalog:
+            raise ValueError(f"未知词库方案：{repo_id}")
+        meta = catalog[repo_id]
+        was_uninitialized = not bool(load_state(paths).get("activeRepoId"))
+
+        try:
+            if not paths.librime_so.is_file():
+                host.set_task("running", "downloading", "正在自动准备 librime 核心运行时...", 5)
+
+                def _rt_p(done: int, total: int) -> None:
+                    pct = 5 + (int(done * 15 / total) if total > 0 else 8)
+                    host.set_task("running", "downloading", f"正在下载核心运行时 ({done // 1024} KiB)...", pct)
+
+                await run_ephemeral_worker(download_and_install_runtime, host.plugin_dir, paths, None, _rt_p, None)
+
+            host.set_task("running", "downloading", f"正在拉取 {meta['name']}...", 22)
+
+            def _progress(done: int, total: int) -> None:
+                pct = 22 + (int(done * 46 / total) if total > 0 else 23)
+                mb = done / (1024 * 1024)
+                if total >= 1024 * 1024:
+                    host.set_task("running", "downloading", f"正在下载 {meta['name']} ({mb:.1f} / {total / (1024 * 1024):.1f} MiB)...", pct)
+                else:
+                    host.set_task("running", "downloading", f"正在下载 {meta['name']} ({done // 1024} KiB)...", pct)
+
+            await run_ephemeral_worker(download_repo, host.plugin_dir, paths, repo_id, None, _progress)
+            st = load_state(paths)
+            if meta["kind"] == "schema-pack":
+                save_state(
+                    paths,
+                    {
+                        "activeRepoId": repo_id,
+                        "activeSchema": meta.get("defaultSchema") or "rime_ice",
+                    },
+                )
+            else:
+                addons = list(dict.fromkeys([*(st.get("enabledAddons") or []), repo_id]))
+                save_state(paths, {"enabledAddons": addons})
+
+            st_now = load_state(paths)
+            if st_now.get("activeRepoId") and paths.librime_so.is_file():
+                host.set_task("running", "deploying", f"正在编译部署 Rime 词库（{meta['name']}）...", 74)
+                await host.pause_core_before_rime_deploy(paths)
+                await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
+                await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
+                if was_uninitialized and meta["kind"] == "schema-pack":
+                    save_state(paths, {"enabled": True})
+                await host.reconcile_ibus(paths, force_restart=True)
+            host.set_task("idle", "done", f"{meta['name']} 已就绪", 100)
+        except Exception as e:
+            host.set_task("error", "error", str(e), 0)
+            raise
+
+
+async def activate_repo(host: HostContext, repo_id: str, enabled: bool = True) -> None:
+    from .repos import assemble_rime_workspace, load_recommended_repos, run_rime_deploy_subprocess
+
+    async with host.lock():
+        paths = host.paths()
+        catalog = {r["id"]: r for r in load_recommended_repos(host.plugin_dir)}
+        if repo_id not in catalog:
+            raise ValueError(f"未知词库方案：{repo_id}")
+        meta = catalog[repo_id]
+        st = load_state(paths)
+        if meta["kind"] == "schema-pack":
+            save_state(
+                paths,
+                {
+                    "activeRepoId": repo_id,
+                    "activeSchema": meta.get("defaultSchema") or "rime_ice",
+                },
+            )
+        else:
+            cur = [a for a in (st.get("enabledAddons") or []) if a != repo_id]
+            if enabled:
+                cur.append(repo_id)
+            save_state(paths, {"enabledAddons": cur})
+
+        if load_state(paths).get("activeRepoId") and paths.librime_so.is_file():
+            host.set_task("running", "deploying", "正在重新部署 Rime 方案...", 60)
+            try:
+                await host.pause_core_before_rime_deploy(paths)
+                await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
+                await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
+                await host.reconcile_ibus(paths, force_restart=True)
+                host.set_task("idle", "done", "Rime 方案已切换生效", 100)
+            except Exception as e:
+                host.set_task("error", "error", str(e), 0)
+                raise
+
+
+async def uninstall_repo(host: HostContext, repo_id: str) -> None:
+    from .repos import remove_repo
+
+    await run_ephemeral_worker(remove_repo, host.plugin_dir, host.paths(), repo_id)
+
+
+async def redeploy_rime(host: HostContext) -> None:
+    from .repos import assemble_rime_workspace, run_rime_deploy_subprocess
+
+    async with host.lock():
+        paths = host.paths()
+        host.set_task("running", "deploying", "正在重新编译部署 Rime 工作区...", 50)
+        try:
+            await host.pause_core_before_rime_deploy(paths)
+            await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
+            await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
+            await host.reconcile_ibus(paths, force_restart=True)
+            host.set_task("idle", "done", "Rime 重新部署完成", 100)
+        except Exception as e:
+            host.set_task("error", "error", str(e), 0)
+            raise
+
+
+async def get_custom_phrases(host: HostContext) -> list[dict[str, Any]]:
+    from .custom_phrase import list_phrases
+
+    return list_phrases(host.paths())
+
+
+async def save_custom_phrase(host: HostContext, word: str, code: str, weight: int = 100000) -> list[dict[str, Any]]:
+    from .custom_phrase import upsert_phrase
+
+    paths = host.paths()
+    items = upsert_phrase(paths, word, code, weight)
+    st = load_state(paths)
+    save_state(paths, {"reloadEpoch": int(st.get("reloadEpoch") or 0) + 1})
+    await host.notify_core_reload(paths)
+    return items
+
+
+async def remove_custom_phrase(host: HostContext, word: str, code: str) -> list[dict[str, Any]]:
+    from .custom_phrase import delete_phrase
+
+    paths = host.paths()
+    items = delete_phrase(paths, word, code)
+    st = load_state(paths)
+    save_state(paths, {"reloadEpoch": int(st.get("reloadEpoch") or 0) + 1})
+    await host.notify_core_reload(paths)
+    return items
+
+
+async def preview_candidates(host: HostContext, pinyin: str, traditional: bool = False) -> dict[str, Any]:
+    paths = host.paths()
+    clean = "".join(ch for ch in (pinyin or "").strip().lower() if 0x21 <= ord(ch) <= 0x7E)[:48]
+    if not clean:
+        return {"input": "", "preedit": "", "candidates": []}
+    if not paths.librime_so.is_file() or not (paths.rime_user_dir / "build" / "default.yaml").is_file():
+        raise ValueError("运行时或 Rime 方案尚未部署就绪")
+    if await host.ensure_core_daemon(paths):
+        ipc_res = await async_send_ibus_command(
+            paths.ibus_socket_file,
+            {"action": "preview_pinyin", "pinyin": clean, "traditional": bool(traditional)},
+        )
+        if ipc_res.get("ok"):
+            return {
+                "input": clean,
+                "preedit": str(ipc_res.get("preedit") or ""),
+                "candidates": [str(x) for x in (ipc_res.get("candidates") or [])],
+            }
+
+    st = load_state(paths)
+    schema = str(st.get("activeSchema") or "rime_ice")
+    script = "\n".join([
+        "import json, sys",
+        "from pathlib import Path",
+        f"sys.path.insert(0, {str(host.plugin_dir / 'py_modules')!r})",
+        "from keyboard_buddy.rime_api import RimeLibrary",
+        f"lib = RimeLibrary(Path({str(paths.librime_so)!r}))",
+        f"lib.initialize(Path({str(paths.shared_data_dir)!r}), Path({str(paths.rime_user_dir)!r}))",
+        f"sid = lib.create_session({schema!r})",
+        f"lib.set_simplified(sid, {not bool(traditional)!r})",
+        f"lib.set_input(sid, {clean!r})",
+        "snap = lib.get_context_snapshot(sid)",
+        "pre = snap.preedit",
+        "cands = []",
+        "for _ in range(3):",
+        "    cands.extend([c.text for c in snap.candidates if c.text and c.text not in cands])",
+        "    if snap.is_last_page or len(cands) >= 15 or not lib.change_page(sid, False):",
+        "        break",
+        "    snap = lib.get_context_snapshot(sid)",
+        f"out = {{'input': {clean!r}, 'preedit': pre, 'candidates': cands[:15]}}",
+        "lib.destroy_session(sid)",
+        "lib.finalize()",
+        "print(json.dumps(out, ensure_ascii=False))",
+    ])
+    rc, out_s, err_s = await async_run_as_target_user(["/usr/bin/python3", "-c", script], paths.user, None, 15.0)
+    if rc != 0:
+        raise RuntimeError((err_s or out_s or "试打查询失败").strip()[-300:])
+    lines = [ln for ln in out_s.splitlines() if ln.strip().startswith("{")]
+    return json.loads(lines[-1]) if lines else {"input": clean, "preedit": "", "candidates": []}
+
+
+async def get_licenses(host: HostContext) -> dict[str, Any]:
+    from .bundles import list_installed_bundle_licenses
+    from .repos import load_recommended_repos
+
+    paths = host.paths()
+    repos = load_recommended_repos(host.plugin_dir)
+    runtime_files: list[dict[str, str]] = []
+    if paths.licenses_dir.is_dir():
+        for fp in sorted(paths.licenses_dir.iterdir()):
+            if fp.is_file():
+                runtime_files.append(
+                    {
+                        "name": fp.name,
+                        "excerpt": fp.read_text(encoding="utf-8", errors="replace")[:2400],
+                    }
+                )
+    runtime_files.extend(list_installed_bundle_licenses(paths))
+    plugin_notices: list[dict[str, str]] = []
+    notices_path = host.plugin_dir / "dist" / "notices.json"
+    if notices_path.is_file():
+        try:
+            raw_notices = json.loads(notices_path.read_text(encoding="utf-8"))
+            for entry in raw_notices.get("entries", []):
+                docs = entry.get("documents") or []
+                combined = "\n\n".join(
+                    f"[{d.get('title', 'LICENSE')}]\n{d.get('text', '')}".strip()
+                    for d in docs
+                    if d.get("text")
+                )
+                plugin_notices.append(
+                    {
+                        "id": str(entry.get("id") or entry.get("name") or ""),
+                        "name": str(entry.get("name") or ""),
+                        "version": str(entry.get("version") or ""),
+                        "license": str(entry.get("license") or ""),
+                        "source": str(entry.get("source") or ""),
+                        "text": combined[:4000],
+                    }
+                )
+        except Exception:
+            plugin_notices = []
+    if not plugin_notices:
+        lic = host.plugin_dir / "LICENSE"
+        if lic.is_file():
+            plugin_notices.append(
+                {
+                    "id": "project",
+                    "name": "Keyboard Buddy",
+                    "version": PLUGIN_VERSION,
+                    "license": "BSD-3-Clause",
+                    "source": "https://github.com/ZacharyQin/keyboard-buddy",
+                    "text": lic.read_text(encoding="utf-8", errors="replace")[:4000],
+                }
+            )
+    return {
+        "pluginNotices": plugin_notices,
+        "repositories": [
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "license": r["license"],
+                "url": r["url"],
+            }
+            for r in repos
+        ],
+        "runtimeFiles": runtime_files,
+    }

@@ -6,19 +6,19 @@ import {
   computeCoordinateScales,
   computeImeInvariantTrackpadY,
   computeTrackpadSpanRatio,
-  DualPadSwipeCapture,
   ENGLISH_EXTENDED_LONG_PRESS_MS,
   EXTENDED_LONG_PRESS_MS,
-  SoftTriggerArbitrator,
-  TrackpadDirectMapper,
   isPinyinKeyboardLayout,
   isSensitiveInputContext,
-  NativeTouchCapture,
   normalizePadButtonArgs,
   projectTrackpadAnalog,
   refreshSwipeGeometryIfMoved,
+  SoftTriggerArbitrator,
   TRACKPAD_POPUP_BREAKOUT_RAW_Y,
-} from "../src/swipe/native-osk.ts";
+  TrackpadDirectMapper,
+} from "../src/osk-core/index.ts";
+import { DualPadSwipeCapture } from "../src/swipe/dual-pad-capture.ts";
+import { NativeTouchCapture } from "../src/swipe/touch-capture.ts";
 
 function makeGeometry(touchScale = 1) {
   const rows = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];

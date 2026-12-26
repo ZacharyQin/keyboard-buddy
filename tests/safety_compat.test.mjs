@@ -11,8 +11,8 @@ import {
   OskSafetyFuse,
   probePassiveFocusContract,
   probeTrackpadPipelineContract,
-} from "../src/swipe/safety-contract.ts";
-import { SoftTriggerArbitrator } from "../src/swipe/native-osk.ts";
+} from "../src/osk-core/safety-contract.ts";
+import { SoftTriggerArbitrator } from "../src/osk-core/index.ts";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -91,7 +91,7 @@ test("Gate 1 [Host Non-Bricking Static Audit]: zero Steam/OS system file writes,
       );
     }
 
-    if (rel.startsWith("src/") && rel !== "src/swipe/safety-contract.ts") {
+    if (rel.startsWith("src/") && rel !== "src/osk-core/safety-contract.ts") {
       assert.equal(
         /\.Dispatch\s*=(?!=)/.test(stripped),
         false,

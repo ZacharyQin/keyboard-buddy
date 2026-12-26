@@ -1,6 +1,6 @@
 import type { CaptureFeedback, TracePoint } from "./feedback.ts";
-import { EXTENDED_LONG_PRESS_MS, VZ_TOUCH, type InputTrace, type KeyboardBinding } from "./fiber-probe.ts";
-import { refreshSwipeGeometryIfMoved, type KeyGeometry, type SwipeGeometry } from "./geometry-extractor.ts";
+import { EXTENDED_LONG_PRESS_MS, VZ_TOUCH, type InputTrace, type KeyboardBinding } from "../osk-core/fiber-probe.ts";
+import { refreshSwipeGeometryIfMoved, type KeyGeometry, type SwipeGeometry } from "../osk-core/geometry-extractor.ts";
 import {
   acquireLongPressDelayHook,
   findExtendedPopupElement,
@@ -10,7 +10,7 @@ import {
   purgeLongPressSlots,
   purgeNativeTouchState,
   resolvePopupElementAt,
-} from "./long-press-popup.ts";
+} from "../osk-core/long-press-popup.ts";
 
 export interface TouchCaptureOptions {
   feedback?: CaptureFeedback | (() => CaptureFeedback | undefined);

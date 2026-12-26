@@ -3,13 +3,14 @@ import { staticClasses } from "@decky/ui";
 import { useEffect } from "react";
 import { FaKeyboard } from "react-icons/fa";
 import { OskAppearanceController, registerAppearanceController } from "./appearance/OskAppearanceController.ts";
+import { SpaceCursorController } from "./cursor/SpaceCursorController.ts";
 import { kbApp } from "./effect/live.ts";
 import { closeScopeSync, makeCloseableScope, registerScopeFinalizer } from "./effect/services.ts";
 import { MANAGER_ROUTE } from "./navigation.ts";
 import { ManagerPage } from "./pages/ManagerPage.tsx";
 import { QuickPanel } from "./qam/QuickPanel.tsx";
 import { InputCoordinator, registerInputCoordinator } from "./swipe/InputCoordinator.ts";
-import { VoiceAndCursorController } from "./swipe/voice-cursor-controller.ts";
+import { VoiceController } from "./voice/VoiceController.ts";
 
 function FullPageRoute() {
   useEffect(() => {
@@ -41,9 +42,14 @@ export default definePlugin(() => {
     inputCoordinator.dispose();
   });
 
-  const voiceCursorController = new VoiceAndCursorController(kbApp);
+  const voiceController = new VoiceController(kbApp);
   registerScopeFinalizer(pluginScope, () => {
-    voiceCursorController.dispose();
+    voiceController.dispose();
+  });
+
+  const spaceCursorController = new SpaceCursorController();
+  registerScopeFinalizer(pluginScope, () => {
+    spaceCursorController.dispose();
   });
 
   const appearanceController = new OskAppearanceController();
@@ -55,8 +61,9 @@ export default definePlugin(() => {
 
   const unsubState = kbApp.subscribeEffectiveState((state) => {
     inputCoordinator.setState(state);
+    voiceController.setState(state);
+    spaceCursorController.setState(state);
     appearanceController.setState(state);
-    voiceCursorController.setState(state);
   });
   registerScopeFinalizer(pluginScope, unsubState);
 
