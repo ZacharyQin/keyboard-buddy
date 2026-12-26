@@ -1,9 +1,13 @@
 fn main() {
     println!("cargo:rerun-if-changed=csrc/kb_swipe_ctc.c");
     println!("cargo:rerun-if-changed=csrc/kb_ptrie.c");
+    println!("cargo:rerun-if-changed=csrc/para_shim.c");
+    println!("cargo:rerun-if-changed=csrc/c-api.h");
     cc::Build::new()
         .file("csrc/kb_swipe_ctc.c")
         .file("csrc/kb_ptrie.c")
+        .file("csrc/para_shim.c")
+        .include("csrc")
         .flag("-std=c11")
         .flag("-O3")
         .flag("-mavx2")
@@ -12,4 +16,5 @@ fn main() {
         .flag("-fno-trapping-math")
         .flag("-Wno-unused-parameter")
         .compile("kb_swipe_native");
+    println!("cargo:rustc-link-lib=dl");
 }

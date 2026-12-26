@@ -135,5 +135,53 @@ class FeatureGateStateMachineTests(unittest.TestCase):
                 asyncio.run(plugin._unload())
 
 
+    def test_update_repo_preserves_active_selection_and_redeploys_only_active(self) -> None:
+        import asyncio
+        from unittest.mock import patch
+        from keyboard_buddy import rpc_lexicon
+        from keyboard_buddy.paths import KBPaths, save_state
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root_d = Path(td)
+            paths = KBPaths.resolve(root_d / "data")
+            paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+            paths.librime_so.write_bytes(b"ELF")
+            (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
+            (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list: []\n", encoding="utf-8")
+            (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
+            (paths.repos_dir / "rime-frost").mkdir(parents=True, exist_ok=True)
+            save_state(paths, {"enabled": True, "activeRepoId": "rime-ice", "activeSchema": "rime_ice", "enabledAddons": []})
+
+            calls: list[str] = []
+
+            class DummyLock:
+                async def __aenter__(self): return None
+                async def __aexit__(self, *a): return False
+
+            class DummyHost:
+                plugin_dir = Path(__file__).resolve().parents[1]
+                def lock(self): return DummyLock()
+                def paths(self): return paths
+                def set_task(self, *a): pass
+                async def pause_core_before_rime_deploy(self, p): calls.append("pause")
+                async def reconcile_ibus(self, p, force_restart=False): calls.append("reconcile")
+
+            async def fake_worker(fn, *args):
+                calls.append(fn.__name__)
+                if fn.__name__ == "download_repo":
+                    self.assertTrue(args[-1], "update_repo must pass prefer_upstream=True")
+                return {}
+
+            with patch.object(rpc_lexicon, "run_ephemeral_worker", side_effect=fake_worker):
+                # 1. Updating inactive schema does NOT hijack activeRepoId and skips unnecessary redeploy
+                asyncio.run(rpc_lexicon.update_repo(DummyHost(), "rime-frost"))
+                self.assertEqual(calls, ["download_repo"])
+                # 2. Updating active schema triggers full redeploy & reconcile while preserving activeRepoId
+                calls.clear()
+                asyncio.run(rpc_lexicon.update_repo(DummyHost(), "rime-ice"))
+                self.assertEqual(calls, ["download_repo", "pause", "assemble_rime_workspace", "run_rime_deploy_subprocess", "reconcile"])
+
+
 if __name__ == "__main__":
     unittest.main()

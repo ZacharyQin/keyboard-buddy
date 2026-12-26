@@ -280,7 +280,7 @@ export function SimulatedOskPreview({
   useEffect(() => {
     if (!hasVoiceStudio) return;
     const unsub = kbApp.subscribeVoiceState((evt) => {
-      if (!evt.stageOnly && !stageVoiceActiveRef.current) return;
+      if (evt.telemetryOnly || (!evt.stageOnly && !stageVoiceActiveRef.current)) return;
       clearVoiceDemoTimers(false);
       voiceRendererRef.current?.onVoiceEvent(evt, Boolean(voiceStudio?.waveformEnabled));
       if (evt.phase === "committed") {

@@ -398,6 +398,7 @@ pub fn normalize_voice_text_for_context(raw: &str, ctx: VoiceInputContext) -> St
     }
 }
 
+#[allow(dead_code)]
 type OfflineCreateFn = unsafe extern "C" fn(*const u8, usize, usize) -> *mut c_void;
 type OfflineDestroyFn = unsafe extern "C" fn(*mut c_void);
 type OfflineTranscribeFn = unsafe extern "C" fn(*const c_void, *const i16, usize, *mut u8, usize) -> isize;
@@ -405,6 +406,7 @@ type OfflineTranscribeExFn =
     unsafe extern "C" fn(*const c_void, *const i16, usize, u32, *mut u8, usize) -> isize;
 type OfflineSelfTestFn = unsafe extern "C" fn(*const c_void, *mut u8, usize) -> isize;
 
+#[allow(dead_code)]
 struct OfflineVoiceRuntime {
     bundle_dir: PathBuf,
     so_stamp: (i64, i64),
@@ -433,6 +435,7 @@ impl Drop for OfflineVoiceRuntime {
     }
 }
 
+#[allow(dead_code)]
 impl OfflineVoiceRuntime {
     fn load(bundle_dir: &Path) -> Result<Self, String> {
         let so_path = bundle_dir.join("libkb_voice_offline.so");
@@ -592,6 +595,7 @@ impl OfflineVoiceRuntime {
     }
 }
 
+#[allow(dead_code)]
 fn with_offline_runtime<T, F>(
     slot: &Mutex<Option<OfflineVoiceRuntime>>,
     paths: &KBPaths,
@@ -1560,10 +1564,15 @@ pub enum VoiceWorkerEvent {
         session_id: u64,
         duration_ms: u64,
     },
+    OfflineTelemetry {
+        session_id: u64,
+        pipeline: Value,
+    },
     Completed {
         session_id: u64,
         text: String,
         latency_ms: u64,
+        offline_pipeline: Option<Value>,
     },
     Error {
         session_id: u64,
@@ -1571,6 +1580,7 @@ pub enum VoiceWorkerEvent {
     },
     Idle {
         session_id: u64,
+        offline_pipeline: Option<Value>,
     },
 }
 
@@ -1585,6 +1595,7 @@ pub struct VoiceEngine {
     wake_write_fd: c_int,
     queue: Arc<Mutex<Vec<VoiceWorkerEvent>>>,
     offline_rt: Arc<Mutex<Option<OfflineVoiceRuntime>>>,
+    para_prewarm: crate::offline_voice::ParaPrewarmSlot,
     next_session_id: AtomicU64,
     active: Option<ActiveSessionControl>,
     pub phase: &'static str,
@@ -1620,6 +1631,7 @@ impl VoiceEngine {
             wake_write_fd: fds[1],
             queue: Arc::new(Mutex::new(Vec::new())),
             offline_rt: Arc::new(Mutex::new(None)),
+            para_prewarm: Arc::new(Mutex::new(None)),
             next_session_id: AtomicU64::new(1),
             active: None,
             phase: "idle",
@@ -1660,14 +1672,15 @@ impl VoiceEngine {
                         self.phase = "listening";
                     }
                 }
-                VoiceWorkerEvent::Transcribing { session_id, .. } => {
-                    if *session_id >= self.current_session_id {
+                VoiceWorkerEvent::Transcribing { session_id, .. }
+                | VoiceWorkerEvent::OfflineTelemetry { session_id, .. } => {
+                    if *session_id >= self.current_session_id && self.phase != "idle" {
                         self.phase = "transcribing";
                     }
                 }
                 VoiceWorkerEvent::Completed { session_id, .. }
                 | VoiceWorkerEvent::Error { session_id, .. }
-                | VoiceWorkerEvent::Idle { session_id } => {
+                | VoiceWorkerEvent::Idle { session_id, .. } => {
                     if *session_id >= self.current_session_id {
                         self.phase = "idle";
                         if self.active.as_ref().map(|a| a.session_id) == Some(*session_id) {
@@ -1678,6 +1691,10 @@ impl VoiceEngine {
             }
         }
         events
+    }
+
+    pub fn para_prewarm_handle(&self) -> crate::offline_voice::ParaPrewarmSlot {
+        Arc::clone(&self.para_prewarm)
     }
 
     pub fn is_stage_session(&self, session_id: u64) -> bool {
@@ -1734,7 +1751,15 @@ impl VoiceEngine {
         });
 
         let queue = Arc::clone(&self.queue);
-        let offline_slot = Arc::clone(&self.offline_rt);
+        let _offline_slot = Arc::clone(&self.offline_rt);
+        let para_prewarm = Arc::clone(&self.para_prewarm);
+        if cfg.mode == "local" {
+            crate::offline_voice::spawn_para_prewarm(
+                Arc::clone(&para_prewarm),
+                offline_voice_bundle_dir(paths),
+                Arc::clone(&cancel_flag),
+            );
+        }
         let paths_clone = paths.clone();
         let wake_w = self.wake_write_fd;
         let runtime_dir = paths.ibus_socket_dir();
@@ -1850,7 +1875,11 @@ impl VoiceEngine {
 
             let audio_ms = ((captured.len() as u64) * 1000) / (VOICE_SAMPLE_RATE as u64);
             if cancel_flag.load(Ordering::Relaxed) || audio_ms < VOICE_MIN_DURATION_MS {
-                push_ev(VoiceWorkerEvent::Idle { session_id: sid });
+                crate::offline_voice::clear_prewarm_slot(&para_prewarm);
+                push_ev(VoiceWorkerEvent::Idle {
+                    session_id: sid,
+                    offline_pipeline: None,
+                });
                 return;
             }
 
@@ -1867,16 +1896,38 @@ impl VoiceEngine {
             };
 
             let t_req = Instant::now();
+            let mut final_offline_snap: Option<Value> = None;
             let raw_result = if cfg.mode == "local" {
                 unsafe {
                     let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
                 }
                 let skip_punc = input_ctx.skips_offline_punc();
-                let res = with_offline_runtime(&offline_slot, &paths_clone, |rt| {
-                    rt.transcribe_pcm16(&captured, skip_punc)
-                });
+                let bdir = offline_voice_bundle_dir(&paths_clone);
+                let mut emit_stage = |snap: Value| {
+                    push_ev(VoiceWorkerEvent::OfflineTelemetry {
+                        session_id: sid,
+                        pipeline: snap,
+                    });
+                };
+                let res = crate::offline_voice::execute_offline_5stage_pipeline(
+                    &bdir,
+                    &para_prewarm,
+                    &captured,
+                    skip_punc,
+                    false,
+                    &mut emit_stage,
+                );
                 drop(captured);
-                res
+                match res {
+                    Ok((txt, snap)) => {
+                        final_offline_snap = Some(snap);
+                        Ok(txt)
+                    }
+                    Err(e) => {
+                        crate::offline_voice::clear_prewarm_slot(&para_prewarm);
+                        Err(e)
+                    }
+                }
             } else {
                 drop(captured);
                 let wav_ref = dev_wav.as_deref().unwrap_or(&[]);
@@ -1905,6 +1956,7 @@ impl VoiceEngine {
                         session_id: sid,
                         text,
                         latency_ms,
+                        offline_pipeline: final_offline_snap,
                     });
                 }
                 Err(err) => {
@@ -1927,21 +1979,62 @@ impl VoiceEngine {
     pub fn on_reload_state(&self, paths: &KBPaths) {
         let cfg = ResolvedVoiceConfig::load(paths, None);
         let ready = is_offline_voice_bundle_ready(paths);
-        let bdir = offline_voice_bundle_dir(paths);
+        if cfg.mode != "local" || !ready {
+            crate::offline_voice::clear_prewarm_slot(&self.para_prewarm);
+        }
         if let Ok(mut guard) = self.offline_rt.try_lock() {
-            let should_drop = cfg.mode != "local"
-                || !ready
-                || guard.as_ref().map(|rt| !rt.matches(&bdir)).unwrap_or(false);
-            if should_drop {
-                *guard = None;
-            }
+            *guard = None;
         }
     }
 
     pub fn test_offline_workflow(&self, paths: &KBPaths) -> Value {
+        self.test_offline_workflow_with_telemetry(paths, &mut |_| {})
+    }
+
+    pub fn test_offline_workflow_with_telemetry(
+        &self,
+        paths: &KBPaths,
+        on_telemetry: &mut dyn FnMut(Value),
+    ) -> Value {
+        if !is_offline_voice_bundle_ready(paths) {
+            return json!({
+                "ok": false,
+                "status": 0,
+                "latencyMs": 0,
+                "message": "本地离线语音工作流尚未下载安装",
+                "models": [],
+            });
+        }
+        let bdir = offline_voice_bundle_dir(paths);
+        let mut synth = vec![0i16; 6400];
+        for (i, slot) in synth.iter_mut().enumerate() {
+            let ph = (i as f32) * 0.095;
+            *slot = ((ph.sin() * 0.6 + (ph * 2.1).cos() * 0.4) * 3200.0) as i16;
+        }
         let t0 = Instant::now();
-        match with_offline_runtime(&self.offline_rt, paths, |rt| rt.run_self_test()) {
-            Ok(val) => val,
+        match crate::offline_voice::execute_offline_5stage_pipeline(
+            &bdir,
+            &self.para_prewarm,
+            &synth,
+            false,
+            true,
+            on_telemetry,
+        ) {
+            Ok((sample_out, snap)) => {
+                let total_ms = snap
+                    .get("totalDurationMs")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| t0.elapsed().as_millis() as f64)
+                    .round() as u64;
+                json!({
+                    "ok": true,
+                    "status": 200,
+                    "latencyMs": total_ms,
+                    "message": format!("本地离线语音自检通过（推理耗时 {total_ms} ms，内存已释放）：{sample_out}"),
+                    "sampleOut": sample_out,
+                    "offlinePipeline": snap,
+                })
+            }
             Err(err) => json!({
                 "ok": false,
                 "status": 0,
@@ -1961,6 +2054,7 @@ impl VoiceEngine {
     }
 
     pub fn cancel_session(&mut self) -> Value {
+        crate::offline_voice::clear_prewarm_slot(&self.para_prewarm);
         if let Some(act) = self.active.take() {
             act.cancel_flag.store(true, Ordering::Relaxed);
             act.stop_flag.store(true, Ordering::Relaxed);

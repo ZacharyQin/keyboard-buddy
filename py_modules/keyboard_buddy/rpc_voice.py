@@ -205,7 +205,7 @@ async def test_voice_connection(host: HostContext, override: dict[str, Any] | No
     cmd: dict[str, Any] = {"action": "voice_test"}
     if isinstance(override, dict) and override:
         cmd["override"] = override
-    res = await host.call_core_ipc(paths, cmd, 9.0)
+    res = await host.call_core_ipc(paths, cmd, 15.0)
     if not res.get("ok") and "status" not in res:
         return {"ok": False, "status": 0, "latencyMs": 0, "message": str(res.get("error") or "Native core daemon is not running"), "models": []}
     return res

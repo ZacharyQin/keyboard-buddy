@@ -84,7 +84,6 @@ class Plugin:
             "voice": rpc_voice.normalize_voice_state(paths, st),
             "cursor": rpc_cursor.normalize_cursor_state(st),
         }
-
     # --- Domain 1: Lexicon & Rime ---
     async def set_cdn_base_url(self, cdn_base_url: str) -> dict[str, Any]:
         await rpc_lexicon.set_cdn_base_url(self._host, cdn_base_url)
@@ -122,6 +121,10 @@ class Plugin:
         await rpc_lexicon.activate_repo(self._host, repo_id, enabled)
         return await self.get_state()
 
+    async def update_repo(self, repo_id: str) -> dict[str, Any]:
+        await rpc_lexicon.update_repo(self._host, repo_id)
+        return await self.get_state()
+
     async def uninstall_repo(self, repo_id: str) -> dict[str, Any]:
         await rpc_lexicon.uninstall_repo(self._host, repo_id)
         return await self.get_state()
@@ -144,7 +147,6 @@ class Plugin:
 
     async def get_licenses(self) -> dict[str, Any]:
         return await rpc_lexicon.get_licenses(self._host)
-
     # --- Domain 2: Swipe & Opt-in Bundles ---
     async def set_bundle_enabled(self, bundle_id: str, enabled: bool = True) -> dict[str, Any]:
         await rpc_swipe.set_bundle_enabled(self._host, bundle_id, enabled)
@@ -193,7 +195,6 @@ class Plugin:
 
     async def ibus_clear_composition(self) -> dict[str, Any]:
         return await rpc_swipe.ibus_clear_composition(self._host)
-
     # --- Domain 3: Appearance, Wallpapers & Neptune Soft-Trigger Watch ---
     async def set_appearance_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         await rpc_appearance.set_appearance_config(self._host, patch)
@@ -212,7 +213,6 @@ class Plugin:
 
     async def set_trigger_watch(self, active: bool, threshold_pct: int | None = None) -> dict[str, Any]:
         return await rpc_appearance.set_trigger_watch(self._host, active, threshold_pct)
-
     # --- Domain 4: Voice Dictation ---
     async def set_voice_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         await rpc_voice.set_voice_config(self._host, patch)
@@ -236,12 +236,10 @@ class Plugin:
 
     async def voice_cancel(self) -> dict[str, Any]:
         return await rpc_voice.voice_cancel(self._host)
-
     # --- Domain 5: Spacebar Cursor ---
     async def set_cursor_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         await rpc_cursor.set_cursor_config(self._host, patch)
         return await self.get_state()
-
     # --- Domain 6: LAN Phone QR Real-Time Companion Input ---
     async def lan_input_start(self, ttl_seconds: int = 600, locale: str = "zh-cn", bind_local_only: bool = False) -> dict[str, Any]:
         return await rpc_lan.lan_input_start(self._host, ttl_seconds, locale, bind_local_only)

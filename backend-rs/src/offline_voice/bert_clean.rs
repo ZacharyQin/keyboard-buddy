@@ -1,0 +1,1472 @@
+#![allow(unsafe_op_in_unsafe_fn, dead_code)]
+//! Native zero-RssAnon speech cleanup engine:
+//! - `lexicon.aicl` (14.4 MiB mmap): MIT jieba + Steam/Tech lexicon words, pypinyin graph, prefix2, homophone_2
+//! - `bert_mlm.aicb` (113.8 MiB mmap): 12-layer INT8 BERT (`aic-bert-2026`) with sparse-MASK scoring
+//! - `firered_punc.aicb` (97.6 MiB lazy mmap): 12-layer INT8 BERT (`FireRedPunc`) for unpunctuated text
+
+use super::simd::{
+    dot_f32, dot_i8_1x1, exact_gelu, qgemm_per_row, quantize_one_row, quantize_rows,
+};
+use super::mmap::Mmap;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const PROTECTED_CHARS: &str =
+    "零〇一二三四五六七八九十百千万亿两不没无未别勿禁否非莫甭他她它的得地在再做作和或也了过是着这那就有我你";
+const CLAUSE_MARKS: &[char] = &['，', '。', '！', '？', '、', '；', '：', ',', '.', '!', '?', ';', ':'];
+const PUNC_TAGS: &[&str] = &["", "，", "。", "？", "！"];
+
+#[inline]
+fn is_han(ch: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&ch)
+}
+
+#[inline]
+fn is_protected(ch: char) -> bool {
+    PROTECTED_CHARS.contains(ch)
+}
+
+#[inline]
+fn align_up(pos: usize, a: usize) -> usize {
+    (pos + (a - 1)) & !(a - 1)
+}
+
+// ---------------------------------------------------------------------------
+// 1. mmap Lexicon (.aicl)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WordEntry {
+    key: [u16; 6],
+    freq: u32,
+}
+
+pub struct Lexicon {
+    mmap: Mmap,
+    num_sounds: usize,
+    num_words: usize,
+    num_prefix2: usize,
+    num_homo2_groups: usize,
+    off_han_sounds: usize,
+    off_adj: usize,
+    off_phon_offsets: usize,
+    off_phon_cands: usize,
+    off_words: usize,
+    off_prefix2: usize,
+    off_homo2_groups: usize,
+    off_homo2_items: usize,
+    vocab_index: HashMap<String, u16>,
+    pub cls_id: u16,
+    pub sep_id: u16,
+    pub mask_id: u16,
+    pub unk_id: u16,
+}
+
+impl Lexicon {
+    pub fn load(path: &Path) -> Result<Arc<Self>, String> {
+        let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mmap = unsafe { Mmap::map(&f).map_err(|e| format!("mmap aicl: {e}"))? };
+        if mmap.len() < 64 || &mmap[..8] != b"AICL\x01\x00\x00\x00" {
+            return Err("Invalid AICL header".into());
+        }
+        let rd_u32 = |off: usize| -> usize {
+            u32::from_le_bytes(mmap[off..off + 4].try_into().unwrap()) as usize
+        };
+        let vocab_size = rd_u32(8);
+        let num_sounds = rd_u32(12);
+        let num_words = rd_u32(16);
+        let num_prefix2 = rd_u32(20);
+        let num_homo2_groups = rd_u32(24);
+        let num_homo2_items = rd_u32(28);
+        let num_phon_cands = rd_u32(32);
+        let vocab_blob_len = rd_u32(36);
+
+        let mut cur = 64usize;
+        let mut take_sec = |bytes: usize| -> Result<usize, String> {
+            cur = align_up(cur, 8);
+            let off = cur;
+            if off + bytes > mmap.len() {
+                return Err("Truncated AICL section".into());
+            }
+            cur += bytes;
+            Ok(off)
+        };
+
+        let off_han_sounds = take_sec(20992 * 2)?;
+        let off_adj = take_sec(num_sounds * num_sounds)?;
+        let off_phon_offsets = take_sec((num_sounds + 1) * 4)?;
+        let off_phon_cands = take_sec(num_phon_cands * 4)?;
+        let off_words = take_sec(num_words * std::mem::size_of::<WordEntry>())?;
+        let off_prefix2 = take_sec(num_prefix2 * 4)?;
+        let off_homo2_groups = take_sec(num_homo2_groups * 12)?;
+        let off_homo2_items = take_sec(num_homo2_items * 8)?;
+        let off_vocab_offsets = take_sec((vocab_size + 1) * 4)?;
+        let off_vocab_blob = take_sec(vocab_blob_len)?;
+
+        let v_offs = unsafe {
+            std::slice::from_raw_parts(
+                mmap.as_ptr().add(off_vocab_offsets) as *const u32,
+                vocab_size + 1,
+            )
+        };
+        let v_blob = &mmap[off_vocab_blob..off_vocab_blob + vocab_blob_len];
+        let mut vocab_index = HashMap::with_capacity(vocab_size);
+        for i in 0..vocab_size {
+            let s = v_offs[i] as usize;
+            let e = v_offs[i + 1] as usize;
+            if let Ok(tok) = std::str::from_utf8(&v_blob[s..e]) {
+                vocab_index.insert(tok.to_string(), i as u16);
+            }
+        }
+        let cls_id = *vocab_index.get("[CLS]").ok_or("missing [CLS]")?;
+        let sep_id = *vocab_index.get("[SEP]").ok_or("missing [SEP]")?;
+        let mask_id = *vocab_index.get("[MASK]").ok_or("missing [MASK]")?;
+        let unk_id = *vocab_index.get("[UNK]").ok_or("missing [UNK]")?;
+
+        Ok(Arc::new(Self {
+            mmap,
+            num_sounds,
+            num_words,
+            num_prefix2,
+            num_homo2_groups,
+            off_han_sounds,
+            off_adj,
+            off_phon_offsets,
+            off_phon_cands,
+            off_words,
+            off_prefix2,
+            off_homo2_groups,
+            off_homo2_items,
+            vocab_index,
+            cls_id,
+            sep_id,
+            mask_id,
+            unk_id,
+        }))
+    }
+
+    #[inline]
+    pub fn token_id(&self, tok_lower: &str) -> u16 {
+        self.vocab_index
+            .get(tok_lower)
+            .copied()
+            .unwrap_or(self.unk_id)
+    }
+
+    #[inline]
+    pub fn contains_vocab(&self, tok_lower: &str) -> bool {
+        self.vocab_index.contains_key(tok_lower)
+    }
+
+    #[inline]
+    fn sound_id(&self, ch: char) -> Option<usize> {
+        if !is_han(ch) {
+            return None;
+        }
+        let arr = unsafe {
+            std::slice::from_raw_parts(self.mmap.as_ptr().add(self.off_han_sounds) as *const u16, 20992)
+        };
+        let sid = arr[(ch as usize) - 0x4E00];
+        if sid == 0xFFFF { None } else { Some(sid as usize) }
+    }
+
+    pub fn phonetic_candidates(&self, old_ch: char, out: &mut Vec<(u16, char)>) {
+        out.clear();
+        let Some(s1) = self.sound_id(old_ch) else {
+            return;
+        };
+        let adj = &self.mmap[self.off_adj..self.off_adj + self.num_sounds * self.num_sounds];
+        let offs = unsafe {
+            std::slice::from_raw_parts(
+                self.mmap.as_ptr().add(self.off_phon_offsets) as *const u32,
+                self.num_sounds + 1,
+            )
+        };
+        let total_cands = offs[self.num_sounds] as usize;
+        let cands = unsafe {
+            std::slice::from_raw_parts(
+                self.mmap.as_ptr().add(self.off_phon_cands) as *const [u16; 2],
+                total_cands,
+            )
+        };
+        let old_cp = old_ch as u16;
+        let row = &adj[s1 * self.num_sounds..(s1 + 1) * self.num_sounds];
+        for (s2, &flag) in row.iter().enumerate() {
+            if flag != 0 {
+                let start = offs[s2] as usize;
+                let end = offs[s2 + 1] as usize;
+                for &[vid, cp] in &cands[start..end] {
+                    if cp != old_cp {
+                        if let Some(ch) = char::from_u32(cp as u32) {
+                            out.push((vid, ch));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn word_freq(&self, slice: &[char]) -> u32 {
+        let len = slice.len();
+        if !(2..=5).contains(&len) {
+            return 0;
+        }
+        let mut k6 = [0u16; 6];
+        k6[0] = len as u16;
+        for (i, &ch) in slice.iter().enumerate() {
+            let cp = ch as u32;
+            if cp > 0xFFFF {
+                return 0;
+            }
+            k6[i + 1] = cp as u16;
+        }
+        let words = unsafe {
+            std::slice::from_raw_parts(
+                self.mmap.as_ptr().add(self.off_words) as *const WordEntry,
+                self.num_words,
+            )
+        };
+        match words.binary_search_by(|e| e.key.cmp(&k6)) {
+            Ok(idx) => words[idx].freq,
+            Err(_) => 0,
+        }
+    }
+
+    pub fn best_word_freq(&self, chars: &[char], pos: usize) -> u32 {
+        let n_chars = chars.len();
+        let mut best = 0u32;
+        for n in 2..=5 {
+            if n > n_chars {
+                continue;
+            }
+            let start_lo = pos.saturating_sub(n - 1);
+            let start_hi = pos.min(n_chars - n);
+            for i in start_lo..=start_hi {
+                let f = self.word_freq(&chars[i..i + n]);
+                if f > best {
+                    best = f;
+                }
+            }
+        }
+        best
+    }
+
+    #[inline]
+    pub fn is_known(&self, chars: &[char], pos: usize) -> bool {
+        self.best_word_freq(chars, pos) > 0
+    }
+
+    #[inline]
+    pub fn has_prefix2(&self, c0: char, c1: char) -> bool {
+        let (u0, u1) = (c0 as u32, c1 as u32);
+        if u0 > 0xFFFF || u1 > 0xFFFF {
+            return false;
+        }
+        let key = (u0 << 16) | u1;
+        let arr = unsafe {
+            std::slice::from_raw_parts(
+                self.mmap.as_ptr().add(self.off_prefix2) as *const u32,
+                self.num_prefix2,
+            )
+        };
+        arr.binary_search(&key).is_ok()
+    }
+
+    pub fn homo2_alternatives(&self, c0: char, c1: char) -> Option<&[[u16; 4]]> {
+        let s0 = self.sound_id(c0)? as u32;
+        let s1 = self.sound_id(c1)? as u32;
+        let sig = (s0 << 16) | s1;
+        let groups = unsafe {
+            std::slice::from_raw_parts(
+                self.mmap.as_ptr().add(self.off_homo2_groups) as *const [u32; 3],
+                self.num_homo2_groups,
+            )
+        };
+        let idx = groups.binary_search_by_key(&sig, |g| g[0]).ok()?;
+        let start = groups[idx][1] as usize;
+        let end = groups[idx][2] as usize;
+        let items = unsafe {
+            std::slice::from_raw_parts(
+                self.mmap.as_ptr().add(self.off_homo2_items) as *const [u16; 4],
+                end,
+            )
+        };
+        let sub = &items[start..end];
+        let (u0, u1) = (c0 as u16, c1 as u16);
+        if sub.iter().any(|it| it[0] == u0 && it[1] == u1) {
+            Some(sub)
+        } else {
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. mmap INT8 12-Layer Post-Norm BERT (.aicb)
+// ---------------------------------------------------------------------------
+
+const BERT_D: usize = 768;
+const BERT_HEADS: usize = 12;
+const BERT_HD: usize = BERT_D / BERT_HEADS;
+const BERT_FF: usize = 3072;
+
+#[derive(Clone, Copy)]
+struct QLinOff {
+    w_off: usize,
+    s_off: usize,
+    b_off: usize,
+    rows: usize,
+    cols: usize,
+}
+
+struct BertLayerOff {
+    wq: QLinOff,
+    wk: QLinOff,
+    wv: QLinOff,
+    wo: QLinOff,
+    ff1: QLinOff,
+    ff2: QLinOff,
+    attn_ln_w: usize,
+    attn_ln_b: usize,
+    out_ln_w: usize,
+    out_ln_b: usize,
+}
+
+enum BertHeadOff {
+    Mlm {
+        trans: QLinOff,
+        ln_w: usize,
+        ln_b: usize,
+        decoder: QLinOff,
+    },
+    Punc {
+        classifier: QLinOff,
+    },
+}
+
+pub struct BertModel {
+    mmap: Mmap,
+    vocab_size: usize,
+    max_pos: usize,
+    w_emb_off: usize,
+    p_emb_off: usize,
+    t_emb_off: usize,
+    w_emb_s: f32,
+    p_emb_s: f32,
+    t_emb_s: f32,
+    w_emb_z: f32,
+    p_emb_z: f32,
+    t_emb_z: f32,
+    emb_ln_w: usize,
+    emb_ln_b: usize,
+    layers: Vec<BertLayerOff>,
+    head: BertHeadOff,
+}
+
+impl BertModel {
+    pub fn load(path: &Path) -> Result<Arc<Self>, String> {
+        let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mmap = unsafe { Mmap::map(&f).map_err(|e| format!("mmap aicb: {e}"))? };
+        if mmap.len() < 64 || &mmap[..8] != b"AICB\x01\x00\x00\x00" {
+            return Err("Invalid AICB header".into());
+        }
+        let rd_u32 = |o: usize| u32::from_le_bytes(mmap[o..o + 4].try_into().unwrap()) as usize;
+        let rd_f32 = |o: usize| f32::from_le_bytes(mmap[o..o + 4].try_into().unwrap());
+
+        let kind = rd_u32(8);
+        let vocab_size = rd_u32(12);
+        let max_pos = rd_u32(16);
+        let type_vocab = rd_u32(20);
+        let d_model = rd_u32(24);
+        let n_heads = rd_u32(28);
+        let d_ff = rd_u32(32);
+        let n_layers = rd_u32(36);
+        let out_dim = rd_u32(40);
+        if d_model != BERT_D || n_heads != BERT_HEADS || d_ff != BERT_FF {
+            return Err("Unexpected BERT dimensions".into());
+        }
+        let w_emb_s = rd_f32(44);
+        let p_emb_s = rd_f32(48);
+        let t_emb_s = rd_f32(52);
+        let w_emb_z = mmap[56] as f32;
+        let p_emb_z = mmap[57] as f32;
+        let t_emb_z = mmap[58] as f32;
+
+        let mut cur = 64usize;
+        let take_blk = |cur: &mut usize, bytes: usize, len: usize| -> Result<usize, String> {
+            *cur = align_up(*cur, 64);
+            let off = *cur;
+            if off + bytes > len {
+                return Err("Truncated AICB file".into());
+            }
+            *cur += bytes;
+            Ok(off)
+        };
+        let take_qlin =
+            |cur: &mut usize, rows: usize, cols: usize, len: usize| -> Result<QLinOff, String> {
+                let w_off = take_blk(cur, rows * cols, len)?;
+                let s_off = take_blk(cur, rows * 4, len)?;
+                let b_off = take_blk(cur, rows * 4, len)?;
+                Ok(QLinOff {
+                    w_off,
+                    s_off,
+                    b_off,
+                    rows,
+                    cols,
+                })
+            };
+
+        let total = mmap.len();
+        let w_emb_off = take_blk(&mut cur, vocab_size * BERT_D, total)?;
+        let p_emb_off = take_blk(&mut cur, max_pos * BERT_D, total)?;
+        let t_emb_off = take_blk(&mut cur, type_vocab * BERT_D, total)?;
+        let emb_ln_w = take_blk(&mut cur, BERT_D * 4, total)?;
+        let emb_ln_b = take_blk(&mut cur, BERT_D * 4, total)?;
+
+        let mut layers = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            let wq = take_qlin(&mut cur, BERT_D, BERT_D, total)?;
+            let wk = take_qlin(&mut cur, BERT_D, BERT_D, total)?;
+            let wv = take_qlin(&mut cur, BERT_D, BERT_D, total)?;
+            let wo = take_qlin(&mut cur, BERT_D, BERT_D, total)?;
+            let ff1 = take_qlin(&mut cur, BERT_FF, BERT_D, total)?;
+            let ff2 = take_qlin(&mut cur, BERT_D, BERT_FF, total)?;
+            let attn_ln_w = take_blk(&mut cur, BERT_D * 4, total)?;
+            let attn_ln_b = take_blk(&mut cur, BERT_D * 4, total)?;
+            let out_ln_w = take_blk(&mut cur, BERT_D * 4, total)?;
+            let out_ln_b = take_blk(&mut cur, BERT_D * 4, total)?;
+            layers.push(BertLayerOff {
+                wq,
+                wk,
+                wv,
+                wo,
+                ff1,
+                ff2,
+                attn_ln_w,
+                attn_ln_b,
+                out_ln_w,
+                out_ln_b,
+            });
+        }
+
+        let head = if kind == 1 {
+            let trans = take_qlin(&mut cur, BERT_D, BERT_D, total)?;
+            let ln_w = take_blk(&mut cur, BERT_D * 4, total)?;
+            let ln_b = take_blk(&mut cur, BERT_D * 4, total)?;
+            let decoder = take_qlin(&mut cur, out_dim, BERT_D, total)?;
+            BertHeadOff::Mlm {
+                trans,
+                ln_w,
+                ln_b,
+                decoder,
+            }
+        } else {
+            let classifier = take_qlin(&mut cur, out_dim, BERT_D, total)?;
+            BertHeadOff::Punc { classifier }
+        };
+
+        Ok(Arc::new(Self {
+            mmap,
+            vocab_size,
+            max_pos,
+            w_emb_off,
+            p_emb_off,
+            t_emb_off,
+            w_emb_s,
+            p_emb_s,
+            t_emb_s,
+            w_emb_z,
+            p_emb_z,
+            t_emb_z,
+            emb_ln_w,
+            emb_ln_b,
+            layers,
+            head,
+        }))
+    }
+
+    #[inline]
+    fn f32s(&self, off: usize, count: usize) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(self.mmap.as_ptr().add(off) as *const f32, count) }
+    }
+
+    #[inline]
+    fn i8s(&self, off: usize, count: usize) -> &[i8] {
+        unsafe { std::slice::from_raw_parts(self.mmap.as_ptr().add(off) as *const i8, count) }
+    }
+
+    #[inline]
+    fn linear(&self, act_q: &super::simd::QuantAct, ql: &QLinOff) -> Vec<f32> {
+        qgemm_per_row(
+            act_q,
+            self.i8s(ql.w_off, ql.rows * ql.cols),
+            ql.rows,
+            self.f32s(ql.s_off, ql.rows),
+            Some(self.f32s(ql.b_off, ql.rows)),
+        )
+    }
+
+    fn encode(&self, ids: &[u16]) -> Vec<f32> {
+        let single = [ids];
+        self.encode_packed(&single).0
+    }
+
+    /// Packed zero-pad batch encoder: concatenates B variable-length windows into one `[total_rows, 768]`
+    /// matrix so all 72 INT8 GEMMs stream the 85 MB BERT weights from RAM only ONCE across the batch.
+    fn encode_packed(&self, windows: &[&[u16]]) -> (Vec<f32>, Vec<usize>) {
+        let mut offsets = Vec::with_capacity(windows.len() + 1);
+        offsets.push(0usize);
+        for w in windows {
+            let l = w.len().min(self.max_pos);
+            offsets.push(offsets.last().copied().unwrap() + l);
+        }
+        let total_rows = *offsets.last().unwrap();
+        if total_rows == 0 {
+            return (Vec::new(), offsets);
+        }
+        let mut hidden = vec![0.0f32; total_rows * BERT_D];
+        let w_u8 = &self.mmap[self.w_emb_off..self.w_emb_off + self.vocab_size * BERT_D];
+        let p_u8 = &self.mmap[self.p_emb_off..self.p_emb_off + self.max_pos * BERT_D];
+        let t_u8 = &self.mmap[self.t_emb_off..self.t_emb_off + BERT_D];
+
+        for (wi, w) in windows.iter().enumerate() {
+            let base = offsets[wi];
+            let slen = offsets[wi + 1] - base;
+            for (pos, &tid) in w[..slen].iter().enumerate() {
+                let wid = (tid as usize).min(self.vocab_size - 1);
+                let w_row = &w_u8[wid * BERT_D..(wid + 1) * BERT_D];
+                let p_row = &p_u8[pos * BERT_D..(pos + 1) * BERT_D];
+                let dst = &mut hidden[(base + pos) * BERT_D..(base + pos + 1) * BERT_D];
+                for d in 0..BERT_D {
+                    let wv = ((w_row[d] as f32) - self.w_emb_z) * self.w_emb_s;
+                    let pv = ((p_row[d] as f32) - self.p_emb_z) * self.p_emb_s;
+                    let tv = ((t_u8[d] as f32) - self.t_emb_z) * self.t_emb_s;
+                    dst[d] = wv + pv + tv;
+                }
+            }
+        }
+        layer_norm_inplace(
+            &mut hidden,
+            self.f32s(self.emb_ln_w, BERT_D),
+            self.f32s(self.emb_ln_b, BERT_D),
+        );
+
+        // Precompute (win_start, win_len) for each row so row-wise attention can run in parallel
+        let mut row_bounds = Vec::with_capacity(total_rows);
+        let mut max_win = 0usize;
+        for wi in 0..windows.len() {
+            let s = offsets[wi];
+            let l = offsets[wi + 1] - s;
+            if l > max_win {
+                max_win = l;
+            }
+            for _ in 0..l {
+                row_bounds.push((s, l));
+            }
+        }
+
+        let mut attn = vec![0.0f32; total_rows * BERT_D];
+        for lyr in &self.layers {
+            let x_q = quantize_rows(&hidden, BERT_D);
+            let q = self.linear(&x_q, &lyr.wq);
+            let k = self.linear(&x_q, &lyr.wk);
+            let v = self.linear(&x_q, &lyr.wv);
+
+            attn.fill(0.0);
+            let compute_row = |scores: &mut Vec<f32>, (row_idx, dst_row): (usize, &mut [f32])| {
+                let (w_start, w_len) = row_bounds[row_idx];
+                let sc_slice = &mut scores[..w_len];
+                for h in 0..BERT_HEADS {
+                    let ho = h * BERT_HD;
+                    let qh = &q[row_idx * BERT_D + ho..row_idx * BERT_D + ho + BERT_HD];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for tj in 0..w_len {
+                        let kh = &k[(w_start + tj) * BERT_D + ho..(w_start + tj) * BERT_D + ho + BERT_HD];
+                        let sc = dot_f32(qh, kh) * 0.125;
+                        sc_slice[tj] = sc;
+                        if sc > max_s {
+                            max_s = sc;
+                        }
+                    }
+                    let mut sum_exp = 0.0f32;
+                    for sc in sc_slice.iter_mut() {
+                        *sc = (*sc - max_s).exp();
+                        sum_exp += *sc;
+                    }
+                    let inv = 1.0 / sum_exp;
+                    let out_h = &mut dst_row[ho..ho + BERT_HD];
+                    for (tj, &e) in sc_slice.iter().enumerate() {
+                        let a = e * inv;
+                        let vh = &v[(w_start + tj) * BERT_D + ho..(w_start + tj) * BERT_D + ho + BERT_HD];
+                        for d in 0..BERT_HD {
+                            out_h[d] += a * vh[d];
+                        }
+                    }
+                }
+            };
+
+            {
+                let mut scores = vec![0.0f32; max_win];
+                for (ri, dst_row) in attn.chunks_exact_mut(BERT_D).enumerate() {
+                    compute_row(&mut scores, (ri, dst_row));
+                }
+            }
+
+            let attn_proj = self.linear(&quantize_rows(&attn, BERT_D), &lyr.wo);
+            for (d, &s) in hidden.iter_mut().zip(attn_proj.iter()) {
+                *d += s;
+            }
+            layer_norm_inplace(
+                &mut hidden,
+                self.f32s(lyr.attn_ln_w, BERT_D),
+                self.f32s(lyr.attn_ln_b, BERT_D),
+            );
+
+            let mut ff = self.linear(&quantize_rows(&hidden, BERT_D), &lyr.ff1);
+            for val in &mut ff {
+                *val = exact_gelu(*val);
+            }
+            let ff_out = self.linear(&quantize_rows(&ff, BERT_FF), &lyr.ff2);
+            for (d, &s) in hidden.iter_mut().zip(ff_out.iter()) {
+                *d += s;
+            }
+            layer_norm_inplace(
+                &mut hidden,
+                self.f32s(lyr.out_ln_w, BERT_D),
+                self.f32s(lyr.out_ln_b, BERT_D),
+            );
+        }
+        (hidden, offsets)
+    }
+
+    /// Packed multi-window sparse MLM scoring: runs up to 16 windows per single BERT weight pass.
+    pub fn score_masked_batch(
+        &self,
+        jobs: &[(Vec<u16>, Vec<usize>, Vec<Vec<u16>>)],
+    ) -> Vec<Vec<Vec<f32>>> {
+        let BertHeadOff::Mlm {
+            trans,
+            ln_w,
+            ln_b,
+            decoder,
+        } = &self.head
+        else {
+            return Vec::new();
+        };
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        let dec_w = self.i8s(decoder.w_off, decoder.rows * BERT_D);
+        let dec_s = self.f32s(decoder.s_off, decoder.rows);
+        let dec_b = self.f32s(decoder.b_off, decoder.rows);
+
+        let mut all_out = Vec::with_capacity(jobs.len());
+        for chunk in jobs.chunks(16) {
+            let win_refs: Vec<&[u16]> = chunk.iter().map(|j| j.0.as_slice()).collect();
+            let (hidden, offsets) = self.encode_packed(&win_refs);
+
+            let total_masks: usize = chunk.iter().map(|j| j.1.len()).sum();
+            let mut m_acts = vec![0.0f32; total_masks * BERT_D];
+            let mut cursor = 0usize;
+            for (ji, job) in chunk.iter().enumerate() {
+                let base = offsets[ji];
+                for &rel_pos in &job.1 {
+                    let row = base + rel_pos;
+                    m_acts[cursor * BERT_D..(cursor + 1) * BERT_D]
+                        .copy_from_slice(&hidden[row * BERT_D..(row + 1) * BERT_D]);
+                    cursor += 1;
+                }
+            }
+
+            let mut t_out = self.linear(&quantize_rows(&m_acts, BERT_D), trans);
+            for val in &mut t_out {
+                *val = exact_gelu(*val);
+            }
+            layer_norm_inplace(
+                &mut t_out,
+                self.f32s(*ln_w, BERT_D),
+                self.f32s(*ln_b, BERT_D),
+            );
+
+            let mut q_row = [0i8; BERT_D];
+            let mut q_scale = 1.0f32;
+            let mut m_idx = 0usize;
+            for job in chunk {
+                let mut job_scores = Vec::with_capacity(job.1.len());
+                for cands in &job.2 {
+                    quantize_one_row(
+                        &t_out[m_idx * BERT_D..(m_idx + 1) * BERT_D],
+                        &mut q_row,
+                        &mut q_scale,
+                    );
+                    let mut scores = Vec::with_capacity(cands.len());
+                    for &vid in cands {
+                        let v = vid as usize;
+                        let w_row = &dec_w[v * BERT_D..(v + 1) * BERT_D];
+                        let sum = dot_i8_1x1(&q_row, w_row);
+                        scores.push((sum as f32) * q_scale * dec_s[v] + dec_b[v]);
+                    }
+                    job_scores.push(scores);
+                    m_idx += 1;
+                }
+                all_out.push(job_scores);
+            }
+        }
+        all_out
+    }
+
+    /// 5-class punctuation prediction on `[CLS, t_0, ..., t_{n-1}]` -> returns `n` class IDs in `0..5`.
+    pub fn predict_punc(&self, chunk_with_cls: &[u16]) -> Vec<usize> {
+        let BertHeadOff::Punc { classifier } = &self.head else {
+            return vec![0; chunk_with_cls.len().saturating_sub(1)];
+        };
+        if chunk_with_cls.len() <= 1 {
+            return Vec::new();
+        }
+        let hidden = self.encode(chunk_with_cls);
+        let seq_body = &hidden[BERT_D..]; // drop leading [CLS]
+        let logits = self.linear(&quantize_rows(seq_body, BERT_D), classifier);
+        logits
+            .chunks_exact(classifier.rows)
+            .map(|row| {
+                let mut best_i = 0usize;
+                let mut best_v = f32::NEG_INFINITY;
+                for (i, &v) in row.iter().enumerate() {
+                    if v > best_v {
+                        best_v = v;
+                        best_i = i;
+                    }
+                }
+                best_i
+            })
+            .collect()
+    }
+}
+
+fn layer_norm_one(row: &mut [f32], gamma: &[f32], beta: &[f32]) {
+    let mean = row.iter().sum::<f32>() / (BERT_D as f32);
+    let var = row
+        .iter()
+        .map(|&v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f32>()
+        / (BERT_D as f32);
+    let inv = 1.0 / (var + 1e-12).sqrt();
+    for i in 0..BERT_D {
+        row[i] = (row[i] - mean) * inv * gamma[i] + beta[i];
+    }
+}
+
+fn layer_norm_inplace(x: &mut [f32], gamma: &[f32], beta: &[f32]) {
+    for row in x.chunks_exact_mut(BERT_D) {
+        layer_norm_one(row, gamma, beta);
+    }
+}
+
+#[allow(dead_code)]
+fn _unused_ln_stub(x: &mut [f32], gamma: &[f32], beta: &[f32]) {
+    for row in x.chunks_exact_mut(BERT_D) {
+        let mean = row.iter().sum::<f32>() / (BERT_D as f32);
+        let var = row
+            .iter()
+            .map(|&v| {
+                let d = v - mean;
+                d * d
+            })
+            .sum::<f32>()
+            / (BERT_D as f32);
+        let inv = 1.0 / (var + 1e-12).sqrt();
+        for i in 0..BERT_D {
+            row[i] = (row[i] - mean) * inv * gamma[i] + beta[i];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Full SpeechCleaner Pipeline (CohereCleanup + Lazy FireRedPunc)
+// ---------------------------------------------------------------------------
+
+struct TokSpan {
+    char_pos: usize,
+    text_lower: String,
+    single_char: Option<char>,
+}
+
+fn tokenize_for_repair(chars: &[char]) -> Vec<TokSpan> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let n = chars.len();
+    while i < n {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() {
+            let start = i;
+            let mut s = String::new();
+            while i < n && chars[i].is_ascii_alphabetic() {
+                s.push(chars[i].to_ascii_lowercase());
+                i += 1;
+            }
+            out.push(TokSpan {
+                char_pos: start,
+                single_char: if i - start == 1 { Some(chars[start]) } else { None },
+                text_lower: s,
+            });
+        } else if ch.is_ascii_digit() {
+            let start = i;
+            let mut s = String::new();
+            while i < n && chars[i].is_ascii_digit() {
+                s.push(chars[i]);
+                i += 1;
+            }
+            out.push(TokSpan {
+                char_pos: start,
+                single_char: if i - start == 1 { Some(chars[start]) } else { None },
+                text_lower: s,
+            });
+        } else {
+            out.push(TokSpan {
+                char_pos: i,
+                text_lower: ch.to_lowercase().to_string(),
+                single_char: Some(ch),
+            });
+            i += 1;
+        }
+    }
+    out
+}
+
+pub struct SpeechCleaner {
+    lex: Arc<Lexicon>,
+    mlm: Mutex<Option<Arc<BertModel>>>,
+    punc_path: Option<PathBuf>,
+    punc_model: Mutex<Option<Arc<BertModel>>>,
+}
+
+impl SpeechCleaner {
+    pub fn load_stage4(
+        lex_path: &Path,
+        mlm_path: &Path,
+        punc_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let lex = Lexicon::load(lex_path)?;
+        let mlm = BertModel::load(mlm_path)?;
+        Ok(Self {
+            lex,
+            mlm: Mutex::new(Some(mlm)),
+            punc_path,
+            punc_model: Mutex::new(None),
+        })
+    }
+
+    pub fn release_stage4_mlm(&self) {
+        if let Ok(mut g) = self.mlm.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn release_stage5_punc(&self) {
+        if let Ok(mut g) = self.punc_model.lock() {
+            *g = None;
+        }
+    }
+
+    fn ensure_punc(&self) -> Option<Arc<BertModel>> {
+        let mut guard = self.punc_model.lock().ok()?;
+        if let Some(m) = guard.as_ref() {
+            return Some(m.clone());
+        }
+        let path = self.punc_path.as_ref()?;
+        if !path.is_file() {
+            return None;
+        }
+        let loaded = BertModel::load(path).ok()?;
+        *guard = Some(loaded.clone());
+        Some(loaded)
+    }
+
+    fn build_window(&self, ids: &[u16], mask_tok_indices: &[usize], half_win: usize) -> (Vec<u16>, Vec<usize>) {
+        let max_inner = (2 * half_win + 1).min(ids.len());
+        let center = mask_tok_indices[0];
+        let start = center
+            .saturating_sub(half_win)
+            .min(ids.len().saturating_sub(max_inner));
+        let end = (start + max_inner).min(ids.len());
+        let mut win = Vec::with_capacity(end - start + 2);
+        win.push(self.lex.cls_id);
+        win.extend_from_slice(&ids[start..end]);
+        win.push(self.lex.sep_id);
+        let mut rels = Vec::with_capacity(mask_tok_indices.len());
+        for &ti in mask_tok_indices {
+            let rp = ti - start + 1;
+            if rp >= 1 && rp < win.len() - 1 {
+                win[rp] = self.lex.mask_id;
+            }
+            rels.push(rp);
+        }
+        (win, rels)
+    }
+
+    fn repair(&self, text: &str) -> String {
+        let mut chars: Vec<char> = text.chars().collect();
+        let tokens = tokenize_for_repair(&chars);
+        if tokens.is_empty() {
+            return text.to_string();
+        }
+        let mut ids: Vec<u16> = tokens
+            .iter()
+            .map(|t| self.lex.token_id(&t.text_lower))
+            .collect();
+
+        let mut unk_np = HashSet::new();
+        for (i, t) in tokens.iter().enumerate() {
+            if let Some(ch) = t.single_char {
+                if is_han(ch) && !is_protected(ch) && !self.lex.is_known(&chars, t.char_pos) {
+                    unk_np.insert(i);
+                }
+            }
+        }
+
+        let mut pending = Vec::new();
+        for i in 0..tokens.len() {
+            if !unk_np.contains(&i) {
+                continue;
+            }
+            let pos = tokens[i].char_pos;
+            let ch = tokens[i].single_char.unwrap();
+            let is_adj = (i > 0 && unk_np.contains(&(i - 1))) || unk_np.contains(&(i + 1));
+            let has_pref = pos >= 2 && self.lex.has_prefix2(chars[pos - 2], chars[pos - 1]);
+            if is_adj || (has_pref && !"的了着过吗呢吧啊".contains(ch)) {
+                pending.push((i, is_adj));
+            }
+        }
+
+        // Pass 1: Single-char OOV phonetic scoring (batched across all pending OOV positions)
+        if !pending.is_empty() {
+            let mut proposals: Vec<(f32, usize, usize, Vec<(f32, char)>)> = Vec::new();
+            let mut p1_meta: Vec<(usize, bool, Vec<(u16, char)>)> = Vec::with_capacity(pending.len());
+            let mut p1_jobs: Vec<(Vec<u16>, Vec<usize>, Vec<Vec<u16>>)> = Vec::with_capacity(pending.len());
+            for &(ti, is_adj) in &pending {
+                let old_ch = tokens[ti].single_char.unwrap();
+                let mut cand_buf = Vec::new();
+                self.lex.phonetic_candidates(old_ch, &mut cand_buf);
+                if cand_buf.is_empty() {
+                    continue;
+                }
+                let mut query_vids = Vec::with_capacity(cand_buf.len() + 1);
+                query_vids.push(ids[ti]);
+                for &(vid, _) in &cand_buf {
+                    query_vids.push(vid);
+                }
+                let (win, rels) = self.build_window(&ids, &[ti], 15);
+                p1_jobs.push((win, rels, vec![query_vids]));
+                p1_meta.push((ti, is_adj, cand_buf));
+            }
+            let Some(mlm_arc) = self.mlm.lock().ok().and_then(|g| g.clone()) else { return text.to_string(); };
+            let p1_scores = mlm_arc.score_masked_batch(&p1_jobs);
+            for ((ti, is_adj, cand_buf), scores_vec) in p1_meta.into_iter().zip(p1_scores.into_iter()) {
+                let thresh = if is_adj { 2.6f32 } else { 3.8f32 };
+                let scores = &scores_vec[0];
+                let old_sc = scores[0];
+                let mut cands = Vec::new();
+                let mut max_g = f32::NEG_INFINITY;
+                for (k, &(_, new_ch)) in cand_buf.iter().enumerate() {
+                    let gain = scores[k + 1] - old_sc;
+                    if gain >= thresh {
+                        if gain > max_g {
+                            max_g = gain;
+                        }
+                        cands.push((gain, new_ch));
+                    }
+                }
+                if !cands.is_empty() {
+                    proposals.push((max_g, tokens[ti].char_pos, ti, cands));
+                }
+            }
+
+            proposals.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            for (_, pos, ti, cands) in proposals {
+                if self.lex.is_known(&chars, pos) {
+                    continue;
+                }
+                let orig = chars[pos];
+                let mut valid: Vec<(f32, char)> = Vec::new();
+                for (g, new_ch) in cands {
+                    chars[pos] = new_ch;
+                    let wf = self.lex.best_word_freq(&chars, pos);
+                    if wf > 0 {
+                        valid.push((g + 0.40 * ((wf as f32) + 1.0).log10(), new_ch));
+                    }
+                }
+                chars[pos] = orig;
+                if valid.len() == 1 {
+                    let chosen = valid[0].1;
+                    chars[pos] = chosen;
+                    ids[ti] = self.lex.token_id(&chosen.to_string());
+                } else if valid.len() > 1 {
+                    valid.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                    if valid[0].0 - valid[1].0 >= 1.5 {
+                        let chosen = valid[0].1;
+                        chars[pos] = chosen;
+                        ids[ti] = self.lex.token_id(&chosen.to_string());
+                    }
+                }
+            }
+        }
+
+        // Pass 2: 2-char valid compound homophone disambiguation ([MASK][MASK])
+        let mut pos_to_tok = HashMap::with_capacity(tokens.len());
+        for (ti, t) in tokens.iter().enumerate() {
+            pos_to_tok.insert(t.char_pos, ti);
+        }
+        let mut p = 0usize;
+        let n = chars.len();
+        let mut span_jobs = Vec::new();
+        while p < n {
+            let mut matched_len = 0usize;
+            for l in [4usize, 3, 2] {
+                if p + l <= n && self.lex.word_freq(&chars[p..p + l]) > 0 {
+                    matched_len = l;
+                    break;
+                }
+            }
+            if matched_len == 2 {
+                let (c0, c1) = (chars[p], chars[p + 1]);
+                if let (Some(&t0), Some(&t1)) = (pos_to_tok.get(&p), pos_to_tok.get(&(p + 1))) {
+                    if let Some(alts) = self.lex.homo2_alternatives(c0, c1) {
+                        span_jobs.push((p, c0, c1, alts, t0, t1));
+                    }
+                }
+            }
+            p += matched_len.max(1);
+        }
+
+        let p2_jobs: Vec<(Vec<u16>, Vec<usize>, Vec<Vec<u16>>)> = span_jobs
+            .iter()
+            .map(|&(_, _, _, alts, t0, t1)| {
+                let v0_list: Vec<u16> = alts.iter().map(|a| a[2]).collect();
+                let v1_list: Vec<u16> = alts.iter().map(|a| a[3]).collect();
+                let (win, rels) = self.build_window(&ids, &[t0, t1], 15);
+                (win, rels, vec![v0_list, v1_list])
+            })
+            .collect();
+        let Some(mlm_arc2) = self.mlm.lock().ok().and_then(|g| g.clone()) else { return chars.into_iter().collect(); };
+        let p2_scores = mlm_arc2.score_masked_batch(&p2_jobs);
+
+        for ((pos, c0_old, c1_old, alts, _, _), sc) in span_jobs.into_iter().zip(p2_scores.into_iter()) {
+            let (s0, s1) = (&sc[0], &sc[1]);
+            let mut old_score = 0.0f32;
+            let mut ranked: Vec<(f32, u16, u16)> = Vec::with_capacity(alts.len());
+            for (k, alt) in alts.iter().enumerate() {
+                let tot = s0[k] + s1[k];
+                if alt[0] == (c0_old as u16) && alt[1] == (c1_old as u16) {
+                    old_score = tot;
+                }
+                ranked.push((tot, alt[0], alt[1]));
+            }
+            ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let (top_sc, top_u0, top_u1) = ranked[0];
+            let second_sc = if ranked.len() > 1 { ranked[1].0 } else { -1.0e9 };
+            if (top_u0 != (c0_old as u16) || top_u1 != (c1_old as u16))
+                && (top_sc - old_score) >= 2.7
+                && (top_sc - second_sc) >= 2.0
+            {
+                if let (Some(nc0), Some(nc1)) =
+                    (char::from_u32(top_u0 as u32), char::from_u32(top_u1 as u32))
+                {
+                    chars[pos] = nc0;
+                    chars[pos + 1] = nc1;
+                }
+            }
+        }
+
+        chars.into_iter().collect()
+    }
+
+    fn wordpiece<'a>(&self, word: &'a str) -> Vec<(String, &'a str)> {
+        let lo = word.to_ascii_lowercase();
+        if self.lex.contains_vocab(&lo) {
+            return vec![(lo, word)];
+        }
+        let bytes = lo.as_bytes();
+        let mut pieces = Vec::new();
+        let mut start = 0usize;
+        while start < bytes.len() {
+            let mut end = bytes.len();
+            let mut found = None;
+            while start < end {
+                let sub_lo = &lo[start..end];
+                let cand = if start > 0 {
+                    format!("##{sub_lo}")
+                } else {
+                    sub_lo.to_string()
+                };
+                if self.lex.contains_vocab(&cand) {
+                    found = Some((cand, &word[start..end]));
+                    break;
+                }
+                end -= 1;
+            }
+            let Some(pair) = found else {
+                return vec![("[UNK]".to_string(), word)];
+            };
+            pieces.push(pair);
+            start = end;
+        }
+        pieces
+    }
+
+    fn restore_punc_if_missing(&self, text: &str) -> String {
+        let raw = text.trim();
+        if raw.chars().count() < 8 {
+            return raw.to_string();
+        }
+        let tech_spans = find_tech_spans(raw);
+        let in_tech = |byte_idx: usize| tech_spans.iter().any(|&(a, b)| a <= byte_idx && byte_idx < b);
+        for (bi, ch) in raw.char_indices() {
+            if !in_tech(bi) && CLAUSE_MARKS.contains(&ch) {
+                return raw.to_string();
+            }
+        }
+        let Some(punc_model) = self.ensure_punc() else {
+            return raw.to_string();
+        };
+
+        // Build WordPiece units: (wp_tok, surface, allow_punc_after, is_ascii_alnum_end)
+        let mut units: Vec<(String, String, bool, bool)> = Vec::new();
+        let mut bi = 0usize;
+        let bytes = raw.as_bytes();
+        while bi < bytes.len() {
+            if let Some(&(ta, tb)) = tech_spans.iter().find(|&&(a, _)| a == bi) {
+                let lit = &raw[ta..tb];
+                let mut flat: Vec<(String, String)> = Vec::new();
+                let mut lj = 0usize;
+                while lj < lit.len() {
+                    let ch = lit[lj..].chars().next().unwrap();
+                    if ch.is_ascii_alphanumeric() || ch == '\'' {
+                        let s0 = lj;
+                        while lj < lit.len() {
+                            let c2 = lit[lj..].chars().next().unwrap();
+                            if c2.is_ascii_alphanumeric() || c2 == '\'' {
+                                lj += c2.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        for (wp, surf) in self.wordpiece(&lit[s0..lj]) {
+                            flat.push((wp, surf.to_string()));
+                        }
+                    } else {
+                        let cs = ch.to_string();
+                        let wp = if self.lex.contains_vocab(&cs) {
+                            cs.clone()
+                        } else {
+                            "[UNK]".to_string()
+                        };
+                        flat.push((wp, cs));
+                        lj += ch.len_utf8();
+                    }
+                }
+                let flen = flat.len();
+                for (k, (wp, surf)) in flat.into_iter().enumerate() {
+                    let ascii_end = surf.chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+                    units.push((wp, surf, k + 1 == flen, ascii_end));
+                }
+                bi = tb;
+                continue;
+            }
+            let ch = raw[bi..].chars().next().unwrap();
+            if ch.is_whitespace() {
+                bi += ch.len_utf8();
+                continue;
+            }
+            if ch.is_ascii_alphanumeric() || ch == '\'' {
+                let s0 = bi;
+                while bi < bytes.len() {
+                    let c2 = raw[bi..].chars().next().unwrap();
+                    if !in_tech(bi) && (c2.is_ascii_alphanumeric() || c2 == '\'') {
+                        bi += c2.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let wps = self.wordpiece(&raw[s0..bi]);
+                let wlen = wps.len();
+                for (k, (wp, surf)) in wps.into_iter().enumerate() {
+                    let last = k + 1 == wlen;
+                    units.push((wp, surf.to_string(), last, last));
+                }
+                continue;
+            }
+            units.push((ch.to_lowercase().to_string(), ch.to_string(), true, false));
+            bi += ch.len_utf8();
+        }
+        if units.is_empty() {
+            return raw.to_string();
+        }
+
+        let ids: Vec<u16> = units.iter().map(|u| self.lex.token_id(&u.0)).collect();
+        let mut preds = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let mut inp = Vec::with_capacity(chunk.len() + 1);
+            inp.push(self.lex.cls_id);
+            inp.extend_from_slice(chunk);
+            preds.extend(punc_model.predict_punc(&inp));
+        }
+
+        let mut out = String::with_capacity(raw.len() + 32);
+        for (idx, ((wp, surf, allow_punc, _), &p)) in units.iter().zip(preds.iter()).enumerate() {
+            if idx > 0 {
+                let prev_ascii = units[idx - 1].3;
+                let prev_punc = if units[idx - 1].2 { preds[idx - 1] } else { 0 };
+                if prev_punc == 0
+                    && prev_ascii
+                    && !wp.starts_with("##")
+                    && surf.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                {
+                    out.push(' ');
+                }
+            }
+            out.push_str(surf);
+            if *allow_punc && p > 0 && p < PUNC_TAGS.len() {
+                out.push_str(PUNC_TAGS[p]);
+            }
+        }
+        if !out.chars().any(is_han) {
+            out = out
+                .replace('，', ", ")
+                .replace('。', ".")
+                .replace('？', "?")
+                .replace('！', "!")
+                .trim()
+                .to_string();
+        }
+        out
+    }
+
+    pub fn repair_stage4(&self, text: &str) -> String {
+        self.repair(text)
+    }
+
+    pub fn punctuate_stage5(&self, repaired: &str, restore_punc: bool) -> String {
+        if !restore_punc {
+            return strip_copular_echo(repaired).trim().to_string();
+        }
+        let seeded = self.restore_punc_if_missing(repaired);
+        let puncted = punctuate_rules(&seeded);
+        strip_copular_echo(&puncted)
+    }
+
+    pub fn clean(&self, text: &str) -> String {
+        self.clean_with_options(text, true)
+    }
+
+    pub fn clean_with_options(&self, text: &str, restore_punc: bool) -> String {
+        let repaired = self.repair_stage4(text);
+        self.punctuate_stage5(&repaired, restore_punc)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Pure-Rust Rule Post-Processor (exact port of cohere_cleanup.py rules)
+// ---------------------------------------------------------------------------
+
+fn find_tech_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let is_tok_ch = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'+' | b'-' | b'@');
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i].is_ascii_alphanumeric() {
+            let start = i;
+            let mut sep_cnt = 0usize;
+            while i < n && is_tok_ch(bytes[i]) {
+                if matches!(bytes[i], b'.' | b'/' | b':' | b'+' | b'-' | b'@') {
+                    sep_cnt += 1;
+                }
+                i += 1;
+            }
+            // Trim trailing punctuation dot/colon not followed by alnum
+            let mut end = i;
+            while end > start && !bytes[end - 1].is_ascii_alphanumeric() && bytes[end - 1] != b'/' {
+                if matches!(bytes[end - 1], b'.' | b':' | b'-' | b'+') {
+                    sep_cnt = sep_cnt.saturating_sub(1);
+                }
+                end -= 1;
+            }
+            if sep_cnt >= 1 && end > start + 2 {
+                spans.push((start, end));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+fn starts_with_any(chars: &[char], prefixes: &[&str]) -> bool {
+    for p in prefixes {
+        let pc: Vec<char> = p.chars().collect();
+        if chars.len() >= pc.len() && chars[..pc.len()] == pc[..] {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_any(s: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| s.contains(n))
+}
+
+fn punctuate_rules(text: &str) -> String {
+    let trimmed = text.trim();
+    if !trimmed.chars().any(is_han) {
+        return trimmed.to_string();
+    }
+    let cvec: Vec<char> = trimmed.chars().collect();
+
+    // 1. NEW_SENTENCE: (?<=[了吧呢啊的种])[,，](?=我|你|他|她|它|大家|咱们|但是|不过|然而|并不|后续|接下来)
+    let mut stage1 = Vec::with_capacity(cvec.len());
+    let next_starts = ["我", "你", "他", "她", "它", "大家", "咱们", "但是", "不过", "然而", "并不", "后续", "接下来"];
+    let cond_open = ["如果", "要是", "只要", "假如", "除非", "即使", "等到", "因为", "虽然", "当"];
+    let cond_close = ["就", "才", "也", "都", "那么", "但", "所以"];
+    let pron_modal = [
+        "我就会", "你就会", "他就会", "她就会", "它就会",
+        "我们就会", "你们就会", "他们就会", "她们就会", "它们就会",
+        "我才能", "你才能", "他才能", "我们才能",
+        "我才会", "你才会", "他才会", "我们才会",
+        "我也会", "你也会", "他也会", "我们也会",
+        "我的话", "你的话", "他的话", "我们的话",
+    ];
+
+    for idx in 0..cvec.len() {
+        let ch = cvec[idx];
+        if (ch == ',' || ch == '，')
+            && idx > 0
+            && "了吧呢啊的种".contains(cvec[idx - 1])
+            && starts_with_any(&cvec[idx + 1..], &next_starts)
+        {
+            let win_start = idx.saturating_sub(60);
+            let prefix_str: String = cvec[win_start..idx].iter().collect();
+            let last_clause = prefix_str
+                .rsplit(|c| matches!(c, ',' | '，' | '。' | '？' | '！' | '?' | '!'))
+                .next()
+                .unwrap_or("");
+            let mut keep_comma = false;
+            for kw in &cond_open {
+                if let Some(pos) = last_clause.find(kw) {
+                    let after = &last_clause[pos + kw.len()..];
+                    if !contains_any(after, &cond_close) {
+                        keep_comma = true;
+                        break;
+                    }
+                }
+            }
+            if !keep_comma && starts_with_any(&cvec[idx + 1..], &pron_modal) {
+                keep_comma = true;
+            }
+            stage1.push(if keep_comma { ch } else { '。' });
+        } else {
+            stage1.push(ch);
+        }
+    }
+
+    // 2. BREAK: (?<=[\u4e00-\u9fff])(?<![但因如当让请问据连跟和对给])(?=并且|而且|但是|否则|意思就是|我(们)?(认为|觉得|感觉|希望|建议))
+    let break_heads = [
+        "并且", "而且", "但是", "否则", "意思就是",
+        "我认为", "我觉得", "我感觉", "我希望", "我建议",
+        "我们认为", "我们觉得", "我们感觉", "我们希望", "我们建议",
+    ];
+    let mut stage2 = Vec::with_capacity(stage1.len() + 8);
+    for idx in 0..stage1.len() {
+        if idx > 0 {
+            let prev = stage1[idx - 1];
+            if is_han(prev)
+                && !"但因如当让请问据连跟和对给".contains(prev)
+                && starts_with_any(&stage1[idx..], &break_heads)
+            {
+                stage2.push('，');
+            }
+        }
+        stage2.push(stage1[idx]);
+    }
+
+    let current: String = stage2.iter().collect();
+    if current.is_empty()
+        || current.ends_with(['？', '?', '！', '!', '…', '”', '」', '.', '：', ':'])
+    {
+        return current;
+    }
+    let stem = current.trim_end_matches(['。', '，', ',']);
+    let last = stem
+        .rsplit(['。', '？', '！', '?', '!', '，', ','])
+        .next()
+        .unwrap_or("");
+    if !last.chars().any(is_han) {
+        return current;
+    }
+    let indirect_prefixes = [
+        "我们来看", "我们再看", "我们看", "我们来查", "我们查", "我们确认", "我们知道", "我们了解", "我们研究",
+        "我来看", "我再看", "我看", "我查", "我确认", "我知道", "我了解", "我研究",
+        "请确认一下", "帮我确认一下", "确认一下", "请核实一下", "帮我核实一下", "核实一下", "请检查一下", "帮我检查一下", "检查一下",
+    ];
+    let last_chars: Vec<char> = last.chars().collect();
+    let is_indirect = starts_with_any(&last_chars, &indirect_prefixes);
+    let is_question = last.ends_with('吗')
+        || last.ends_with("是什")
+        || last.ends_with("什么")
+        || contains_any(
+            last,
+            &[
+                "哪个", "哪里", "哪儿", "哪些", "哪种", "哪款", "哪家", "哪位",
+                "为什么", "怎么样", "如何", "多少", "是否", "能不能", "可不可以",
+                "会不会", "有没有", "好不好", "要不要", "行不行", "是不是",
+            ],
+        );
+    format!("{stem}{}", if is_question && !is_indirect { '？' } else { '。' })
+}
+
+fn strip_copular_echo(text: &str) -> String {
+    if !text.ends_with(['？', '?']) {
+        return text.to_string();
+    }
+    let qmark = text.chars().last().unwrap();
+    let body: Vec<char> = text[..text.len() - qmark.len_utf8()].chars().collect();
+    let copulas = ["是不是", "是否是", "是否成为", "能否成为", "会不会是", "是否已经是", "是否还是", "是否仍然是"];
+    let degs = ["最", "更", "比较"];
+    for head_len in (2..=4).rev() {
+        if body.len() <= head_len * 2 + 3 {
+            continue;
+        }
+        let tail_head = &body[body.len() - head_len..];
+        if !tail_head.iter().all(|&c| is_han(c)) || body[body.len() - head_len - 1] != '的' {
+            continue;
+        }
+        let limit = body.len() - head_len;
+        for pos in 0..limit.saturating_sub(head_len + 2) {
+            if &body[pos..pos + head_len] == tail_head {
+                let mid: String = body[pos + head_len..limit].iter().collect();
+                if copulas.iter().any(|cp| {
+                    mid.starts_with(cp) && degs.iter().any(|dg| mid[cp.len()..].starts_with(dg))
+                }) {
+                    let mut kept: String = body[..limit].iter().collect();
+                    kept.push(qmark);
+                    return kept;
+                }
+            }
+        }
+    }
+    text.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// 5. C ABI

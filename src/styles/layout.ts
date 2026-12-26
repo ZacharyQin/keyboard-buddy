@@ -597,8 +597,112 @@ export const kbLayoutUtilityStyles = `
   min-width: 0;
 }
 .kb-fullpage .kb-offline-node.is-ready {
-  border-color: rgba(123, 220, 197, 0.36);
+  border-color: rgba(123, 220, 197, 0.32);
   background: linear-gradient(180deg, rgba(16, 30, 38, 0.72), rgba(8, 14, 22, 0.8));
+  transition: border-color 140ms ease, box-shadow 140ms ease, background 140ms ease;
+}
+.kb-fullpage .kb-offline-node.is-active-stage {
+  border-color: #62d9f5;
+  background: linear-gradient(180deg, rgba(24, 58, 76, 0.92), rgba(10, 24, 36, 0.94));
+  box-shadow: 0 0 0 1.5px rgba(98, 217, 245, 0.72), 0 0 14px rgba(98, 217, 245, 0.32);
+}
+.kb-fullpage .kb-offline-node.is-stage-done {
+  border-color: rgba(123, 220, 197, 0.62);
+}
+.kb-fullpage .kb-offline-node.is-stage-released {
+  border-color: rgba(82, 229, 168, 0.56);
+}
+.kb-fullpage .kb-offline-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+}
+.kb-fullpage .kb-offline-stage-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-size: 8px;
+  font-weight: 750;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.kb-fullpage .kb-offline-stage-tag.is-running {
+  color: #e6fbff;
+  background: rgba(98, 217, 245, 0.24);
+  border: 1px solid rgba(98, 217, 245, 0.62);
+}
+.kb-fullpage .kb-offline-stage-tag.is-released {
+  color: #dcfff0;
+  background: rgba(82, 229, 168, 0.18);
+  border: 1px solid rgba(82, 229, 168, 0.5);
+}
+.kb-fullpage .kb-offline-stage-metrics {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  font-family: var(--kb-mono);
+}
+.kb-fullpage .kb-offline-metric-running {
+  font-size: 8.5px;
+  font-weight: 700;
+  color: #7ee6ff;
+}
+.kb-fullpage .kb-offline-metric-time {
+  font-size: 9px;
+  font-weight: 750;
+  color: #eafaf6;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kb-fullpage .kb-offline-metric-res {
+  font-size: 8px;
+  color: rgba(190, 224, 232, 0.88);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kb-fullpage .kb-offline-live-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--kb-mono);
+  font-size: 9px;
+  font-weight: 750;
+  white-space: nowrap;
+}
+.kb-fullpage .kb-offline-live-pill.is-running {
+  color: #e8fcff;
+  background: rgba(98, 217, 245, 0.2);
+  border: 1px solid rgba(98, 217, 245, 0.65);
+}
+.kb-fullpage .kb-offline-live-pill.is-released {
+  color: #dcfff0;
+  background: rgba(82, 229, 168, 0.16);
+  border: 1px solid rgba(82, 229, 168, 0.52);
+}
+.kb-fullpage .kb-offline-selftest-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 9px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: rgba(7, 13, 21, 0.52);
+  border: 1px solid rgba(98, 217, 245, 0.18);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.kb-fullpage .kb-offline-selftest-row.is-running {
+  border-color: rgba(98, 217, 245, 0.62);
+  box-shadow: 0 0 0 1px rgba(98, 217, 245, 0.28);
 }
 .kb-fullpage .kb-offline-step-num {
   font-family: var(--kb-mono);

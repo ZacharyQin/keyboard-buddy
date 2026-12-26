@@ -97,6 +97,7 @@ def download_repo(
     repo_id: str,
     local_archive: Path | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    prefer_upstream: bool = False,
 ) -> dict[str, Any]:
     import shutil
     import tempfile
@@ -203,18 +204,24 @@ def download_repo(
             else:
                 downloaded = False
                 cand_urls: list[tuple[str, str]] = []
-                # 1. Try high-compression verbatim .tar.zst snapshot from free edge CDNs (jsDelivr / GitHub Pages) first
+                if prefer_upstream:
+                    for branch in ("main", "master"):
+                        raw_codeload = f"https://codeload.github.com/{slug}/tar.gz/refs/heads/{branch}"
+                        for u in apply_github_mirror_prefix(raw_codeload, mirror_prefix):
+                            cand_urls.append((branch, u))
+                # High-compression verbatim .tar.zst snapshot from free edge CDNs (jsDelivr / GitHub Pages)
                 if cdn_archive:
                     for src_name, base in DEFAULT_CDN_SOURCES:
                         if src_name == "cloudflare-r2":
                             continue
                         cand_urls.append((f"cdn:{src_name}", f"{base.rstrip('/')}/{cdn_archive}"))
-                # 2. Upstream GitHub codeload (with optional user proxy prefix)
-                for branch in ("main", "master"):
-                    raw_codeload = f"https://codeload.github.com/{slug}/tar.gz/refs/heads/{branch}"
-                    for u in apply_github_mirror_prefix(raw_codeload, mirror_prefix):
-                        cand_urls.append((branch, u))
-                # 3. Cloudflare R2 verbatim snapshot strictly last as emergency fallback
+                # Upstream GitHub codeload (when not already placed first)
+                if not prefer_upstream:
+                    for branch in ("main", "master"):
+                        raw_codeload = f"https://codeload.github.com/{slug}/tar.gz/refs/heads/{branch}"
+                        for u in apply_github_mirror_prefix(raw_codeload, mirror_prefix):
+                            cand_urls.append((branch, u))
+                # Cloudflare R2 verbatim snapshot strictly last as emergency fallback
                 if cdn_archive:
                     r2_name, r2_base = DEFAULT_CDN_SOURCES[-1]
                     cand_urls.append((f"cdn:{r2_name}", f"{r2_base.rstrip('/')}/{cdn_archive}"))

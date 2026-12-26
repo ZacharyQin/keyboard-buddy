@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   FaAngleDoubleLeft,
   FaAngleDoubleRight,
-  FaBook,
+  FaMicrochip,
   FaChevronLeft,
   FaFileAlt,
   FaHandPointer,
@@ -28,8 +28,8 @@ import { VoicePage } from "./VoicePage";
 
 export const MANAGER_ROUTE = "/keyboard-buddy";
 
-const destinations: Array<{ id: ManagerPageId; label: Parameters<typeof t>[0]; icon: typeof FaBook }> = [
-  { id: "repos", label: "navRepos", icon: FaBook },
+const destinations: Array<{ id: ManagerPageId; label: Parameters<typeof t>[0]; icon: typeof FaMicrochip }> = [
+  { id: "repos", label: "navRepos", icon: FaMicrochip },
   { id: "swipe", label: "navSwipe", icon: FaHandPointer },
   { id: "voice", label: "navVoice", icon: FaMicrophone },
   { id: "appearance", label: "navAppearance", icon: FaPalette },

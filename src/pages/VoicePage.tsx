@@ -58,11 +58,12 @@ import {
 } from "../components";
 import { isVoiceEffectivelyActive, isVoiceEngineReady, resolveVoiceMode } from "../oskState";
 import { kbApp } from "../effect/live.ts";
-import { OfflineStageGlyph, OfflineVoiceEngineIcon } from "../FeatureIcons";
+import { OfflineSelfTestIcon, OfflineStageGlyph, OfflineVoiceEngineIcon } from "../FeatureIcons";
 import { t } from "../i18n";
 import type {
   AppearanceConfig,
   AppearanceState,
+  OfflinePipelineTelemetry,
   PluginState,
   VoiceHoldKeyId,
   VoiceModeId,
@@ -178,6 +179,20 @@ export function VoicePage({
     elevenlabs: [],
   });
   const [testResult, setTestResult] = useState<VoiceTestResult | null>(null);
+  const [offlinePipeline, setOfflinePipeline] = useState<OfflinePipelineTelemetry | null>(null);
+
+  useEffect(() => {
+    const unsub = kbApp.subscribeVoiceState((evt) => {
+      if (evt.offlinePipeline) {
+        setOfflinePipeline(evt.offlinePipeline);
+        return;
+      }
+      if (evt.phase === "listening" && voiceMode === "local") {
+        setOfflinePipeline(null);
+      }
+    });
+    return () => unsub();
+  }, [voiceMode]);
   const autoFetchedKeyRef = useRef<string>("");
   const selectTriggerRef = useRef<HTMLDivElement | null>(null);
 
@@ -427,10 +442,28 @@ export function VoicePage({
   const handleOfflineSelfTest = async () => {
     setTesting(true);
     setTestResult(null);
+    setOfflinePipeline({
+      runKind: "self_test",
+      activeStage: 1,
+      released: false,
+      totalDurationMs: 0,
+      peakMemMb: 0,
+      stages: [1, 2, 3, 4, 5].map((stage) => ({
+        stage,
+        status: stage === 1 ? "running" : "idle",
+        durationMs: 0,
+        memMb: 0,
+        cpuPct: 0,
+      })),
+    });
     try {
       const res = await testVoiceConnection({ mode: "local" });
+      if (res.offlinePipeline) {
+        setOfflinePipeline(res.offlinePipeline);
+      }
       setTestResult(res);
     } catch (e) {
+      setOfflinePipeline(null);
       setTestResult({
         ok: false,
         status: 0,
@@ -1136,24 +1169,94 @@ export function VoicePage({
 
             {voiceMode === "local" ? (
               <div className="kb-voice-proto-body">
-                <div className="kb-voice-subhead">
+                <div className="kb-voice-subhead" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                   <span>{t("voiceLocalPipelineLabel")}</span>
+                  {offlinePipeline && offlinePipeline.activeStage > 0 ? (
+                    <span className="kb-offline-live-pill is-running">
+                      {t("voiceLocalSummaryRunning", { stage: offlinePipeline.activeStage })}
+                    </span>
+                  ) : offlinePipeline?.released ? (
+                    <span className="kb-offline-live-pill is-released">
+                      {t("voiceLocalSummaryReleased", {
+                        ms: Math.round(offlinePipeline.totalDurationMs),
+                        mb: Math.round(offlinePipeline.peakMemMb),
+                      })}
+                    </span>
+                  ) : null}
                 </div>
 
                 <div className="kb-offline-pipeline">
-                  {offlineStages.map((stg) => (
-                    <div
-                      key={stg.num}
-                      className={`kb-offline-node${offlineInstalled ? " is-ready" : ""}`}
-                    >
-                      <span className="kb-offline-step-num" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                        <OfflineStageGlyph stage={stg.num} />
-                        <span>{stg.num}</span>
-                      </span>
-                      <span className="kb-offline-step-title">{t(stg.titleKey)}</span>
-                      <span className="kb-offline-step-desc">{t(stg.descKey)}</span>
-                    </div>
-                  ))}
+                  {offlineStages.map((stg, idx) => {
+                    const stageNum = idx + 1;
+                    const metric = offlinePipeline?.stages?.find((s) => s.stage === stageNum);
+                    const isStageRunning =
+                      offlinePipeline?.activeStage === stageNum || metric?.status === "running";
+                    const isStageDone = metric?.status === "done";
+                    const isStageSkipped = metric?.status === "skipped";
+                    const isStageReleased = Boolean(
+                      offlinePipeline?.released && (isStageDone || isStageSkipped),
+                    );
+                    const fmtMs = (ms: number) =>
+                      ms >= 100 ? `${Math.round(ms)} ms` : `${ms.toFixed(1)} ms`;
+                    const fmtMb = (mb: number) =>
+                      mb >= 10 ? `${Math.round(mb)} MB` : `${mb.toFixed(1)} MB`;
+                    const fmtCpu = (pct: number) =>
+                      `CPU ${pct >= 10 ? Math.round(pct) : pct.toFixed(1)}%`;
+
+                    return (
+                      <div
+                        key={stg.num}
+                        className={`kb-offline-node${offlineInstalled ? " is-ready" : ""}${
+                          isStageRunning ? " is-active-stage" : ""
+                        }${isStageDone && !isStageRunning ? " is-stage-done" : ""}${
+                          isStageReleased ? " is-stage-released" : ""
+                        }`}
+                      >
+                        <div className="kb-offline-step-head">
+                          <span className="kb-offline-step-num" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            <OfflineStageGlyph stage={stg.num} />
+                            <span>{stg.num}</span>
+                          </span>
+                          {isStageRunning ? (
+                            <span className="kb-offline-stage-tag is-running">
+                              {t("voiceLocalStageRunning")}
+                            </span>
+                          ) : isStageReleased ? (
+                            <span className="kb-offline-stage-tag is-released">
+                              {t("voiceLocalStageReleased")}
+                            </span>
+                          ) : null}
+                        </div>
+                        <span className="kb-offline-step-title">{t(stg.titleKey)}</span>
+                        <span className="kb-offline-step-desc">{t(stg.descKey)}</span>
+                        {(isStageRunning || isStageDone || isStageSkipped) && metric && (
+                          <div className="kb-offline-stage-metrics">
+                            {isStageRunning ? (
+                              <span className="kb-offline-metric-running">
+                                {t("voiceLocalStageRunning")}…
+                              </span>
+                            ) : isStageDone ? (
+                              <>
+                                <span className="kb-offline-metric-time">
+                                  {fmtMs(metric.durationMs)}
+                                </span>
+                                <span className="kb-offline-metric-res">
+                                  {fmtMb(metric.memMb)} · {fmtCpu(metric.cpuPct)}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <span className="kb-offline-metric-time">
+                                  {t("voiceLocalStageSkipped")}
+                                </span>
+                                <span className="kb-offline-metric-res">0 MB · CPU 0%</span>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
 
                 <div className={`kb-offline-status-card${offlineInstalled ? " is-ready" : ""}`}>
@@ -1177,19 +1280,19 @@ export function VoicePage({
                           ? t("voiceLocalReadyTitle")
                           : t("voiceLocalUninstalledTitle")}
                       </div>
-                    <div
-                      style={{
-                        fontSize: "10px",
-                        color: "var(--kb-muted)",
-                        marginTop: 3,
-                        lineHeight: 1.38,
-                      }}
-                    >
-                      {offlineInstalled
-                        ? t("voiceLocalReadyDesc")
-                        : t("voiceLocalUninstalledDesc")}
-                    </div>
-                    {taskRunning && (
+                      <div
+                        style={{
+                          fontSize: "10px",
+                          color: "var(--kb-muted)",
+                          marginTop: 3,
+                          lineHeight: 1.38,
+                        }}
+                      >
+                        {offlineInstalled
+                          ? t("voiceLocalReadyDesc")
+                          : t("voiceLocalUninstalledDesc")}
+                      </div>
+                      {taskRunning && (
                         <div style={{ marginTop: 5 }}>
                           <div style={{ fontSize: "9.8px", color: "var(--kb-cyan)" }}>
                             {state?.task?.message || t("voiceLocalDownloading")}
@@ -1219,14 +1322,6 @@ export function VoicePage({
                           onChange={(next) => void runAction(() => setBundleEnabled("voice-zh-offline", next))}
                         />
                         <ActionButton
-                          variant="ghost"
-                          disabled={testing || taskRunning}
-                          onClick={() => void handleOfflineSelfTest()}
-                        >
-                          <FaPlay aria-hidden="true" />{" "}
-                          {testing ? t("voiceTesting") : t("voiceLocalSelfTestBtn")}
-                        </ActionButton>
-                        <ActionButton
                           variant="danger"
                           disabled={taskRunning}
                           onClick={handleRemoveOfflineWorkflow}
@@ -1246,6 +1341,55 @@ export function VoicePage({
                     )}
                   </FocusGrid>
                 </div>
+
+                {offlineInstalled && (
+                  <div
+                    className={`kb-offline-selftest-row${
+                      testing || (offlinePipeline?.activeStage ?? 0) > 0 ? " is-running" : ""
+                    }`}
+                  >
+                    <div className="kb-u-minw0" style={{ flex: "1 1 240px", display: "flex", alignItems: "center", gap: 10 }}>
+                      <span
+                        className={`kb-tile-icon ${
+                          testing || (offlinePipeline?.activeStage ?? 0) > 0 ? "is-on" : "is-off"
+                        }`}
+                      >
+                        <OfflineSelfTestIcon
+                          active={Boolean(testing || (offlinePipeline?.activeStage ?? 0) > 0)}
+                        />
+                      </span>
+                      <div className="kb-u-minw0" style={{ flex: 1 }}>
+                        <div className="kb-list-title" style={{ fontSize: "11px" }}>
+                          {t("voiceLocalSelfTestRowTitle")}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: "9.6px",
+                            color: "var(--kb-muted)",
+                            marginTop: 2,
+                            lineHeight: 1.35,
+                          }}
+                        >
+                          {t("voiceLocalSelfTestRowDesc")}
+                        </div>
+                      </div>
+                    </div>
+                    <FocusGrid
+                      className="kb-voice-chip-row"
+                      style={{ justifyContent: "flex-end", flexShrink: 0 }}
+                      focusable={Boolean(state)}
+                    >
+                      <ActionButton
+                        variant="ghost"
+                        disabled={testing || taskRunning}
+                        onClick={() => void handleOfflineSelfTest()}
+                      >
+                        <FaPlay aria-hidden="true" />{" "}
+                        {testing ? t("voiceTesting") : t("voiceLocalSelfTestBtn")}
+                      </ActionButton>
+                    </FocusGrid>
+                  </div>
+                )}
 
                 {testResult && (
                   <div

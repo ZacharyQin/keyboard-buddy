@@ -299,6 +299,17 @@ export function OfflineVoiceEngineIcon({ active }: { active: boolean }) {
   );
 }
 
+
+export function OfflineSelfTestIcon({ active }: { active: boolean }) {
+  return (
+    <svg className={`kb-ficon ${active ? "is-on" : "is-off"}`} width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <rect x="2.2" y="2.8" width="13.6" height="12.4" rx="2.6" fill="currentColor" fillOpacity={active ? "0.16" : "0.05"} stroke="currentColor" strokeOpacity={active ? "0.95" : "0.62"} strokeWidth="1.25" />
+      <path d="M4.5 9.4H6.3L7.5 6.3L9.3 11.7L10.8 8.1L11.8 9.4H13.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+      <circle cx="13.6" cy="5.2" r="1.15" fill="currentColor" fillOpacity={active ? "1" : "0.55"} />
+    </svg>
+  );
+}
+
 export function OfflineStageGlyph({ stage }: { stage: string }) {
   if (stage === "01") {
     return (

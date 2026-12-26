@@ -476,8 +476,19 @@ fn test_offline_voice_dual_mode_guard_and_live_bundle_if_present() {
             }
         }
         assert!(is_offline_voice_bundle_ready(&paths));
-        let st_ok = eng.test_offline_workflow(&paths);
+        let mut seen_stages: Vec<u64> = Vec::new();
+        let mut saw_released = false;
+        let st_ok = eng.test_offline_workflow_with_telemetry(&paths, &mut |snap| {
+            if let Some(a) = snap.get("activeStage").and_then(|v| v.as_u64()) {
+                seen_stages.push(a);
+            }
+            if snap.get("released").and_then(|v| v.as_bool()) == Some(true) {
+                saw_released = true;
+            }
+        });
         assert_eq!(st_ok.get("ok").and_then(|v| v.as_bool()), Some(true), "self_test={st_ok}");
+        assert_eq!(seen_stages, vec![1, 2, 3, 4, 5, 0], "seen_stages={seen_stages:?}");
+        assert!(saw_released, "expected final telemetry snapshot to report released=true");
         let sample = st_ok.get("sampleOut").and_then(|v| v.as_str()).unwrap_or("");
         assert!(sample.contains("Steam Deck") && sample.contains("转写") && sample.contains("推理") && sample.contains("WiFi"), "sample={sample}");
         eng.on_reload_state(&paths);

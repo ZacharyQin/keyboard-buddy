@@ -274,6 +274,54 @@ async def activate_repo(host: HostContext, repo_id: str, enabled: bool = True) -
                 raise
 
 
+async def update_repo(host: HostContext, repo_id: str) -> None:
+    from .repos import assemble_rime_workspace, download_repo, load_recommended_repos, run_rime_deploy_subprocess
+
+    async with host.lock():
+        paths = host.paths()
+        catalog = {r["id"]: r for r in load_recommended_repos(host.plugin_dir)}
+        if repo_id not in catalog:
+            raise ValueError(f"未知词库方案：{repo_id}")
+        meta = catalog[repo_id]
+        cur_st = load_state(paths)
+        if not is_core_assets_configurable(paths, cur_st):
+            raise ValueError("请先初始化核心词库引擎")
+
+        try:
+            host.set_task("running", "downloading", f"正在拉取 {meta['name']} 最新更新...", 16)
+
+            def _progress(done: int, total: int) -> None:
+                pct = 16 + (int(done * 52 / total) if total > 0 else 26)
+                mb = done / (1024 * 1024)
+                if total >= 1024 * 1024:
+                    host.set_task("running", "downloading", f"正在更新 {meta['name']} ({mb:.1f} / {total / (1024 * 1024):.1f} MiB)...", pct)
+                else:
+                    host.set_task("running", "downloading", f"正在更新 {meta['name']} ({done // 1024} KiB)...", pct)
+
+            await run_ephemeral_worker(download_repo, host.plugin_dir, paths, repo_id, None, _progress, True)
+            st_now = load_state(paths)
+            active_id = st_now.get("activeRepoId")
+            enabled_addons = set(st_now.get("enabledAddons") or [])
+            needs_redeploy = (
+                bool(active_id)
+                and paths.librime_so.is_file()
+                and (
+                    (meta["kind"] == "schema-pack" and repo_id == active_id)
+                    or (meta["kind"] == "dict-addon" and repo_id in enabled_addons)
+                )
+            )
+            if needs_redeploy:
+                host.set_task("running", "deploying", f"正在重新编译部署 Rime 词库（{meta['name']}）...", 76)
+                await host.pause_core_before_rime_deploy(paths)
+                await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
+                await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
+                await host.reconcile_ibus(paths, force_restart=True)
+            host.set_task("idle", "done", f"{meta['name']} 更新完成", 100)
+        except Exception as e:
+            host.set_task("error", "error", str(e), 0)
+            raise
+
+
 async def uninstall_repo(host: HostContext, repo_id: str) -> None:
     from .repos import remove_repo
 

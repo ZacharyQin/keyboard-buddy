@@ -230,6 +230,60 @@ impl CoreDaemon {
         }
     }
 
+    fn run_offline_self_test_streaming(
+        paths: &KBPaths,
+        para_slot: &crate::offline_voice::ParaPrewarmSlot,
+        on_telemetry: &mut dyn FnMut(Value),
+    ) -> Value {
+        if !crate::voice::is_offline_voice_bundle_ready(paths) {
+            return json!({
+                "ok": false,
+                "status": 0,
+                "latencyMs": 0,
+                "message": "本地离线语音工作流尚未下载安装",
+                "models": [],
+            });
+        }
+        let bdir = crate::voice::offline_voice_bundle_dir(paths);
+        let mut synth = vec![0i16; 6400];
+        for (i, slot) in synth.iter_mut().enumerate() {
+            let ph = (i as f32) * 0.095;
+            *slot = ((ph.sin() * 0.6 + (ph * 2.1).cos() * 0.4) * 3200.0) as i16;
+        }
+        let t0 = std::time::Instant::now();
+        match crate::offline_voice::execute_offline_5stage_pipeline(
+            &bdir,
+            para_slot,
+            &synth,
+            false,
+            true,
+            on_telemetry,
+        ) {
+            Ok((sample_out, snap)) => {
+                let total_ms = snap
+                    .get("totalDurationMs")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| t0.elapsed().as_millis() as f64)
+                    .round() as u64;
+                json!({
+                    "ok": true,
+                    "status": 200,
+                    "latencyMs": total_ms,
+                    "message": format!("本地离线语音自检通过（推理耗时 {total_ms} ms，内存已释放）：{sample_out}"),
+                    "sampleOut": sample_out,
+                    "offlinePipeline": snap,
+                })
+            }
+            Err(err) => json!({
+                "ok": false,
+                "status": 0,
+                "latencyMs": t0.elapsed().as_millis() as u64,
+                "message": err,
+                "models": [],
+            }),
+        }
+    }
+
     pub fn pump_voice_events(&mut self) {
         let events = self.voice.drain_events();
         for ev in events {
@@ -264,15 +318,30 @@ impl CoreDaemon {
                         "durationMs": duration_ms,
                     }));
                 }
+                VoiceWorkerEvent::OfflineTelemetry {
+                    session_id,
+                    pipeline,
+                } => {
+                    let stage_only = self.voice.is_stage_session(session_id);
+                    self.broadcast_event_json(&json!({
+                        "event": "voice_state",
+                        "phase": "transcribing",
+                        "sessionId": session_id,
+                        "stageOnly": stage_only,
+                        "telemetryOnly": true,
+                        "offlinePipeline": pipeline,
+                    }));
+                }
                 VoiceWorkerEvent::Completed {
                     session_id,
                     text,
                     latency_ms,
+                    offline_pipeline,
                 } => {
                     let stage_only = self.voice.is_stage_session(session_id);
                     let trimmed = text.trim();
                     if trimmed.is_empty() {
-                        self.broadcast_event_json(&json!({
+                        let mut payload = json!({
                             "event": "voice_state",
                             "phase": "idle",
                             "sessionId": session_id,
@@ -280,14 +349,18 @@ impl CoreDaemon {
                             "text": "",
                             "committedViaIbus": false,
                             "latencyMs": latency_ms,
-                        }));
+                        });
+                        if let Some(op) = offline_pipeline {
+                            payload["offlinePipeline"] = op;
+                        }
+                        self.broadcast_event_json(&payload);
                     } else {
                         let via_ibus = if stage_only {
                             false
                         } else {
                             self.try_commit_focused_ibus_text(trimmed)
                         };
-                        self.broadcast_event_json(&json!({
+                        let mut payload = json!({
                             "event": "voice_state",
                             "phase": "committed",
                             "sessionId": session_id,
@@ -295,7 +368,11 @@ impl CoreDaemon {
                             "text": trimmed,
                             "committedViaIbus": via_ibus,
                             "latencyMs": latency_ms,
-                        }));
+                        });
+                        if let Some(op) = offline_pipeline {
+                            payload["offlinePipeline"] = op;
+                        }
+                        self.broadcast_event_json(&payload);
                     }
                 }
                 VoiceWorkerEvent::Error { session_id, error } => {
@@ -308,14 +385,21 @@ impl CoreDaemon {
                         "error": error,
                     }));
                 }
-                VoiceWorkerEvent::Idle { session_id } => {
+                VoiceWorkerEvent::Idle {
+                    session_id,
+                    offline_pipeline,
+                } => {
                     let stage_only = self.voice.is_stage_session(session_id);
-                    self.broadcast_event_json(&json!({
+                    let mut payload = json!({
                         "event": "voice_state",
                         "phase": "idle",
                         "sessionId": session_id,
                         "stageOnly": stage_only,
-                    }));
+                    });
+                    if let Some(op) = offline_pipeline {
+                        payload["offlinePipeline"] = op;
+                    }
+                    self.broadcast_event_json(&payload);
                 }
             }
         }
@@ -1401,7 +1485,19 @@ impl CoreDaemon {
                 let ov = req.get("override").and_then(Value::as_object);
                 let cfg = ResolvedVoiceConfig::load(&self.paths, ov);
                 if cfg.mode == "local" {
-                    self.voice.test_offline_workflow(&self.paths)
+                    let paths_clone = self.paths.clone();
+                    let para_slot = self.voice.para_prewarm_handle();
+                    let mut stream_cb = |snap: Value| {
+                        self.broadcast_event_json(&json!({
+                            "event": "voice_state",
+                            "phase": "idle",
+                            "sessionId": 0,
+                            "stageOnly": true,
+                            "telemetryOnly": true,
+                            "offlinePipeline": snap,
+                        }));
+                    };
+                    Self::run_offline_self_test_streaming(&paths_clone, &para_slot, &mut stream_cb)
                 } else {
                     test_voice_endpoint_http(&cfg)
                 }

@@ -226,6 +226,25 @@ export interface VoiceRemoteModelItem {
   audioTagged?: boolean;
 }
 
+export type OfflineStageStatus = "idle" | "running" | "done" | "skipped";
+
+export interface OfflineStageMetric {
+  stage: number;
+  status: OfflineStageStatus;
+  durationMs: number;
+  memMb: number;
+  cpuPct: number;
+}
+
+export interface OfflinePipelineTelemetry {
+  runKind: "self_test" | "dictation";
+  activeStage: number;
+  released: boolean;
+  totalDurationMs: number;
+  peakMemMb: number;
+  stages: OfflineStageMetric[];
+}
+
 export interface VoiceTestResult {
   ok: boolean;
   status: number;
@@ -234,6 +253,7 @@ export interface VoiceTestResult {
   models?: VoiceRemoteModelItem[];
   totalRemoteModels?: number;
   sampleOut?: string;
+  offlinePipeline?: OfflinePipelineTelemetry;
 }
 
 export type VoiceInputContext = "prose" | "search" | "literal" | "browser";
@@ -243,6 +263,7 @@ export interface VoiceStateEvent {
   phase: VoiceLivePhase;
   sessionId: number;
   stageOnly?: boolean;
+  telemetryOnly?: boolean;
   level?: number;
   bands?: number[];
   durationMs?: number;
@@ -250,6 +271,7 @@ export interface VoiceStateEvent {
   committedViaIbus?: boolean;
   latencyMs?: number;
   error?: string;
+  offlinePipeline?: OfflinePipelineTelemetry;
 }
 
 export interface CursorSettingsState {

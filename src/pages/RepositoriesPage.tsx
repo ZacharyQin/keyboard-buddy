@@ -11,6 +11,7 @@ import {
   saveCustomPhrase,
   setEnabled,
   uninstallRepo,
+  updateRepo,
 } from "../backend";
 import {
   ActionButton,
@@ -195,9 +196,18 @@ export function RepositoriesPage({
               onChange={(next) => runTracked(repo.id, () => activateRepo(repo.id, next))}
             />
           </div>
-          <ActionButton variant="danger" disabled={taskRunning} onClick={confirmRemove} ariaLabel={t("assetDeleteBtn")}>
-            <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
-          </ActionButton>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <ActionButton
+              variant="ghost"
+              disabled={taskRunning}
+              onClick={() => runTracked(repo.id, () => updateRepo(repo.id))}
+            >
+              <FaSyncAlt aria-hidden="true" /> {isThisBusy ? t("repoUpdatingBtn") : t("repoUpdateShortBtn")}
+            </ActionButton>
+            <ActionButton variant="danger" disabled={taskRunning} onClick={confirmRemove} ariaLabel={t("assetDeleteBtn")}>
+              <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
+            </ActionButton>
+          </div>
         </FocusGrid>
         {isThisBusy && renderProgressBlock()}
       </div>
@@ -247,7 +257,16 @@ export function RepositoriesPage({
                 <FaDownload aria-hidden="true" /> {isThisBusy ? t("assetDownloading") : t("assetDownloadPlainBtn")}
               </ActionButton>
             ) : repo.active ? (
-              <StatusPill ok>{t("repoActive")}</StatusPill>
+              <>
+                <StatusPill ok>{t("repoActive")}</StatusPill>
+                <ActionButton
+                  variant="ghost"
+                  disabled={taskRunning}
+                  onClick={() => runTracked(repo.id, () => updateRepo(repo.id))}
+                >
+                  <FaSyncAlt aria-hidden="true" /> {isThisBusy ? t("repoUpdatingBtn") : t("repoUpdateShortBtn")}
+                </ActionButton>
+              </>
             ) : (
               <>
                 <ActionButton
@@ -256,6 +275,13 @@ export function RepositoriesPage({
                   onClick={() => runTracked(repo.id, () => activateRepo(repo.id, true))}
                 >
                   {t("assetSwitchBtn")}
+                </ActionButton>
+                <ActionButton
+                  variant="ghost"
+                  disabled={taskRunning}
+                  onClick={() => runTracked(repo.id, () => updateRepo(repo.id))}
+                >
+                  <FaSyncAlt aria-hidden="true" /> {isThisBusy ? t("repoUpdatingBtn") : t("repoUpdateShortBtn")}
                 </ActionButton>
                 <ActionButton variant="danger" disabled={taskRunning} onClick={confirmRemove} ariaLabel={t("assetDeleteBtn")}>
                   <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
@@ -314,7 +340,7 @@ export function RepositoriesPage({
           }
         >
           <ToggleRow
-            icon={<LexiconSparkIcon active={Boolean(state.enabled)} />}
+            icon={<RimeRuntimeChipIcon active={Boolean(state.enabled)} />}
             title={t("repoEnabled")}
             description={t("repoEnabledDesc")}
             checked={Boolean(state.enabled)}

@@ -26,6 +26,7 @@ export const importLocalRuntime = callable<[archive_path: string], PluginState>(
 export const removeRuntimeBundle = callable<[], PluginState>("remove_runtime_bundle");
 export const installAndActivateRepo = callable<[repo_id: string], PluginState>("install_and_activate_repo");
 export const activateRepo = callable<[repo_id: string, enabled?: boolean], PluginState>("activate_repo");
+export const updateRepo = callable<[repo_id: string], PluginState>("update_repo");
 export const uninstallRepo = callable<[repo_id: string], PluginState>("uninstall_repo");
 export const redeployRime = callable<[], PluginState>("redeploy_rime");
 export const getCustomPhrases = callable<[], PhraseItem[]>("get_custom_phrases");

@@ -29,9 +29,9 @@ test("v2.7 orthogonal 4-pillar & 5-tab Lexicon UI invariants", () => {
 
   const zh = fs.readFileSync(path.join(rootDir, "src/locales/zh-cn.ts"), "utf8");
   const en = fs.readFileSync(path.join(rootDir, "src/locales/en.ts"), "utf8");
-  assert.match(zh, /navRepos:\s*"词库"/);
+  assert.match(zh, /navRepos:\s*"输入引擎"/);
   assert.doesNotMatch(zh, /中文词库/);
-  assert.match(en, /navRepos:\s*"Lexicon"/);
+  assert.match(en, /navRepos:\s*"Input Engine"/);
 
   const mgr = fs.readFileSync(path.join(rootDir, "src/pages/ManagerPage.tsx"), "utf8");
   assert.match(mgr, /statusConnecting/);
@@ -53,7 +53,7 @@ test("v2.7 orthogonal 4-pillar & 5-tab Lexicon UI invariants", () => {
   assert.match(qam, /SpaceCursorIcon/);
   assert.match(qam, /VoiceWaveIcon/);
   assert.match(qam, /SwipeTrailIcon/);
-  assert.match(qam, /LexiconSparkIcon/);
+  assert.match(qam, /RimeRuntimeChipIcon/);
   assert.match(qam, /bootstrapCoreEngine/);
   assert.doesNotMatch(qam, /QamDetailSheet|swipeTraceEnable|kb-nav-pills|qamDetails/);
   assert.match(qam, /t\("qamSettingsBtn"\)/);
@@ -243,4 +243,47 @@ test("Lexicon, Swipe, and Voice pages render unified dual-state SVG icons across
   // 3. VoicePage renders OfflineVoiceEngineIcon & OfflineStageGlyph on the local offline workflow card and 5-stage pipeline
   assert.match(voiceSrc, /OfflineVoiceEngineIcon/);
   assert.match(voiceSrc, /OfflineStageGlyph/);
+});
+
+
+test("input engine rename, QAM ordering, repo update wiring, and 5-stage offline telemetry UI invariants", () => {
+  const zh = fs.readFileSync(new URL("../src/locales/zh-cn.ts", import.meta.url), "utf8");
+  const en = fs.readFileSync(new URL("../src/locales/en.ts", import.meta.url), "utf8");
+  const qam = fs.readFileSync(new URL("../src/qam/QuickPanel.tsx", import.meta.url), "utf8");
+  const reposPage = fs.readFileSync(new URL("../src/pages/RepositoriesPage.tsx", import.meta.url), "utf8");
+  const managerPage = fs.readFileSync(new URL("../src/pages/ManagerPage.tsx", import.meta.url), "utf8");
+  const voicePage = fs.readFileSync(new URL("../src/pages/VoicePage.tsx", import.meta.url), "utf8");
+
+  // 1. Settings nav renamed to 输入引擎 with microchip icon
+  assert.match(zh, /navRepos:\s*"输入引擎"/);
+  assert.match(zh, /pageReposTitle:\s*"输入引擎"/);
+  assert.match(en, /navRepos:\s*"Input Engine"/);
+  assert.match(managerPage, /FaMicrochip/);
+
+  // 2 & 3. QAM order: QR -> Voice -> Rime Engine -> Swipe -> Float -> Cursor, and distinct Rime Engine label
+  assert.match(zh, /qamShortLexicon:\s*"Rime 输入引擎"/);
+  const idxQr = qam.indexOf('t("qamShortQr")');
+  const idxVoice = qam.indexOf('t("qamShortVoice")');
+  const idxEngine = qam.indexOf('t("qamShortLexicon")');
+  const idxSwipe = qam.indexOf('t("qamShortSwipe")');
+  const idxFloat = qam.indexOf('t("qamShortFloat")');
+  const idxCursor = qam.indexOf('t("qamShortCursor")');
+  assert.ok(idxQr > 0 && idxQr < idxVoice, "QR must precede Voice");
+  assert.ok(idxVoice < idxEngine, "Voice must precede Rime Engine");
+  assert.ok(idxEngine < idxSwipe, "Rime Engine must precede Swipe");
+  assert.ok(idxSwipe < idxFloat, "Swipe must precede Floating OSK");
+  assert.ok(idxFloat < idxCursor, "Floating OSK must precede Space Cursor");
+
+  // 4. RepositoriesPage master switch renamed & updateRepo wired
+  assert.match(zh, /repoEnabled:\s*"替换 Rime 输入引擎"/);
+  assert.match(reposPage, /updateRepo\(repo\.id\)/);
+
+  // 6 & 7. VoicePage player-friendly CPU/RAM copy, separate self-test row with icon, active stage border & released status
+  assert.doesNotMatch(zh, /五级纯本地 CPU 协同流水线/);
+  assert.match(zh, /voiceLocalPipelineLabel:.*CPU.*MB/);
+  assert.match(zh, /voiceLocalStageReleased:\s*"已释放"/);
+  assert.match(voicePage, /kb-offline-selftest-row/);
+  assert.match(voicePage, /OfflineSelfTestIcon/);
+  assert.match(voicePage, /is-active-stage/);
+  assert.match(voicePage, /is-stage-released/);
 });

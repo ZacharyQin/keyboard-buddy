@@ -16,7 +16,7 @@ import { ActionButton, Card, ErrorBanner, ToggleRow } from "../components";
 import { kbApp } from "../effect/live.ts";
 import {
   FloatingOskIcon,
-  LexiconSparkIcon,
+  RimeRuntimeChipIcon,
   QrCompanionIcon,
   SpaceCursorIcon,
   SwipeTrailIcon,
@@ -187,29 +187,6 @@ export function QuickPanel() {
             </div>
           )}
 
-          <ToggleRow
-            icon={<FloatingOskIcon active={isFloating} />}
-            title={t("qamShortFloat")}
-            badge={isFloating ? <span className="kb-mono-tag">{state.appearance?.widthPct ?? 54}%</span> : undefined}
-            checked={isFloating}
-            onChange={(next) => {
-              const patch =
-                next && (!state.appearance?.layoutPreset || state.appearance.layoutPreset === "native-docked")
-                  ? buildLayoutPresetPatch("phone-compact")
-                  : next
-                    ? { enabled: true, floating: true, passiveTouchFocus: true }
-                    : buildLayoutPresetPatch("native-docked");
-              kbApp.patchAppearanceLive(patch, true);
-            }}
-          />
-
-          <ToggleRow
-            icon={<SpaceCursorIcon active={isSpaceCursor} />}
-            title={t("qamShortCursor")}
-            checked={isSpaceCursor}
-            onChange={(next) => void runAction(() => setCursorConfig({ spaceCursorEnabled: next }))}
-          />
-
           {voiceReady ? (
             <ToggleRow
               icon={<VoiceWaveIcon active={isVoiceOn} />}
@@ -235,6 +212,37 @@ export function QuickPanel() {
               </div>
               <ActionButton onClick={() => openManager("voice", true)}>
                 {t("qamConfigureBtn")}
+              </ActionButton>
+            </div>
+          )}
+
+          {coreReady ? (
+            <ToggleRow
+              icon={<RimeRuntimeChipIcon active={isLexiconOn} />}
+              title={t("qamShortLexicon")}
+              badge={isLexiconOn && shortSchemaName ? <span className="kb-mono-tag">{shortSchemaName}</span> : undefined}
+              checked={isLexiconOn}
+              disabled={taskRunning}
+              onChange={(next) => void runAction(() => setEnabled(next))}
+            />
+          ) : (
+            <div className="kb-qam-action-row">
+              <div style={{ minWidth: 0, display: "flex", alignItems: "center", gap: 9, flex: 1 }}>
+                <span className="kb-tile-icon is-off">
+                  <RimeRuntimeChipIcon active={false} />
+                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+                  <span className="kb-list-title">{t("qamShortLexicon")}</span>
+                  <span className="kb-mono-tag">17.5 MB</span>
+                </div>
+              </div>
+              <ActionButton
+                variant="primary"
+                disabled={taskRunning}
+                onClick={() => void runAction(() => bootstrapCoreEngine("rime-ice"))}
+              >
+                <FaDownload aria-hidden="true" />{" "}
+                {taskRunning ? t("assetDownloading") : t("qamLexiconSetupBtn")}
               </ActionButton>
             </div>
           )}
@@ -265,36 +273,28 @@ export function QuickPanel() {
             }}
           />
 
-          {coreReady ? (
-            <ToggleRow
-              icon={<LexiconSparkIcon active={isLexiconOn} />}
-              title={t("qamShortLexicon")}
-              badge={isLexiconOn && shortSchemaName ? <span className="kb-mono-tag">{shortSchemaName}</span> : undefined}
-              checked={isLexiconOn}
-              disabled={taskRunning}
-              onChange={(next) => void runAction(() => setEnabled(next))}
-            />
-          ) : (
-            <div className="kb-qam-action-row">
-              <div style={{ minWidth: 0, display: "flex", alignItems: "center", gap: 9, flex: 1 }}>
-                <span className="kb-tile-icon is-off">
-                  <LexiconSparkIcon active={false} />
-                </span>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
-                  <span className="kb-list-title">{t("qamShortLexicon")}</span>
-                  <span className="kb-mono-tag">17.5 MB</span>
-                </div>
-              </div>
-              <ActionButton
-                variant="primary"
-                disabled={taskRunning}
-                onClick={() => void runAction(() => bootstrapCoreEngine("rime-ice"))}
-              >
-                <FaDownload aria-hidden="true" />{" "}
-                {taskRunning ? t("assetDownloading") : t("qamLexiconSetupBtn")}
-              </ActionButton>
-            </div>
-          )}
+          <ToggleRow
+            icon={<FloatingOskIcon active={isFloating} />}
+            title={t("qamShortFloat")}
+            badge={isFloating ? <span className="kb-mono-tag">{state.appearance?.widthPct ?? 54}%</span> : undefined}
+            checked={isFloating}
+            onChange={(next) => {
+              const patch =
+                next && (!state.appearance?.layoutPreset || state.appearance.layoutPreset === "native-docked")
+                  ? buildLayoutPresetPatch("phone-compact")
+                  : next
+                    ? { enabled: true, floating: true, passiveTouchFocus: true }
+                    : buildLayoutPresetPatch("native-docked");
+              kbApp.patchAppearanceLive(patch, true);
+            }}
+          />
+
+          <ToggleRow
+            icon={<SpaceCursorIcon active={isSpaceCursor} />}
+            title={t("qamShortCursor")}
+            checked={isSpaceCursor}
+            onChange={(next) => void runAction(() => setCursorConfig({ spaceCursorEnabled: next }))}
+          />
 
           {taskRunning && (
             <div style={{ marginTop: 8 }}>

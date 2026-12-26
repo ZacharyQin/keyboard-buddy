@@ -48,6 +48,7 @@ export interface KbRpcService {
   readonly removeRuntimeBundle: () => Effect.Effect<PluginState, KbRpcError>;
   readonly installAndActivateRepo: (repoId: string) => Effect.Effect<PluginState, KbRpcError>;
   readonly activateRepo: (repoId: string, enabled?: boolean) => Effect.Effect<PluginState, KbRpcError>;
+  readonly updateRepo?: (repoId: string) => Effect.Effect<PluginState, KbRpcError>;
   readonly uninstallRepo: (repoId: string) => Effect.Effect<PluginState, KbRpcError>;
   readonly redeployRime: () => Effect.Effect<PluginState, KbRpcError>;
   readonly getCustomPhrases: () => Effect.Effect<PhraseItem[], KbRpcError>;
