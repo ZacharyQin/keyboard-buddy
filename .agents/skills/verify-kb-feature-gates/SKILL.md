@@ -25,7 +25,7 @@ description: 验证 Keyboard Buddy 五大模块（词库、滑词、语音与空
 | `TunerSwipeCanEnable`, `TunerVoiceCanEnable` | `backend-rs/src/voice.rs` 的 `ResolvedVoiceConfig::is_engine_ready`；`backend-rs/src/lan_input.rs` 的 `read_safe_remote_config` 与 `apply_safe_remote_config_patch`；`lan_input_page.rs` |
 | `WholeBlockHierarchyCoherence` | `src/components.tsx` 的 `SectionLockContext`、`LockedSection`、`LockableFocusable`、`Card`；`src/styles/layout.ts` 的 `.kb-section-locked`；`src/pages/AppearancePage.tsx` 的 `resolveAppearanceLocks` |
 
-**同步锚点：** `ded464030daf170b2841ef1eaf0acbd88f5f4959`。每次修改上述覆盖文件后，必须重跑本技能确认模型与源码真值表一致，确认无误后方可前移同步锚点。
+**同步锚点：** `c8e3f06d2177d1e18906e985f3d9c4c77607a8a4`。每次修改上述覆盖文件后，必须重跑本技能确认模型与源码真值表一致，确认无误后方可前移同步锚点。
 
 **验证范围与边界：**
 - 全量模型（`FeatureDependencyGates.cfg`）穷举 17 个状态变量的 **60,416** 个可达状态；核心投影配置（`FeatureDependencyGatesChart.cfg`，136 个状态）用于生成可读状态图。
@@ -43,4 +43,4 @@ python3 .agents/skills/verify-kb-feature-gates/verify.py --mutations --source --
 - 默认跑完整有界 TLC 模型；`--mutations` 并行验证 `mutations.tsv` 中全部 8 类历史故障变体均触发对应不变式反例（退出码 12）。
 - `--source` 运行前后端真值表等价与远端 HTTP 门控测试；`--prove-break` 在仓外临时副本中注入 3 处真实源码门控退化，确认测试集均能捕获后再清理临时副本。
 - 查看状态图或把反例翻译为中文最短路径时使用 `/statechart`（配合本目录下的 `FeatureDependencyGatesChart.cfg` 与 `view.ts` 在仓外临时目录运行）。
-- 覆盖文件在未跑本技能的情况下发生合入或重构后，使用 `/maintain-formal-verification-skill` 比对 `ded464030daf170b2841ef1eaf0acbd88f5f4959..HEAD` 的源码差异，区分模型漂移与真实产品缺陷后再更新同步锚点。
+- 覆盖文件在未跑本技能的情况下发生合入或重构后，使用 `/maintain-formal-verification-skill` 比对 `c8e3f06d2177d1e18906e985f3d9c4c77607a8a4..HEAD` 的源码差异，区分模型漂移与真实产品缺陷后再更新同步锚点。
