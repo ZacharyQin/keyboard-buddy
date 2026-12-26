@@ -156,65 +156,6 @@ export function SwipePage({
       </Card>
 
       <Card
-        title={t("swipeCtcTitle")}
-        locked={!ctcUnlockable}
-        lockedReason={t("lockNeedPinyinAndSwipe")}
-        right={
-          <StatusPill ok={ctcEnabled}>
-            {ctcEnabled ? t("swipeCtcActiveBadge") : t("swipeCtcFallbackBadge")}
-          </StatusPill>
-        }
-      >
-        {!ctcInstalled ? (
-          <div className="kb-bento-tile">
-            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-              <div className="kb-u-minw0" style={{ flex: 1, display: "flex", alignItems: "center", gap: 10 }}>
-                <span className={`kb-tile-icon ${isCtcBusy ? "is-on" : "is-off"}`}>
-                  <NeuralEncoderIcon active={isCtcBusy} />
-                </span>
-                <div className="kb-u-minw0" style={{ flex: 1 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <span className="kb-list-title">{t("swipeCtcName")}</span>
-                    {ctcSizeLabel && <span className="kb-mono-tag">{ctcSizeLabel}</span>}
-                    <span className="kb-mono-tag">{ctcBundle?.license || "BSD-3-Clause AND MIT"}</span>
-                  </div>
-                  <div className="kb-list-desc" style={{ marginTop: 3 }}>
-                    {t("swipeCtcDesc")}
-                  </div>
-                </div>
-              </div>
-              <ActionButton
-                variant="primary"
-                disabled={!state || taskRunning}
-                onClick={() => runBundle(CTC_BUNDLE_ID, () => installBundle(CTC_BUNDLE_ID))}
-              >
-                <FaDownload aria-hidden="true" /> {isCtcBusy ? t("assetDownloading") : t("assetDownloadPlainBtn")}
-              </ActionButton>
-            </FocusGrid>
-            {isCtcBusy && renderProgress()}
-          </div>
-        ) : (
-          <div className={`kb-bento-tile${ctcEnabled ? " highlight" : ""}`}>
-            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <ToggleRow
-                  icon={<NeuralEncoderIcon active={ctcEnabled} />}
-                  title={t("swipeCtcEnabled")}
-                  description={t("swipeCtcDesc")}
-                  checked={ctcEnabled}
-                  disabled={!state || taskRunning}
-                  onChange={(next) => runBundle(CTC_BUNDLE_ID, () => setBundleEnabled(CTC_BUNDLE_ID, next))}
-                />
-              </div>
-              <ActionButton variant="danger" disabled={taskRunning} onClick={removeCtc}>
-                <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
-              </ActionButton>
-            </FocusGrid>
-          </div>
-        )}
-      </Card>
-
-      <Card
         title={t("swipeEnglishTitle")}
         right={
           <StatusPill ok={enEnabled}>
@@ -278,6 +219,65 @@ export function SwipePage({
                 />
               </div>
               <ActionButton variant="danger" disabled={taskRunning} onClick={removeEn}>
+                <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
+              </ActionButton>
+            </FocusGrid>
+          </div>
+        )}
+      </Card>
+
+      <Card
+        title={t("swipeCtcTitle")}
+        locked={!ctcUnlockable}
+        lockedReason={t("lockNeedPinyinAndSwipe")}
+        right={
+          <StatusPill ok={ctcEnabled}>
+            {ctcEnabled ? t("swipeCtcActiveBadge") : t("swipeCtcFallbackBadge")}
+          </StatusPill>
+        }
+      >
+        {!ctcInstalled ? (
+          <div className="kb-bento-tile">
+            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <div className="kb-u-minw0" style={{ flex: 1, display: "flex", alignItems: "center", gap: 10 }}>
+                <span className={`kb-tile-icon ${isCtcBusy ? "is-on" : "is-off"}`}>
+                  <NeuralEncoderIcon active={isCtcBusy} />
+                </span>
+                <div className="kb-u-minw0" style={{ flex: 1 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span className="kb-list-title">{t("swipeCtcName")}</span>
+                    {ctcSizeLabel && <span className="kb-mono-tag">{ctcSizeLabel}</span>}
+                    <span className="kb-mono-tag">{ctcBundle?.license || "BSD-3-Clause AND MIT"}</span>
+                  </div>
+                  <div className="kb-list-desc" style={{ marginTop: 3 }}>
+                    {t("swipeCtcDesc")}
+                  </div>
+                </div>
+              </div>
+              <ActionButton
+                variant="primary"
+                disabled={!state || taskRunning}
+                onClick={() => runBundle(CTC_BUNDLE_ID, () => installBundle(CTC_BUNDLE_ID))}
+              >
+                <FaDownload aria-hidden="true" /> {isCtcBusy ? t("assetDownloading") : t("assetDownloadPlainBtn")}
+              </ActionButton>
+            </FocusGrid>
+            {isCtcBusy && renderProgress()}
+          </div>
+        ) : (
+          <div className={`kb-bento-tile${ctcEnabled ? " highlight" : ""}`}>
+            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <ToggleRow
+                  icon={<NeuralEncoderIcon active={ctcEnabled} />}
+                  title={t("swipeCtcEnabled")}
+                  description={t("swipeCtcDesc")}
+                  checked={ctcEnabled}
+                  disabled={!state || taskRunning}
+                  onChange={(next) => runBundle(CTC_BUNDLE_ID, () => setBundleEnabled(CTC_BUNDLE_ID, next))}
+                />
+              </div>
+              <ActionButton variant="danger" disabled={taskRunning} onClick={removeCtc}>
                 <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
               </ActionButton>
             </FocusGrid>

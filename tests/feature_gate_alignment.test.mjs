@@ -188,7 +188,15 @@ test("Cross-Surface Gate Parity & Block-Level <LockedSection> Audit across QAM, 
     assert.match(src, /isVoiceEffectivelyActive/, `${name} must use canonical isVoiceEffectivelyActive`);
     assert.doesNotMatch(src, /const\s+voiceEnabled\s*=\s*voice\?\.enabled\s*\?\?\s*true/, `${name} must not bypass isVoiceEngineReady`);
   }
-  assert.match(voice, /isVoiceEngineReady\(state\)\s*\?\s*"trigger"\s*:\s*"service"/);
+  assert.match(voice, /useState<VoiceStudioDockId>\("service"\)/);
+  const docksMatch = voice.match(/const docks:[\s\S]*?=\s*\[([\s\S]*?)\];/);
+  assert.ok(docksMatch, "VoicePage must declare docks tab array");
+  const dockIds = Array.from(docksMatch[1].matchAll(/id:\s*"([^"]+)"/g), (m) => m[1]);
+  assert.deepEqual(
+    dockIds,
+    ["service", "trigger", "wave", "cursor"],
+    "VoicePage tabs must place service (转写方案) first before dependent trigger/wave tabs",
+  );
   assert.match(voice, /<LockedSection[\s\S]*?locked=\{!voiceEnabled\}/);
 
   // 2. RepositoriesPage locks schemas, addons, and custom phrases as whole <Card locked={...}> blocks ONLY before coreReady
@@ -199,7 +207,14 @@ test("Cross-Surface Gate Parity & Block-Level <LockedSection> Audit across QAM, 
   assert.match(swipe, /canConfigureSwipeCtc/);
   assert.match(swipe, /<LockedSection\s+locked=\{!effectiveSwipeOn\}/);
   assert.match(swipe, /locked=\{!ctcUnlockable\}/);
-  const enCardChunk = swipe.split("title={t(\"swipeEnglishTitle\")}")[1] || "";
+  const masterIdx = swipe.indexOf('title={t("swipeMaster")}');
+  const enIdx = swipe.indexOf('title={t("swipeEnglishTitle")}');
+  const ctcIdx = swipe.indexOf('title={t("swipeCtcTitle")}');
+  assert.ok(
+    masterIdx >= 0 && masterIdx < enIdx && enIdx < ctcIdx,
+    "SwipePage must place unlocked English Swipe Lexicon card directly below Master toggle and above locked CTC card",
+  );
+  const enCardChunk = swipe.slice(enIdx, ctcIdx);
   assert.doesNotMatch(enCardChunk, /locked=/, "English Swipe Lexicon card must remain unlocked to prevent deadlock");
 
   // 4. AppearancePage uses whole-block <LockedSection> for master dock + floating / direct-trackpad / wallpaper sub-groups
@@ -214,4 +229,93 @@ test("Cross-Surface Gate Parity & Block-Level <LockedSection> Audit across QAM, 
   assert.match(lanRs, /"voiceCanEnable":\s*voice_can_enable/);
   assert.match(lanPageRs, /voiceLockBadge/);
   assert.match(lanPageRs, /pi\.voiceCanEnable!==false/);
+});
+
+import { isVirtualKeyboardRelevantMutation } from "../src/osk-core/watcher.ts";
+
+test("Zero-touch stock keyboard pass-through & Steam Search DOM-storm filter keep stock OSK untouched and O(1)", () => {
+  const makeEl = ({ id = "", tag = "DIV", attrs = {}, insideKb = false, containsKb = false, containsQam = false, svgChild = false } = {}) => ({
+    nodeType: 1,
+    id,
+    tagName: tag,
+    childElementCount: svgChild ? 1 : 0,
+    firstElementChild: svgChild ? { tagName: "svg" } : null,
+    hasAttribute: (k) => Object.prototype.hasOwnProperty.call(attrs, k),
+    closest: (sel) => {
+      if (sel === '[id="virtual keyboard"]') return insideKb ? { id: "virtual keyboard" } : null;
+      if (sel === "[data-kb-injected]") return attrs["data-kb-injected"] ? {} : null;
+      return null;
+    },
+    querySelector: (sel) => {
+      if (sel === '[id="virtual keyboard"]') return containsKb ? { id: "virtual keyboard" } : null;
+      if (sel === "[data-kb-qam-host]") return containsQam ? {} : null;
+      return null;
+    },
+  });
+
+  // 1. Steam Search result churn & notification toast mutations outside virtual keyboard MUST be ignored (false)
+  const searchContainer = makeEl({ id: "SearchResultsGrid" });
+  const gameCard = makeEl({ tag: "DIV" });
+  assert.equal(
+    isVirtualKeyboardRelevantMutation({ target: searchContainer, addedNodes: [gameCard], removedNodes: [] }, true),
+    false,
+  );
+
+  // 2. Transient Keyboard Buddy overlays & Valve 1-child SVG trackpad dots inside keyboard MUST be ignored (false)
+  const kbPanel = makeEl({ insideKb: true });
+  assert.equal(
+    isVirtualKeyboardRelevantMutation(
+      { target: kbPanel, addedNodes: [makeEl({ attrs: { "data-kb-swipe-trail": "1" }, insideKb: true })], removedNodes: [] },
+      false,
+    ),
+    false,
+  );
+  assert.equal(
+    isVirtualKeyboardRelevantMutation(
+      { target: kbPanel, addedNodes: [makeEl({ svgChild: true, insideKb: true })], removedNodes: [] },
+      false,
+    ),
+    false,
+  );
+
+  // 3. Direct [id="virtual keyboard"] mount/unmount, wrapper mount, and internal .Row_IME mount MUST trigger (true)
+  assert.equal(
+    isVirtualKeyboardRelevantMutation(
+      { target: searchContainer, addedNodes: [makeEl({ id: "virtual keyboard" })], removedNodes: [] },
+      false,
+    ),
+    true,
+  );
+  assert.equal(
+    isVirtualKeyboardRelevantMutation(
+      { target: searchContainer, addedNodes: [], removedNodes: [makeEl({ containsKb: true })] },
+      false,
+    ),
+    true,
+  );
+  assert.equal(
+    isVirtualKeyboardRelevantMutation(
+      { target: kbPanel, addedNodes: [makeEl({ insideKb: true })], removedNodes: [] },
+      false,
+    ),
+    true,
+  );
+
+  // 4. Static guard: OskAppearanceController, VoiceController, and SpaceCursorController defer hooks & skip stock DOM stamping
+  const read = (rel) => fs.readFileSync(path.join(rootDir, rel), "utf8");
+  const appCtrlSrc = read("src/appearance/OskAppearanceController.ts");
+  const voiceCtrlSrc = read("src/voice/VoiceController.ts");
+  const spaceCtrlSrc = read("src/cursor/SpaceCursorController.ts");
+  assert.match(appCtrlSrc, /isVirtualKeyboardRelevantMutation/);
+  assert.match(appCtrlSrc, /reconcileKeyboardStructureAndHooks\(kbRoot,\s*panelForCheck,\s*instance,\s*doc,\s*false\)/);
+  assert.doesNotMatch(
+    voiceCtrlSrc.split("setState(")[0] || "",
+    /this\.startWatcher\(\)/,
+    "VoiceController constructor must not attach keyboard watcher before state confirms Voice is ready",
+  );
+  assert.doesNotMatch(
+    spaceCtrlSrc.split("setState(")[0] || "",
+    /this\.startWatcher\(\)/,
+    "SpaceCursorController constructor must not attach keyboard watcher before server state loads",
+  );
 });

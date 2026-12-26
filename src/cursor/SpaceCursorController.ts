@@ -73,14 +73,12 @@ export class SpaceCursorController {
   private attached = new Map<number, CursorBindingEntry>();
   private disposed = false;
 
-  constructor() {
-    this.startWatcher();
-  }
+  constructor() {}
 
   setState(state?: PluginState): void {
     if (this.disposed) return;
     this.state = state;
-    const enabled = state?.cursor?.spaceCursorEnabled ?? true;
+    const enabled = Boolean(state && (state.cursor?.spaceCursorEnabled ?? true));
     if (!enabled) {
       this.teardown();
       return;

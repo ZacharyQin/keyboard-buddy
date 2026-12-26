@@ -17,6 +17,55 @@ export interface NativeWatcher {
   scan(): void;
 }
 
+export function isTransientKbInjectedNode(node: Node | null | undefined): boolean {
+  if (!node || node.nodeType !== 1) return false;
+  const el = node as HTMLElement;
+  if (
+    el.hasAttribute?.("data-kb-injected") ||
+    el.hasAttribute?.("data-kb-swipe-trail") ||
+    el.hasAttribute?.("data-kb-pad-layer")
+  ) {
+    return true;
+  }
+  if (el.tagName === "DIV" && el.childElementCount === 1 && el.firstElementChild?.tagName?.toLowerCase() === "svg") {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * O(1)-fast filter ensuring Steam Search result churn, Library scrolling, and Notification Toasts
+ * outside `[id="virtual keyboard"]` never trigger redundant DOM scans or appearance reconciles.
+ */
+export function isVirtualKeyboardRelevantMutation(
+  m: Pick<MutationRecord, "target" | "addedNodes" | "removedNodes">,
+  allowQamHost = false,
+): boolean {
+  const targetEl = m.target && m.target.nodeType === 1 ? (m.target as HTMLElement) : null;
+  if (targetEl && (isTransientKbInjectedNode(targetEl) || Boolean(targetEl.closest?.("[data-kb-injected]")))) {
+    return false;
+  }
+  const insideKeyboard = Boolean(
+    targetEl && (targetEl.id === "virtual keyboard" || Boolean(targetEl.closest?.('[id="virtual keyboard"]'))),
+  );
+  const checkList = (nodes: ArrayLike<Node>): boolean => {
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (!n || n.nodeType !== 1 || isTransientKbInjectedNode(n)) continue;
+      if (insideKeyboard) return true;
+      const el = n as HTMLElement;
+      if (el.id === "virtual keyboard" || Boolean(el.querySelector?.('[id="virtual keyboard"]'))) {
+        return true;
+      }
+      if (allowQamHost && (el.hasAttribute?.("data-kb-qam-host") || Boolean(el.querySelector?.("[data-kb-qam-host]")))) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return checkList(m.addedNodes) || checkList(m.removedNodes);
+}
+
 export function watchKeyboards(
   attached: (binding: KeyboardBinding) => void,
   detached: (binding: KeyboardBinding) => void,
@@ -43,34 +92,11 @@ export function watchKeyboards(
       if (observedDocs.has(doc) || typeof MutationObserver === "undefined") continue;
       const target = doc.body || doc.documentElement;
       if (!target) continue;
-      const isIgnorableTransientNode = (node: Node): boolean => {
-        if (node.nodeType !== 1) return true;
-        const el = node as HTMLElement;
-        if (
-          el.hasAttribute("data-kb-injected") ||
-          el.hasAttribute("data-kb-swipe-trail") ||
-          el.hasAttribute("data-kb-pad-layer")
-        ) {
-          return true;
-        }
-        if (el.tagName === "DIV" && el.childElementCount === 1 && el.firstElementChild?.tagName?.toLowerCase() === "svg") {
-          return true;
-        }
-        return false;
-      };
       const observer = new MutationObserver((mutations) => {
         for (const m of mutations) {
-          for (let i = 0; i < m.addedNodes.length; i++) {
-            if (!isIgnorableTransientNode(m.addedNodes[i])) {
-              queueScan();
-              return;
-            }
-          }
-          for (let i = 0; i < m.removedNodes.length; i++) {
-            if (!isIgnorableTransientNode(m.removedNodes[i])) {
-              queueScan();
-              return;
-            }
+          if (isVirtualKeyboardRelevantMutation(m, false)) {
+            queueScan();
+            return;
           }
         }
       });

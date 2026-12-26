@@ -66,7 +66,7 @@ import type {
   VoiceTestResult,
 } from "../types";
 
-type VoiceStudioDockId = "trigger" | "wave" | "cursor" | "service";
+type VoiceStudioDockId = "service" | "trigger" | "wave" | "cursor";
 
 const FALLBACK_SPEECH_MODELS: Record<VoiceProviderId, VoiceRemoteModelItem[]> = {
   openai_compat: [
@@ -118,18 +118,7 @@ export function VoicePage({
   const provider: VoiceProviderId = voice?.provider === "elevenlabs" ? "elevenlabs" : "openai_compat";
   const taskRunning = state?.task?.status === "running";
 
-  const [dock, setDock] = useState<VoiceStudioDockId>(() =>
-    !state || isVoiceEngineReady(state) ? "trigger" : "service",
-  );
-  const initialDockSyncedRef = useRef(Boolean(state));
-  useEffect(() => {
-    if (!initialDockSyncedRef.current && state) {
-      initialDockSyncedRef.current = true;
-      if (!isVoiceEngineReady(state)) {
-        setDock("service");
-      }
-    }
-  }, [state]);
+  const [dock, setDock] = useState<VoiceStudioDockId>("service");
   const [spotlight, setSpotlight] = useState<VoiceStudioSpotlight>(() =>
     defaultSpotlightForHoldKey(holdKey),
   );
@@ -542,10 +531,10 @@ export function VoicePage({
   };
 
   const docks: Array<{ id: VoiceStudioDockId; labelKey: Parameters<typeof t>[0]; icon: ReactNode }> = [
+    { id: "service", labelKey: "voiceDockService", icon: <VoiceDockIcon kind="service" /> },
     { id: "trigger", labelKey: "voiceDockTrigger", icon: <VoiceDockIcon kind="trigger" /> },
     { id: "wave", labelKey: "voiceDockWave", icon: <VoiceDockIcon kind="wave" /> },
     { id: "cursor", labelKey: "voiceDockCursor", icon: <VoiceDockIcon kind="cursor" /> },
-    { id: "service", labelKey: "voiceDockService", icon: <VoiceDockIcon kind="service" /> },
   ];
 
   const quickChips: Array<{

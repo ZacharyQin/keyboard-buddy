@@ -149,14 +149,13 @@ export class VoiceController {
   constructor(app: KeyboardBuddyApp) {
     this.app = app;
     this.unsubVoiceEvents = this.app.subscribeVoiceState((evt) => this.handleVoiceEvent(evt));
-    this.startWatcher();
   }
 
   setState(state?: PluginState): void {
     if (this.disposed) return;
     this.state = state;
     this.waveform.setOpacityPct(state?.voice?.waveformOpacityPct);
-    if (state && !isVoiceEffectivelyActive(state)) {
+    if (!isVoiceEffectivelyActive(state)) {
       if (this.pttHeld) this.cancelVoicePtt();
       this.teardown();
       return;

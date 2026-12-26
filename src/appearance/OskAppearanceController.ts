@@ -8,6 +8,7 @@ import {
   projectTrackpadAnalog,
   SoftTriggerArbitrator,
   TrackpadDirectMapper,
+  isVirtualKeyboardRelevantMutation,
   triggerKeyboardGeometryScan,
   type PadButtonCallbackArg,
 } from "../osk-core/index.ts";
@@ -114,6 +115,7 @@ export function notifyAppearancePatchLive(patch: Partial<AppearanceConfig>): voi
 
 export class OskAppearanceController {
   private cfg: AppearanceConfig = { ...DEFAULT_APPEARANCE_CONFIG };
+  private stateReady = false;
   private disposed = false;
   private scanTimer: ReturnType<typeof setInterval> | undefined;
   private patchedVkms = new WeakMap<object, PatchedVkmRecord>();
@@ -157,6 +159,7 @@ export class OskAppearanceController {
 
   applyLivePatch(patch: Partial<AppearanceConfig>): void {
     if (this.disposed) return;
+    this.stateReady = true;
     const prevWp = this.cfg.wallpaperId;
     this.livePatchHoldUntil = nowMs() + 1800;
     this.cfg = {
@@ -178,7 +181,14 @@ export class OskAppearanceController {
   setState(state?: PluginState): void {
     if (this.disposed) return;
     const next = state?.appearance;
-    if (!next) return;
+    if (!next) {
+      if (this.stateReady) {
+        this.stateReady = false;
+        this.reconcileAll();
+      }
+      return;
+    }
+    this.stateReady = true;
     const prevWp = this.cfg.wallpaperId;
     this.cfg = {
       enabled: next.enabled,
@@ -254,10 +264,9 @@ export class OskAppearanceController {
     let queued = false;
     const obs = new MutationObserver((mutations) => {
       if (queued || this.disposed) return;
+      const allowQamHost = Boolean(this.stateReady && this.cfg.enabled && this.cfg.floating);
       for (const m of mutations) {
-        const t = m.target as HTMLElement | null;
-        if (t?.hasAttribute?.("data-kb-injected") || t?.closest?.("[data-kb-injected]")) continue;
-        if (m.addedNodes.length > 0 || m.removedNodes.length > 0) {
+        if (isVirtualKeyboardRelevantMutation(m, allowQamHost)) {
           queued = true;
           queueMicrotask(() => {
             queued = false;
@@ -1156,10 +1165,18 @@ export class OskAppearanceController {
     panel: HTMLElement,
     inst?: Record<string, any>,
     doc?: Document,
+    stampDom = true,
   ): void {
-    stampKeyboardStructure(panel);
+    if (!stampDom) {
+      this.panelObservers.get(panel)?.disconnect();
+      this.panelObservers.delete(panel);
+      unstampKeyboardStructure(panel);
+      panel.removeAttribute("data-kb-osk-panel");
+    } else {
+      stampKeyboardStructure(panel);
+    }
 
-    if (!this.panelObservers.has(panel) && typeof MutationObserver !== "undefined") {
+    if (stampDom && !this.panelObservers.has(panel) && typeof MutationObserver !== "undefined") {
       const isPadCursorLayerNode = (node: Node): node is HTMLElement => {
         if (node.nodeType !== 1) return false;
         const el = node as HTMLElement;
@@ -1249,13 +1266,15 @@ export class OskAppearanceController {
     const kbNode = this.findKeyboardStateNode(kbRoot);
     if (!kbNode) return;
 
-    const anyPadActive = Boolean(
-      kbNode.m_leftTrackpad?.active ||
-      kbNode.m_rightTrackpad?.active ||
-      kbNode.state?.bLeftTrackpadActive ||
-      kbNode.state?.bRightTrackpadActive,
-    );
-    toggleAttr(panel, "data-kb-pad-active", anyPadActive);
+    if (stampDom) {
+      const anyPadActive = Boolean(
+        kbNode.m_leftTrackpad?.active ||
+        kbNode.m_rightTrackpad?.active ||
+        kbNode.state?.bLeftTrackpadActive ||
+        kbNode.state?.bRightTrackpadActive,
+      );
+      toggleAttr(panel, "data-kb-pad-active", anyPadActive);
+    }
 
     if (this.safetyFuse.isTripped() && this.patchedKbNodes.has(kbNode)) {
       const rec = this.patchedKbNodes.get(kbNode)!;
@@ -1582,8 +1601,10 @@ export class OskAppearanceController {
     const vkm = asRec(inst.VirtualKeyboardManager);
     if (!vkm || typeof vkm.ShowVirtualKeyboard !== "function") return;
 
-    const wantFloating = Boolean(this.cfg.enabled && this.cfg.floating);
-    const wantVkmHook = Boolean(this.cfg.enabled && (this.cfg.floating || (this.cfg.trackpadTriggerSoftPullPct ?? 35) < 92));
+    const wantFloating = Boolean(this.stateReady && this.cfg.enabled && this.cfg.floating);
+    const wantVkmHook = Boolean(
+      this.stateReady && this.cfg.enabled && (this.cfg.floating || (this.cfg.trackpadTriggerSoftPullPct ?? 35) < 92),
+    );
     let record = this.patchedVkms.get(vkm);
 
     if (wantVkmHook) {
@@ -2767,7 +2788,7 @@ export class OskAppearanceController {
 
       const isStandalone = Boolean(instance?.IsStandaloneKeyboardWindow?.());
       const isDesktopOverlay = Boolean(instance?.IsDesktopOverlayWindow?.());
-      const styleActive = Boolean(this.cfg.enabled && !pureStock);
+      const styleActive = Boolean(this.stateReady && this.cfg.enabled && !pureStock);
       const floatingHere = Boolean(styleActive && this.cfg.floating && !isStandalone && !isDesktopOverlay);
       const compactHere = Boolean(floatingHere && this.cfg.compactLayout);
       const passiveFocusHere = Boolean(floatingHere && this.cfg.passiveTouchFocus);
@@ -2779,7 +2800,8 @@ export class OskAppearanceController {
       let activePanel: HTMLElement | undefined;
       const roots = Array.from(doc.querySelectorAll<HTMLElement>('[id="virtual keyboard"]'));
       const wantInputHooksOnly = Boolean(
-        !styleActive &&
+        this.stateReady &&
+          !styleActive &&
           this.cfg.enabled &&
           ((this.cfg.trackpadDirectEnabled ?? true) || (this.cfg.trackpadTriggerSoftPullPct ?? 35) < 92),
       );
@@ -2791,7 +2813,7 @@ export class OskAppearanceController {
         }
         if (!styleActive) {
           if (wantInputHooksOnly && panelForCheck) {
-            this.reconcileKeyboardStructureAndHooks(kbRoot, panelForCheck, instance, doc);
+            this.reconcileKeyboardStructureAndHooks(kbRoot, panelForCheck, instance, doc, false);
           } else {
             this.cleanupKeyboardDom(instance, doc, kbRoot);
           }
@@ -2925,7 +2947,7 @@ export class OskAppearanceController {
     const pullPct = this.cfg.trackpadTriggerSoftPullPct ?? 35;
     setSoftTriggerLease(
       "real-osk",
-      Boolean(this.cfg.enabled && !this.safetyFuse.isTripped() && anyRealOskShowing && pullPct < 92),
+      Boolean(this.stateReady && this.cfg.enabled && !this.safetyFuse.isTripped() && anyRealOskShowing && pullPct < 92),
       pullPct,
     );
     for (const [p, cleanup] of Array.from(this.focusGuardCleanups.entries())) {
