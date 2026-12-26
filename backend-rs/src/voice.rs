@@ -757,33 +757,24 @@ pub fn transcribe_wav_http(
     Ok(body_str.trim().to_string())
 }
 
-pub fn test_voice_endpoint_http(cfg: &ResolvedVoiceConfig) -> Value {
-    let base = match validate_http_base_url(&cfg.base_url) {
-        Ok(u) => u,
-        Err(e) => return json!({"ok": false, "status": 0, "latencyMs": 0, "message": e}),
-    };
-    let probe_url = if cfg.provider == "elevenlabs" {
-        format!("{base}/models")
-    } else {
-        format!("{base}/models")
-    };
-    let mut curl_cfg = format!("url = \"{}\"\n", sanitize_curl_config_val(&probe_url));
-    if !cfg.api_key.is_empty() {
-        if cfg.provider == "elevenlabs" {
+fn curl_get_models_once(probe_url: &str, provider: &str, api_key: &str) -> Result<(u16, String, u64), (u64, String)> {
+    let mut curl_cfg = format!("url = \"{}\"\n", sanitize_curl_config_val(probe_url));
+    if !api_key.is_empty() {
+        if provider == "elevenlabs" {
             curl_cfg.push_str(&format!(
                 "header = \"xi-api-key: {}\"\n",
-                sanitize_curl_config_val(&cfg.api_key)
+                sanitize_curl_config_val(api_key)
             ));
         } else {
             curl_cfg.push_str(&format!(
                 "header = \"Authorization: Bearer {}\"\n",
-                sanitize_curl_config_val(&cfg.api_key)
+                sanitize_curl_config_val(api_key)
             ));
         }
     }
 
     let t0 = Instant::now();
-    let mut child = match Command::new("curl")
+    let mut child = Command::new("curl")
         .arg("-sS")
         .arg("--connect-timeout")
         .arg("4")
@@ -797,37 +788,85 @@ pub fn test_voice_endpoint_http(cfg: &ResolvedVoiceConfig) -> Value {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return json!({"ok": false, "status": 0, "latencyMs": 0, "message": format!("curl unavailable: {e}")}),
-    };
+        .map_err(|e| (0u64, format!("curl unavailable: {e}")))?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(curl_cfg.as_bytes());
     }
-    let out = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => return json!({"ok": false, "status": 0, "latencyMs": 0, "message": format!("wait failed: {e}")}),
-    };
+    let out = child
+        .wait_with_output()
+        .map_err(|e| (t0.elapsed().as_millis() as u64, format!("wait failed: {e}")))?;
     let latency_ms = t0.elapsed().as_millis() as u64;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let clean = redact_secret(stderr.trim(), &cfg.api_key);
-        return json!({
-            "ok": false,
-            "status": 0,
-            "latencyMs": latency_ms,
-            "message": if clean.is_empty() { "Connection failed".to_string() } else { clean },
-        });
+        let clean = redact_secret(stderr.trim(), api_key);
+        return Err((
+            latency_ms,
+            if clean.is_empty() {
+                "Connection failed".to_string()
+            } else {
+                clean
+            },
+        ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let (body_str, code_str) = stdout.rsplit_once('\n').unwrap_or((&stdout, "000"));
     let http_code: u16 = code_str.trim().parse().unwrap_or(0);
-    let ok = (200..300).contains(&http_code);
-    let (models, total_remote_models) = if ok {
-        parse_speech_models_payload(&cfg.provider, body_str)
+    Ok((http_code, body_str.to_string(), latency_ms))
+}
+
+pub fn test_voice_endpoint_http(cfg: &ResolvedVoiceConfig) -> Value {
+    let base = match validate_http_base_url(&cfg.base_url) {
+        Ok(u) => u,
+        Err(e) => return json!({"ok": false, "status": 0, "latencyMs": 0, "message": e}),
+    };
+    // Probe `/models?kind=transcription` first on OpenAI-compatible gateways so gateways like OpenAI-Compat
+    // (where ASR providers such as `acme-speech/*` use `unlisted=true` to stay out of chat model lists)
+    // expose their transcription models directly; seamlessly fall back to `/models` if empty or unsupported.
+    let primary_url = if cfg.provider == "elevenlabs" {
+        format!("{base}/models")
+    } else {
+        format!("{base}/models?kind=transcription")
+    };
+    let (mut http_code, mut body_buf, mut latency_ms) =
+        match curl_get_models_once(&primary_url, &cfg.provider, &cfg.api_key) {
+            Ok(res) => res,
+            Err((lat, msg)) => {
+                return json!({
+                    "ok": false,
+                    "status": 0,
+                    "latencyMs": lat,
+                    "message": msg,
+                });
+            }
+        };
+    let mut ok = (200..300).contains(&http_code);
+    let (mut models, mut total_remote_models) = if ok {
+        parse_speech_models_payload(&cfg.provider, &body_buf)
     } else {
         (Vec::new(), 0usize)
     };
+    if cfg.provider != "elevenlabs"
+        && ((ok && models.is_empty()) || matches!(http_code, 400 | 404 | 422))
+    {
+        let fallback_url = format!("{base}/models");
+        if let Ok((fb_code, fb_body, fb_lat)) =
+            curl_get_models_once(&fallback_url, &cfg.provider, &cfg.api_key)
+        {
+            let fb_ok = (200..300).contains(&fb_code);
+            if fb_ok {
+                let (fb_models, fb_total) = parse_speech_models_payload(&cfg.provider, &fb_body);
+                if !fb_models.is_empty() || !ok {
+                    http_code = fb_code;
+                    body_buf = fb_body;
+                    latency_ms = fb_lat;
+                    ok = fb_ok;
+                    models = fb_models;
+                    total_remote_models = fb_total;
+                }
+            }
+        }
+    }
+    let body_str = body_buf.as_str();
     let msg = if ok {
         format!("HTTP {http_code} OK ({latency_ms} ms)")
     } else {
@@ -922,12 +961,21 @@ pub fn parse_speech_models_payload(provider: &str, body_str: &str) -> (Vec<Value
             .to_ascii_lowercase();
         let disp_name = item
             .get("displayName")
+            .or_else(|| item.get("display_name"))
             .or_else(|| item.get("name"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
 
-        let type_tag_lc = ["type", "sub_type", "task", "mode", "category", "pipeline_tag"]
+        let type_tag_lc = [
+            "kind",
+            "type",
+            "sub_type",
+            "task",
+            "mode",
+            "category",
+            "pipeline_tag",
+        ]
             .iter()
             .filter_map(|k| item.get(*k).and_then(Value::as_str))
             .collect::<Vec<_>>()

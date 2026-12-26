@@ -499,3 +499,27 @@ fn test_dev_voice_raw_wav_recording_and_prerelease_cleanup() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+
+#[test]
+fn test_gateway_compat_transcription_models_discovery_payload() {
+    use crate::voice::parse_speech_models_payload;
+
+    let gateway_compat_payload = r#"{"data":[
+        {"created":0,"display_name":"Acme Speech Clean (Qwen3 + BERT-2026)","id":"acme-speech/transcribe-clean","kind":"transcription","name":"Acme Speech Clean (Qwen3 + BERT-2026)","object":"model","owned_by":"acme-speech","type":"model"},
+        {"created":0,"display_name":"Acme Speech Raw","id":"acme-speech/transcribe-raw","kind":"transcription","name":"Acme Speech Raw","object":"model","owned_by":"acme-speech","type":"model"}
+    ]}"#;
+    let (models, total) = parse_speech_models_payload("openai_compat", gateway_compat_payload);
+    assert_eq!(total, 2);
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0]["id"], "acme-speech/transcribe-clean");
+    assert_eq!(models[0]["audioTagged"], true);
+    assert!(
+        models[0]["label"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Acme Speech Clean (Qwen3 + BERT-2026)")
+    );
+    assert_eq!(models[1]["id"], "acme-speech/transcribe-raw");
+    assert_eq!(models[1]["audioTagged"], true);
+}

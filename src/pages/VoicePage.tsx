@@ -73,6 +73,7 @@ const FALLBACK_SPEECH_MODELS: Record<VoiceProviderId, VoiceRemoteModelItem[]> = 
   ],
 };
 
+
 const DEMO_DURATION_MS: Record<Exclude<VoiceStudioDemoMode, "idle">, number> = {
   listening: 2200,
   transcribing: 2000,
@@ -248,15 +249,22 @@ export function VoicePage({
           ...prev,
           [targetProvider]: res.models!,
         }));
-        // If current model is empty or belongs to the other protocol, snap to the first discovered speech model
+        // Snap to first discovered speech model if current model is empty, cross-protocol, or a generic fallback absent on this gateway
         const currentTrim = model.trim();
         const inList = res.models.some((m) => m.id === currentTrim);
+        const isGenericFallback = FALLBACK_SPEECH_MODELS[targetProvider].some((m) => m.id === currentTrim);
         if (
-          !currentTrim ||
-          (targetProvider === "openai_compat" && currentTrim.startsWith("scribe_")) ||
-          (targetProvider === "elevenlabs" && !inList && !currentTrim.startsWith("scribe_"))
+          !manualModelMode &&
+          (!currentTrim ||
+            (!inList && isGenericFallback) ||
+            (targetProvider === "openai_compat" && currentTrim.startsWith("scribe_")) ||
+            (targetProvider === "elevenlabs" && !inList && !currentTrim.startsWith("scribe_")))
         ) {
-          setModel(res.models[0].id);
+          const nextId = res.models[0].id;
+          setModel(nextId);
+          if (voice?.provider === targetProvider && (voice?.baseUrl ?? "").trim() === cleanUrl) {
+            void setVoiceConfig({ provider: targetProvider, model: nextId });
+          }
         }
         if (!quiet) {
           setTestResult({
@@ -466,7 +474,11 @@ export function VoicePage({
     const items: VoiceRemoteModelItem[] = [...baseList];
     const cur = model.trim();
     if (cur && !items.some((m) => m.id === cur)) {
-      items.unshift({ id: cur, label: cur, audioTagged: false });
+      items.unshift({
+        id: cur,
+        label: cur,
+        audioTagged: /transcribe|whisper|speech|scribe|asr|stt/i.test(cur),
+      });
     }
     return items;
   }, [remoteModels, provider, model]);
