@@ -567,10 +567,23 @@ class TestM3(unittest.TestCase):
             self.assertIn("balatro\tBalatro\n", steam_en)
             self.assertNotIn("proton", steam_en.lower())
 
-            # 4. Assemble Rime workspace merges enabled addons across Full-Pinyin & all 4 Shuangpin schemas
-            (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
+            # 4. Assemble Rime workspace flattens base import_tables + enabled addons into rime_ice.dict.yaml
+            # (never wrapping rime_ice inside a 2-level kb_merged_* table that librime DictCompiler wouldn't recurse into!)
+            (paths.repos_dir / "rime-ice" / "cn_dicts").mkdir(parents=True, exist_ok=True)
             (paths.repos_dir / "rime-ice" / "rime_ice.schema.yaml").write_text(
                 "schema:\n  schema_id: rime_ice\ntranslator:\n  dictionary: rime_ice\n",
+                encoding="utf-8",
+            )
+            (paths.repos_dir / "rime-ice" / "rime_ice.dict.yaml").write_text(
+                "---\nname: rime_ice\nversion: \"2026-01-26\"\nimport_tables:\n  - cn_dicts/8105 # 字表\n  # - cn_dicts/41448\n  - cn_dicts/base # 基础词库\n...\nA\tA\n3D打印\n",
+                encoding="utf-8",
+            )
+            (paths.repos_dir / "rime-ice" / "cn_dicts" / "8105.dict.yaml").write_text(
+                "---\nname: 8105\n...\n扎\tzha\t100\n啥\tsha\t100\n",
+                encoding="utf-8",
+            )
+            (paths.repos_dir / "rime-ice" / "cn_dicts" / "base.dict.yaml").write_text(
+                "---\nname: base\n...\n双拼\tshuang pin\t200\n",
                 encoding="utf-8",
             )
             save_state(
@@ -581,14 +594,18 @@ class TestM3(unittest.TestCase):
                 },
             )
             assemble_rime_workspace(REPO_ROOT, paths)
-            merged = (paths.rime_user_dir / "kb_merged_rime_ice.dict.yaml").read_text(encoding="utf-8")
-            self.assertIn("  - rime_ice\n", merged)
-            self.assertIn("  - deck_tech_gaming\n", merged)
-            self.assertIn("  - steam_local_library\n", merged)
+            self.assertFalse((paths.rime_user_dir / "kb_merged_rime_ice.dict.yaml").exists())
+            patched_base = (paths.rime_user_dir / "rime_ice.dict.yaml").read_text(encoding="utf-8")
+            self.assertIn("  - cn_dicts/8105\n", patched_base)
+            self.assertIn("  - cn_dicts/base\n", patched_base)
+            self.assertNotIn("41448", patched_base)
+            self.assertIn("  - deck_tech_gaming\n", patched_base)
+            self.assertIn("  - steam_local_library\n", patched_base)
+            self.assertIn("3D打印", patched_base)
             from keyboard_buddy.shuangpin import SHUANGPIN_RIME_SCHEMA_IDS
             for custom_fn in ("rime_ice.custom.yaml", *(f"{sid}.custom.yaml" for sid in SHUANGPIN_RIME_SCHEMA_IDS.values())):
                 self.assertIn(
-                    "translator/dictionary: kb_merged_rime_ice",
+                    "translator/dictionary: rime_ice",
                     (paths.rime_user_dir / custom_fn).read_text(encoding="utf-8"),
                 )
 

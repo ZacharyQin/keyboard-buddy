@@ -336,6 +336,130 @@ def download_repo(
     return installed[repo_id]
 
 
+def _parse_dict_yaml_imports(dict_yaml_path: Path) -> list[str]:
+    """Extract `import_tables` entries from a Rime `.dict.yaml` frontmatter (ignoring `#` comments)."""
+    if not dict_yaml_path.is_file():
+        return []
+    imports: list[str] = []
+    in_header = False
+    in_imports = False
+    for raw_ln in dict_yaml_path.read_text(encoding="utf-8", errors="replace").splitlines()[:200]:
+        s = raw_ln.strip()
+        if s == "---":
+            in_header = True
+            continue
+        if s == "...":
+            break
+        if not in_header and not s:
+            continue
+        code_part = raw_ln.split("#", 1)[0].rstrip()
+        if not code_part.strip():
+            continue
+        if re.match(r"^import_tables:\s*$", code_part):
+            in_imports = True
+            continue
+        if in_imports:
+            m_item = re.match(r"^\s*-\s*([A-Za-z0-9_./-]+)\s*$", code_part)
+            if m_item:
+                imports.append(m_item.group(1).strip())
+                continue
+            if re.match(r"^\S", code_part):
+                in_imports = False
+    return imports
+
+
+def _collect_flattened_import_tables(
+    rime_user_dir: Path,
+    root_dict: str,
+    seen: set[str] | None = None,
+) -> list[str]:
+    """Recursively flatten `import_tables` because librime DictCompiler only resolves 1 level of `import_tables`."""
+    if seen is None:
+        seen = {root_dict}
+    else:
+        seen.add(root_dict)
+    direct = _parse_dict_yaml_imports(rime_user_dir / f"{root_dict}.dict.yaml")
+    flattened: list[str] = []
+    for tbl in direct:
+        if tbl in seen:
+            continue
+        seen.add(tbl)
+        sub_imports = _collect_flattened_import_tables(rime_user_dir, tbl, seen)
+        for sub in sub_imports:
+            if sub not in flattened:
+                flattened.append(sub)
+        if tbl not in flattened:
+            flattened.append(tbl)
+    return flattened
+
+
+def inject_addons_into_base_dictionary(
+    rime_user_dir: Path,
+    base_dict: str,
+    addon_dict_names: list[str],
+) -> None:
+    """Mount enabled `dict-addon` tables directly into `<base_dict>.dict.yaml` with flattened transitive imports.
+
+    Why in-place on `<base_dict>.dict.yaml` instead of a wrapper `kb_merged_*.dict.yaml`:
+    1. librime `import_tables` is strictly 1-level (non-recursive): wrapping `rime_ice` inside another `.dict.yaml`
+       silently drops `rime_ice.dict.yaml`'s own `import_tables` (`cn_dicts/8105`, `base`, `ext`, `tencent`, `others`)!
+    2. Keeping `translator/dictionary: <base_dict>` preserves `<base_dict>.userdb` across addon toggles and avoids
+       compiling duplicate `.table.bin` files for `reverse_lookup`.
+    """
+    if not addon_dict_names:
+        return
+    base_file = rime_user_dir / f"{base_dict}.dict.yaml"
+    all_imports = _collect_flattened_import_tables(rime_user_dir, base_dict)
+    for addon in addon_dict_names:
+        if addon != base_dict and addon not in all_imports:
+            all_imports.append(addon)
+
+    imports_block = "import_tables:\n" + "\n".join(f"  - {t}" for t in all_imports)
+    if not base_file.is_file():
+        base_file.write_text(
+            f'---\nname: {base_dict}\nversion: "1.0"\nsort: by_weight\nuse_preset_vocabulary: false\n{imports_block}\n...\n',
+            encoding="utf-8",
+        )
+        return
+
+    raw_text = base_file.read_text(encoding="utf-8", errors="replace")
+    lines = raw_text.splitlines()
+    end_idx = next((i for i, ln in enumerate(lines[:250]) if ln.strip() == "..."), -1)
+    if end_idx == -1:
+        base_file.write_text(
+            f'---\nname: {base_dict}\nversion: "1.0"\n{imports_block}\n...\n' + raw_text,
+            encoding="utf-8",
+        )
+        return
+
+    header_lines = lines[:end_idx]
+    body_lines = lines[end_idx:]
+
+    cleaned_header: list[str] = []
+    skipping_imports = False
+    inserted = False
+    for raw_ln in header_lines:
+        code_part = raw_ln.split("#", 1)[0].rstrip()
+        if re.match(r"^import_tables:\s*$", code_part):
+            skipping_imports = True
+            if not inserted:
+                cleaned_header.append(imports_block)
+                inserted = True
+            continue
+        if skipping_imports:
+            if not code_part.strip():
+                continue
+            if re.match(r"^\s*-\s*", code_part):
+                continue
+            skipping_imports = False
+        cleaned_header.append(raw_ln)
+
+    if not inserted:
+        cleaned_header.append(imports_block)
+
+    base_file.write_text("\n".join([*cleaned_header, *body_lines]) + "\n", encoding="utf-8")
+
+
 def detect_base_dictionary(schema_yaml_path: Path, default_name: str) -> str:
     if not schema_yaml_path.is_file():
         return default_name
@@ -443,30 +567,23 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
             )
     sync_custom_phrase_double(paths, sp_state["scheme"])
 
-    merged_name: str | None = None
+    base_dict = detect_base_dictionary(base_schema_file, base_default_schema)
     if addon_dict_names:
-        base_dict = detect_base_dictionary(base_schema_file, base_default_schema)
-        merged_name = f"kb_merged_{base_default_schema}"
-        imports = "\n".join(f"  - {d}" for d in [base_dict, *addon_dict_names])
-        (paths.rime_user_dir / f"{merged_name}.dict.yaml").write_text(
-            f'---\nname: {merged_name}\nversion: "1.0"\nsort: by_weight\nimport_tables:\n{imports}\n...\n',
-            encoding="utf-8",
-        )
+        inject_addons_into_base_dictionary(paths.rime_user_dir, base_dict, addon_dict_names)
 
     # 1. Primary Full-Pinyin custom patch
     base_patch_lines = [
         "patch:",
         "  menu/page_size: 5",
         f"  translator/prism: {base_default_schema}",
+        f"  translator/dictionary: {base_dict}",
     ]
-    if merged_name:
-        base_patch_lines.append(f"  translator/dictionary: {merged_name}")
     (paths.rime_user_dir / f"{base_default_schema}.custom.yaml").write_text(
         "\n".join(base_patch_lines) + "\n",
         encoding="utf-8",
     )
 
-    # 2. All 4 Shuangpin custom patches (sharing the exact same dictionary table, isolating only prism + speller)
+    # 2. All 4 Shuangpin custom patches (sharing the exact same base dictionary table, isolating only prism + speller)
     for sp_key, sp_sid in SHUANGPIN_RIME_SCHEMA_IDS.items():
         alg_lines = RIME_ALGEBRA_LINES.get(sp_key) or RIME_ALGEBRA_LINES["flypy"]
         alphabet = (
@@ -478,9 +595,8 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
             "patch:",
             "  menu/page_size: 5",
             f"  translator/prism: {sp_sid}",
+            f"  translator/dictionary: {base_dict}",
         ]
-        if merged_name:
-            sp_patch.append(f"  translator/dictionary: {merged_name}")
         sp_patch.append(f'  speller/alphabet: "{alphabet}"')
         sp_patch.append('  speller/initials: "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA"')
         sp_patch.append("  speller/algebra:")
