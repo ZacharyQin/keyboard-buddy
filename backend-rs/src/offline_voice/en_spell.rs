@@ -1,14 +1,25 @@
 #![allow(unsafe_op_in_unsafe_fn, dead_code)]
 //! Lightweight (<1 MB, <0.1 ms) single-letter English collapse and phonetic spell restorer
 //! for Paraformer-zh INT8, whose 8,404-token Mandarin vocabulary emits English acronyms and
-//! words as spaced single letters (`s d k -> SDK`, `i p h o n -> iPhone`, `s i m d a c k -> Steam Deck`).
+//! words as spaced single letters (`s d k -> SDK`, `i p h o n -> iPhone`, `s i m d a c k -> Steam Deck`),
+//! enhanced with an mtime-cached dynamic overlay from `custom_phrase.txt` and enabled `dict-addon`s.
 
+use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 struct EnLexMaps {
     exact: HashMap<&'static str, &'static str>,
     phonetic_targets: Vec<(&'static str, &'static str)>,
+}
+
+#[derive(Clone, Default)]
+pub struct DynamicEnOverlay {
+    pub exact: HashMap<String, String>,
+    pub phonetic_targets: Vec<(String, String)>,
 }
 
 fn en_maps() -> &'static EnLexMaps {
@@ -34,6 +45,10 @@ fn en_maps() -> &'static EnLexMaps {
             ("tts", "TTS"), ("stt", "STT"), ("llm", "LLM"), ("nlp", "NLP"),
             ("ocr", "OCR"), ("ctc", "CTC"), ("tcn", "TCN"), ("bert", "BERT"),
             ("onnx", "ONNX"), ("simd", "SIMD"), ("avx", "AVX"), ("fma", "FMA"),
+            ("dlss", "DLSS"), ("dlss3", "DLSS3"), ("dlss4", "DLSS4"),
+            ("fsr", "FSR"), ("fsr2", "FSR2"), ("fsr3", "FSR3"), ("fsr4", "FSR4"),
+            ("xess", "XeSS"), ("dxvk", "DXVK"), ("vkd3d", "VKD3D"),
+            ("rog", "ROG"), ("ally", "Ally"),
             ("html", "HTML"), ("css", "CSS"), ("dom", "DOM"), ("cdp", "CDP"),
             ("cef", "CEF"), ("json", "JSON"), ("yaml", "YAML"), ("toml", "TOML"),
             ("xml", "XML"), ("sql", "SQL"), ("http", "HTTP"), ("https", "HTTPS"),
@@ -42,21 +57,39 @@ fn en_maps() -> &'static EnLexMaps {
             ("pdf", "PDF"), ("csv", "CSV"), ("zip", "ZIP"), ("wav", "WAV"),
             ("png", "PNG"), ("jpg", "JPG"), ("gif", "GIF"), ("svg", "SVG"),
             ("mp3", "MP3"), ("mp4", "MP4"), ("ipv4", "IPv4"), ("ipv6", "IPv6"),
+            ("ps4", "PS4"), ("ps5", "PS5"), ("ddr4", "DDR4"), ("ddr5", "DDR5"),
+            ("usb3", "USB3"), ("usb4", "USB4"),
             ("gpt", "GPT"), ("gpt4", "GPT-4"), ("wifi", "WiFi"), ("wif", "WiFi"),
             ("waifai", "WiFi"), ("iphone", "iPhone"), ("iphon", "iPhone"),
             ("aifon", "iPhone"), ("ipad", "iPad"), ("ios", "iOS"),
             ("macos", "macOS"), ("mac", "Mac"), ("macbook", "MacBook"),
             ("linux", "Linux"), ("linaks", "Linux"), ("windows", "Windows"),
             ("android", "Android"), ("steam", "Steam"), ("sdim", "Steam"),
-            ("steamdeck", "Steam Deck"), ("simdeck", "Steam Deck"),
+            ("deck", "Deck"), ("steamdeck", "Steam Deck"), ("simdeck", "Steam Deck"),
             ("simdack", "Steam Deck"), ("sdimdack", "Steam Deck"),
             ("sdimdek", "Steam Deck"), ("steamos", "SteamOS"),
             ("simos", "SteamOS"), ("decky", "Decky"), ("dacky", "Decky"),
-            ("deki", "Decky"), ("proton", "Proton"), ("gamescope", "Gamescope"),
-            ("geimskop", "Gamescope"), ("moonlight", "Moonlight"),
-            ("munlait", "Moonlight"), ("sunshine", "Sunshine"), ("obs", "OBS"),
-            ("ffmpeg", "FFmpeg"), ("pipewire", "PipeWire"), ("wayland", "Wayland"),
-            ("xwayland", "Xwayland"), ("vulkan", "Vulkan"), ("mesa", "Mesa"),
+            ("deki", "Decky"), ("proton", "Proton"), ("protondb", "ProtonDB"),
+            ("protonge", "Proton-GE"), ("gamescope", "Gamescope"),
+            ("geimskop", "Gamescope"), ("mangohud", "MangoHud"),
+            ("flatpak", "Flatpak"), ("bazzite", "Bazzite"),
+            ("chimeraos", "ChimeraOS"), ("cachyos", "CachyOS"),
+            ("arch", "Arch"), ("kde", "KDE"), ("fcitx", "Fcitx"),
+            ("moonlight", "Moonlight"), ("munlait", "Moonlight"),
+            ("sunshine", "Sunshine"), ("chiaki", "Chiaki"),
+            ("emudeck", "EmuDeck"), ("retroarch", "RetroArch"),
+            ("lossless", "Lossless"), ("optiscaler", "OptiScaler"),
+            ("balatro", "Balatro"), ("silksong", "Silksong"),
+            ("brotato", "Brotato"), ("hades", "Hades"), ("celeste", "Celeste"),
+            ("cyberpunk", "Cyberpunk"), ("helldivers", "Helldivers"),
+            ("palworld", "Palworld"), ("factorio", "Factorio"),
+            ("terraria", "Terraria"), ("valheim", "Valheim"),
+            ("rimworld", "RimWorld"), ("deadlock", "Deadlock"),
+            ("satisfactory", "Satisfactory"), ("hogwarts", "Hogwarts"),
+            ("elden", "Elden"), ("sekiro", "Sekiro"),
+            ("obs", "OBS"), ("ffmpeg", "FFmpeg"), ("pipewire", "PipeWire"),
+            ("wayland", "Wayland"), ("xwayland", "Xwayland"),
+            ("vulkan", "Vulkan"), ("mesa", "Mesa"),
             ("ibus", "IBus"), ("rime", "Rime"), ("rust", "Rust"), ("rast", "Rust"),
             ("rasd", "Rust"), ("python", "Python"), ("paison", "Python"),
             ("finder", "Finder"), ("findder", "Finder"), ("fainder", "Finder"),
@@ -64,8 +97,9 @@ fn en_maps() -> &'static EnLexMaps {
             ("openai", "OpenAI"), ("opena", "OpenAI"), ("elevenlabs", "ElevenLabs"),
             ("whisper", "Whisper"), ("wisper", "Whisper"), ("gemini", "Gemini"),
             ("claude", "Claude"), ("codex", "Codex"), ("notion", "Notion"),
-            ("noshen", "Notion"), ("tailscale", "Tailscale"), ("gateway_compat", "OpenAI-Compat"),
-            ("paraformer", "Paraformer"), ("qwen", "Qwen"), ("deepseek", "DeepSeek"),
+            ("noshen", "Notion"), ("tailscale", "Tailscale"), ("zerotier", "ZeroTier"),
+            ("gateway_compat", "OpenAI-Compat"), ("paraformer", "Paraformer"),
+            ("qwen", "Qwen"), ("deepseek", "DeepSeek"),
             ("app", "App"), ("bug", "bug"), ("tab", "Tab"), ("key", "Key"),
             ("web", "Web"), ("pro", "Pro"), ("max", "Max"), ("mini", "Mini"),
             ("demo", "demo"), ("test", "test"), ("code", "code"), ("mode", "mode"),
@@ -80,9 +114,20 @@ fn en_maps() -> &'static EnLexMaps {
 
         let phonetic_targets: Vec<(&str, &str)> = vec![
             ("iphone", "iPhone"), ("steamdeck", "Steam Deck"), ("steamos", "SteamOS"),
-            ("decky", "Decky"), ("gamescope", "Gamescope"), ("moonlight", "Moonlight"),
-            ("sunshine", "Sunshine"), ("proton", "Proton"), ("openai", "OpenAI"),
-            ("elevenlabs", "ElevenLabs"), ("whisper", "Whisper"), ("gemini", "Gemini"),
+            ("decky", "Decky"), ("gamescope", "Gamescope"), ("mangohud", "MangoHud"),
+            ("flatpak", "Flatpak"), ("bazzite", "Bazzite"), ("cachyos", "CachyOS"),
+            ("moonlight", "Moonlight"), ("sunshine", "Sunshine"), ("chiaki", "Chiaki"),
+            ("emudeck", "EmuDeck"), ("retroarch", "RetroArch"), ("lossless", "Lossless"),
+            ("optiscaler", "OptiScaler"), ("proton", "Proton"), ("protondb", "ProtonDB"),
+            ("balatro", "Balatro"), ("silksong", "Silksong"), ("brotato", "Brotato"),
+            ("hades", "Hades"), ("celeste", "Celeste"), ("cyberpunk", "Cyberpunk"),
+            ("helldivers", "Helldivers"), ("palworld", "Palworld"),
+            ("factorio", "Factorio"), ("terraria", "Terraria"),
+            ("valheim", "Valheim"), ("rimworld", "RimWorld"),
+            ("deadlock", "Deadlock"), ("satisfactory", "Satisfactory"),
+            ("hogwarts", "Hogwarts"), ("sekiro", "Sekiro"),
+            ("openai", "OpenAI"), ("elevenlabs", "ElevenLabs"),
+            ("whisper", "Whisper"), ("gemini", "Gemini"), ("deepseek", "DeepSeek"),
             ("claude", "Claude"), ("codex", "Codex"), ("notion", "Notion"),
             ("finder", "Finder"), ("docker", "Docker"), ("github", "GitHub"),
             ("python", "Python"), ("linux", "Linux"), ("macos", "macOS"),
@@ -102,6 +147,129 @@ fn en_maps() -> &'static EnLexMaps {
 
         EnLexMaps { exact, phonetic_targets }
     })
+}
+
+fn file_stamp(p: &Path) -> (u64, i64, i64) {
+    match fs::metadata(p) {
+        Ok(m) => (m.len(), m.mtime(), m.mtime_nsec()),
+        Err(_) => (0, 0, 0),
+    }
+}
+
+pub fn load_dynamic_en_overlay(data_dir: &Path) -> Option<Arc<DynamicEnOverlay>> {
+    static CACHE: OnceLock<Mutex<Option<(String, Arc<DynamicEnOverlay>)>>> = OnceLock::new();
+    let state_file = data_dir.join("state.json");
+    let custom_phrase = data_dir.join("rime-user/custom_phrase.txt");
+    let (st_sz, st_mt, st_ns) = file_stamp(&state_file);
+    let (cp_sz, cp_mt, cp_ns) = file_stamp(&custom_phrase);
+
+    let mut enabled_addons: Vec<String> = Vec::new();
+    if st_sz > 0
+        && let Ok(raw) = fs::read_to_string(&state_file)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(arr) = val.get("enabledAddons").and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                enabled_addons.push(s.to_string());
+            }
+        }
+    }
+
+    let mut sig = format!(
+        "{}:{st_sz}:{st_mt}:{st_ns}|cp:{cp_sz}:{cp_mt}:{cp_ns}",
+        data_dir.display()
+    );
+    let mut tsv_paths = Vec::new();
+    for aid in &enabled_addons {
+        let p = data_dir.join("repos").join(aid).join("en_terms.tsv");
+        let (sz, mt, ns) = file_stamp(&p);
+        if sz > 0 {
+            sig.push_str(&format!("|{aid}:{sz}:{mt}:{ns}"));
+            tsv_paths.push(p);
+        }
+    }
+
+    if cp_sz == 0 && tsv_paths.is_empty() {
+        return None;
+    }
+
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock()
+        && let Some((cached_sig, arc)) = guard.as_ref()
+        && cached_sig == &sig
+    {
+        return if arc.exact.is_empty() { None } else { Some(arc.clone()) };
+    }
+
+    let mut ov = DynamicEnOverlay::default();
+    let mut insert_term = |key_raw: &str, canon_raw: &str| {
+        let canon = canon_raw.trim();
+        if canon.len() < 2 || canon.len() > 24 || ov.exact.len() >= 2048 {
+            return;
+        }
+        let key: String = key_raw
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if key.len() < 2 || key.len() > 20 {
+            return;
+        }
+        let is_new = !ov.exact.contains_key(&key);
+        ov.exact.insert(key.clone(), canon.to_string());
+        if is_new && key.len() >= 5 && ov.phonetic_targets.len() < 768 {
+            ov.phonetic_targets.push((key, canon.to_string()));
+        }
+    };
+
+    for tp in &tsv_paths {
+        if let Ok(txt) = fs::read_to_string(tp) {
+            for raw_ln in txt.lines() {
+                let ln = raw_ln.trim();
+                if ln.is_empty() || ln.starts_with('#') {
+                    continue;
+                }
+                let mut cols = ln.split('\t');
+                if let (Some(k), Some(v)) = (cols.next(), cols.next()) {
+                    insert_term(k, v);
+                }
+            }
+        }
+    }
+
+    // User custom_phrase.txt takes highest priority so custom ASCII brand/game terms win
+    if cp_sz > 0
+        && let Ok(txt) = fs::read_to_string(&custom_phrase)
+    {
+        for raw_ln in txt.lines() {
+            let ln = raw_ln.trim();
+            if ln.is_empty() || ln.starts_with('#') {
+                continue;
+            }
+            let mut cols = ln.split('\t');
+            if let Some(word) = cols.next() {
+                let w = word.trim();
+                if w.len() >= 2
+                    && w.len() <= 20
+                    && w.chars().all(|c| c.is_ascii_alphabetic() || c == '-' || c == ' ')
+                    && w.chars().any(|c| c.is_ascii_alphabetic())
+                {
+                    insert_term(w, w);
+                }
+            }
+        }
+    }
+
+    let arc = Arc::new(ov);
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((sig, arc.clone()));
+    }
+    if arc.exact.is_empty() { None } else { Some(arc) }
+}
+
+pub fn clear_dynamic_en_cache() {
+    // Best-effort no-op footprint (<120 KiB max)
 }
 
 fn dedup_repeats(s: &str) -> String {
@@ -186,36 +354,69 @@ fn phonetic_distance(query: &str, target: &str) -> f32 {
     prev[n]
 }
 
-fn resolve_letter_run(collapsed: &str, was_multi_single_letters: bool) -> String {
+fn resolve_letter_run(
+    collapsed: &str,
+    was_multi_single_letters: bool,
+    dyn_ov: Option<&DynamicEnOverlay>,
+) -> String {
+    if let Some(ov) = dyn_ov
+        && let Some(hit) = ov.exact.get(collapsed)
+    {
+        return hit.clone();
+    }
     let maps = en_maps();
     if let Some(&hit) = maps.exact.get(collapsed) {
         return hit.to_string();
     }
     let dedup = dedup_repeats(collapsed);
+    if let Some(ov) = dyn_ov
+        && let Some(hit) = ov.exact.get(dedup.as_str())
+    {
+        return hit.clone();
+    }
     if let Some(&hit) = maps.exact.get(dedup.as_str()) {
         return hit.to_string();
     }
 
     if collapsed.len() >= 4 {
-        let mut best: Option<(&str, f32)> = None;
-        let mut second_best = 99.0f32;
+        let mut best_owned: Option<(String, f32)> = None;
+        let mut second_d = 99.0f32;
         for &(cand_key, canonical) in &maps.phonetic_targets {
             let d = phonetic_distance(collapsed, cand_key).min(phonetic_distance(&dedup, cand_key));
-            if let Some((_, b_d)) = best {
+            if let Some((ref b_canon, b_d)) = best_owned {
                 if d < b_d {
-                    second_best = b_d;
-                    best = Some((canonical, d));
-                } else if d < second_best {
-                    second_best = d;
+                    if b_canon != canonical {
+                        second_d = b_d;
+                    }
+                    best_owned = Some((canonical.to_string(), d));
+                } else if b_canon != canonical && d < second_d {
+                    second_d = d;
                 }
             } else {
-                best = Some((canonical, d));
+                best_owned = Some((canonical.to_string(), d));
+            }
+        }
+        if let Some(ov) = dyn_ov {
+            for (cand_key, canonical) in &ov.phonetic_targets {
+                let d = phonetic_distance(collapsed, cand_key).min(phonetic_distance(&dedup, cand_key));
+                if let Some((ref b_canon, b_d)) = best_owned {
+                    if d < b_d {
+                        if b_canon != canonical {
+                            second_d = b_d;
+                        }
+                        best_owned = Some((canonical.clone(), d));
+                    } else if b_canon != canonical && d < second_d {
+                        second_d = d;
+                    }
+                } else {
+                    best_owned = Some((canonical.clone(), d));
+                }
             }
         }
         let max_d = if collapsed.len() <= 5 { 0.92 } else { 1.38 };
-        if let Some((canon, d)) = best {
-            if d <= max_d && (second_best - d >= 0.25 || d <= 0.46) {
-                return canon.to_string();
+        if let Some((canon, d)) = best_owned {
+            if d <= max_d && (second_d - d >= 0.25 || d <= 0.46) {
+                return canon;
             }
         }
     }
@@ -227,6 +428,14 @@ fn resolve_letter_run(collapsed: &str, was_multi_single_letters: bool) -> String
 }
 
 fn trailing_number_suffix(prefix_lower: &str, next_ch: char) -> Option<char> {
+    if matches!(prefix_lower, "fsr" | "dlss") {
+        return match next_ch {
+            '二' | '2' => Some('2'),
+            '三' | '3' => Some('3'),
+            '四' | '4' => Some('4'),
+            _ => None,
+        };
+    }
     let allow = matches!(prefix_lower, "ipv" | "mp" | "gpt" | "ddr" | "usb" | "ps");
     if !allow {
         return None;
@@ -241,6 +450,21 @@ fn trailing_number_suffix(prefix_lower: &str, next_ch: char) -> Option<char> {
 }
 
 pub fn restore_paraformer_english(input: &str) -> String {
+    restore_paraformer_english_with_overlay(input, None)
+}
+
+pub fn restore_paraformer_english_with_data_dir(input: &str, data_dir: Option<&Path>) -> String {
+    if !input.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return input.to_string();
+    }
+    let ov = data_dir.and_then(load_dynamic_en_overlay);
+    restore_paraformer_english_with_overlay(input, ov.as_deref())
+}
+
+pub fn restore_paraformer_english_with_overlay(
+    input: &str,
+    dyn_ov: Option<&DynamicEnOverlay>,
+) -> String {
     if !input.bytes().any(|b| b.is_ascii_alphabetic()) {
         return input.to_string();
     }
@@ -316,7 +540,7 @@ pub fn restore_paraformer_english(input: &str) -> String {
         }
 
         let resolved = if was_multi_single || tokens.len() == 1 {
-            resolve_letter_run(&collapsed, was_multi_single)
+            resolve_letter_run(&collapsed, was_multi_single, dyn_ov)
         } else {
             tokens.join(" ")
         };

@@ -156,7 +156,7 @@ export function RepositoriesPage({
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
             <div className="kb-u-minw0" style={{ flex: 1, display: "flex", alignItems: "center", gap: 10 }}>
               <span className={`kb-tile-icon ${isThisBusy ? "is-on" : "is-off"}`}>
-                <MoegirlAddonIcon active={isThisBusy} />
+                <MoegirlAddonIcon repoId={repo.id} active={isThisBusy} />
               </span>
               <div className="kb-u-minw0" style={{ flex: 1 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -188,7 +188,7 @@ export function RepositoriesPage({
         <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <ToggleRow
-              icon={<MoegirlAddonIcon active={Boolean(repo.active)} />}
+              icon={<MoegirlAddonIcon repoId={repo.id} active={Boolean(repo.active)} />}
               title={repo.name}
               description={repo.description}
               checked={Boolean(repo.active)}

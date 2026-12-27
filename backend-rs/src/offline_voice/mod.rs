@@ -8,7 +8,7 @@ pub mod simd;
 pub mod vad;
 
 use self::bert_clean::SpeechCleaner;
-use self::en_spell::restore_paraformer_english;
+use self::en_spell::restore_paraformer_english_with_data_dir;
 use self::vad::{FireRedVadModel, FireRedVadSession};
 use serde_json::{Value, json};
 use std::ffi::{CString, c_char, c_void};
@@ -511,10 +511,16 @@ pub fn execute_offline_5stage_pipeline(
         std::thread::sleep(Duration::from_millis(85));
     }
 
+    let kb_data_dir: Option<PathBuf> = bundle_dir
+        .parent()
+        .filter(|p| p.file_name().and_then(|s| s.to_str()) == Some("bundles"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+
     let rss_s3_0 = current_rss_mb();
     let cpu_s3_0 = process_cpu_time_ns();
     let t_s3 = Instant::now();
-    let en_fixed = restore_paraformer_english(&raw_text);
+    let en_fixed = restore_paraformer_english_with_data_dir(&raw_text, kb_data_dir.as_deref());
     let wall_s3_ns = t_s3.elapsed().as_nanos().max(1) as u64;
     let cpu_s3_ns = process_cpu_time_ns().saturating_sub(cpu_s3_0);
     let rss_s3_1 = current_rss_mb();
@@ -540,7 +546,7 @@ pub fn execute_offline_5stage_pipeline(
     let t_s4 = Instant::now();
     let punc_opt: Option<PathBuf> = if punc_path.is_file() { Some(punc_path) } else { None };
     let cleaner = SpeechCleaner::load_stage4(&lex_path, &mlm_path, punc_opt)?;
-    let repaired = cleaner.repair_stage4(&en_fixed);
+    let repaired = cleaner.repair_stage4_with_data_dir(&en_fixed, kb_data_dir.as_deref());
     let wall_s4_ns = t_s4.elapsed().as_nanos().max(1) as u64;
     let cpu_s4_ns = process_cpu_time_ns().saturating_sub(cpu_s4_0);
     let rss_s4_1 = current_rss_mb();

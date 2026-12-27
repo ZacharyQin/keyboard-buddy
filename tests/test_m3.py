@@ -453,5 +453,145 @@ class TestM3(unittest.TestCase):
             self.assertFalse(st_lex["swipe"]["enabled"])
 
 
+    def test_enhancement_dict_addons_sanitization_builtin_and_steam_local_library(self):
+        import os
+        import struct
+        from keyboard_buddy.addon_dicts import normalize_addon_dict_yaml
+        from keyboard_buddy.paths import KBPaths, save_state
+        from keyboard_buddy.repos import assemble_rime_workspace, download_repo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            paths = KBPaths.resolve(tdir / "kb-data")
+
+            # 1. Upstream dict sanitizer fixes `use_preset_vocabulary: true`, uppercase letters, & pure-affix garbage
+            raw_dict = tdir / "raw_upstream.dict.yaml"
+            raw_dict.write_text(
+                "---\nname: luna_pinyin.sogoupopular.current\nversion: \"2026.12.26\"\nsort: by_weight\nuse_preset_vocabulary: true\n...\n"
+                "--eh\tE H\n"
+                "-ability\tA B I L I T Y\n"
+                "A站\tA zhan\n"
+                "city不city\tC I T Y bu C I T Y\n"
+                "草台班子\tcao tai ban zi\n"
+                "女武神\tnü wu shen\t188\n",
+                encoding="utf-8",
+            )
+            clean_dict = tdir / "sogou_popular_current.dict.yaml"
+            ver, kept = normalize_addon_dict_yaml(raw_dict, clean_dict, "sogou_popular_current")
+            self.assertEqual(ver, "2026.12.26")
+            self.assertEqual(kept, 4)
+            clean_txt = clean_dict.read_text(encoding="utf-8")
+            self.assertIn("name: sogou_popular_current\n", clean_txt)
+            self.assertIn("use_preset_vocabulary: false\n", clean_txt)
+            self.assertNotIn("--eh", clean_txt)
+            self.assertNotIn("-ability", clean_txt)
+            self.assertIn("A站\ta zhan\t60\n", clean_txt)
+            self.assertIn("city不city\tc i t y bu c i t y\t60\n", clean_txt)
+            self.assertIn("女武神\tnv wu shen\t188\n", clean_txt)
+
+            # 2. Built-in `deck-tech-gaming` installs offline with zero network calls
+            deck_meta = download_repo(REPO_ROOT, paths, "deck-tech-gaming")
+            self.assertTrue(deck_meta["versionRef"].startswith("builtin-"))
+            self.assertTrue((paths.repos_dir / "deck-tech-gaming" / "deck_tech_gaming.dict.yaml").is_file())
+            self.assertTrue((paths.repos_dir / "deck-tech-gaming" / "en_terms.tsv").is_file())
+
+            # 3. `steam-local-library` extracts localized Chinese & English game titles from binary VDF v42 + acf
+            fake_steam = tdir / "FakeSteam"
+            (fake_steam / "steamapps").mkdir(parents=True)
+            (fake_steam / "appcache" / "appinfo").mkdir(parents=True)
+            (fake_steam / "steamapps" / "appmanifest_2379780.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"2379780"\n\t"name"\t\t"Balatro"\n}\n',
+                encoding="utf-8",
+            )
+            (fake_steam / "steamapps" / "appmanifest_1493710.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"1493710"\n\t"name"\t\t"Proton Experimental"\n}\n',
+                encoding="utf-8",
+            )
+
+            # Build minimal valid Steam binary AppInfo v42 shard (magic 0x0756442A)
+            strs = ["appinfo", "common", "type", "name", "name_localized", "schinese"]
+            str_blob = b"\x00".join(s.encode("utf-8") for s in strs) + b"\x00"
+
+            def bvdf_str(kidx: int, val: str) -> bytes:
+                return b"\x01" + struct.pack("<I", kidx) + val.encode("utf-8") + b"\x00"
+
+            app1_vdf = (
+                b"\x00" + struct.pack("<I", 0)  # appinfo
+                + b"\x00" + struct.pack("<I", 1)  # common
+                + bvdf_str(2, "Game")
+                + bvdf_str(3, "Balatro")
+                + b"\x00" + struct.pack("<I", 4)  # name_localized
+                + bvdf_str(5, "小丑牌")
+                + b"\x08\x08\x08"
+            )
+            app2_vdf = (
+                b"\x00" + struct.pack("<I", 0)
+                + b"\x00" + struct.pack("<I", 1)
+                + bvdf_str(2, "game")
+                + bvdf_str(3, "It Takes Two")
+                + b"\x00" + struct.pack("<I", 4)
+                + bvdf_str(5, "双人成行")
+                + b"\x08\x08\x08"
+            )
+            b1 = b"\x00" * 20 + app1_vdf
+            b2 = b"\x00" * 20 + app2_vdf
+            dir1 = struct.pack("<III", 2379780, 0, len(b1)) + b"\x00" * 68
+            dir2 = struct.pack("<III", 1426210, len(b1), len(b2)) + b"\x00" * 68
+            dir_blob = dir1 + dir2
+            data_blob = b1 + b2
+            hdr = struct.pack(
+                "<9I8s",
+                0x0756442A, 1, 0, 256, 2, len(dir_blob), len(strs), len(str_blob), len(data_blob), b"\x00" * 8
+            )
+            (fake_steam / "appcache" / "appinfo" / "appinfo_00.vdf").write_bytes(hdr + dir_blob + str_blob + data_blob)
+
+            home_steam = tdir / "fake-home" / ".local" / "share"
+            home_steam.mkdir(parents=True)
+            fake_steam.rename(home_steam / "Steam")
+            old_home = os.environ.get("KB_HOME_DIR")
+            os.environ["KB_HOME_DIR"] = str(tdir / "fake-home")
+            try:
+                paths_home = KBPaths.resolve(tdir / "kb-data")
+                steam_meta = download_repo(REPO_ROOT, paths_home, "steam-local-library")
+            finally:
+                if old_home is None:
+                    os.environ.pop("KB_HOME_DIR", None)
+                else:
+                    os.environ["KB_HOME_DIR"] = old_home
+
+            self.assertIn("local-", steam_meta["versionRef"])
+            steam_yaml = (paths.repos_dir / "steam-local-library" / "steam_local_library.dict.yaml").read_text(encoding="utf-8")
+            self.assertIn("小丑牌\txiao chou pai\t800\n", steam_yaml)
+            self.assertIn("双人成行\tshuang ren cheng xing\t320\n", steam_yaml)
+            steam_en = (paths.repos_dir / "steam-local-library" / "en_terms.tsv").read_text(encoding="utf-8")
+            self.assertIn("balatro\tBalatro\n", steam_en)
+            self.assertNotIn("proton", steam_en.lower())
+
+            # 4. Assemble Rime workspace merges enabled addons across Full-Pinyin & all 4 Shuangpin schemas
+            (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
+            (paths.repos_dir / "rime-ice" / "rime_ice.schema.yaml").write_text(
+                "schema:\n  schema_id: rime_ice\ntranslator:\n  dictionary: rime_ice\n",
+                encoding="utf-8",
+            )
+            save_state(
+                paths,
+                {
+                    "activeRepoId": "rime-ice",
+                    "enabledAddons": ["deck-tech-gaming", "steam-local-library"],
+                },
+            )
+            assemble_rime_workspace(REPO_ROOT, paths)
+            merged = (paths.rime_user_dir / "kb_merged_rime_ice.dict.yaml").read_text(encoding="utf-8")
+            self.assertIn("  - rime_ice\n", merged)
+            self.assertIn("  - deck_tech_gaming\n", merged)
+            self.assertIn("  - steam_local_library\n", merged)
+            from keyboard_buddy.shuangpin import SHUANGPIN_RIME_SCHEMA_IDS
+            for custom_fn in ("rime_ice.custom.yaml", *(f"{sid}.custom.yaml" for sid in SHUANGPIN_RIME_SCHEMA_IDS.values())):
+                self.assertIn(
+                    "translator/dictionary: kb_merged_rime_ice",
+                    (paths.rime_user_dir / custom_fn).read_text(encoding="utf-8"),
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

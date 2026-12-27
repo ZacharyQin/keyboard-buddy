@@ -1,0 +1,360 @@
+---
+name: deck_tech_gaming
+version: "2026.12"
+sort: by_weight
+use_preset_vocabulary: false
+...
+掌机模式	zhang ji mo shi	320
+桌面模式	zhuo mian mo shi	300
+游戏模式	you xi mo shi	300
+兼容层	jian rong ceng	320
+着色器	zhuo se qi	320
+预编译	yu bian yi	280
+着色器缓存	zhuo se qi huan cun	320
+帧生成	zhen sheng cheng	350
+补帧	bu zhen	320
+插帧	cha zhen	320
+锁帧	suo zhen	340
+掉帧	diao zhen	340
+稳帧	wen zhen	300
+帧率	zhen lv	360
+帧数	zhen shu	340
+高刷	gao shua	280
+刷新率	shua xin lv	320
+可变刷新率	ke bian shua xin lv	280
+垂直同步	chui zhi tong bu	280
+动态分辨率	dong tai fen bian lv	280
+超分辨率	chao fen bian lv	300
+超采样	chao cai yang	280
+抗锯齿	kang ju chi	280
+光追	guang zhui	320
+光线追踪	guang xian zhui zong	300
+路径追踪	lu jing zhui zong	280
+功耗墙	gong hao qiang	320
+热设计功耗	re she ji gong hao	260
+降压超频	jiang ya chao pin	300
+降压	jiang ya	280
+锁频	suo pin	280
+显存	xian cun	320
+爆显存	bao xian cun	300
+共享显存	gong xiang xian cun	280
+风扇曲线	feng shan qu xian	280
+霍尔摇杆	huo er yao gan	320
+摇杆漂移	yao gan piao yi	320
+死区	si qu	280
+背键	bei jian	300
+触控板	chu kong ban	320
+线性扳机	xian xing ban ji	280
+陀螺仪	tuo luo yi	300
+体感瞄准	ti gan miao zhun	300
+快捷菜单	kuai jie cai dan	280
+性能浮层	xing neng fu ceng	280
+插件商店	cha jian shang dian	300
+只读文件系统	zhi du wen jian xi tong	260
+小黄鸭补帧	xiao huang ya bu zhen	340
+小黄鸭	xiao huang ya	300
+无损缩放	wu sun suo fang	340
+拓展坞	tuo zhan wu	300
+扩展坞	kuo zhan wu	300
+底座模式	di zuo mo shi	280
+绿标认证	lv biao ren zheng	280
+黄标可玩	huang biao ke wan	260
+存档同步	cun dang tong bu	300
+云存档	yun cun dang	340
+本地存档	ben di cun dang	280
+启动项	qi dong xiang	300
+启动参数	qi dong can shu	300
+映射方案	ying she fang an	280
+按键映射	an jian ying she	300
+手柄布局	shou bing bu ju	300
+社区布局	she qu bu ju	280
+虚拟菜单	xu ni cai dan	280
+径向菜单	jing xiang cai dan	260
+局域网串流	ju yu wang chuan liu	300
+远程畅玩	yuan cheng chang wan	320
+远程同乐	yuan cheng tong le	320
+家庭共享	jia ting gong xiang	320
+内网穿透	nei wang chuan tou	300
+虚拟局域网	xu ni ju yu wang	280
+异地组网	yi di zu wang	280
+码率	ma lv	300
+硬解	ying jie	300
+软解	ruan jie	280
+解码延迟	jie ma yan chi	300
+输入延迟	shu ru yan chi	300
+丢包	diu bao	300
+加速器	jia su qi	300
+复古游戏	fu gu you xi	280
+街机模拟器	jie ji mo ni qi	260
+掌机模拟器	zhang ji mo ni qi	260
+金手指	jin shou zhi	280
+汉化补丁	han hua bu ding	320
+民间汉化	min jian han hua	280
+学习补丁	xue xi bu ding	240
+创意工坊	chuang yi gong fang	350
+模组管理	mo zu guan li	280
+整合包	zheng he bao	300
+肉鸽	rou ge	360
+类肉鸽	lei rou ge	320
+魂系	hun xi	350
+类魂	lei hun	350
+类银河恶魔城	lei yin he e mo cheng	340
+银河城	yin he cheng	340
+幸存者类	xing cun zhe lei	280
+搜打撤	sou da che	340
+刷宝	shua bao	320
+刷子游戏	shua zi you xi	320
+开放世界	kai fang shi jie	320
+箱庭探索	xiang ting tan suo	300
+箱庭	xiang ting	300
+回合制	hui he zhi	300
+即时战略	ji shi zhan lve	280
+战棋	zhan qi	300
+卡牌构筑	ka pai gou zhu	340
+构筑	gou zhu	300
+流派	liu pai	300
+词条	ci tiao	360
+毕业词条	bi ye ci tiao	320
+毕业装	bi ye zhuang	320
+圣遗物	sheng yi wu	320
+遗器	yi qi	300
+声骸	sheng hai	300
+命座	ming zuo	300
+星魂	xing hun	280
+专武	zhuan wu	320
+大保底	da bao di	320
+小保底	xiao bao di	320
+歪了	wai le	260
+出金	chu jin	300
+凹分	ao fen	280
+逃课	tao ke	320
+轮椅流	lun yi liu	340
+轮椅配装	lun yi pei zhuang	300
+数值怪	shu zhi guai	320
+机制怪	ji zhi guai	320
+弹反	tan fan	340
+盾反	dun fan	320
+振刀	zhen dao	300
+识破	shi po	280
+看破	kan po	280
+垫步	dian bu	280
+滑步	hua bu	280
+无敌帧	wu di zhen	340
+前摇	qian yao	320
+后摇	hou yao	320
+取消后摇	qu xiao hou yao	300
+硬直	ying zhi	320
+霸体	ba ti	320
+削韧	xue ren	340
+韧性条	ren xing tiao	300
+架势条	jia shi tiao	320
+处决	chu jue	300
+背刺	bei ci	300
+仇恨值	chou hen zhi	280
+拉仇恨	la chou hen	280
+风筝流	feng zheng liu	260
+刮痧	gua sha	320
+秒杀	miao sha	300
+受苦	shou ku	300
+坐牢	zuo lao	300
+初见杀	chu jian sha	320
+二阶段	er jie duan	320
+读指令	du zhi ling	320
+快慢刀	kuai man dao	340
+粪怪	fen guai	280
+篝火	gou huo	280
+赐福点	ci fu dian	300
+传送点	chuan song dian	300
+二周目	er zhou mu	320
+多周目	duo zhou mu	300
+一周目	yi zhou mu	320
+全成就	quan cheng jiu	340
+白金奖杯	bai jin jiang bei	280
+全收集	quan shou ji	320
+支线任务	zhi xian ren wu	300
+主线剧情	zhu xian ju qing	300
+季票	ji piao	300
+通行证	tong xing zheng	300
+抢先体验	qiang xian ti yan	320
+正式版	zheng shi ban	300
+重制版	chong zhi ban	340
+高清复刻	gao qing fu ke	300
+年度版	nian du ban	300
+导演剪辑版	dao yan jian ji ban	300
+首发入库	shou fa ru ku	300
+喜加一	xi jia yi	340
+背刺玩家	bei ci wan jia	280
+新史低	xin shi di	350
+平史低	ping shi di	320
+史低	shi di	340
+夏促	xia cu	320
+冬促	dong cu	320
+秋促	qiu cu	300
+春促	chun cu	300
+愿望单	yuan wang dan	340
+退款	tui kuan	300
+好评如潮	hao ping ru chao	340
+褒贬不一	bao bian bu yi	300
+多半差评	duo ban cha ping	300
+差评轰炸	cha ping hong zha	280
+黑神话	hei shen hua	360
+黑神话悟空	hei shen hua wu kong	360
+艾尔登法环	ai er deng fa huan	360
+黄金树幽影	huang jin shu you ying	350
+老头环	lao tou huan	350
+只狼	zhi lang	350
+影逝二度	ying shi er du	320
+黑暗之魂	hei an zhi hun	340
+装甲核心	zhuang jia he xin	320
+空洞骑士	kong dong qi shi	360
+丝之歌	si zhi ge	360
+小丑牌	xiao chou pai	360
+哈迪斯	ha di si	350
+黑帝斯	hei di si	340
+杀戮尖塔	sha lu jian ta	360
+吸血鬼幸存者	xi xue gui xing cun zhe	350
+土豆兄弟	tu dou xiong di	350
+蔚蓝	wei lan	320
+死亡细胞	si wang xi bao	350
+重生细胞	chong sheng xi bao	320
+星露谷物语	xing lu gu wu yu	360
+星露谷	xing lu gu	350
+泰拉瑞亚	tai la rui ya	350
+异星工厂	yi xing gong chang	340
+幸福工厂	xing fu gong chang	340
+戴森球计划	dai sen qiu ji hua	350
+环世界	huan shi jie	340
+边缘世界	bian yuan shi jie	320
+缺氧	que yang	300
+饥荒联机版	ji huang lian ji ban	340
+英灵神殿	ying ling shen dian	340
+幻兽帕鲁	huan shou pa lu	360
+帕鲁	pa lu	350
+绝地潜兵	jue di qian bing	350
+博德之门	bo de zhi men	360
+神界原罪	shen jie yuan zui	340
+赛博朋克	sai bo peng ke	360
+往日之影	wang ri zhi ying	340
+巫师三	wu shi san	350
+狂猎	kuang lie	300
+荒野大镖客	huang ye da biao ke	360
+大表哥	da biao ge	320
+霍格沃茨之遗	huo ge wo ci zhi yi	360
+双人成行	shuang ren cheng xing	360
+双影奇境	shuang ying qi jing	350
+怪物猎人	guai wu lie ren	360
+怪猎荒野	guai lie huang ye	350
+怪猎崛起	guai lie jue qi	350
+怪猎世界	guai lie shi jie	340
+曙光	shu guang	280
+冰原	bing yuan	280
+生化危机	sheng hua wei ji	350
+鬼泣	gui qi	340
+街头霸王	jie tou ba wang	330
+女神异闻录	nv shen yi wen lu	360
+暗喻幻想	an yu huan xiang	350
+真女神转生	zhen nv shen zhuan sheng	330
+如龙	ru long	340
+八方旅人	ba fang lv ren	340
+歧路旅人	qi lu lv ren	350
+最终幻想	zui zhong huan xiang	350
+勇者斗恶龙	yong zhe dou e long	340
+尼尔机械纪元	ni er ji xie ji yuan	340
+绯红结系	fei hong jie xi	300
+破晓传说	po xiao chuan shuo	320
+伊苏	yi su	300
+英雄传说	ying xiong chuan shuo	320
+闪之轨迹	shan zhi gui ji	320
+黎之轨迹	li zhi gui ji	320
+空之轨迹	kong zhi gui ji	330
+仁王	ren wang	340
+卧龙苍天陨落	wo long cang tian yun luo	320
+明末渊虚之羽	ming mo yuan xu zhi yu	340
+影之刃零	ying zhi ren ling	340
+暖雪	nuan xue	340
+霓虹深渊	ni hong shen yuan	330
+枪火重生	qiang huo chong sheng	340
+觅长生	mi chang sheng	320
+鬼谷八荒	gui gu ba huang	330
+太吾绘卷	tai wu hui juan	330
+波西亚时光	bo xi ya shi guang	330
+沙石镇时光	sha shi zhen shi guang	330
+无人深空	wu ren shen kong	350
+深岩银河	shen yan yin he	340
+雨中冒险	yu zhong mao xian	340
+潜水员戴夫	qian shui yuan dai fu	350
+渔帆暗涌	yu fan an yong	340
+星际拓荒	xing ji tuo huang	350
+极乐迪斯科	ji le di si ke	350
+奥日	ao ri	330
+茶杯头	cha bei tou	330
+空战奇兵	kong zhan qi bing	300
+极限竞速	ji xian jing su	330
+地平线	di ping xian	320
+欧卡	ou ka	320
+欧洲卡车模拟	ou zhou ka che mo ni	320
+文明六	wen ming liu	330
+文明七	wen ming qi	330
+群星	qun xing	330
+钢铁雄心	gang tie xiong xin	320
+十字军之王	shi zi jun zhi wang	320
+全面战争	quan mian zhan zheng	330
+都市天际线	du shi tian ji xian	330
+求生之路	qiu sheng zhi lu	340
+传送门	chuan song men	340
+半条命	ban tiao ming	340
+军团要塞	jun tuan yao sai	320
+反恐精英	fan kong jing ying	330
+刀塔	dao ta	330
+流放之路	liu fang zhi lu	350
+暗黑破坏神	an hei po huai shen	350
+命运方舟	ming yun fang zhou	320
+永劫无间	yong jie wu jian	340
+三角洲行动	san jiao zhou xing dong	340
+漫威争锋	man wei zheng feng	340
+守望先锋	shou wang xian feng	330
+无畏契约	wu wei qi yue	340
+英雄联盟	ying xiong lian meng	340
+云顶之弈	yun ding zhi yi	330
+原神	yuan shen	350
+崩坏星穹铁道	beng huai xing qiong tie dao	350
+星穹铁道	xing qiong tie dao	350
+绝区零	jue qu ling	350
+鸣潮	ming chao	350
+明日方舟	ming ri fang zhou	340
+大模型	da mo xing	350
+智能体	zhi neng ti	350
+提示词	ti shi ci	350
+上下文	shang xia wen	320
+思维链	si wei lian	330
+深度思考	shen du si kao	330
+多模态	duo mo tai	330
+知识库	zhi shi ku	320
+向量检索	xiang liang jian suo	300
+微调	wei tiao	300
+量化模型	liang hua mo xing	300
+本地部署	ben di bu shu	330
+端侧推理	duan ce tui li	320
+离线语音	li xian yu yin	340
+语音转文字	yu yin zhuan wen zi	320
+同音纠错	tong yin jiu cuo	320
+双拼输入	shuang pin shu ru	320
+小鹤双拼	xiao he shuang pin	340
+自然码	zi ran ma	320
+雾凇拼音	wu song pin yin	340
+万象拼音	wan xiang pin yin	330
+白霜拼音	bai shuang pin yin	330
+草台班子	cao tai ban zi	340
+赛博对账	sai bo dui zhang	340
+情绪价值	qing xu jia zhi	340
+信息茧房	xin xi jian fang	320
+松弛感	song chi gan	320
+班味	ban wei	320
+去班味	qu ban wei	300
+硬控	ying kong	320
+水灵灵	shui ling ling	300
+偷感	tou gan	300
+抽象圣体	chou xiang sheng ti	280
+电子榨菜	dian zi zha cai	340
+电子阳痿	dian zi yang wei	320
+赛博仓鼠	sai bo cang shu	320

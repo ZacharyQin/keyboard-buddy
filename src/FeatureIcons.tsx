@@ -247,7 +247,50 @@ export function RimeSchemaIcon({ repoId, active }: { repoId: string; active: boo
   return <LexiconSparkIcon active={active} />;
 }
 
-export function MoegirlAddonIcon({ active }: { active: boolean }) {
+export function MoegirlAddonIcon({ active, repoId }: { active: boolean; repoId?: string }) {
+  if (repoId === "sogou-popular-current") {
+    return (
+      <svg className={`kb-ficon ${active ? "is-on" : "is-off"}`} width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <path d="M9.6 2.2C9.8 4.4 8.3 5.6 7.5 6.8C6.6 8.1 7.1 9.6 8.4 10.1C7.9 9.1 8.4 7.9 9.5 7.2C11.5 8.6 12.6 10.8 11.8 13.1C11.1 14.9 9.3 15.8 7.4 15.6C5.1 15.3 3.5 13.4 3.7 11.1C3.9 8.7 5.7 6.7 7.4 4.8C8.3 3.8 9.1 3.1 9.6 2.2Z" fill="currentColor" fillOpacity={active ? "0.2" : "0.06"} stroke="currentColor" strokeOpacity={active ? "0.95" : "0.66"} strokeWidth="1.25" strokeLinejoin="round" />
+        <path className={active ? "kb-ico-sparkle" : undefined} d="M14.2 2.2L14.7 3.5L16 4L14.7 4.5L14.2 5.8L13.7 4.5L12.4 4L13.7 3.5L14.2 2.2Z" fill="currentColor" fillOpacity={active ? "1" : "0.48"} />
+      </svg>
+    );
+  }
+  if (repoId === "deck-tech-gaming") {
+    return (
+      <svg className={`kb-ficon ${active ? "is-on" : "is-off"}`} width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <rect x="4.2" y="4.2" width="9.6" height="9.6" rx="2.1" fill="currentColor" fillOpacity={active ? "0.18" : "0.05"} stroke="currentColor" strokeOpacity={active ? "0.95" : "0.66"} strokeWidth="1.25" />
+        <rect x="6.7" y="6.7" width="4.6" height="4.6" rx="0.9" fill="currentColor" fillOpacity={active ? "0.88" : "0.45"} />
+        <path d="M6.8 2.2V4.2M11.2 2.2V4.2M6.8 13.8V15.8M11.2 13.8V15.8M2.2 6.8H4.2M2.2 11.2H4.2M13.8 6.8H15.8M13.8 11.2H15.8" stroke="currentColor" strokeOpacity={active ? "0.9" : "0.58"} strokeWidth="1.2" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (repoId === "steam-local-library") {
+    return (
+      <svg className={`kb-ficon ${active ? "is-on" : "is-off"}`} width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <rect x="2.5" y="3.2" width="3.4" height="11.6" rx="1" fill="currentColor" fillOpacity={active ? "0.2" : "0.06"} stroke="currentColor" strokeOpacity={active ? "0.92" : "0.64"} strokeWidth="1.2" />
+        <rect x="7.1" y="3.2" width="3.4" height="11.6" rx="1" fill="currentColor" fillOpacity={active ? "0.14" : "0.04"} stroke="currentColor" strokeOpacity={active ? "0.88" : "0.6"} strokeWidth="1.2" />
+        <path d="M11.8 4.1L14.9 3.5L16.1 14.3L13 14.9L11.8 4.1Z" fill="currentColor" fillOpacity={active ? "0.22" : "0.06"} stroke="currentColor" strokeOpacity={active ? "0.95" : "0.66"} strokeWidth="1.2" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+  if (repoId === "zhwiki-web-slang") {
+    return (
+      <svg className={`kb-ficon ${active ? "is-on" : "is-off"}`} width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <path d="M3.2 4.2H14.8C15.6 4.2 16.2 4.8 16.2 5.6V11.2C16.2 12 15.6 12.6 14.8 12.6H7.6L4.3 15.1V12.6H3.2C2.4 12.6 1.8 12 1.8 11.2V5.6C1.8 4.8 2.4 4.2 3.2 4.2Z" fill="currentColor" fillOpacity={active ? "0.18" : "0.05"} stroke="currentColor" strokeOpacity={active ? "0.94" : "0.66"} strokeWidth="1.25" strokeLinejoin="round" />
+        <path d="M5.6 8.4H12.4M7.4 6.6L6.6 10.2M11.4 6.6L10.6 10.2" stroke="currentColor" strokeOpacity={active ? "0.95" : "0.64"} strokeWidth="1.15" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (repoId === "zhwiktionary") {
+    return (
+      <svg className={`kb-ficon ${active ? "is-on" : "is-off"}`} width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <circle cx="9" cy="9" r="6.5" fill="currentColor" fillOpacity={active ? "0.16" : "0.05"} stroke="currentColor" strokeOpacity={active ? "0.94" : "0.65"} strokeWidth="1.25" />
+        <ellipse cx="9" cy="9" rx="2.9" ry="6.5" stroke="currentColor" strokeOpacity={active ? "0.85" : "0.55"} strokeWidth="1.15" />
+        <path d="M2.8 9H15.2" stroke="currentColor" strokeOpacity={active ? "0.85" : "0.55"} strokeWidth="1.15" strokeLinecap="round" />
+      </svg>
+    );
+  }
   return (
     <svg className={`kb-ficon ${active ? "is-on" : "is-off"}`} width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
       <path d="M4.3 7.2H11.9C13.3 7.2 14.4 8.3 14.6 9.7L15 12.6C15.15 13.7 14.3 14.7 13.2 14.7C12.5 14.7 11.9 14.3 11.5 13.7L10.8 12.7H5.4L4.7 13.7C4.3 14.3 3.7 14.7 3 14.7C1.9 14.7 1.05 13.7 1.2 12.6L1.6 9.7C1.8 8.3 2.9 7.2 4.3 7.2Z" fill="currentColor" fillOpacity={active ? "0.18" : "0.05"} stroke="currentColor" strokeOpacity={active ? "0.95" : "0.66"} strokeWidth="1.25" strokeLinejoin="round" />

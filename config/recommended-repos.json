@@ -41,6 +41,60 @@
       "cdnArchive": "rime-frost-snapshot.tar.zst"
     },
     {
+      "id": "sogou-popular-current",
+      "name": "日常流行热词（搜狗热词每日同步）",
+      "repository": "ASC8384/SogouPopularDict",
+      "url": "https://github.com/ASC8384/SogouPopularDict",
+      "kind": "dict-addon",
+      "recommended": true,
+      "license": "MIT",
+      "description": "每日跟进时事热词、新番影视与社区流行词，同步增强拼音打字、划词与语音纠错。",
+      "estimatedSize": 118000,
+      "directAssetUrl": "https://raw.githubusercontent.com/ASC8384/SogouPopularDict/main/data/luna_pinyin.sogoupopular.current.dict.yaml",
+      "targetDictName": "sogou_popular_current"
+    },
+    {
+      "id": "deck-tech-gaming",
+      "name": "Steam Deck 掌机与游戏硬核术语包",
+      "repository": "ZacharyQin/keyboard-buddy",
+      "url": "https://github.com/ZacharyQin/keyboard-buddy",
+      "kind": "dict-addon",
+      "recommended": true,
+      "license": "BSD-3-Clause",
+      "description": "涵盖掌机调优、补帧串流、热门大作简称与 AI 高频中英术语，内置秒装零流量。",
+      "estimatedSize": 12800,
+      "builtinSource": "config/dicts/deck_tech_gaming.dict.yaml",
+      "builtinEnTerms": "config/dicts/deck_tech_gaming_en.tsv",
+      "targetDictName": "deck_tech_gaming"
+    },
+    {
+      "id": "steam-local-library",
+      "name": "本机 Steam 游戏库词库（本地提取）",
+      "repository": "ZacharyQin/keyboard-buddy",
+      "url": "https://github.com/ZacharyQin/keyboard-buddy",
+      "kind": "dict-addon",
+      "recommended": true,
+      "license": "Local-Only",
+      "description": "自动扫描机身与存储卡内 Steam 游戏官中/英文名称生成专属词库，全程离线零流量。",
+      "estimatedSize": 36000,
+      "generator": "steam-local-library",
+      "targetDictName": "steam_local_library"
+    },
+    {
+      "id": "zhwiki-web-slang",
+      "name": "中文网络流行语（维基惯用语精编）",
+      "repository": "felixonmars/fcitx5-pinyin-zhwiki",
+      "url": "https://github.com/felixonmars/fcitx5-pinyin-zhwiki",
+      "kind": "dict-addon",
+      "recommended": true,
+      "license": "CC-BY-SA-4.0",
+      "description": "维基社区整理的中文互联网高频流行短语与社区黑话，轻量纯净无重码污染。",
+      "estimatedSize": 9100,
+      "assetPrefix": "web-slang-",
+      "fallbackAssetUrl": "https://github.com/felixonmars/fcitx5-pinyin-zhwiki/releases/download/0.3.1/web-slang-20261018.dict.yaml",
+      "targetDictName": "zhwiki_web_slang"
+    },
+    {
       "id": "mw2fcitx-moegirl",
       "name": "萌娘百科（游戏 / ACG 扩展词库）",
       "repository": "outloudvi/mw2fcitx",
@@ -48,9 +102,23 @@
       "kind": "dict-addon",
       "recommended": true,
       "license": "CC-BY-NC-SA-3.0",
-      "description": "游戏、二次元与 ACG 专有名词扩展词典，可挂接到主力 Rime 方案。",
+      "description": "游戏、二次元与 ACG 专有名词扩展词典，同时生效于拼音打字、划词与语音同音纠错。",
       "estimatedSize": 4145184,
       "directAssetUrl": "https://github.com/outloudvi/mw2fcitx/releases/latest/download/moegirl.dict.yaml"
+    },
+    {
+      "id": "zhwiktionary",
+      "name": "中文维基词典（通用百科专名扩展）",
+      "repository": "felixonmars/fcitx5-pinyin-zhwiki",
+      "url": "https://github.com/felixonmars/fcitx5-pinyin-zhwiki",
+      "kind": "dict-addon",
+      "recommended": false,
+      "license": "CC-BY-SA-4.0",
+      "description": "约 20 万条现代百科词汇、外国译名与跨领域专有名词，按需安装补充长尾词库。",
+      "estimatedSize": 6030024,
+      "assetPrefix": "zhwiktionary-",
+      "fallbackAssetUrl": "https://github.com/felixonmars/fcitx5-pinyin-zhwiki/releases/download/0.3.1/zhwiktionary-20261018.dict.yaml",
+      "targetDictName": "zhwiktionary"
     }
   ]
 }

@@ -331,3 +331,24 @@ test("Standalone Shuangpin settings page covers the 4 mainstream schemes & compl
     assert.equal(Boolean(flat.find((c) => c.key === "O")?.zeroInitialLead), spec.id === "ms" || spec.id === "sogou");
   }
 });
+
+
+test("Enhancement dict-addon catalog covers daily trending, Steam Deck tech, local Steam library, web slang, moegirl, and wiktionary", () => {
+  const catalog = JSON.parse(fs.readFileSync(path.join(rootDir, "config/recommended-repos.json"), "utf8"));
+  const addons = catalog.repositories.filter((r) => r.kind === "dict-addon");
+  assert.deepEqual(
+    addons.map((a) => a.id),
+    [
+      "sogou-popular-current",
+      "deck-tech-gaming",
+      "steam-local-library",
+      "zhwiki-web-slang",
+      "mw2fcitx-moegirl",
+      "zhwiktionary",
+    ],
+  );
+  const iconsSrc = fs.readFileSync(path.join(rootDir, "src/FeatureIcons.tsx"), "utf8");
+  for (const id of ["sogou-popular-current", "deck-tech-gaming", "steam-local-library", "zhwiki-web-slang", "zhwiktionary"]) {
+    assert.ok(iconsSrc.includes(`repoId === "${id}"`), `FeatureIcons.tsx must render dedicated glyph for ${id}`);
+  }
+});

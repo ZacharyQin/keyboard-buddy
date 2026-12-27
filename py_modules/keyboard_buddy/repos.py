@@ -132,57 +132,121 @@ def download_repo(
     try:
         local_sim_cdn = resolve_local_sim_cdn_dir(paths.data_dir) if not (local_archive and local_archive.is_file()) else None
         if meta["kind"] == "dict-addon":
+            from .addon_dicts import (
+                build_steam_local_library_addon,
+                normalize_addon_dict_yaml,
+                stage_builtin_dict_addon,
+            )
+
+            target_dict = str(meta.get("targetDictName") or "").strip()
+            direct_asset_url = str(meta.get("directAssetUrl") or "").strip()
+            fallback_asset_url = str(meta.get("fallbackAssetUrl") or "").strip()
+            asset_prefix = str(meta.get("assetPrefix") or "").strip()
+            default_url_name = (
+                Path(direct_asset_url.split("?")[0]).name if direct_asset_url else ""
+            ) or (
+                Path(fallback_asset_url.split("?")[0]).name if fallback_asset_url else ""
+            ) or f"{repo_id}.dict.yaml"
+            default_stem = (
+                default_url_name[: -len(".dict.yaml")]
+                if default_url_name.endswith(".dict.yaml")
+                else repo_id
+            )
+            final_stem = target_dict or default_stem
+            final_yaml = stage_dir / f"{final_stem}.dict.yaml"
+            raw_tmp = stage_dir / "_raw_addon.dict.yaml"
+
             if local_archive and local_archive.is_file():
-                shutil.copy2(local_archive, stage_dir / f"{repo_id}.dict.yaml")
+                normalize_addon_dict_yaml(local_archive, final_yaml, final_stem)
                 version_ref = "local"
+            elif str(meta.get("generator") or "").strip() == "steam-local-library":
+                version_ref = build_steam_local_library_addon(
+                    plugin_dir,
+                    paths,
+                    stage_dir,
+                    dict_name=final_stem,
+                    on_progress=on_progress,
+                )
+            elif str(meta.get("builtinSource") or "").strip():
+                version_ref = stage_builtin_dict_addon(
+                    plugin_dir,
+                    meta,
+                    stage_dir,
+                    on_progress=on_progress,
+                )
             else:
-                direct_asset_url = str(meta.get("directAssetUrl") or "").strip()
-                addon_asset_name = (
-                    Path(direct_asset_url.split("?")[0]).name if direct_asset_url else ""
-                ) or f"{repo_id}.dict.yaml"
                 downloaded_addon = False
-                if local_sim_cdn is not None and (local_sim_cdn / addon_asset_name).is_file():
-                    stream_from_local_sim_cdn(
-                        local_sim_cdn / addon_asset_name,
-                        stage_dir / addon_asset_name,
-                        on_progress=on_progress,
-                    )
-                    version_ref = "local-sim-cdn"
-                    downloaded_addon = True
-                # CC-BY-NC-SA-3.0 compliance: NEVER fetch dict-addon from our own public CDN/R2.
-                # Prefer GitHub releases/latest/download direct 302 redirect to avoid 60 req/hr REST API rate limits.
+                for sim_name in dict.fromkeys([default_url_name, f"{final_stem}.dict.yaml", f"{repo_id}.dict.yaml"]):
+                    if local_sim_cdn is not None and (local_sim_cdn / sim_name).is_file():
+                        stream_from_local_sim_cdn(
+                            local_sim_cdn / sim_name,
+                            raw_tmp,
+                            on_progress=on_progress,
+                        )
+                        version_ref = "local-sim-cdn"
+                        downloaded_addon = True
+                        break
+                # Third-party license compliance: NEVER fetch dict-addon from our own public CDN/R2.
+                # Prefer direct upstream raw/releases URL (with optional user GitHub mirror prefix).
                 if not downloaded_addon and direct_asset_url:
-                    asset_name = Path(direct_asset_url.split("?")[0]).name or f"{repo_id}.dict.yaml"
                     for cand_url in apply_github_mirror_prefix(direct_asset_url, mirror_prefix):
                         try:
-                            _download_file(cand_url, stage_dir / asset_name, on_progress=on_progress, estimated_size=estimated_size)
+                            _download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size)
                             version_ref = "latest"
                             downloaded_addon = True
                             break
                         except Exception:
-                            (stage_dir / asset_name).unlink(missing_ok=True)
+                            raw_tmp.unlink(missing_ok=True)
                 if not downloaded_addon:
-                    api_url = f"https://api.github.com/repos/{slug}/releases/latest"
-                    req = urllib.request.Request(api_url, headers={"User-Agent": "KeyboardBuddy/0.1"})
-                    rel = json.loads(urllib.request.urlopen(req, timeout=20, context=create_ssl_context()).read().decode("utf-8"))
-                    version_ref = str(rel.get("tag_name") or "latest")
-                    assets = rel.get("assets") or []
-                    dict_asset = next((a for a in assets if str(a.get("name", "")).endswith(".dict.yaml")), None)
-                    if not dict_asset:
-                        raise RuntimeError(f"No .dict.yaml asset found in {slug} latest release")
-                    dl_url = dict_asset["browser_download_url"]
-                    asset_name = Path(dict_asset["name"]).name
-                    last_err: Exception | None = None
-                    for cand_url in apply_github_mirror_prefix(dl_url, mirror_prefix):
-                        try:
-                            _download_file(cand_url, stage_dir / asset_name, on_progress=on_progress, estimated_size=estimated_size)
-                            last_err = None
-                            break
-                        except Exception as exc:
-                            last_err = exc
-                            (stage_dir / asset_name).unlink(missing_ok=True)
-                    if last_err is not None:
-                        raise last_err
+                    api_err: Exception | None = None
+                    try:
+                        api_url = f"https://api.github.com/repos/{slug}/releases/latest"
+                        req = urllib.request.Request(api_url, headers={"User-Agent": "KeyboardBuddy/0.1"})
+                        rel = json.loads(urllib.request.urlopen(req, timeout=20, context=create_ssl_context()).read().decode("utf-8"))
+                        version_ref = str(rel.get("tag_name") or "latest")
+                        assets = rel.get("assets") or []
+                        dict_asset = next(
+                            (
+                                a
+                                for a in assets
+                                if str(a.get("name", "")).endswith(".dict.yaml")
+                                and (not asset_prefix or str(a.get("name", "")).startswith(asset_prefix))
+                            ),
+                            None,
+                        )
+                        if not dict_asset:
+                            raise RuntimeError(f"No matching .dict.yaml asset ({asset_prefix or '*'}) in {slug} latest release")
+                        dl_url = dict_asset["browser_download_url"]
+                        for cand_url in apply_github_mirror_prefix(dl_url, mirror_prefix):
+                            try:
+                                _download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size)
+                                downloaded_addon = True
+                                api_err = None
+                                break
+                            except Exception as exc:
+                                api_err = exc
+                                raw_tmp.unlink(missing_ok=True)
+                    except Exception as exc:
+                        api_err = exc
+
+                    if not downloaded_addon and fallback_asset_url:
+                        for cand_url in apply_github_mirror_prefix(fallback_asset_url, mirror_prefix):
+                            try:
+                                _download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size)
+                                version_ref = "0.3.1"
+                                downloaded_addon = True
+                                break
+                            except Exception as exc:
+                                api_err = exc
+                                raw_tmp.unlink(missing_ok=True)
+
+                    if not downloaded_addon:
+                        raise RuntimeError(f"无法下载扩展词库 {slug}: {api_err}")
+
+                parsed_ver, _kept = normalize_addon_dict_yaml(raw_tmp, final_yaml, final_stem)
+                raw_tmp.unlink(missing_ok=True)
+                if version_ref == "latest" and parsed_ver and parsed_ver != "1.0":
+                    version_ref = parsed_ver
         else:
             tmp_tar = stage_dir / "_archive.tar"
             cdn_archive = str(meta.get("cdnArchive") or "").strip()

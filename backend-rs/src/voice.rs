@@ -633,6 +633,127 @@ pub struct ResolvedVoiceConfig {
     pub model: String,
     pub language: String,
     pub api_key: String,
+    pub hotword_prompt: String,
+}
+
+pub fn build_online_hotword_prompt(paths: &KBPaths, st: &serde_json::Map<String, Value>) -> String {
+    const MAX_PROMPT_CHARS: usize = 220;
+    let mut terms: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cur_chars = 0usize;
+
+    let push_term = |w_raw: &str,
+                     terms: &mut Vec<String>,
+                     seen: &mut std::collections::HashSet<String>,
+                     cur_chars: &mut usize|
+     -> bool {
+        let w = w_raw.trim();
+        let wc = w.chars().count();
+        if !(2..=12).contains(&wc) || w.chars().any(|c| c.is_control()) {
+            return true;
+        }
+        if seen.contains(w) {
+            return true;
+        }
+        let add_chars = wc + if terms.is_empty() { 0 } else { 1 };
+        if *cur_chars + add_chars > MAX_PROMPT_CHARS {
+            return false;
+        }
+        seen.insert(w.to_string());
+        terms.push(w.to_string());
+        *cur_chars += add_chars;
+        true
+    };
+
+    // 1. User explicit custom_phrase.txt entries first
+    let cp_path = paths.custom_phrase_file();
+    if cp_path.is_file()
+        && let Ok(txt) = fs::read_to_string(&cp_path)
+    {
+        for raw_ln in txt.lines() {
+            let ln = raw_ln.trim();
+            if ln.is_empty() || ln.starts_with('#') {
+                continue;
+            }
+            if let Some(word) = ln.split('\t').next()
+                && !push_term(word, &mut terms, &mut seen, &mut cur_chars)
+            {
+                return terms.join("、");
+            }
+        }
+    }
+
+    // 2. Enabled dict-addons (installed Steam games & curated Deck/slang packs)
+    let mut enabled: Vec<String> = st
+        .get("enabledAddons")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let rank = |id: &str| -> u8 {
+        match id {
+            "steam-local-library" => 0,
+            "sogou-popular-current" => 1,
+            "zhwiki-web-slang" => 2,
+            "deck-tech-gaming" => 3,
+            _ => 4,
+        }
+    };
+    enabled.sort_by_key(|a| rank(a));
+
+    for aid in &enabled {
+        if !matches!(
+            aid.as_str(),
+            "steam-local-library" | "sogou-popular-current" | "zhwiki-web-slang" | "deck-tech-gaming"
+        ) {
+            continue;
+        }
+        let adir = paths.repos_dir().join(aid);
+        let Ok(rd) = fs::read_dir(&adir) else { continue };
+        let mut dfs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.ends_with(".dict.yaml"))
+            })
+            .collect();
+        dfs.sort();
+        let per_addon_cap = if aid == "steam-local-library" { 18usize } else { 10usize };
+        let mut taken = 0usize;
+        for df in dfs {
+            let Ok(txt) = fs::read_to_string(&df) else { continue };
+            let mut in_body = !txt.lines().take(40).any(|l| l.trim() == "...");
+            for raw_ln in txt.lines() {
+                let ln = raw_ln.trim();
+                if !in_body {
+                    if ln == "..." {
+                        in_body = true;
+                    }
+                    continue;
+                }
+                if ln.is_empty() || ln.starts_with('#') || ln == "---" {
+                    continue;
+                }
+                if let Some(word) = ln.split('\t').next() {
+                    if !push_term(word, &mut terms, &mut seen, &mut cur_chars) {
+                        return terms.join("、");
+                    }
+                    taken += 1;
+                    if taken >= per_addon_cap {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    terms.join("、")
 }
 
 impl ResolvedVoiceConfig {
@@ -712,6 +833,8 @@ impl ResolvedVoiceConfig {
             }
         };
 
+        let hotword_prompt = build_online_hotword_prompt(paths, &st);
+
         Self {
             enabled,
             dev_recording_enabled,
@@ -721,6 +844,7 @@ impl ResolvedVoiceConfig {
             model,
             language,
             api_key,
+            hotword_prompt,
         }
     }
 
@@ -970,6 +1094,9 @@ pub fn transcribe_wav_http(
         cmd.arg("-F").arg("response_format=json");
         if !cfg.language.is_empty() {
             cmd.arg("-F").arg(format!("language={}", cfg.language));
+        }
+        if !cfg.hotword_prompt.is_empty() {
+            cmd.arg("-F").arg(format!("prompt={}", cfg.hotword_prompt));
         }
     }
 

@@ -1304,3 +1304,125 @@ fn test_offline_voice_simd_and_worker_pool_parity() {
         }
     }
 }
+
+
+#[test]
+fn test_dynamic_lexicon_overlay_stage3_and_online_hotword_prompt() {
+    use crate::offline_voice::en_spell::restore_paraformer_english_with_data_dir;
+    use crate::paths::{KBPaths, atomic_write_bytes};
+    use crate::voice::{ResolvedVoiceConfig, encode_wav_s16le_mono, transcribe_wav_http};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "kb-lex-overlay-test-{}",
+        unsafe { libc::getpid() }
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("rime-user")).unwrap();
+    std::fs::create_dir_all(tmp_dir.join("repos/steam-local-library")).unwrap();
+    std::fs::create_dir_all(tmp_dir.join("repos/deck-tech-gaming")).unwrap();
+    let paths = KBPaths::resolve(Some(&tmp_dir));
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock asr");
+    let port = listener.local_addr().unwrap().port();
+
+    atomic_write_bytes(
+        &paths.state_file(),
+        serde_json::to_string(&serde_json::json!({
+            "enabledAddons": ["steam-local-library", "deck-tech-gaming"],
+            "voice": {
+                "enabled": true,
+                "mode": "online",
+                "provider": "openai_compat",
+                "baseUrl": format!("http://127.0.0.1:{port}/v1"),
+                "model": "gpt-4o-mini-transcribe"
+            }
+        }))
+        .unwrap()
+        .as_bytes(),
+        0o644,
+    )
+    .unwrap();
+    atomic_write_bytes(
+        &paths.voice_secret_file(),
+        br#"{"apiKey":"test-hotword-key"}"#,
+        0o600,
+    )
+    .unwrap();
+    atomic_write_bytes(
+        &paths.custom_phrase_file(),
+        "赛博小鹤\tsai bo xiao he\t200000\nOptiDeck\toptideck\t100000\n".as_bytes(),
+        0o644,
+    )
+    .unwrap();
+    atomic_write_bytes(
+        &tmp_dir.join("repos/steam-local-library/steam_local_library.dict.yaml"),
+        "---\nname: steam_local_library\nversion: \"1.0\"\n...\n霍格沃茨之遗\thuo ge wo ci zhi yi\t800\n双人成行\tshuang ren cheng xing\t800\n".as_bytes(),
+        0o644,
+    )
+    .unwrap();
+    atomic_write_bytes(
+        &tmp_dir.join("repos/steam-local-library/en_terms.tsv"),
+        b"# key\tcanonical\nspellrogue\tSpellRogue\nparagnosia\tParagnosia\n",
+        0o644,
+    )
+    .unwrap();
+    atomic_write_bytes(
+        &tmp_dir.join("repos/deck-tech-gaming/deck_tech_gaming.dict.yaml"),
+        "---\nname: deck_tech_gaming\nversion: \"1.0\"\n...\n帧生成\tzhen sheng cheng\t350\n小丑牌\txiao chou pai\t360\n".as_bytes(),
+        0o644,
+    )
+    .unwrap();
+
+    // 1. Stage 3 restores built-in Steam Deck terms + dynamic Steam game proper nouns + custom_phrase ASCII
+    let fixed = restore_paraformer_english_with_data_dir(
+        "在 s t e a m d e c k 开启 f s r 三 玩 s p e l l r o g u e 和 o p t i d e c k",
+        Some(&tmp_dir),
+    );
+    assert_eq!(fixed, "在Steam Deck开启FSR3玩SpellRogue和OptiDeck");
+
+    // 2. Online HTTP ASR builds hotword_prompt from custom_phrase + enabled addons and sends multipart `prompt`
+    let cfg = ResolvedVoiceConfig::load(&paths, None);
+    assert!(cfg.hotword_prompt.contains("赛博小鹤"), "prompt={}", cfg.hotword_prompt);
+    assert!(cfg.hotword_prompt.contains("霍格沃茨之遗"), "prompt={}", cfg.hotword_prompt);
+    assert!(cfg.hotword_prompt.contains("帧生成"), "prompt={}", cfg.hotword_prompt);
+
+    let server_handle = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept curl");
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match sock.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    let s = String::from_utf8_lossy(&buf);
+                    if s.contains("RIFF") && s.ends_with("--\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let req_str = String::from_utf8_lossy(&buf).to_string();
+        assert!(req_str.contains("name=\"prompt\""), "missing prompt field: {req_str}");
+        assert!(req_str.contains("赛博小鹤"), "missing custom phrase in prompt: {req_str}");
+        assert!(req_str.contains("霍格沃茨之遗"), "missing steam title in prompt: {req_str}");
+        let body = r#"{"text":"霍格沃茨之遗帧生成"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = sock.write_all(resp.as_bytes());
+    });
+
+    let wav = encode_wav_s16le_mono(&[120i16; 320], 16_000);
+    let out = transcribe_wav_http(&cfg, &tmp_dir, 99, &wav).expect("mock online transcribe");
+    assert_eq!(out, "霍格沃茨之遗帧生成");
+    server_handle.join().unwrap();
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

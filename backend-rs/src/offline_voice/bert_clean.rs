@@ -13,7 +13,9 @@ use super::mmap::Mmap;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use serde_json::Value;
+use std::os::unix::fs::MetadataExt;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const PROTECTED_CHARS: &str =
     "零〇一二三四五六七八九十百千万亿两不没无未别勿禁否非莫甭他她它的得地在再做作和或也了过是着这那就有我你";
@@ -223,7 +225,7 @@ impl Lexicon {
     }
 
     #[inline]
-    fn sound_id(&self, ch: char) -> Option<usize> {
+    pub fn sound_id(&self, ch: char) -> Option<usize> {
         if !is_han(ch) {
             return None;
         }
@@ -337,10 +339,7 @@ impl Lexicon {
         arr.binary_search(&key).is_ok()
     }
 
-    pub fn homo2_alternatives(&self, c0: char, c1: char) -> Option<&[[u16; 4]]> {
-        let s0 = self.sound_id(c0)? as u32;
-        let s1 = self.sound_id(c1)? as u32;
-        let sig = (s0 << 16) | s1;
+    pub fn homo2_raw_by_sig(&self, sig: u32) -> Option<&[[u16; 4]]> {
         let groups = unsafe {
             std::slice::from_raw_parts(
                 self.mmap.as_ptr().add(self.off_homo2_groups) as *const [u32; 3],
@@ -356,13 +355,355 @@ impl Lexicon {
                 end,
             )
         };
-        let sub = &items[start..end];
+        Some(&items[start..end])
+    }
+
+    pub fn homo2_alternatives(&self, c0: char, c1: char) -> Option<&[[u16; 4]]> {
+        let s0 = self.sound_id(c0)? as u32;
+        let s1 = self.sound_id(c1)? as u32;
+        let sig = (s0 << 16) | s1;
+        let sub = self.homo2_raw_by_sig(sig)?;
         let (u0, u1) = (c0 as u16, c1 as u16);
         if sub.iter().any(|it| it[0] == u0 && it[1] == u1) {
             Some(sub)
         } else {
             None
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Dynamic Voice Lexicon Overlay (custom_phrase.txt + enabled dict-addons)
+// ---------------------------------------------------------------------------
+
+const MAX_OVERLAY_WORDS: usize = 56_000;
+const MAX_OVERLAY_HOMO2_GROUPS: usize = 20_000;
+const MAX_OVERLAY_HOMO2_PER_GROUP: usize = 8;
+const MAX_OVERLAY_SOUND_PHRASES: usize = 24_000;
+
+#[derive(Clone, Copy)]
+pub struct SoundPhraseEntry {
+    pub len: u8,
+    pub tier: u8, // 2 = user custom_phrase.txt, 1 = curated/enabled dict-addon
+    pub ambiguous: bool,
+    pub chars: [u16; 6],
+}
+
+#[derive(Default)]
+pub struct VoiceLexiconOverlay {
+    words: Vec<([u16; 6], u32)>,
+    prefix2: Vec<u32>,
+    homo2: HashMap<u32, Vec<[u16; 4]>>,
+    sound_phrases: HashMap<u64, SoundPhraseEntry>,
+    sound_len_mask: u8,
+}
+
+#[inline]
+fn hash_sound_seq(sids: &[Option<usize>]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ (sids.len() as u64);
+    for sid in sids {
+        let v = sid.unwrap_or(0xFFFF) as u64;
+        h ^= v;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn overlay_file_stamp(p: &Path) -> (u64, i64, i64) {
+    match std::fs::metadata(p) {
+        Ok(m) => (m.len(), m.mtime(), m.mtime_nsec()),
+        Err(_) => (0, 0, 0),
+    }
+}
+
+impl VoiceLexiconOverlay {
+    #[inline]
+    pub fn word_freq(&self, slice: &[char]) -> u32 {
+        let len = slice.len();
+        if !(2..=5).contains(&len) || self.words.is_empty() {
+            return 0;
+        }
+        let mut k6 = [0u16; 6];
+        k6[0] = len as u16;
+        for (i, &ch) in slice.iter().enumerate() {
+            let cp = ch as u32;
+            if cp > 0xFFFF {
+                return 0;
+            }
+            k6[i + 1] = cp as u16;
+        }
+        match self.words.binary_search_by(|e| e.0.cmp(&k6)) {
+            Ok(idx) => self.words[idx].1,
+            Err(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub fn has_prefix2(&self, c0: char, c1: char) -> bool {
+        if self.prefix2.is_empty() {
+            return false;
+        }
+        let (u0, u1) = (c0 as u32, c1 as u32);
+        if u0 > 0xFFFF || u1 > 0xFFFF {
+            return false;
+        }
+        let key = (u0 << 16) | u1;
+        self.prefix2.binary_search(&key).is_ok()
+    }
+
+    pub fn load_for_data_dir(lex: &Lexicon, data_dir: &Path) -> Option<Arc<Self>> {
+        static CACHE: OnceLock<Mutex<Option<(String, Arc<VoiceLexiconOverlay>)>>> = OnceLock::new();
+        let state_file = data_dir.join("state.json");
+        let custom_phrase = data_dir.join("rime-user/custom_phrase.txt");
+        let (st_sz, st_mt, st_ns) = overlay_file_stamp(&state_file);
+        let (cp_sz, cp_mt, cp_ns) = overlay_file_stamp(&custom_phrase);
+
+        let mut raw_enabled: Vec<String> = Vec::new();
+        if st_sz > 0
+            && let Ok(raw) = std::fs::read_to_string(&state_file)
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && let Some(arr) = val.get("enabledAddons").and_then(Value::as_array)
+        {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    raw_enabled.push(s.to_string());
+                }
+            }
+        }
+
+        // Order high-signal daily/gaming addons ahead of massive encyclopedic addons
+        let addon_rank = |id: &str| -> u8 {
+            match id {
+                "steam-local-library" => 0,
+                "deck-tech-gaming" => 1,
+                "sogou-popular-current" => 2,
+                "zhwiki-web-slang" => 3,
+                "mw2fcitx-moegirl" => 4,
+                _ => 5,
+            }
+        };
+        raw_enabled.sort_by_key(|a| addon_rank(a));
+
+        let mut sig = format!(
+            "{}:{st_sz}:{st_mt}:{st_ns}|cp:{cp_sz}:{cp_mt}:{cp_ns}",
+            data_dir.display()
+        );
+        let mut addon_files: Vec<(PathBuf, bool)> = Vec::new();
+        for aid in &raw_enabled {
+            let adir = data_dir.join("repos").join(aid);
+            let is_curated = matches!(
+                aid.as_str(),
+                "steam-local-library" | "deck-tech-gaming" | "sogou-popular-current" | "zhwiki-web-slang"
+            );
+            if let Ok(rd) = std::fs::read_dir(&adir) {
+                let mut dfs: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.file_name()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|s| s.ends_with(".dict.yaml"))
+                    })
+                    .collect();
+                dfs.sort();
+                for df in dfs {
+                    let (sz, mt, ns) = overlay_file_stamp(&df);
+                    if sz > 0 {
+                        sig.push_str(&format!("|{}:{sz}:{mt}:{ns}", df.display()));
+                        addon_files.push((df, is_curated));
+                    }
+                }
+            }
+        }
+
+        if cp_sz == 0 && addon_files.is_empty() {
+            return None;
+        }
+
+        let lock = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = lock.lock()
+            && let Some((cached_sig, arc)) = guard.as_ref()
+            && cached_sig == &sig
+        {
+            return Some(arc.clone());
+        }
+
+        let mut word_map: HashMap<[u16; 6], u32> = HashMap::new();
+        let mut pref_set: HashSet<u32> = HashSet::new();
+        let mut homo2: HashMap<u32, Vec<[u16; 4]>> = HashMap::new();
+        let mut sound_phrases: HashMap<u64, SoundPhraseEntry> = HashMap::new();
+        let mut sound_len_mask: u8 = 0;
+
+        let mut ingest_word = |w: &str, tier: u8, synth_freq: u32, allow_sound_phrase: bool| -> bool {
+            if tier == 1 && word_map.len() >= MAX_OVERLAY_WORDS && homo2.len() >= MAX_OVERLAY_HOMO2_GROUPS {
+                return false;
+            }
+            let mut cbuf = [' '; 6];
+            let mut clen = 0usize;
+            for ch in w.chars() {
+                if !is_han(ch) || (ch as u32) > 0xFFFF {
+                    return true;
+                }
+                if clen >= 6 {
+                    return true;
+                }
+                cbuf[clen] = ch;
+                clen += 1;
+            }
+            if clen < 2 {
+                return true;
+            }
+
+            if clen <= 5 && (tier == 2 || word_map.len() < MAX_OVERLAY_WORDS) {
+                let mut k6 = [0u16; 6];
+                k6[0] = clen as u16;
+                for i in 0..clen {
+                    k6[i + 1] = cbuf[i] as u16;
+                }
+                let e = word_map.entry(k6).or_insert(0);
+                if synth_freq > *e {
+                    *e = synth_freq;
+                }
+                if clen >= 3 {
+                    let pk = ((cbuf[0] as u32) << 16) | (cbuf[1] as u32);
+                    pref_set.insert(pk);
+                }
+            }
+
+            if clen == 2 {
+                if let (Some(s0), Some(s1)) = (lex.sound_id(cbuf[0]), lex.sound_id(cbuf[1])) {
+                    let mut b0 = [0u8; 4];
+                    let mut b1 = [0u8; 4];
+                    let v0 = lex.token_id(cbuf[0].encode_utf8(&mut b0));
+                    let v1 = lex.token_id(cbuf[1].encode_utf8(&mut b1));
+                    if v0 != lex.unk_id && v1 != lex.unk_id {
+                        let hsig = ((s0 as u32) << 16) | (s1 as u32);
+                        let can_add_group = tier == 2
+                            || homo2.contains_key(&hsig)
+                            || homo2.len() < MAX_OVERLAY_HOMO2_GROUPS;
+                        if can_add_group {
+                            let grp = homo2.entry(hsig).or_default();
+                            let item = [cbuf[0] as u16, cbuf[1] as u16, v0, v1];
+                            if !grp.iter().any(|x| x[0] == item[0] && x[1] == item[1])
+                                && (tier == 2 || grp.len() < MAX_OVERLAY_HOMO2_PER_GROUP)
+                            {
+                                grp.push(item);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let want_sound = allow_sound_phrase && (tier == 2 || clen >= 3);
+            if want_sound && (tier == 2 || sound_phrases.len() < MAX_OVERLAY_SOUND_PHRASES) {
+                let mut sids = [None; 6];
+                for i in 0..clen {
+                    let Some(sid) = lex.sound_id(cbuf[i]) else {
+                        return true;
+                    };
+                    sids[i] = Some(sid);
+                }
+                let h = hash_sound_seq(&sids[..clen]);
+                let mut uchars = [0u16; 6];
+                for i in 0..clen {
+                    uchars[i] = cbuf[i] as u16;
+                }
+                if let Some(prev) = sound_phrases.get_mut(&h) {
+                    if tier > prev.tier {
+                        *prev = SoundPhraseEntry {
+                            len: clen as u8,
+                            tier,
+                            ambiguous: false,
+                            chars: uchars,
+                        };
+                    } else if tier == prev.tier
+                        && ((prev.len as usize) != clen || prev.chars[..clen] != uchars[..clen])
+                    {
+                        prev.ambiguous = true;
+                    }
+                } else {
+                    sound_phrases.insert(
+                        h,
+                        SoundPhraseEntry {
+                            len: clen as u8,
+                            tier,
+                            ambiguous: false,
+                            chars: uchars,
+                        },
+                    );
+                    sound_len_mask |= 1u8 << (clen as u8);
+                }
+            }
+            true
+        };
+
+        // 1. User custom_phrase.txt (highest priority tier = 2)
+        if cp_sz > 0
+            && let Ok(txt) = std::fs::read_to_string(&custom_phrase)
+        {
+            for raw_ln in txt.lines() {
+                let ln = raw_ln.trim();
+                if ln.is_empty() || ln.starts_with('#') {
+                    continue;
+                }
+                let mut cols = ln.split('\t');
+                let Some(word) = cols.next() else { continue };
+                let _code = cols.next();
+                let wt = cols
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(100_000);
+                let _ = ingest_word(word.trim(), 2, 60_000, wt >= 20_000);
+            }
+        }
+
+        // 2. Enabled dict-addon *.dict.yaml files
+        for (df, is_curated) in &addon_files {
+            let Ok(txt) = std::fs::read_to_string(df) else { continue };
+            let mut in_body = !txt.lines().take(40).any(|l| l.trim() == "...");
+            for raw_ln in txt.lines() {
+                let ln = raw_ln.trim();
+                if !in_body {
+                    if ln == "..." {
+                        in_body = true;
+                    }
+                    continue;
+                }
+                if ln.is_empty() || ln.starts_with('#') || ln == "---" {
+                    continue;
+                }
+                let mut cols = ln.split('\t');
+                let Some(word) = cols.next() else { continue };
+                let _code = cols.next();
+                let wt = cols
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(60);
+                if *is_curated {
+                    let _ = ingest_word(word.trim(), 1, 1_500.max(wt.min(8_000)), true);
+                } else if !ingest_word(word.trim(), 1, 240.max(wt.min(1_200)), wt >= 80) {
+                    break;
+                }
+            }
+        }
+
+        let mut words: Vec<([u16; 6], u32)> = word_map.into_iter().collect();
+        words.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut prefix2: Vec<u32> = pref_set.into_iter().collect();
+        prefix2.sort_unstable();
+
+        let built = Arc::new(Self {
+            words,
+            prefix2,
+            homo2,
+            sound_phrases,
+            sound_len_mask,
+        });
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some((sig, built.clone()));
+        }
+        Some(built)
     }
 }
 
@@ -1065,11 +1406,200 @@ impl SpeechCleaner {
         out
     }
 
+    #[inline]
+    fn eff_word_freq(&self, slice: &[char], overlay: Option<&VoiceLexiconOverlay>) -> u32 {
+        let base = self.lex.word_freq(slice);
+        match overlay {
+            Some(ov) => base.max(ov.word_freq(slice)),
+            None => base,
+        }
+    }
+
+    fn eff_best_word_freq(
+        &self,
+        chars: &[char],
+        pos: usize,
+        overlay: Option<&VoiceLexiconOverlay>,
+    ) -> u32 {
+        let n_chars = chars.len();
+        let mut best = 0u32;
+        for n in 2..=5 {
+            if n > n_chars {
+                continue;
+            }
+            let start_lo = pos.saturating_sub(n - 1);
+            let start_hi = pos.min(n_chars - n);
+            for i in start_lo..=start_hi {
+                let f = self.eff_word_freq(&chars[i..i + n], overlay);
+                if f > best {
+                    best = f;
+                }
+            }
+        }
+        best
+    }
+
+    #[inline]
+    fn eff_is_known(
+        &self,
+        chars: &[char],
+        pos: usize,
+        overlay: Option<&VoiceLexiconOverlay>,
+    ) -> bool {
+        self.eff_best_word_freq(chars, pos, overlay) > 0
+    }
+
+    #[inline]
+    fn eff_has_prefix2(
+        &self,
+        c0: char,
+        c1: char,
+        overlay: Option<&VoiceLexiconOverlay>,
+    ) -> bool {
+        self.lex.has_prefix2(c0, c1) || overlay.is_some_and(|ov| ov.has_prefix2(c0, c1))
+    }
+
+    fn merged_homo2(
+        &self,
+        c0: char,
+        c1: char,
+        v0_cur: u16,
+        v1_cur: u16,
+        overlay: Option<&VoiceLexiconOverlay>,
+        require_overlay_hit: bool,
+    ) -> Option<Vec<[u16; 4]>> {
+        if v0_cur == self.lex.unk_id || v1_cur == self.lex.unk_id {
+            return None;
+        }
+        let s0 = self.lex.sound_id(c0)? as u32;
+        let s1 = self.lex.sound_id(c1)? as u32;
+        let sig = (s0 << 16) | s1;
+        let (u0, u1) = (c0 as u16, c1 as u16);
+
+        let ov_list = overlay.and_then(|ov| ov.homo2.get(&sig));
+        if require_overlay_hit && ov_list.is_none() {
+            return None;
+        }
+        if ov_list.is_none() {
+            let sub = self.lex.homo2_alternatives(c0, c1)?;
+            if sub.len() < 2 {
+                return None;
+            }
+            return Some(sub.to_vec());
+        }
+
+        let mut merged: Vec<[u16; 4]> = Vec::with_capacity(10);
+        if let Some(base_sub) = self.lex.homo2_raw_by_sig(sig) {
+            merged.extend_from_slice(base_sub);
+        }
+        if let Some(extra) = ov_list {
+            for &it in extra {
+                if !merged.iter().any(|x| x[0] == it[0] && x[1] == it[1]) {
+                    merged.push(it);
+                }
+            }
+        }
+        if !merged.iter().any(|x| x[0] == u0 && x[1] == u1) {
+            merged.push([u0, u1, v0_cur, v1_cur]);
+        }
+        if merged.len() >= 2 { Some(merged) } else { None }
+    }
+
+    fn apply_sound_phrase_overlay(&self, chars: &mut [char], ov: &VoiceLexiconOverlay) {
+        if ov.sound_len_mask == 0 || chars.len() < 2 {
+            return;
+        }
+        let n = chars.len();
+        let sids: Vec<Option<usize>> = chars.iter().map(|&c| self.lex.sound_id(c)).collect();
+        let mut p = 0usize;
+        while p < n {
+            if sids[p].is_none() {
+                p += 1;
+                continue;
+            }
+            let mut applied_len = 0usize;
+            for len in (2..=6).rev() {
+                if (ov.sound_len_mask & (1u8 << (len as u8))) == 0 || p + len > n {
+                    continue;
+                }
+                if sids[p..p + len].iter().any(Option::is_none) {
+                    continue;
+                }
+                let h = hash_sound_seq(&sids[p..p + len]);
+                let Some(entry) = ov.sound_phrases.get(&h) else {
+                    continue;
+                };
+                if entry.ambiguous || (entry.len as usize) != len {
+                    continue;
+                }
+                if len == 2 && entry.tier < 2 {
+                    continue;
+                }
+                let mut same = true;
+                for k in 0..len {
+                    if (chars[p + k] as u32) != (entry.chars[k] as u32) {
+                        same = false;
+                        break;
+                    }
+                }
+                if same {
+                    applied_len = len;
+                    break;
+                }
+                let raw_slice = &chars[p..p + len];
+                if entry.tier < 2 {
+                    if len <= 5 && self.lex.word_freq(raw_slice) > 0 {
+                        continue;
+                    }
+                    if len == 4
+                        && self.lex.word_freq(&raw_slice[0..2]) >= 600
+                        && self.lex.word_freq(&raw_slice[2..4]) >= 600
+                    {
+                        continue;
+                    }
+                    if len == 5
+                        && ((self.lex.word_freq(&raw_slice[0..2]) >= 600
+                            && self.lex.word_freq(&raw_slice[2..5]) >= 300)
+                            || (self.lex.word_freq(&raw_slice[0..3]) >= 300
+                                && self.lex.word_freq(&raw_slice[3..5]) >= 600))
+                    {
+                        continue;
+                    }
+                } else if len == 2 && self.lex.word_freq(raw_slice) >= 2_500 {
+                    continue;
+                }
+                for k in 0..len {
+                    if let Some(nc) = char::from_u32(entry.chars[k] as u32) {
+                        chars[p + k] = nc;
+                    }
+                }
+                applied_len = len;
+                break;
+            }
+            p += applied_len.max(1);
+        }
+    }
+
+    pub fn lex_ref(&self) -> &Lexicon {
+        &self.lex
+    }
+
     fn repair(&self, text: &str) -> String {
+        self.repair_with_overlay(text, None)
+    }
+
+    fn repair_with_overlay(
+        &self,
+        text: &str,
+        overlay: Option<&VoiceLexiconOverlay>,
+    ) -> String {
         let mut chars: Vec<char> = text.chars().collect();
+        if let Some(ov) = overlay {
+            self.apply_sound_phrase_overlay(&mut chars, ov);
+        }
         let tokens = tokenize_for_repair(&chars);
         if tokens.is_empty() {
-            return text.to_string();
+            return chars.into_iter().collect();
         }
         let mut ids: Vec<u16> = tokens
             .iter()
@@ -1079,7 +1609,7 @@ impl SpeechCleaner {
         let mut unk_np = HashSet::new();
         for (i, t) in tokens.iter().enumerate() {
             if let Some(ch) = t.single_char {
-                if is_han(ch) && !is_protected(ch) && !self.lex.is_known(&chars, t.char_pos) {
+                if is_han(ch) && !is_protected(ch) && !self.eff_is_known(&chars, t.char_pos, overlay) {
                     unk_np.insert(i);
                 }
             }
@@ -1093,7 +1623,7 @@ impl SpeechCleaner {
             let pos = tokens[i].char_pos;
             let ch = tokens[i].single_char.unwrap();
             let is_adj = (i > 0 && unk_np.contains(&(i - 1))) || unk_np.contains(&(i + 1));
-            let has_pref = pos >= 2 && self.lex.has_prefix2(chars[pos - 2], chars[pos - 1]);
+            let has_pref = pos >= 2 && self.eff_has_prefix2(chars[pos - 2], chars[pos - 1], overlay);
             if is_adj || (has_pref && !"的了着过吗呢吧啊".contains(ch)) {
                 pending.push((i, is_adj));
             }
@@ -1119,7 +1649,7 @@ impl SpeechCleaner {
                 p1_items.push((vec![ti], vec![query_vids]));
                 p1_meta.push((ti, is_adj, cand_buf));
             }
-            let Some(mlm_arc) = self.mlm.lock().ok().and_then(|g| g.clone()) else { return text.to_string(); };
+            let Some(mlm_arc) = self.mlm.lock().ok().and_then(|g| g.clone()) else { return chars.into_iter().collect(); };
             let p1_scores = self.score_packed_mask_items(&mlm_arc, &ids, &p1_items);
             for ((ti, is_adj, cand_buf), scores_vec) in p1_meta.into_iter().zip(p1_scores.into_iter()) {
                 let thresh = if is_adj { 2.6f32 } else { 3.8f32 };
@@ -1143,14 +1673,14 @@ impl SpeechCleaner {
 
             proposals.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             for (_, pos, ti, cands) in proposals {
-                if self.lex.is_known(&chars, pos) {
+                if self.eff_is_known(&chars, pos, overlay) {
                     continue;
                 }
                 let orig = chars[pos];
                 let mut valid: Vec<(f32, char)> = Vec::new();
                 for (g, new_ch) in cands {
                     chars[pos] = new_ch;
-                    let wf = self.lex.best_word_freq(&chars, pos);
+                    let wf = self.eff_best_word_freq(&chars, pos, overlay);
                     if wf > 0 {
                         valid.push((g + 0.40 * ((wf as f32) + 1.0).log10(), new_ch));
                     }
@@ -1178,11 +1708,11 @@ impl SpeechCleaner {
         }
         let mut p = 0usize;
         let n = chars.len();
-        let mut span_jobs = Vec::new();
+        let mut span_jobs: Vec<(usize, char, char, Vec<[u16; 4]>, usize, usize)> = Vec::new();
         while p < n {
             let mut matched_len = 0usize;
             for l in [4usize, 3, 2] {
-                if p + l <= n && self.lex.word_freq(&chars[p..p + l]) > 0 {
+                if p + l <= n && self.eff_word_freq(&chars[p..p + l], overlay) > 0 {
                     matched_len = l;
                     break;
                 }
@@ -1190,9 +1720,21 @@ impl SpeechCleaner {
             if matched_len == 2 {
                 let (c0, c1) = (chars[p], chars[p + 1]);
                 if let (Some(&t0), Some(&t1)) = (pos_to_tok.get(&p), pos_to_tok.get(&(p + 1))) {
-                    if let Some(alts) = self.lex.homo2_alternatives(c0, c1) {
+                    if let Some(alts) = self.merged_homo2(c0, c1, ids[t0], ids[t1], overlay, false) {
                         span_jobs.push((p, c0, c1, alts, t0, t1));
                     }
+                }
+            } else if matched_len == 0 && p + 2 <= n && overlay.is_some() {
+                let (c0, c1) = (chars[p], chars[p + 1]);
+                if is_han(c0)
+                    && is_han(c1)
+                    && !is_protected(c0)
+                    && !is_protected(c1)
+                    && let (Some(&t0), Some(&t1)) = (pos_to_tok.get(&p), pos_to_tok.get(&(p + 1)))
+                    && let Some(alts) = self.merged_homo2(c0, c1, ids[t0], ids[t1], overlay, true)
+                {
+                    span_jobs.push((p, c0, c1, alts, t0, t1));
+                    matched_len = 2;
                 }
             }
             p += matched_len.max(1);
@@ -1200,10 +1742,10 @@ impl SpeechCleaner {
 
         let p2_items: Vec<(Vec<usize>, Vec<Vec<u16>>)> = span_jobs
             .iter()
-            .map(|&(_, _, _, alts, t0, t1)| {
+            .map(|(_, _, _, alts, t0, t1)| {
                 let v0_list: Vec<u16> = alts.iter().map(|a| a[2]).collect();
                 let v1_list: Vec<u16> = alts.iter().map(|a| a[3]).collect();
-                (vec![t0, t1], vec![v0_list, v1_list])
+                (vec![*t0, *t1], vec![v0_list, v1_list])
             })
             .collect();
         let Some(mlm_arc2) = self.mlm.lock().ok().and_then(|g| g.clone()) else { return chars.into_iter().collect(); };
@@ -1403,6 +1945,21 @@ impl SpeechCleaner {
     pub fn repair_stage4(&self, text: &str) -> String {
         let _pool = enter_worker_pool(1);
         self.repair(text)
+    }
+
+    pub fn repair_stage4_with_overlay(
+        &self,
+        text: &str,
+        overlay: Option<&VoiceLexiconOverlay>,
+    ) -> String {
+        let _pool = enter_worker_pool(1);
+        self.repair_with_overlay(text, overlay)
+    }
+
+    pub fn repair_stage4_with_data_dir(&self, text: &str, data_dir: Option<&Path>) -> String {
+        let _pool = enter_worker_pool(1);
+        let ov = data_dir.and_then(|d| VoiceLexiconOverlay::load_for_data_dir(&self.lex, d));
+        self.repair_with_overlay(text, ov.as_deref())
     }
 
     pub fn punctuate_stage5(&self, repaired: &str, restore_punc: bool) -> String {
