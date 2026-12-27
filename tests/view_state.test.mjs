@@ -464,25 +464,39 @@ test("Settings page rename, default-collapsed licenses, installed asset uninstal
   const enWithoutRime = computeAssetUninstallPlan({ ...baseState, enabled: false }, "swipe-en-lexicon");
   assert.deepEqual(enWithoutRime.cascadeKeys, ["storageAssetEnSwipeCascadeDisableAll"]);
 
-  // 6f. Rime core + repos when English swipe lexicon is active -> turns off Rime + Shuangpin + Keycap hints, keeps EN swipe
-  const rimeWithEn = computeAssetUninstallPlan(baseState, "rime-core");
-  assert.equal(rimeWithEn.installed, true);
-  assert.deepEqual(rimeWithEn.cascadeKeys, [
+  // 6f. Rime core + repos when CTC encoder AND English swipe lexicon are active -> turns off Rime + Shuangpin + Keycap hints + CTC encoder, keeps EN swipe
+  const rimeWithCtcAndEn = computeAssetUninstallPlan(baseState, "rime-core");
+  assert.equal(rimeWithCtcAndEn.installed, true);
+  assert.deepEqual(rimeWithCtcAndEn.cascadeKeys, [
     "storageAssetRimeCoreCascadeBase",
+    "storageAssetRimeCoreCascadeCtcOff",
     "storageAssetRimeCoreCascadeKeepEnSwipe",
   ]);
 
-  // 6g. Rime core + repos when English swipe lexicon is NOT enabled -> also turns off Swipe Input!
-  const rimeWithoutEn = computeAssetUninstallPlan(
+  const rtOnlyWithCtc = computeAssetUninstallPlan(baseState, "rime-runtime-only");
+  assert.deepEqual(rtOnlyWithCtc.cascadeKeys, [
+    "storageAssetRimeRuntimeOnlyCascadeBase",
+    "storageAssetRimeCoreCascadeCtcOff",
+    "storageAssetRimeCoreCascadeKeepEnSwipe",
+  ]);
+
+  // 6g. Rime core + repos when CTC encoder is OFF and English swipe lexicon is NOT enabled -> omits CTC line, turns off Swipe Input!
+  const rimeWithoutCtcOrEn = computeAssetUninstallPlan(
     {
       ...baseState,
-      bundles: baseState.bundles.map((b) => (b.id === "swipe-en-lexicon" ? { ...b, enabled: false } : b)),
-      swipe: { ...baseState.swipe, enLexiconEnabled: false },
+      bundles: baseState.bundles.map((b) =>
+        b.id === "swipe-en-lexicon" || b.id === "swipe-ctc-encoder" ? { ...b, enabled: false } : b,
+      ),
+      swipe: { ...baseState.swipe, enLexiconEnabled: false, ctcEncoderEnabled: false },
     },
     "rime-core",
   );
-  assert.deepEqual(rimeWithoutEn.cascadeKeys, [
+  assert.deepEqual(rimeWithoutCtcOrEn.cascadeKeys, [
     "storageAssetRimeCoreCascadeBase",
     "storageAssetRimeCoreCascadeSwipeOff",
   ]);
+
+  // 7. RepositoriesPage passes cascadeItems when uninstalling an active dict-addon
+  const reposSrc = fs.readFileSync(path.join(rootDir, "src/pages/RepositoriesPage.tsx"), "utf8");
+  assert.match(reposSrc, /repoAddonUninstallCascadeFmt/);
 });

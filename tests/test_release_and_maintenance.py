@@ -247,9 +247,12 @@ class TestReleaseAndMaintenance(unittest.TestCase):
 
                 # 4) Rime Core Runtime + Installed Repos 1-click uninstall ->
                 #    deletes runtime/, repos/, rime-user/build/, preserves custom_phrase.txt,
+                #    removes swipe-ctc-encoder from enabledBundles, notifies reload_state,
                 #    and atomically cascades enabled=False, shuangpin.enabled=False, shuangpin.keycapHints=False, swipeEnabled=False!
                 paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
                 paths.librime_so.write_bytes(b"\x7fELFmock")
+                (paths.bundles_dir / "swipe-ctc-encoder").mkdir(parents=True, exist_ok=True)
+                (paths.bundles_dir / "swipe-ctc-encoder" / "libkb_swipe_ctc.so").write_bytes(b"ctc-stub")
                 (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
                 (paths.repos_dir / "rime-ice" / "rime_ice.schema.yaml").write_text("schema:\n", encoding="utf-8")
                 paths.repos_state_file.write_text('{"rime-ice":{"installedAt":1}}', encoding="utf-8")
@@ -266,12 +269,14 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         "activeSchema": "double_pinyin_flypy",
                         "enabledAddons": ["mw2fcitx-moegirl"],
                         "swipeEnabled": True,
-                        "enabledBundles": [],
+                        "enabledBundles": ["swipe-ctc-encoder"],
                         "shuangpin": {"enabled": True, "scheme": "flypy", "keycapHints": True, "keycapHintsPref": True},
                     },
                 )
 
-                st_after_rime = await plugin.remove_rime_core_assets()
+                with patch.object(plugin._host, "notify_core_reload", new=AsyncMock()) as mock_rime_reload:
+                    st_after_rime = await plugin.remove_rime_core_assets()
+                    self.assertGreaterEqual(mock_rime_reload.await_count, 1)
                 self.assertFalse(paths.runtime_dir.exists())
                 self.assertFalse(paths.repos_dir.exists())
                 self.assertFalse(paths.repos_state_file.exists())
@@ -285,6 +290,7 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                 self.assertFalse(raw_disk_state["enabled"])
                 self.assertIsNone(raw_disk_state["activeRepoId"])
                 self.assertEqual(raw_disk_state["enabledAddons"], [])
+                self.assertNotIn("swipe-ctc-encoder", raw_disk_state["enabledBundles"])
                 self.assertFalse(raw_disk_state["shuangpin"]["enabled"])
                 self.assertFalse(raw_disk_state["shuangpin"]["keycapHints"])
                 self.assertFalse(raw_disk_state["swipeEnabled"])
@@ -292,10 +298,77 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                 self.assertFalse(st_after_rime["enabled"])
                 self.assertFalse(st_after_rime["deployed"])
                 self.assertFalse(st_after_rime["runtime"]["installed"])
+                self.assertFalse(st_after_rime["swipe"]["ctcEncoderEnabled"])
                 self.assertFalse(st_after_rime["shuangpin"]["enabled"])
                 self.assertFalse(st_after_rime["shuangpin"]["keycapHints"])
                 self.assertFalse(st_after_rime["swipe"]["enabled"])
                 self.assertEqual(st_after_rime["phraseCount"], 1)
+
+                # 4b) remove_runtime_bundle also clears swipe-ctc-encoder from enabledBundles and notifies reload_state
+                paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                paths.librime_so.write_bytes(b"\x7fELFmock")
+                save_state(
+                    paths,
+                    {
+                        "enabled": True,
+                        "activeRepoId": "rime-ice",
+                        "enabledBundles": ["swipe-ctc-encoder", "swipe-en-lexicon"],
+                    },
+                )
+                with patch.object(plugin._host, "notify_core_reload", new=AsyncMock()) as mock_rt_reload:
+                    await plugin.remove_runtime_bundle()
+                    self.assertGreaterEqual(mock_rt_reload.await_count, 1)
+                self.assertEqual(load_state(paths)["enabledBundles"], ["swipe-en-lexicon"])
+
+                # 5) uninstall_repo on an active dict-addon acquires host.lock(), strips enabledAddons, and triggers workspace redeploy!
+                from keyboard_buddy import rpc_lexicon
+
+                paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                paths.librime_so.write_bytes(b"\x7fELFmock")
+                (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
+                (paths.repos_dir / "mw2fcitx-moegirl").mkdir(parents=True, exist_ok=True)
+                (paths.repos_dir / "zhwiktionary").mkdir(parents=True, exist_ok=True)
+                paths.repos_state_file.write_text(
+                    '{"rime-ice":{"installedAt":1},"mw2fcitx-moegirl":{"installedAt":2},"zhwiktionary":{"installedAt":3}}',
+                    encoding="utf-8",
+                )
+                save_state(
+                    paths,
+                    {
+                        "enabled": True,
+                        "activeRepoId": "rime-ice",
+                        "enabledAddons": ["mw2fcitx-moegirl"],
+                    },
+                )
+                worker_calls: list[str] = []
+                orig_worker = rpc_lexicon.run_ephemeral_worker
+
+                async def spy_worker(fn, *w_args):
+                    worker_calls.append(fn.__name__)
+                    if fn.__name__ in ("assemble_rime_workspace", "run_rime_deploy_subprocess"):
+                        return {}
+                    return await orig_worker(fn, *w_args)
+
+                with (
+                    patch.object(rpc_lexicon, "run_ephemeral_worker", side_effect=spy_worker),
+                    patch.object(plugin._host, "pause_core_before_rime_deploy", new=AsyncMock()) as mock_pause,
+                    patch.object(plugin._host, "reconcile_ibus", new=AsyncMock()) as mock_reconcile,
+                ):
+                    # 5a) Uninstalling an INACTIVE dict-addon removes files without unnecessary Rime redeploy
+                    await plugin.uninstall_repo("zhwiktionary")
+                    self.assertEqual(worker_calls, ["remove_repo"])
+                    self.assertEqual(mock_pause.await_count, 0)
+
+                    # 5b) Uninstalling an ACTIVE dict-addon removes files, clears enabledAddons, and triggers full Rime workspace redeploy + reconcile_ibus!
+                    worker_calls.clear()
+                    await plugin.uninstall_repo("mw2fcitx-moegirl")
+                    self.assertEqual(
+                        worker_calls,
+                        ["remove_repo", "assemble_rime_workspace", "run_rime_deploy_subprocess"],
+                    )
+                    self.assertEqual(mock_pause.await_count, 1)
+                    self.assertEqual(mock_reconcile.await_count, 1)
+                    self.assertEqual(load_state(paths)["enabledAddons"], [])
 
         asyncio.run(scenario())
 

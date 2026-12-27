@@ -471,4 +471,6 @@ export const zhCn: Record<MessageKey, string> = {
   storageAssetRimeCoreCascadeSwipeOff: "同步关闭：滑动输入（当前未启用英文滑行词库）",
   storageAssetRimeCoreCascadeKeepEnSwipe: "英文滑行词库当前已启用，将保留独立英文滑动输入",
   storageAssetRimeRuntimeOnlyCascadeBase: "将同步关闭：替换 Rime 输入引擎、双拼输入、双拼键帽助记（保留已下载词库仓库与 custom_phrase.txt 个人短语）",
+  storageAssetRimeCoreCascadeCtcOff: "同步关闭：神经滑行编码器",
+  repoAddonUninstallCascadeFmt: "将同步停用扩展词典「{name}」并重新编译 Rime 词表工作区",
 };

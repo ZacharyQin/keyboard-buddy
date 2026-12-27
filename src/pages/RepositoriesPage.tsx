@@ -145,6 +145,7 @@ export function RepositoriesPage({
       confirmDestructive({
         title: t("repoConfirmTitle"),
         description: t("repoConfirmDesc"),
+        cascadeItems: repo.active ? [t("repoAddonUninstallCascadeFmt", { name: repo.name })] : undefined,
         okText: t("commonDelete"),
         cancelText: t("commonCancel"),
         onConfirm: () => runTracked(repo.id, () => uninstallRepo(repo.id)),

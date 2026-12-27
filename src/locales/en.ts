@@ -629,6 +629,8 @@ export const en = {
   storageAssetRimeCoreCascadeSwipeOff: "Synchronously turns off: Swipe Input (English Swipe Lexicon is not enabled)",
   storageAssetRimeCoreCascadeKeepEnSwipe: "Keeps English Swipe Input active via the standalone English Swipe Lexicon",
   storageAssetRimeRuntimeOnlyCascadeBase: "Synchronously turns off: Replace Rime Input Engine, Shuangpin Input, and Shuangpin Keycap Mnemonics (installed lexicon repositories and custom_phrase.txt are kept)",
+  storageAssetRimeCoreCascadeCtcOff: "Synchronously turns off: Neural Swipe Trajectory Encoder",
+  repoAddonUninstallCascadeFmt: "Synchronously turns off dictionary add-on \"{name}\" and recompiles the Rime workspace",
 } as const;
 
 export type MessageKey = keyof typeof en;

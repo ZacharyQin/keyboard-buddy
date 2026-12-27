@@ -209,6 +209,7 @@ export interface AssetUninstallPlan {
     | "storageAssetEnSwipeCascadeDisableAll"
     | "storageAssetEnSwipeCascadeKeepZh"
     | "storageAssetRimeCoreCascadeBase"
+    | "storageAssetRimeCoreCascadeCtcOff"
     | "storageAssetRimeCoreCascadeSwipeOff"
     | "storageAssetRimeCoreCascadeKeepEnSwipe"
     | "storageAssetRimeRuntimeOnlyCascadeBase"
@@ -259,15 +260,22 @@ export function computeAssetUninstallPlan(
     };
   }
 
+  const ctcPrefOn = Boolean(
+    (ctcBundle?.installed ?? state?.swipe?.ctcEncoderInstalled) &&
+      (ctcBundle?.enabled ?? state?.swipe?.ctcEncoderEnabled),
+  );
+
   if (assetId === "rime-runtime-only") {
     const installed = Boolean(state?.runtime?.installed);
     const enActive = isEnglishSwipeLexiconActive(state);
     return {
       assetId,
       installed,
-      cascadeKeys: enActive
-        ? ["storageAssetRimeRuntimeOnlyCascadeBase", "storageAssetRimeCoreCascadeKeepEnSwipe"]
-        : ["storageAssetRimeRuntimeOnlyCascadeBase", "storageAssetRimeCoreCascadeSwipeOff"],
+      cascadeKeys: [
+        "storageAssetRimeRuntimeOnlyCascadeBase",
+        ...(ctcPrefOn ? (["storageAssetRimeCoreCascadeCtcOff"] as const) : []),
+        enActive ? "storageAssetRimeCoreCascadeKeepEnSwipe" : "storageAssetRimeCoreCascadeSwipeOff",
+      ],
     };
   }
 
@@ -277,8 +285,10 @@ export function computeAssetUninstallPlan(
   return {
     assetId: "rime-core",
     installed,
-    cascadeKeys: enActive
-      ? ["storageAssetRimeCoreCascadeBase", "storageAssetRimeCoreCascadeKeepEnSwipe"]
-      : ["storageAssetRimeCoreCascadeBase", "storageAssetRimeCoreCascadeSwipeOff"],
+    cascadeKeys: [
+      "storageAssetRimeCoreCascadeBase",
+      ...(ctcPrefOn ? (["storageAssetRimeCoreCascadeCtcOff"] as const) : []),
+      enActive ? "storageAssetRimeCoreCascadeKeepEnSwipe" : "storageAssetRimeCoreCascadeSwipeOff",
+    ],
   };
 }
