@@ -12,6 +12,8 @@ import {
   isCoreEngineReady,
   isCoreLexiconActive,
   isShuangpinEffectivelyActive,
+  isShuangpinKeycapHintsEffectivelyActive,
+  isShuangpinKeycapHintsEnabled,
   isEnglishSwipeLexiconActive,
   isOnlineVoiceConfigured,
   isSwipeCtcEffectivelyActive,
@@ -121,6 +123,10 @@ test("Formal Invariants [Exhaustive Truth-Table]: all 7 TLA+ feature-dependency 
     const spActive = isShuangpinEffectivelyActive(st);
     assert.equal(spConfigurable, coreReady);
     assert.equal(spActive, coreActive && Boolean(st.shuangpin.enabled));
+    if (!st.shuangpin.enabled) {
+      assert.equal(isShuangpinKeycapHintsEnabled(st), false);
+      assert.equal(isShuangpinKeycapHintsEffectivelyActive(st), false);
+    }
     const enActive = isEnglishSwipeLexiconActive(st);
     const swipeCan = canEnableSwipeInput(st);
     const swipeEff = isSwipeEffectivelyActive(st);

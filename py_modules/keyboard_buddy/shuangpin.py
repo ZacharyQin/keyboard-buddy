@@ -251,10 +251,11 @@ def normalize_shuangpin_state(state: dict[str, Any]) -> dict[str, Any]:
     scheme = str(sp.get("scheme") or "flypy").strip().lower()
     if scheme not in VALID_SHUANGPIN_SCHEMES:
         scheme = "flypy"
+    enabled = bool(sp.get("enabled", False))
     return {
-        "enabled": bool(sp.get("enabled", False)),
+        "enabled": enabled,
         "scheme": scheme,
-        "keycapHints": bool(sp.get("keycapHints", True)),
+        "keycapHints": bool(sp.get("keycapHints", True)) if enabled else False,
     }
 
 

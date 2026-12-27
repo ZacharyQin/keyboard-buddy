@@ -90,9 +90,9 @@ export function isShuangpinEffectivelyActive(state?: PluginState | null): boolea
   return Boolean(isCoreLexiconActive(state) && state?.shuangpin?.enabled);
 }
 
-/** True iff Shuangpin keycap mnemonic hints preference is enabled (defaults to true). */
+/** True iff Shuangpin is enabled and keycap mnemonic hints are enabled (auto-off whenever Shuangpin is off). */
 export function isShuangpinKeycapHintsEnabled(state?: PluginState | null): boolean {
-  return state?.shuangpin?.keycapHints !== false;
+  return Boolean(state?.shuangpin?.enabled && state?.shuangpin?.keycapHints !== false);
 }
 
 /** True iff real-OSK & preview keycaps should display active Shuangpin initial/final mnemonics. */

@@ -850,7 +850,7 @@ export function ShuangpinPage({
           <ToggleRow
             icon={<ShuangpinKeycapHintsIcon active={keycapHintsEffectiveOn} />}
             title={t("spKeycapHintsTitle")}
-            checked={keycapHintsPrefOn}
+            checked={shuangpinPrefOn && keycapHintsPrefOn}
             disabled={!state || !coreReady || taskRunning || !shuangpinPrefOn}
             onChange={(next) =>
               void runAction(() => setShuangpinConfig({ keycapHints: next }))

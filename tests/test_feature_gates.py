@@ -298,21 +298,34 @@ class FeatureGateStateMachineTests(unittest.TestCase):
                 asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"keycapHints": True}))
                 self.assertTrue(load_state(paths)["shuangpin"]["keycapHints"])
 
-                # 4. Turning OFF Shuangpin -> restores Full Pinyin (rime_ice) INSTANTLY without redeploy or IBus restart!
+                # 4. Turning OFF Shuangpin -> closes keycapHints together with Shuangpin & restores Full Pinyin instantly!
                 calls.clear()
                 asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"enabled": False}))
                 st3 = load_state(paths)
                 self.assertEqual(st3["activeSchema"], "rime_ice")
+                self.assertFalse(st3["shuangpin"]["enabled"])
+                self.assertFalse(st3["shuangpin"]["keycapHints"], "keycapHints must turn off when Shuangpin is turned off")
                 self.assertFalse(is_shuangpin_effectively_active(paths, st3))
                 self.assertEqual(int(st3.get("reloadEpoch") or 0), epoch_after_prebuild)
                 self.assertEqual(calls, ["reload_only"])
 
-                # 5. Turning ON Shuangpin again -> ALSO instant reload_only (< 20 ms)!
+                # While Shuangpin is OFF, keycapHints cannot be forced ON
+                asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"keycapHints": True}))
+                self.assertFalse(load_state(paths)["shuangpin"]["keycapHints"])
+
+                # 5. Turning ON Shuangpin again -> instant reload_only (< 20 ms), and explicit keycapHints=False is respected across cycles
                 calls.clear()
                 asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"enabled": True}))
                 st4 = load_state(paths)
                 self.assertEqual(st4["activeSchema"], "double_pinyin_mspy")
+                self.assertTrue(st4["shuangpin"]["keycapHints"])
                 self.assertEqual(calls, ["reload_only"])
+
+                asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"keycapHints": False}))
+                asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"enabled": False}))
+                self.assertFalse(load_state(paths)["shuangpin"]["keycapHints"])
+                asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"enabled": True}))
+                self.assertFalse(load_state(paths)["shuangpin"]["keycapHints"])
 
 
 if __name__ == "__main__":

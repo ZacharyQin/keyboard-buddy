@@ -526,17 +526,31 @@ async def set_shuangpin_config(host: HostContext, patch: dict[str, Any]) -> None
         if not is_core_assets_configurable(paths, st):
             raise ValueError("请先初始化核心词库引擎")
 
+        raw_sp = st.get("shuangpin")
+        sp_dict = raw_sp if isinstance(raw_sp, dict) else {}
         cur = normalize_shuangpin_state(st)
+        hints_pref = bool(
+            sp_dict["keycapHintsPref"]
+            if "keycapHintsPref" in sp_dict
+            else sp_dict.get("keycapHints", True)
+        )
         p = patch if isinstance(patch, dict) else {}
-        nxt = dict(cur)
+        nxt_enabled = cur["enabled"]
         if "enabled" in p and p["enabled"] is not None:
-            nxt["enabled"] = bool(p["enabled"])
+            nxt_enabled = bool(p["enabled"])
+        nxt_scheme = cur["scheme"]
         if "scheme" in p and p["scheme"] is not None:
             cand_sc = str(p["scheme"]).strip().lower()
             if cand_sc in VALID_SHUANGPIN_SCHEMES:
-                nxt["scheme"] = cand_sc
-        if "keycapHints" in p and p["keycapHints"] is not None:
-            nxt["keycapHints"] = bool(p["keycapHints"])
+                nxt_scheme = cand_sc
+        if "keycapHints" in p and p["keycapHints"] is not None and nxt_enabled:
+            hints_pref = bool(p["keycapHints"])
+        nxt: dict[str, Any] = {
+            "enabled": nxt_enabled,
+            "scheme": nxt_scheme,
+            "keycapHints": hints_pref if nxt_enabled else False,
+            "keycapHintsPref": hints_pref,
+        }
 
         catalog = {r["id"]: r for r in load_recommended_repos(host.plugin_dir)}
         active_repo = str(st.get("activeRepoId") or "rime-ice")
