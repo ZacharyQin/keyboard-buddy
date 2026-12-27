@@ -206,7 +206,6 @@ RIME_ALGEBRA_LINES: dict[str, list[str]] = {
         "derive/Ⓣ$/Ⓥ/",
         "xform/(.)ou$/$1Ⓑ/",
         "xform/in$/Ⓝ/",
-        "derive/ing$/Ⓨ/",
         "xform/ing$/;/",
         "xlit/ⓆⓌⓇⓉⓎⓊⒾⓄⓅⓈⒹⒻⒼⒽⓂⒿⒸⓀⓁⓏⓍⓋⒷⓃ/qwrtyuiopsdfghmjcklzxvbn/",
     ],
@@ -240,7 +239,6 @@ RIME_ALGEBRA_LINES: dict[str, list[str]] = {
         "xform/ui$/Ⓥ/",
         "xform/(.)ou$/$1Ⓑ/",
         "xform/in$/Ⓝ/",
-        "derive/ing$/Ⓨ/",
         "xform/ing$/;/",
         "xlit/ⓆⓌⓇⓉⓎⓊⒾⓄⓅⓈⒹⒻⒼⒽⓂⒿⒸⓀⓁⓏⓍⓋⒷⓃ/qwrtyuiopsdfghmjcklzxvbn/",
     ],
@@ -318,8 +316,40 @@ def _segment_full_pinyin(code: str) -> list[str] | None:
     return res if res and len(res) >= 1 else None
 
 
+_UPSTREAM_FULL_PINYIN_DEMO_PAIRS: frozenset[tuple[str, str]] = frozenset([
+    ("噷", "hm"), ("呣", "m"), ("呒", "m"),
+    ("有", "u"), ("又", "u"), ("由", "u"),
+    ("一", "i"), ("以", "i"), ("已", "i"), ("亦", "i"),
+    ("一个", "ig"), ("有个", "ug"), ("是一个", "sig"),
+    ("有一个", "uig"), ("有一个", "uyig"), ("有一个", "uyige"),
+    ("有没有", "umu"), ("有没有", "umeiu"),
+    ("又有", "uu"), ("又又又", "uuu"), ("又双叒叕", "uuuu"),
+    ("go", "go"), ("Golang", "golang"), ("Hugo", "hugo"), ("goto", "goto"),
+    ("domain", "domain"), ("TODO", "todo"), ("Dota", "dota"), ("main", "main"),
+    ("Amazon", "amazon"), ("NASA", "nasa"), ("gone", "gone"), ("Go程", "gocheng"),
+    ("code", "code"), ("SOHO", "soho"),
+])
+
+
+def _collect_upstream_demo_phrase_pairs(paths: KBPaths) -> set[tuple[str, str]]:
+    pairs: set[tuple[str, str]] = set(_UPSTREAM_FULL_PINYIN_DEMO_PAIRS)
+    if paths.repos_dir.is_dir():
+        for repo_cp in paths.repos_dir.glob("*/custom_phrase.txt"):
+            try:
+                for raw in repo_cp.read_text(encoding="utf-8", errors="replace").splitlines():
+                    s = raw.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    cols = raw.split("\t")
+                    if len(cols) >= 2 and cols[0].strip() and cols[1].strip():
+                        pairs.add((cols[0].strip(), cols[1].strip().lower()))
+            except OSError:
+                pass
+    return pairs
+
+
 def sync_custom_phrase_double(paths: KBPaths, scheme: str) -> None:
-    """Project custom_phrase.txt into custom_phrase_double.txt so both raw codes and full-Pinyin shortcuts work in Shuangpin."""
+    """Project user-saved custom_phrase.txt entries into custom_phrase_double.txt without upstream full-Pinyin shortcut collisions."""
     from .custom_phrase import HEADER as CUSTOM_PHRASE_HEADER
     from .paths import ensure_owned_by_target_user
 
@@ -331,36 +361,31 @@ def sync_custom_phrase_double(paths: KBPaths, scheme: str) -> None:
         ensure_owned_by_target_user(dst, paths.user)
         return
 
+    upstream_demos = _collect_upstream_demo_phrase_pairs(paths)
     src_lines = paths.custom_phrase_file.read_text(encoding="utf-8", errors="replace").splitlines()
-    out_lines: list[str] = []
+    out_lines: list[str] = [double_hdr.rstrip("\n")]
     seen_pairs: set[tuple[str, str]] = set()
     in_yaml_frontmatter = False
     for raw in src_lines:
         stripped = raw.strip()
-        if stripped == "---" and not out_lines:
+        if stripped == "---" and len(out_lines) <= 1:
             in_yaml_frontmatter = True
-            out_lines.append(raw)
             continue
         if in_yaml_frontmatter:
-            out_lines.append(raw)
             if stripped == "...":
                 in_yaml_frontmatter = False
             continue
         if not stripped or stripped.startswith("#"):
-            out_lines.append(raw.replace("custom_phrase.txt", "custom_phrase_double.txt"))
             continue
         parts = raw.split("\t")
         if len(parts) < 2:
-            out_lines.append(raw)
             continue
-        word, code = parts[0].strip(), parts[1].strip()
+        word, code = parts[0].strip(), parts[1].strip().lower()
         weight = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else ""
         if not word or not code:
             continue
-
-        if (word, code) not in seen_pairs:
-            seen_pairs.add((word, code))
-            out_lines.append(f"{word}\t{code}\t{weight}".rstrip("\t"))
+        if (word, code) in upstream_demos:
+            continue
 
         syls = _segment_full_pinyin(code)
         if syls:
@@ -370,17 +395,13 @@ def sync_custom_phrase_double(paths: KBPaths, scheme: str) -> None:
                 if proj_std and (word, proj_std) not in seen_pairs:
                     seen_pairs.add((word, proj_std))
                     out_lines.append(f"{word}\t{proj_std}\t{weight}".rstrip("\t"))
-            if scheme in ("ms", "sogou"):
-                sp_codes_26 = [syllable_to_shuangpin(sy, scheme, True) for sy in syls]
-                if all(sp_codes_26):
-                    proj_26 = "".join(c for c in sp_codes_26 if c)
-                    if proj_26 and (word, proj_26) not in seen_pairs:
-                        seen_pairs.add((word, proj_26))
-                        out_lines.append(f"{word}\t{proj_26}\t{weight}".rstrip("\t"))
+        else:
+            if (word, code) not in seen_pairs:
+                seen_pairs.add((word, code))
+                out_lines.append(f"{word}\t{code}\t{weight}".rstrip("\t"))
 
     dst.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
     ensure_owned_by_target_user(dst, paths.user)
-
 
 def synthesize_fallback_shuangpin_schema(
     base_schema_yaml: str,
@@ -446,4 +467,12 @@ def are_all_shuangpin_schemas_prebuilt(paths: KBPaths, base_default_schema: str)
             return False
         if not (build_dir / f"{sid}.schema.yaml").is_file():
             return False
+    for ms_sogou_custom in ("double_pinyin_mspy.custom.yaml", "double_pinyin_sogou.custom.yaml"):
+        cf = paths.rime_user_dir / ms_sogou_custom
+        if cf.is_file():
+            try:
+                if "derive/ing$/" in cf.read_text(encoding="utf-8", errors="replace"):
+                    return False
+            except OSError:
+                pass
     return True

@@ -1172,8 +1172,44 @@ impl SwipeEngine {
         py_top_k: usize,
         en_top_k: usize,
     ) -> (Vec<DecodedCandidate>, Vec<DecodedCandidate>) {
+        self.decode_pinyin_and_bilingual_with_schema(paths, trace, keys, py_top_k, en_top_k, None)
+    }
+
+    pub fn decode_pinyin_and_bilingual_with_schema(
+        &mut self,
+        paths: &KBPaths,
+        trace: &Value,
+        keys: &[Value],
+        py_top_k: usize,
+        en_top_k: usize,
+        override_schema: Option<&str>,
+    ) -> (Vec<DecodedCandidate>, Vec<DecodedCandidate>) {
         self.sync_mandarin(paths);
         self.sync_bilingual_english(paths);
+        let global_sp_mode = crate::shuangpin::resolve_swipe_shuangpin_mode(&load_state(paths));
+        if let (Some(osc), Some(pt)) = (override_schema, self.ptrie.as_ref()) {
+            let ov_mode = crate::shuangpin::ShuangpinScheme::from_schema_id(osc)
+                .map(|m| m as c_int)
+                .unwrap_or(0);
+            unsafe { kb_swipe_ctc_ptrie_set_shuangpin_mode(pt.ptr, ov_mode) };
+        }
+        let res = self.decode_pinyin_and_bilingual_inner(paths, trace, keys, py_top_k, en_top_k);
+        if override_schema.is_some()
+            && let Some(pt) = self.ptrie.as_ref()
+        {
+            unsafe { kb_swipe_ctc_ptrie_set_shuangpin_mode(pt.ptr, global_sp_mode) };
+        }
+        res
+    }
+
+    fn decode_pinyin_and_bilingual_inner(
+        &mut self,
+        paths: &KBPaths,
+        trace: &Value,
+        keys: &[Value],
+        py_top_k: usize,
+        en_top_k: usize,
+    ) -> (Vec<DecodedCandidate>, Vec<DecodedCandidate>) {
 
         let (canon_trace, canon_keys, _) = canonicalize_trace_and_keys(trace, keys);
         let Some(layout) = KeyLayout::from_payload(&canon_keys) else {

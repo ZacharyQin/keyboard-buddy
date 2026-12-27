@@ -331,16 +331,17 @@ async def preview_swipe_decode(
     language: str,
     trace: dict[str, Any],
     keys: list[dict[str, Any]],
+    schema_id: str | None = None,
 ) -> dict[str, Any]:
     paths = host.paths()
     lang = "en" if str(language or "pinyin").strip().lower() == "en" else "pinyin"
     if not isinstance(trace, dict) or not isinstance(keys, list):
         return {"ok": False, "via": "none", "language": lang, "committed": False, "candidates": [], "error": "Invalid trace"}
 
-    res = await host.call_core_ipc(
-        paths,
-        {"action": "preview_swipe", "language": lang, "trace": trace, "keys": keys},
-    )
+    ipc_req: dict[str, Any] = {"action": "preview_swipe", "language": lang, "trace": trace, "keys": keys}
+    if isinstance(schema_id, str) and schema_id.strip():
+        ipc_req["schema"] = schema_id.strip()[:64]
+    res = await host.call_core_ipc(paths, ipc_req)
     if res.get("ok") and res.get("candidates"):
         return {
             "ok": True,

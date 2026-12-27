@@ -403,6 +403,15 @@ body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
   flex-grow: 0 !important;
   width: 11.8% !important;
 }
+[data-kb-compact="1"][data-kb-sp-semi="1"] .Layout_schinese [data-kb-compact-semi="1"] {
+  display: block !important;
+}
+[data-kb-compact="1"][data-kb-sp-semi="1"] .Layout_schinese [data-kb-row="2"] {
+  padding-left: 0.4% !important;
+}
+[data-kb-compact="1"][data-kb-sp-semi="1"] .Layout_schinese [data-kb-compact-enter="1"] {
+  width: 9.2% !important;
+}
 
 
 /* Long-Press Extended Character / Accent / Tint Callout Bar & Stacking Context */

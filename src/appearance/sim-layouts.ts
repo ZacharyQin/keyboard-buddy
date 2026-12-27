@@ -41,8 +41,9 @@ export const SHIFT_SYMBOL_MAP: Record<string, string> = {
   "/": "?",
 };
 
-export function buildCompactRows(lang: "zh" | "en"): SimKeyDef[][] {
+export function buildCompactRows(lang: "zh" | "en", includeSemicolon = false): SimKeyDef[][] {
   const isZh = lang === "zh";
+  const showSemi = isZh && includeSemicolon;
   return [
     [
       { id: "1", label: "1", subLabel: "!" },
@@ -61,11 +62,18 @@ export function buildCompactRows(lang: "zh" | "en"): SimKeyDef[][] {
       { id: "q", label: "q" }, { id: "w", label: "w" }, { id: "e", label: "e" }, { id: "r", label: "r" }, { id: "t", label: "t" },
       { id: "y", label: "y" }, { id: "u", label: "u" }, { id: "i", label: "i" }, { id: "o", label: "o" }, { id: "p", label: "p" },
     ],
-    [
-      { id: "a", label: "a" }, { id: "s", label: "s" }, { id: "d", label: "d" }, { id: "f", label: "f" }, { id: "g", label: "g" },
-      { id: "h", label: "h" }, { id: "j", label: "j" }, { id: "k", label: "k" }, { id: "l", label: "l" },
-      { id: "Enter", label: "Enter", meta: true, widthPct: "10%" },
-    ],
+    showSemi
+      ? [
+          { id: "a", label: "a" }, { id: "s", label: "s" }, { id: "d", label: "d" }, { id: "f", label: "f" }, { id: "g", label: "g" },
+          { id: "h", label: "h" }, { id: "j", label: "j" }, { id: "k", label: "k" }, { id: "l", label: "l" },
+          { id: ";", label: ";", subLabel: ":" },
+          { id: "Enter", label: "Enter", meta: true, widthPct: "9.2%" },
+        ]
+      : [
+          { id: "a", label: "a" }, { id: "s", label: "s" }, { id: "d", label: "d" }, { id: "f", label: "f" }, { id: "g", label: "g" },
+          { id: "h", label: "h" }, { id: "j", label: "j" }, { id: "k", label: "k" }, { id: "l", label: "l" },
+          { id: "Enter", label: "Enter", meta: true, widthPct: "10%" },
+        ],
     [
       { id: "Shift", label: "Shift", meta: true, widthPct: "11.8%" },
       { id: "z", label: "z" }, { id: "x", label: "x" }, { id: "c", label: "c" }, { id: "v", label: "v" },

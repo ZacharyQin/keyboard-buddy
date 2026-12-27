@@ -20,6 +20,7 @@ import {
   probeTrackpadPipelineContract,
   type SafeInterceptorHandle,
 } from "../osk-core/safety-contract.ts";
+import { isShuangpinEffectivelyActive, resolveShuangpinScheme } from "../oskState.ts";
 import type { AppearanceConfig, OskAnchorPreset, PluginState } from "../types.ts";
 import {
   ALL_SIX_LOCATIONS,
@@ -116,6 +117,7 @@ export function notifyAppearancePatchLive(patch: Partial<AppearanceConfig>): voi
 export class OskAppearanceController {
   private cfg: AppearanceConfig = { ...DEFAULT_APPEARANCE_CONFIG };
   private stateReady = false;
+  private shuangpinSemiActive = false;
   private disposed = false;
   private scanTimer: ReturnType<typeof setInterval> | undefined;
   private patchedVkms = new WeakMap<object, PatchedVkmRecord>();
@@ -180,9 +182,16 @@ export class OskAppearanceController {
 
   setState(state?: PluginState): void {
     if (this.disposed) return;
+    const nextSemi = Boolean(
+      state &&
+        isShuangpinEffectivelyActive(state) &&
+        (resolveShuangpinScheme(state) === "ms" || resolveShuangpinScheme(state) === "sogou"),
+    );
+    const semiChanged = nextSemi !== this.shuangpinSemiActive;
+    this.shuangpinSemiActive = nextSemi;
     const next = state?.appearance;
     if (!next) {
-      if (this.stateReady) {
+      if (this.stateReady || semiChanged) {
         this.stateReady = false;
         this.reconcileAll();
       }
@@ -2691,6 +2700,7 @@ export class OskAppearanceController {
     kbRoot.removeAttribute("data-kb-styled");
     kbRoot.removeAttribute("data-kb-floating");
     kbRoot.removeAttribute("data-kb-compact");
+    kbRoot.removeAttribute("data-kb-sp-semi");
     kbRoot.removeAttribute("data-kb-no-focus");
     kbRoot.removeAttribute("data-kb-custom-colors");
     kbRoot.removeAttribute("data-kb-dragging");
@@ -2832,6 +2842,8 @@ export class OskAppearanceController {
         else kbRoot.removeAttribute("data-kb-floating");
         if (compactHere) kbRoot.setAttribute("data-kb-compact", "1");
         else kbRoot.removeAttribute("data-kb-compact");
+        if (compactHere && this.shuangpinSemiActive) kbRoot.setAttribute("data-kb-sp-semi", "1");
+        else kbRoot.removeAttribute("data-kb-sp-semi");
         kbRoot.setAttribute("data-kb-custom-colors", theme.respectNativeColors ? "0" : "1");
         panel.setAttribute("data-kb-osk-panel", "1");
 

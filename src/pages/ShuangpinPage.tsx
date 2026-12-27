@@ -318,9 +318,6 @@ function ShuangpinInteractiveStage({
     } else {
       const k1 = (targetEnc.primary[1] || "").toUpperCase();
       if (k1) keys[k1] = "final";
-      if (targetEnc.compactAlt && targetEnc.compactAlt[1]) {
-        keys[targetEnc.compactAlt[1].toUpperCase()] = "final";
-      }
     }
     return { keys, readyToCommit: false };
   }, [stageMode, drillComplete, sectionLocked, rawCode, matchedLen, drillCodes, candidates.length]);
@@ -369,7 +366,9 @@ function ShuangpinInteractiveStage({
     }
     const cleanLetters = rawCode.replace(/'/g, "");
     const cjkN = countCjkChars(word);
-    const consumeChars = cjkN > 0 ? cjkN * 2 : cleanLetters.length;
+    const asciiRuns = (word.match(/[A-Za-z0-9]+/g) || []).length;
+    const units = cjkN + asciiRuns;
+    const consumeChars = units > 0 ? units * 2 : 2;
     if (consumeChars > 0 && consumeChars < cleanLetters.length) {
       setRawCode(cleanLetters.slice(consumeChars));
     } else {
@@ -509,7 +508,7 @@ function ShuangpinInteractiveStage({
     }
     if (keyPayload.length !== 26) return;
     const seq = ++reqSeqRef.current;
-    void previewSwipeDecode("pinyin", { points: g.points }, keyPayload)
+    void previewSwipeDecode("pinyin", { points: { touch: g.points } }, keyPayload, spec.rimeSchemaId)
       .then((res) => {
         if (reqSeqRef.current !== seq) return;
         if (res.ok && Array.isArray(res.candidates) && res.candidates.length > 0) {

@@ -408,9 +408,15 @@ static void init_syllable_ltrie_for_mode(KbSylPhraseTrie* tr, int mode) {
 
     if (tr->shuangpin_mode != 0) {
         static const char kRowAdjPairs[][2] = {
+            /* Same-row horizontal neighbors */
             {'q','w'},{'w','e'},{'e','r'},{'r','t'},{'t','y'},{'y','u'},{'u','i'},{'i','o'},{'o','p'},
             {'a','s'},{'s','d'},{'d','f'},{'f','g'},{'g','h'},{'h','j'},{'j','k'},{'k','l'},
-            {'z','x'},{'x','c'},{'c','v'},{'v','b'},{'b','n'},{'n','m'}
+            {'z','x'},{'x','c'},{'c','v'},{'v','b'},{'b','n'},{'n','m'},
+            /* Cross-row vertical/diagonal physical QWERTY neighbors */
+            {'q','a'},{'w','a'},{'w','s'},{'e','s'},{'e','d'},{'r','d'},{'r','f'},{'t','f'},{'t','g'},
+            {'y','g'},{'y','h'},{'u','h'},{'u','j'},{'i','j'},{'i','k'},{'o','k'},{'o','l'},{'p','l'},
+            {'a','z'},{'s','z'},{'s','x'},{'d','x'},{'d','c'},{'f','c'},{'f','v'},{'g','v'},{'g','b'},
+            {'h','b'},{'h','n'},{'j','n'},{'j','m'},{'k','m'}
         };
         char sp_tbl[PT_MAX_SYLS][2];
         uint8_t sp_ok[PT_MAX_SYLS];
@@ -1510,6 +1516,11 @@ int kb_swipe_ctc_decode_ptrie(
                 if (lv < 0) continue;
                 if (s->p_node == 0 && !tr->l_has_canon[lv]) continue;
                 float src_lp = (c == (int)s->last_char) ? s->pb : ptot;
+                if (tr->shuangpin_mode != 0 && c == (int)s->last_char && s->n_edits == 0 &&
+                    lp[c] > -2.4f && s->pnb > -1.0e15f) {
+                    float gem_lp = s->pnb - 1.45f;
+                    if (gem_lp > src_lp) src_lp = gem_lp;
+                }
                 if (src_lp <= -1.0e15f) continue;
                 float ext_pnb = src_lp + lp[c];
 

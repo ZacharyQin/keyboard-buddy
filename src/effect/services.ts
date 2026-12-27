@@ -80,6 +80,7 @@ export interface KbRpcService {
     language: "en" | "pinyin",
     trace: Record<string, unknown>,
     keys: Array<{ key: string; x: number; y: number; width: number; height: number }>,
+    schemaId?: string,
   ) => Effect.Effect<SwipeDecodeResult, KbRpcError>;
   readonly swipeInjectPinyin: (pinyin: string) => Effect.Effect<SwipeInjectResult, KbRpcError>;
   readonly ibusCommitText: (text: string) => Effect.Effect<{ ok: boolean; error?: string }, KbRpcError>;

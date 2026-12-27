@@ -136,6 +136,7 @@ export const KB_STAMP_ATTRS = [
   "data-kb-key",
   "data-kb-row0-key",
   "data-kb-compact-hide",
+  "data-kb-compact-semi",
   "data-kb-compact-bs",
   "data-kb-compact-enter",
   "data-kb-compact-lshift",
@@ -241,6 +242,7 @@ export function stampKeyButton(btn: HTMLElement, rowIdxHint = -1): boolean {
     "data-kb-compact-hide",
     !isEmojiTab && (COMPACT_HIDDEN_KEYS.has(dk) || (dk === "Shift" && col !== "0")),
   );
+  toggleAttr(btn, "data-kb-compact-semi", !isEmojiTab && !isRow0 && dk === ";");
   toggleAttr(btn, "data-kb-compact-bs", dk === "Backspace" && isRow0);
   toggleAttr(btn, "data-kb-compact-enter", dk === "Enter");
   toggleAttr(btn, "data-kb-compact-lshift", dk === "Shift" && col === "0");

@@ -185,8 +185,8 @@ class Plugin:
     async def swipe_decode_trace(self, language: str, trace: dict[str, Any], keys: list[dict[str, Any]]) -> dict[str, Any]:
         return await rpc_swipe.swipe_decode_trace(self._host, language, trace, keys)
 
-    async def preview_swipe_decode(self, language: str, trace: dict[str, Any], keys: list[dict[str, Any]]) -> dict[str, Any]:
-        return await rpc_swipe.preview_swipe_decode(self._host, language, trace, keys)
+    async def preview_swipe_decode(self, language: str, trace: dict[str, Any], keys: list[dict[str, Any]], schema_id: str | None = None) -> dict[str, Any]:
+        return await rpc_swipe.preview_swipe_decode(self._host, language, trace, keys, schema_id)
 
     async def swipe_inject_pinyin(self, pinyin: str) -> dict[str, Any]:
         return await rpc_swipe.swipe_inject_pinyin(self._host, pinyin)

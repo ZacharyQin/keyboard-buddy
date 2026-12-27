@@ -65,6 +65,7 @@ export const previewSwipeDecode = callable<
     language: "en" | "pinyin",
     trace: Record<string, unknown>,
     keys: Array<{ key: string; x: number; y: number; width: number; height: number }>,
+    schema_id?: string,
   ],
   SwipeDecodeResult
 >("preview_swipe_decode");

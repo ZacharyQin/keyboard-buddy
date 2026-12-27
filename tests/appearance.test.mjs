@@ -232,6 +232,10 @@ test("10-column compact mode enforces uniform 9.80% letter key width across QWER
 
   assert.match(simSrc, /id: "Enter", label: "Enter", meta: true, widthPct: "10%"/);
   assert.match(simSrc, /id: "Shift", label: "Shift", meta: true, widthPct: "11\.8%"/);
+  assert.match(
+    ctrlSrc,
+    /\[data-kb-compact="1"\]\[data-kb-sp-semi="1"\] \.Layout_schinese \[data-kb-compact-semi="1"\][\s\S]*?display: block !important/,
+  );
 });
 
 test("Appearance Studio HUD exposes live scale ratio badge, interactive TextField, and in-place 1:1 Real OSK toggle", () => {

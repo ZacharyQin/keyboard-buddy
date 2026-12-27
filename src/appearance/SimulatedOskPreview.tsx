@@ -6,6 +6,7 @@ import { useSimulatorController } from "../effect/react.ts";
 import { getLocale, t } from "../i18n.ts";
 import { KeyboardFeedback, type FeedbackKey } from "../swipe/feedback.ts";
 import { computeCornerResizeStep, computeTrackpadSpanRatio, type OskResizeCorner } from "../osk-core/index.ts";
+import { isShuangpinEffectivelyActive, resolveShuangpinScheme } from "../oskState.ts";
 import { isSteamVkmShowing } from "../osk-core/safety-contract.ts";
 import {
   applyClampedDomCursorStep,
@@ -156,6 +157,16 @@ export function SimulatedOskPreview({
 
   // 1:1 authentic bilingual IME simulation state (matches real SteamOS OSK + ibus/engine.py)
   const [simLang, setSimLang] = useState<"zh" | "en">("zh");
+  const [simSpSemiActive, setSimSpSemiActive] = useState<boolean>(false);
+  useEffect(() => {
+    return kbApp.subscribeEffectiveState((st) => {
+      const semi = Boolean(
+        isShuangpinEffectivelyActive(st) &&
+          (resolveShuangpinScheme(st) === "ms" || resolveShuangpinScheme(st) === "sogou"),
+      );
+      setSimSpSemiActive(semi);
+    });
+  }, []);
   const [shifted, setShifted] = useState(false);
   const [capsLocked, setCapsLocked] = useState(false);
   const [tapPinyin, setTapPinyin] = useState("");
@@ -582,8 +593,8 @@ export function SimulatedOskPreview({
   const effKeyGapPx = effFloating ? effCfg.keyGapPx : 3;
   const pasteLabel = getLocale() === "en" ? "Paste" : "粘贴";
   const rows = useMemo(
-    () => (effCompact ? buildCompactRows(simLang) : buildFullRows(simLang, pasteLabel)),
-    [effCompact, simLang, pasteLabel],
+    () => (effCompact ? buildCompactRows(simLang, simSpSemiActive) : buildFullRows(simLang, pasteLabel)),
+    [effCompact, simLang, simSpSemiActive, pasteLabel],
   );
 
   // Conditional .Row_IME mounting: 5-row keyboard at rest, grows UPWARD only when preedit/candidates exist (0px key shift!)
@@ -1023,7 +1034,15 @@ export function SimulatedOskPreview({
     const out: FeedbackKey[] = [];
     for (const node of Array.from(panelEl.querySelectorAll<HTMLElement>("[data-sim-key]"))) {
       const k = node.getAttribute("data-sim-key") || "";
-      if (/^[a-z]$/.test(k)) {
+      const isShuangpinSemiFinal =
+      k === ";" &&
+      simLang === "zh" &&
+      !isUpper &&
+      simSpSemiActive &&
+      !stagedWord &&
+      tapPinyin.replace(/'/g, "").length % 2 === 1;
+
+    if (/^[a-z]$/.test(k) || isShuangpinSemiFinal) {
         const r = node.getBoundingClientRect();
         if (r.width > 0 && r.height > 0) {
           out.push({

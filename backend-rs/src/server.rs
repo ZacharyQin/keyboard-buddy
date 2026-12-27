@@ -1128,16 +1128,38 @@ impl CoreDaemon {
 
                 if req_lang == "pinyin" {
                     let has_rime = self.ensure_rime_ready();
-                    let (py_paths, en_cands) =
-                        self.swipe.decode_pinyin_and_bilingual(&self.paths, trace, keys, 6, 5);
+                    let override_schema = req
+                        .get("schema")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && s.len() <= 64);
+                    let eff_schema: String = override_schema
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| self.active_schema.clone());
+                    let switched_probe = if has_rime
+                        && self.probe_sid != 0
+                        && eff_schema != self.active_schema
+                        && let Some(lib) = self.rime.as_ref()
+                    {
+                        lib.select_schema(self.probe_sid, &eff_schema)
+                    } else {
+                        false
+                    };
+                    let (py_paths, en_cands) = self.swipe.decode_pinyin_and_bilingual_with_schema(
+                        &self.paths,
+                        trace,
+                        keys,
+                        6,
+                        5,
+                        override_schema,
+                    );
                     let path_strs: Vec<String> = py_paths.iter().map(|p| p.text.clone()).collect();
                     let reranked = if has_rime && !py_paths.is_empty() && self.probe_sid != 0 {
                         let swipe_ref = &self.swipe;
-                        let cur_schema = &self.active_schema;
                         rerank_pinyin_paths_with_rime(
                             self.rime.as_ref().unwrap(),
                             self.probe_sid,
-                            cur_schema,
+                            &eff_schema,
                             &py_paths,
                             |sk| swipe_ref.is_known_phrase(sk),
                         )
@@ -1145,6 +1167,9 @@ impl CoreDaemon {
                         None
                     };
                     let Some(fused) = merge_bilingual_pinyin_candidates(reranked, &py_paths, &en_cands) else {
+                        if switched_probe && let Some(lib) = self.rime.as_ref() {
+                            lib.select_schema(self.probe_sid, &self.active_schema);
+                        }
                         return json!({"ok": false, "language": "pinyin", "candidates": [], "error": "No valid Pinyin or English swipe match"});
                     };
                     let mut cands_out: Vec<String> = if !fused.candidates.is_empty() {
@@ -1159,7 +1184,7 @@ impl CoreDaemon {
                         && let Some(lib) = self.rime.as_ref()
                     {
                         lib.clear_composition(self.probe_sid);
-                        let rime_input = crate::shuangpin::encode_skeleton_for_rime_schema(&fused.best_pinyin, &self.active_schema);
+                        let rime_input = crate::shuangpin::encode_skeleton_for_rime_schema(&fused.best_pinyin, &eff_schema);
                         lib.set_input(self.probe_sid, &rime_input);
                         let mut snap = lib.get_context_snapshot(self.probe_sid);
                         for _ in 0..3 {
@@ -1180,6 +1205,9 @@ impl CoreDaemon {
                             snap = lib.get_context_snapshot(self.probe_sid);
                         }
                         lib.clear_composition(self.probe_sid);
+                    }
+                    if switched_probe && let Some(lib) = self.rime.as_ref() {
+                        lib.select_schema(self.probe_sid, &self.active_schema);
                     }
                     if cands_out.is_empty() {
                         return json!({"ok": false, "language": "pinyin", "candidates": [], "error": "No candidates"});

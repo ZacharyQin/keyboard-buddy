@@ -213,15 +213,23 @@ class FeatureGateStateMachineTests(unittest.TestCase):
             upsert_phrase(paths, "双拼", "shuangpin", 120000)
             upsert_phrase(paths, "北京", "beijing", 110000)
             upsert_phrase(paths, "SteamDeck", "steam", 100000)
+            # Simulate upstream rime-ice full-pinyin demo shortcuts mixed into custom_phrase.txt
+            upsert_phrase(paths, "又有", "uu", 100000)
+            upsert_phrase(paths, "有个", "ug", 100000)
+            upsert_phrase(paths, "code", "code", 100000)
             sync_custom_phrase_double(paths, "flypy")
             cp_fly = (paths.rime_user_dir / "custom_phrase_double.txt").read_text(encoding="utf-8")
             self.assertIn("双拼\tulpb\t120000", cp_fly)
+            self.assertNotIn("双拼\tshuangpin", cp_fly)
             self.assertIn("SteamDeck\tsteam\t100000", cp_fly)
+            self.assertNotIn("又有\tuu", cp_fly)
+            self.assertNotIn("有个\tug", cp_fly)
+            self.assertNotIn("code\tcode", cp_fly)
 
             sync_custom_phrase_double(paths, "ms")
             cp_ms = (paths.rime_user_dir / "custom_phrase_double.txt").read_text(encoding="utf-8")
             self.assertIn("北京\tbzj;\t110000", cp_ms)
-            self.assertIn("北京\tbzjy\t110000", cp_ms)
+            self.assertNotIn("北京\tbzjy", cp_ms)
 
             calls: list[str] = []
 
