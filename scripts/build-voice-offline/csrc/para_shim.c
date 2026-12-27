@@ -1,3 +1,12 @@
+/*
+ * Copyright (c) 2026, ZacharyQin
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted under the terms of the BSD 3-Clause License;
+ * see the LICENSE file in the repository root for full terms.
+ */
+
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>

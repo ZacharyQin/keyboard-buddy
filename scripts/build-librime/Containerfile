@@ -2,6 +2,11 @@ FROM docker.io/library/ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG LIBRIME_TAG=1.19.0
+ARG LIBRIME_COMMIT=aca772d993f3cf6a5f51e1db03e33cfa1b58cd93
+ARG LIBRIME_LUA_COMMIT=6e3b5e22b4629d5df0a1b2707c631e8c760f9b88
+ARG LIBRIME_OCTAGRAM_COMMIT=57d18b9f58e5284bd891d559f6bdd16cf60341e9
+ARG RIME_PRELUDE_COMMIT=f84155789a78912f7b7dada7549618a7146345b7
+ARG RIME_ESSAY_COMMIT=231c194e114d0cdd33cb8efb436d31faac55b8bc
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
@@ -27,11 +32,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /work
 
-RUN git clone --depth 1 --branch "${LIBRIME_TAG}" https://github.com/rime/librime.git /work/librime \
-    && cd /work/librime \
-    && bash ./install-plugins.sh hchunhui/librime-lua lotem/librime-octagram \
-    && git clone --depth 1 https://github.com/rime/rime-prelude.git /work/rime-prelude \
-    && git clone --depth 1 https://github.com/rime/rime-essay.git /work/rime-essay
+RUN git clone https://github.com/rime/librime.git /work/librime \
+    && git -C /work/librime checkout "${LIBRIME_COMMIT}" \
+    && git clone https://github.com/hchunhui/librime-lua.git /work/librime/plugins/lua \
+    && git -C /work/librime/plugins/lua checkout "${LIBRIME_LUA_COMMIT}" \
+    && git clone https://github.com/lotem/librime-octagram.git /work/librime/plugins/octagram \
+    && git -C /work/librime/plugins/octagram checkout "${LIBRIME_OCTAGRAM_COMMIT}" \
+    && git clone https://github.com/rime/rime-prelude.git /work/rime-prelude \
+    && git -C /work/rime-prelude checkout "${RIME_PRELUDE_COMMIT}" \
+    && git clone https://github.com/rime/rime-essay.git /work/rime-essay \
+    && git -C /work/rime-essay checkout "${RIME_ESSAY_COMMIT}"
 
 RUN cmake -S /work/librime -B /work/build -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
@@ -45,7 +55,7 @@ RUN cmake -S /work/librime -B /work/build -G Ninja \
     && cmake --install /work/build
 
 RUN python3 - << 'BUNDLE'
-import glob, json, os, re, shutil, subprocess
+import glob, hashlib, json, os, re, shutil, subprocess
 
 OUT = "/out/runtime"
 LIB_DIR = os.path.join(OUT, "lib")
@@ -115,20 +125,36 @@ for p in glob.glob("/usr/share/opencc/*"):
 license_sources = {
     "librime-BSD-3-Clause.txt": "/work/librime/LICENSE",
     "librime-lua-LICENSE.txt": "/work/librime/plugins/lua/LICENSE",
-    "librime-octagram-GPL-3.0.txt": "/work/librime/plugins/octagram/LICENSE",
+    "librime-octagram-BSD-3-Clause.txt": "/work/librime/plugins/octagram/LICENSE",
     "rime-prelude-LGPL-3.0.txt": "/work/rime-prelude/LICENSE",
     "rime-essay-LGPL-3.0.txt": "/work/rime-essay/LICENSE",
+    "Apache-2.0.txt": "/usr/share/common-licenses/Apache-2.0",
+    "GPL-3.0.txt": "/usr/share/common-licenses/GPL-3",
 }
 for name, src in license_sources.items():
-    if os.path.isfile(src):
-        shutil.copy2(src, os.path.join(LIC_DIR, name))
+    if not os.path.isfile(src):
+        raise RuntimeError(f"Required runtime license file missing: {src}")
+    shutil.copy2(src, os.path.join(LIC_DIR, name))
 
+seen_debian_digests = {}
 for pkg_dir in sorted(glob.glob("/usr/share/doc/lib*")):
     base = os.path.basename(pkg_dir)
     if any(k in base for k in ("opencc", "leveldb", "marisa", "yaml-cpp", "glog", "gflags", "lua5.4", "boost", "unwind", "snappy")):
         cp = os.path.join(pkg_dir, "copyright")
-        if os.path.isfile(cp):
-            shutil.copy2(cp, os.path.join(LIC_DIR, f"{base}-copyright.txt"))
+        if not os.path.isfile(cp):
+            continue
+        raw = open(cp, "rb").read()
+        if b"This package does not contain the actual" in raw:
+            continue
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest in seen_debian_digests:
+            continue
+        out_name = "libboost1.83-copyright.txt" if "boost" in base else f"{base}-copyright.txt"
+        seen_debian_digests[digest] = out_name
+        shutil.copy2(cp, os.path.join(LIC_DIR, out_name))
+
+def git_head(repo_dir):
+    return subprocess.check_output(["git", "-C", repo_dir, "rev-parse", "HEAD"], text=True).strip()
 
 meta = {
     "librimeVersion": "1.19.0",
@@ -136,6 +162,13 @@ meta = {
     "glibcBaseline": "2.39",
     "mergedPlugins": ["lua", "octagram"],
     "bundledLibraries": sorted(bundled),
+    "sourceCommits": {
+        "rime/librime": git_head("/work/librime"),
+        "hchunhui/librime-lua": git_head("/work/librime/plugins/lua"),
+        "lotem/librime-octagram": git_head("/work/librime/plugins/octagram"),
+        "rime/rime-prelude": git_head("/work/rime-prelude"),
+        "rime/rime-essay": git_head("/work/rime-essay"),
+    },
 }
 with open(os.path.join(OUT, "runtime-info.json"), "w", encoding="utf-8") as f:
     json.dump(meta, f, indent=2, ensure_ascii=False)

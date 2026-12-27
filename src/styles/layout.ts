@@ -1743,4 +1743,85 @@ export const kbLayoutUtilityStyles = `
   color: #ffffff !important;
   box-shadow: 0 0 0 2px rgba(255, 107, 59, 0.48) !important;
 }
+
+/* Paginated Offline License Reader & Metadata Badges (px-only) */
+.kb-lic-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.kb-lic-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.kb-lic-badge-host,
+.kb-lic-badge-installed,
+.kb-lic-badge-missing {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9px;
+  line-height: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.kb-lic-badge-host {
+  color: #f6c177;
+  background: rgba(246, 193, 119, 0.14);
+  border: 1px solid rgba(246, 193, 119, 0.36);
+}
+.kb-lic-badge-installed {
+  color: #52e5a8;
+  background: rgba(82, 229, 168, 0.13);
+  border: 1px solid rgba(82, 229, 168, 0.38);
+}
+.kb-lic-badge-missing {
+  color: #9bb0c5;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.kb-lic-attr {
+  font-size: 9.5px;
+  line-height: 13.5px;
+  color: #c3d3e4;
+  word-break: break-word;
+}
+.kb-lic-reader-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 9px;
+  margin-bottom: 8px;
+  border-radius: 9px;
+  background: rgba(9, 15, 24, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+.kb-lic-subdocs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.kb-lic-error-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(255, 107, 59, 0.12);
+  border: 1px solid rgba(255, 107, 59, 0.38);
+  color: #ffd0c0;
+  font-size: 10.5px;
+  line-height: 15px;
+}
 `;

@@ -1,6 +1,5 @@
 fn main() {
     println!("cargo:rerun-if-changed=csrc/para_shim.c");
-    println!("cargo:rerun-if-changed=csrc/c-api.h");
     cc::Build::new()
         .file("csrc/para_shim.c")
         .include("csrc")

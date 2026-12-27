@@ -6,6 +6,7 @@ import type {
   DiagnosticExportPayload,
   DiagnosticShareState,
   FrontendErrorEntry,
+  LicenseDocumentPage,
   LicenseInfo,
   NativeInstallHandoff,
   StorageUsagePayload,
@@ -43,6 +44,7 @@ export const saveCustomPhrase = callable<[word: string, code: string, weight?: n
 export const removeCustomPhrase = callable<[word: string, code: string], PhraseItem[]>("remove_custom_phrase");
 export const previewCandidates = callable<[pinyin: string, traditional?: boolean, schema_id?: string], PreviewResult>("preview_candidates");
 export const getLicenses = callable<[], LicenseInfo>("get_licenses");
+export const getLicenseDocument = callable<[doc_id: string, offset?: number, limit?: number], LicenseDocumentPage>("get_license_document");
 export const setSwipeConfig = callable<
   [
     enabled: boolean,

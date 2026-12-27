@@ -510,80 +510,20 @@ async def preview_candidates(
 
 
 async def get_licenses(host: HostContext) -> dict[str, Any]:
-    from .bundles import list_installed_bundle_licenses
-    from .repos import load_recommended_repos
+    from .licenses_catalog import build_licenses_catalog
 
-    paths = host.paths()
-    repos = load_recommended_repos(host.plugin_dir)
-    runtime_files: list[dict[str, str]] = []
-    if paths.licenses_dir.is_dir():
-        for fp in sorted(paths.licenses_dir.iterdir()):
-            if fp.is_file():
-                runtime_files.append(
-                    {
-                        "name": fp.name,
-                        "excerpt": fp.read_text(encoding="utf-8", errors="replace")[:2400],
-                    }
-                )
-    runtime_files.extend(list_installed_bundle_licenses(paths))
-    plugin_notices: list[dict[str, str]] = []
-    source_archive: dict[str, str] = {
-        "name": f"keyboard-buddy-{PLUGIN_VERSION}-sources.zip",
-        "url": f"https://github.com/ZacharyQin/keyboard-buddy/raw/sources/keyboard-buddy-{PLUGIN_VERSION}-sources.zip",
-    }
-    notices_path = host.plugin_dir / "dist" / "notices.json"
-    if notices_path.is_file():
-        try:
-            raw_notices = json.loads(notices_path.read_text(encoding="utf-8"))
-            sa = raw_notices.get("sourceArchive")
-            if isinstance(sa, dict) and sa.get("name") and sa.get("url"):
-                source_archive = {"name": str(sa["name"]), "url": str(sa["url"])}
-            for entry in raw_notices.get("entries", []):
-                docs = entry.get("documents") or []
-                combined = "\n\n".join(
-                    f"[{d.get('title', 'LICENSE')}]\n{d.get('text', '')}".strip()
-                    for d in docs
-                    if d.get("text")
-                )
-                plugin_notices.append(
-                    {
-                        "id": str(entry.get("id") or entry.get("name") or ""),
-                        "name": str(entry.get("name") or ""),
-                        "version": str(entry.get("version") or ""),
-                        "license": str(entry.get("license") or ""),
-                        "source": str(entry.get("source") or ""),
-                        "text": combined[:4000],
-                    }
-                )
-        except Exception:
-            plugin_notices = []
-    if not plugin_notices:
-        lic = host.plugin_dir / "LICENSE"
-        if lic.is_file():
-            plugin_notices.append(
-                {
-                    "id": "project",
-                    "name": "Keyboard Buddy",
-                    "version": PLUGIN_VERSION,
-                    "license": "BSD-3-Clause",
-                    "source": "https://github.com/ZacharyQin/keyboard-buddy",
-                    "text": lic.read_text(encoding="utf-8", errors="replace")[:4000],
-                }
-            )
-    return {
-        "pluginNotices": plugin_notices,
-        "sourceArchive": source_archive,
-        "repositories": [
-            {
-                "id": r["id"],
-                "name": r["name"],
-                "license": r["license"],
-                "url": r["url"],
-            }
-            for r in repos
-        ],
-        "runtimeFiles": runtime_files,
-    }
+    return build_licenses_catalog(host.plugin_dir, host.paths())
+
+
+async def get_license_document(
+    host: HostContext,
+    doc_id: str,
+    offset: int = 0,
+    limit: int = 32768,
+) -> dict[str, Any]:
+    from .licenses_catalog import read_whitelisted_license_document
+
+    return read_whitelisted_license_document(host.plugin_dir, host.paths(), doc_id, offset, limit)
 
 
 async def set_shuangpin_config(host: HostContext, patch: dict[str, Any]) -> None:

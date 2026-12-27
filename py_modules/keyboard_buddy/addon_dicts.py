@@ -175,8 +175,11 @@ def normalize_addon_dict_yaml(
     dict_name: str,
     *,
     default_weight: int = 60,
+    source_url: str = "",
+    license_id: str = "",
 ) -> tuple[str, int]:
-    """Sanitize a Rime .dict.yaml file:
+    """Sanitize a Rime .dict.yaml file while preserving/writing upstream source & license attribution:
+    - Emit/preserve `# Source: <url> | License: <license>` and retained copyright comments above `---`
     - Force `name: <dict_name>` matching `<dict_name>.dict.yaml`
     - Force `use_preset_vocabulary: false` so librime never requires luna_pinyin/essay.txt
     - Normalize uppercase letters and `ü -> v` in pinyin codes
@@ -188,27 +191,57 @@ def normalize_addon_dict_yaml(
     raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
     raw_lines = raw_text.splitlines()
 
-    has_frontmatter = any(ln.strip() == "..." for ln in raw_lines[:80])
+    retained_comments: list[str] = []
+    parsed_src = ""
+    parsed_lic = ""
+
+    has_frontmatter = any(ln.strip() == "..." for ln in raw_lines[:120])
     body_start = 0
-    if has_frontmatter:
-        for idx, raw_ln in enumerate(raw_lines[:120]):
-            s = raw_ln.strip()
-            if s == "---":
-                in_header = True
-                continue
-            if s == "...":
-                saw_header_end = True
+    scan_limit = 140 if has_frontmatter else min(len(raw_lines), 40)
+    for idx, raw_ln in enumerate(raw_lines[:scan_limit]):
+        s = raw_ln.strip()
+        if s.startswith("#"):
+            m_sl = re.match(r"^#\s*Source:\s*(.+?)\s*\|\s*License:\s*(.+)$", s, re.I)
+            if m_sl:
+                if not parsed_src:
+                    parsed_src = m_sl.group(1).strip()
+                if not parsed_lic:
+                    parsed_lic = m_sl.group(2).strip()
+            elif re.match(r"^#\s*(?:Copyright|SPDX-License-Identifier|License|Author|Upstream|Source)\b", s, re.I):
+                if s not in retained_comments:
+                    retained_comments.append(s)
+            if not has_frontmatter:
                 body_start = idx + 1
-                break
-            if in_header or not saw_header_end:
-                m_ver = re.match(r'^version:\s*["\']?([^"\'#\s]+)["\']?', s)
-                if m_ver:
-                    version = m_ver.group(1).strip()
+            continue
+        if not has_frontmatter:
+            break
+        if s == "---":
+            in_header = True
+            continue
+        if s == "...":
+            saw_header_end = True
+            body_start = idx + 1
+            break
+        if in_header or not saw_header_end:
+            m_ver = re.match(r'^version:\s*["\']?([^"\'#\s]+)["\']?', s)
+            if m_ver:
+                version = m_ver.group(1).strip()
+
+    eff_src = (source_url or parsed_src).strip()
+    eff_lic = (license_id or parsed_lic).strip()
+    header_comments: list[str] = []
+    if eff_src or eff_lic:
+        header_comments.append(f"# Source: {eff_src or 'local'} | License: {eff_lic or 'Unspecified'}")
+    for c in retained_comments:
+        if c not in header_comments:
+            header_comments.append(c)
 
     eff_ver = version or "1.0"
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     kept = 0
     with dest_path.open("w", encoding="utf-8") as out:
+        for c in header_comments:
+            out.write(f"{c}\n")
         out.write(
             f"---\nname: {dict_name}\nversion: \"{eff_ver}\"\nsort: by_weight\nuse_preset_vocabulary: false\n...\n"
         )
@@ -253,7 +286,14 @@ def stage_builtin_dict_addon(
         raise FileNotFoundError(f"内置词库文件不存在：{rel_src}")
     dict_name = str(meta.get("targetDictName") or meta["id"]).strip()
     dest_yaml = stage_dir / f"{dict_name}.dict.yaml"
-    ver, _count = normalize_addon_dict_yaml(src_path, dest_yaml, dict_name, default_weight=280)
+    ver, _count = normalize_addon_dict_yaml(
+        src_path,
+        dest_yaml,
+        dict_name,
+        default_weight=280,
+        source_url=str(meta.get("url") or "").strip(),
+        license_id=str(meta.get("license") or "").strip(),
+    )
 
     rel_en = str(meta.get("builtinEnTerms") or "").strip()
     if rel_en:

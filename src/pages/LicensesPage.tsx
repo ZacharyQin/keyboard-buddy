@@ -1,10 +1,35 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaChevronDown, FaChevronUp, FaFileContract } from "react-icons/fa";
-import { getLicenses, setMirrorPrefix } from "../backend";
+import { getLicenseDocument, getLicenses, setMirrorPrefix } from "../backend";
 import { ActionButton, Card, EmptyState, FocusGrid, TextInputField } from "../components";
 import { t } from "../i18n";
-import type { LicenseInfo, PluginState } from "../types";
+import type {
+  LicenseDocumentPage,
+  LicenseInfo,
+  LicenseSubDocumentItem,
+  PluginState,
+} from "../types";
 import { DiagnosticsPanel, StorageUsagePanel, UpdatePanel } from "./MaintenancePanels";
+
+const LICENSE_PAGE_CHARS = 32768;
+const MAX_INLINE_APPEND_CHARS = 196608;
+
+interface SelectedReaderTarget {
+  docId: string;
+  rootDocId: string;
+  title: string;
+  subDocs?: LicenseSubDocumentItem[];
+}
+
+interface ReaderViewState {
+  docId: string;
+  title: string;
+  content: string;
+  viewStart: number;
+  viewEnd: number;
+  totalChars: number;
+  hasMore: boolean;
+}
 
 export function LicensesPage({
   state,
@@ -14,15 +39,124 @@ export function LicensesPage({
   runAction?: (action: () => Promise<PluginState | void>) => Promise<void>;
 } = {}) {
   const [info, setInfo] = useState<LicenseInfo | null>(null);
-  const [selected, setSelected] = useState<{ name: string; text: string } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  const [selected, setSelected] = useState<SelectedReaderTarget | null>(null);
+  const [readerView, setReaderView] = useState<ReaderViewState | null>(null);
+  const [docLoading, setDocLoading] = useState(false);
+  const [docError, setDocError] = useState<string | null>(null);
+  const [lastRequestedOffset, setLastRequestedOffset] = useState(0);
+
   const [showLicenses, setShowLicenses] = useState(false);
   const [showRescue, setShowRescue] = useState(false);
   const [prefixInput, setPrefixInput] = useState(state?.mirrorPrefix || "");
 
+  const installedAssetsSignature = useMemo(() => {
+    const rtPart = state?.runtime?.installed
+      ? `rt:1:${state.runtime.version || ""}:${state.runtime.installedSha256 || ""}`
+      : "rt:0";
+    const bundlePart = (state?.bundles || [])
+      .map((b) => `${b.id}:${b.installed ? b.installedSha256 || "1" : "0"}`)
+      .sort()
+      .join(",");
+    const repoPart = (state?.repositories || [])
+      .map((r) => `${r.id}:${r.installed ? r.versionRef || r.installedAt || "1" : "0"}`)
+      .sort()
+      .join(",");
+    return `${rtPart}|${bundlePart}|${repoPart}`;
+  }, [state?.runtime, state?.bundles, state?.repositories]);
+
+  const prevSignatureRef = useRef(installedAssetsSignature);
   useEffect(() => {
-    if (!showLicenses || info) return;
-    void getLicenses().then(setInfo).catch(() => undefined);
-  }, [showLicenses, info]);
+    if (prevSignatureRef.current !== installedAssetsSignature) {
+      prevSignatureRef.current = installedAssetsSignature;
+      setInfo(null);
+      setLoadError(null);
+    }
+  }, [installedAssetsSignature]);
+
+  useEffect(() => {
+    if (!showLicenses || info || loading) return;
+    let cancelled = false;
+    setLoading(true);
+    setLoadError(null);
+    void getLicenses()
+      .then((res) => {
+        if (!cancelled) {
+          setInfo(res);
+          setLoadError(null);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : String(err || "RPC error");
+          setLoadError(msg);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showLicenses, info, loading, reloadNonce]);
+
+  const fetchDocumentSlice = useCallback(
+    async (docId: string, offset: number, append: boolean) => {
+      setDocLoading(true);
+      setDocError(null);
+      setLastRequestedOffset(offset);
+      try {
+        const page: LicenseDocumentPage = await getLicenseDocument(docId, offset, LICENSE_PAGE_CHARS);
+        setReaderView((prev) => {
+          if (
+            append &&
+            prev &&
+            prev.docId === page.docId &&
+            prev.viewEnd === page.offset &&
+            prev.content.length + page.content.length <= MAX_INLINE_APPEND_CHARS
+          ) {
+            return {
+              docId: page.docId,
+              title: page.title || prev.title,
+              content: prev.content + page.content,
+              viewStart: prev.viewStart,
+              viewEnd: page.nextOffset,
+              totalChars: page.totalChars,
+              hasMore: page.hasMore,
+            };
+          }
+          return {
+            docId: page.docId,
+            title: page.title,
+            content: page.content,
+            viewStart: page.offset,
+            viewEnd: page.nextOffset,
+            totalChars: page.totalChars,
+            hasMore: page.hasMore,
+          };
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err || "RPC error");
+        setDocError(msg);
+      } finally {
+        setDocLoading(false);
+      }
+    },
+    [],
+  );
+
+  const openDocument = useCallback(
+    (target: SelectedReaderTarget) => {
+      setSelected(target);
+      setReaderView(null);
+      setDocError(null);
+      void fetchDocumentSlice(target.docId, 0, false);
+    },
+    [fetchDocumentSlice],
+  );
 
   useEffect(() => {
     if (state?.mirrorPrefix !== undefined) {
@@ -31,16 +165,116 @@ export function LicensesPage({
   }, [state?.mirrorPrefix]);
 
   if (selected) {
+    const totalChars = readerView?.totalChars ?? 0;
+    const viewStart = readerView?.viewStart ?? 0;
+    const viewEnd = readerView?.viewEnd ?? 0;
+    const totalPages = Math.max(1, Math.ceil(Math.max(1, totalChars) / LICENSE_PAGE_CHARS));
+    const currentPage = Math.min(totalPages, Math.floor(viewStart / LICENSE_PAGE_CHARS) + 1);
+    const canPrev = viewStart > 0 && !docLoading;
+    const canNext = Boolean(readerView?.hasMore) && !docLoading;
+    const canAppend =
+      Boolean(readerView?.hasMore) &&
+      !docLoading &&
+      (readerView?.content.length ?? 0) + LICENSE_PAGE_CHARS <= MAX_INLINE_APPEND_CHARS;
+
     return (
       <Card
-        title={selected.name}
+        title={readerView?.title || selected.title}
         right={
-          <ActionButton variant="primary" onClick={() => setSelected(null)}>
+          <ActionButton
+            variant="primary"
+            onClick={() => {
+              setSelected(null);
+              setReaderView(null);
+              setDocError(null);
+            }}
+          >
             {t("licensesBackList")}
           </ActionButton>
         }
       >
-        <div className="kb-code-reader">{selected.text || t("licensesNoDetails")}</div>
+        {selected.subDocs && selected.subDocs.length > 1 && (
+          <FocusGrid className="kb-lic-subdocs">
+            <ActionButton
+              variant={selected.docId === selected.rootDocId ? "primary" : "default"}
+              onClick={() => openDocument({ ...selected, docId: selected.rootDocId })}
+            >
+              {t("licensesCombinedDoc")}
+            </ActionButton>
+            {selected.subDocs.map((sd) => (
+              <ActionButton
+                key={sd.docId}
+                variant={selected.docId === sd.docId ? "primary" : "default"}
+                onClick={() => openDocument({ ...selected, docId: sd.docId })}
+              >
+                {sd.title} ({sd.totalChars.toLocaleString()})
+              </ActionButton>
+            ))}
+          </FocusGrid>
+        )}
+
+        <div className="kb-lic-reader-bar">
+          <div className="kb-lic-badges">
+            <span className="kb-mono-tag">
+              {totalChars > 0
+                ? t("licensesRangeFmt", {
+                    start: (viewStart + 1).toLocaleString(),
+                    end: viewEnd.toLocaleString(),
+                    total: totalChars.toLocaleString(),
+                  })
+                : t("licensesCharsFmt", { count: 0 })}
+            </span>
+            {totalPages > 1 && (
+              <span className="kb-mono-tag">
+                {t("licensesPageFmt", { page: currentPage, pages: totalPages })}
+              </span>
+            )}
+          </div>
+          {(viewStart > 0 || readerView?.hasMore) && (
+            <FocusGrid style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <ActionButton
+                disabled={!canPrev}
+                onClick={() =>
+                  void fetchDocumentSlice(selected.docId, Math.max(0, viewStart - LICENSE_PAGE_CHARS), false)
+                }
+              >
+                {t("licensesPrevPage")}
+              </ActionButton>
+              {canAppend && (
+                <ActionButton
+                  onClick={() => void fetchDocumentSlice(selected.docId, viewEnd, true)}
+                >
+                  {t("licensesLoadMore")}
+                </ActionButton>
+              )}
+              <ActionButton
+                variant="primary"
+                disabled={!canNext}
+                onClick={() => void fetchDocumentSlice(selected.docId, viewEnd, false)}
+              >
+                {t("licensesNextPage")}
+              </ActionButton>
+            </FocusGrid>
+          )}
+        </div>
+
+        {docError && (
+          <div className="kb-lic-error-box" style={{ marginBottom: 8 }}>
+            <span>{t("licensesLoadFailedFmt", { error: docError })}</span>
+            <ActionButton
+              variant="primary"
+              onClick={() => void fetchDocumentSlice(selected.docId, lastRequestedOffset, false)}
+            >
+              {t("licensesRetry")}
+            </ActionButton>
+          </div>
+        )}
+
+        <div className="kb-code-reader">
+          {docLoading && !readerView
+            ? t("licensesDocLoading")
+            : readerView?.content || t("licensesNoDetails")}
+        </div>
       </Card>
     );
   }
@@ -125,40 +359,78 @@ export function LicensesPage({
 
       {showLicenses && (
         <>
+          {loadError && (
+            <Card title={t("statusError")}>
+              <div className="kb-lic-error-box">
+                <span>{t("licensesLoadFailedFmt", { error: loadError })}</span>
+                <ActionButton
+                  variant="primary"
+                  onClick={() => {
+                    setLoadError(null);
+                    setReloadNonce((n) => n + 1);
+                  }}
+                >
+                  {t("licensesRetry")}
+                </ActionButton>
+              </div>
+            </Card>
+          )}
+
           <Card title={t("licensesPlugin")}>
-            {info?.pluginNotices?.length ? (
+            {loading && !info ? (
+              <EmptyState>{t("licensesLoading")}</EmptyState>
+            ) : info?.pluginNotices?.length ? (
               <FocusGrid
                 className="kb-studio-grid-2"
-                focusable={Boolean(info.pluginNotices.some((item) => Boolean(item.text)))}
+                focusable={Boolean(info.pluginNotices.some((item) => Boolean(item.docId)))}
               >
-                {info.pluginNotices.map((item) => (
-                  <div className="kb-bento-tile" key={item.id}>
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                      <span className="kb-list-title">
-                        {item.name}
-                        {item.version ? ` ${item.version}` : ""}
-                      </span>
-                      <span className="kb-mono-tag">{item.license}</span>
-                    </div>
-                    <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px" }}>
-                      {item.source}
-                    </div>
-                    {item.text && (
-                      <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                        <ActionButton onClick={() => setSelected({ name: `${item.name} (${item.license})`, text: item.text })}>
-                          {t("licensesRead")}
-                        </ActionButton>
+                {info.pluginNotices.map((item) => {
+                  const firstAttrLine = (item.attribution || "").split("\n")[0];
+                  return (
+                    <div className="kb-bento-tile" key={item.id}>
+                      <div className="kb-lic-meta-row">
+                        <span className="kb-list-title">
+                          {item.name}
+                          {item.version ? ` ${item.version}` : ""}
+                        </span>
+                        <span className="kb-lic-badges">
+                          {item.host && <span className="kb-lic-badge-host">{t("licensesHostBadge")}</span>}
+                          <span className="kb-mono-tag">{item.license}</span>
+                        </span>
                       </div>
-                    )}
-                  </div>
-                ))}
+                      {firstAttrLine && <div className="kb-lic-attr">{firstAttrLine}</div>}
+                      <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px" }}>
+                        {item.source}
+                      </div>
+                      <div className="kb-lic-meta-row" style={{ marginTop: 2 }}>
+                        <span className="kb-muted" style={{ fontSize: "9px" }}>
+                          {t("licensesCharsFmt", { count: (item.totalChars || 0).toLocaleString() })}
+                        </span>
+                        {item.docId && (
+                          <ActionButton
+                            onClick={() =>
+                              openDocument({
+                                docId: item.docId,
+                                rootDocId: item.docId,
+                                title: `${item.name} (${item.license})`,
+                                subDocs: item.documents,
+                              })
+                            }
+                          >
+                            {t("licensesRead")}
+                          </ActionButton>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </FocusGrid>
             ) : (
               <EmptyState>{t("commonNone")}</EmptyState>
             )}
             {info?.sourceArchive && (
               <div className="kb-bento-tile" style={{ marginTop: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                <div className="kb-lic-meta-row">
                   <span className="kb-list-title">{t("licensesSourceArchiveTitle")}</span>
                   <span className="kb-mono-tag">{info.sourceArchive.name}</span>
                 </div>
@@ -170,40 +442,114 @@ export function LicensesPage({
             )}
           </Card>
 
-          <Card title={t("licensesRepos")}>
-            {info?.repositories.length ? (
+          <Card title={t("licensesOptionalAssets")}>
+            {info?.optionalAssets?.length ? (
               <div className="kb-studio-grid-2">
-                {info.repositories.map((item) => (
-                  <div className="kb-bento-tile" key={item.id}>
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                      <span className="kb-list-title">{item.name}</span>
-                      <span className="kb-mono-tag">{item.license}</span>
+                {info.optionalAssets.map((asset) => (
+                  <div className="kb-bento-tile" key={asset.id}>
+                    <div className="kb-lic-meta-row">
+                      <span className="kb-list-title">
+                        {asset.name}
+                        {asset.version ? ` (${asset.version})` : ""}
+                      </span>
+                      <span className="kb-lic-badges">
+                        <span className={asset.installed ? "kb-lic-badge-installed" : "kb-lic-badge-missing"}>
+                          {asset.installed ? t("licensesInstalledBadge") : t("licensesUninstalledBadge")}
+                        </span>
+                        <span className="kb-mono-tag">{asset.license}</span>
+                      </span>
                     </div>
                     <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px" }}>
-                      {item.url}
+                      {asset.source}
                     </div>
                   </div>
                 ))}
               </div>
             ) : (
-              <EmptyState>{t("commonNone")}</EmptyState>
+              <EmptyState>{loading ? t("licensesLoading") : t("commonNone")}</EmptyState>
+            )}
+          </Card>
+
+          <Card title={t("licensesRepos")}>
+            {info?.repositories.length ? (
+              <FocusGrid
+                className="kb-studio-grid-2"
+                focusable={Boolean(info.repositories.some((r) => Boolean(r.documents?.length)))}
+              >
+                {info.repositories.map((item) => (
+                  <div className="kb-bento-tile" key={item.id}>
+                    <div className="kb-lic-meta-row">
+                      <span className="kb-list-title">{item.name}</span>
+                      <span className="kb-lic-badges">
+                        {item.installed && (
+                          <span className="kb-lic-badge-installed">{t("licensesInstalledBadge")}</span>
+                        )}
+                        <span className="kb-mono-tag">{item.license}</span>
+                      </span>
+                    </div>
+                    <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px" }}>
+                      {item.url}
+                    </div>
+                    {item.documents && item.documents.length > 0 && (
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end", marginTop: 4 }}>
+                        {item.documents.map((doc) => (
+                          <ActionButton
+                            key={doc.docId}
+                            onClick={() =>
+                              openDocument({
+                                docId: doc.docId,
+                                rootDocId: doc.docId,
+                                title: `${item.name} — ${doc.name}`,
+                              })
+                            }
+                          >
+                            {t("licensesReadFileFmt", { name: doc.name })} ({doc.totalChars.toLocaleString()})
+                          </ActionButton>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </FocusGrid>
+            ) : (
+              <EmptyState>{loading ? t("licensesLoading") : t("commonNone")}</EmptyState>
             )}
           </Card>
 
           <Card title={t("licensesRuntime")}>
             {info?.runtimeFiles.length ? (
               <FocusGrid className="kb-studio-grid-2">
-                {info.runtimeFiles.map((item) => (
-                  <div className="kb-bento-tile" key={item.name}>
-                    <div className="kb-list-title">{item.name}</div>
-                    <div className="kb-list-desc">{item.excerpt.slice(0, 140)}</div>
-                    <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                      <ActionButton onClick={() => setSelected({ name: item.name, text: item.excerpt })}>
-                        {t("licensesRead")}
-                      </ActionButton>
+                {info.runtimeFiles.map((item) => {
+                  const docId = item.docId || "";
+                  return (
+                    <div className="kb-bento-tile" key={docId || item.name}>
+                      <div className="kb-lic-meta-row">
+                        <span className="kb-list-title">{item.name}</span>
+                        {typeof item.totalChars === "number" && (
+                          <span className="kb-mono-tag">
+                            {t("licensesCharsFmt", { count: item.totalChars.toLocaleString() })}
+                          </span>
+                        )}
+                      </div>
+                      <div className="kb-list-desc">{item.excerpt.slice(0, 140)}</div>
+                      {docId && (
+                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                          <ActionButton
+                            onClick={() =>
+                              openDocument({
+                                docId,
+                                rootDocId: docId,
+                                title: item.name,
+                              })
+                            }
+                          >
+                            {t("licensesRead")}
+                          </ActionButton>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </FocusGrid>
             ) : (
               <EmptyState>{t("licensesNotInstalled")}</EmptyState>

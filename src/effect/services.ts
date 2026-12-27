@@ -1,7 +1,7 @@
 import { Context, Effect, Exit, Scope } from "effect";
 import type {
   AppearanceConfig,
-  LicenseInfo,
+  LicenseDocumentPage, LicenseInfo,
   PhraseItem,
   PluginState,
   PreviewResult,
@@ -59,6 +59,7 @@ export interface KbRpcService {
   readonly removeCustomPhrase: (word: string, code: string) => Effect.Effect<PhraseItem[], KbRpcError>;
   readonly previewCandidates: (pinyin: string, traditional?: boolean, schemaId?: string) => Effect.Effect<PreviewResult, KbRpcError>;
   readonly getLicenses: () => Effect.Effect<LicenseInfo, KbRpcError>;
+  readonly getLicenseDocument?: (docId: string, offset?: number, limit?: number) => Effect.Effect<LicenseDocumentPage, KbRpcError>;
   readonly setSwipeConfig: (
     enabled: boolean,
     touchEnabled?: boolean,

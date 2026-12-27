@@ -6,8 +6,8 @@
       "version": "librime-1.19.0-r1",
       "librimeVersion": "1.19.0",
       "filename": "librime-runtime-linux-x86_64.tar.zst",
-      "sha256": "4d9d5422174ef121ed1610a058952c6e4f38865a03853789342ded51e707ba14",
-      "size": 4673625,
+      "sha256": "407c3959e9870293019bf41508d7aaf9f0f9a575b4d68d094cc43bd2e0f2db90",
+      "size": 4676967,
       "mergedPlugins": [
         "lua",
         "octagram"

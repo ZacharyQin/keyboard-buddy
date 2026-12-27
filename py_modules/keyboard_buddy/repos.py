@@ -157,7 +157,7 @@ def download_repo(
             raw_tmp = stage_dir / "_raw_addon.dict.yaml"
 
             if local_archive and local_archive.is_file():
-                normalize_addon_dict_yaml(local_archive, final_yaml, final_stem)
+                normalize_addon_dict_yaml(local_archive, final_yaml, final_stem, source_url=str(meta.get("url") or "").strip(), license_id=str(meta.get("license") or "").strip())
                 version_ref = "local"
             elif str(meta.get("generator") or "").strip() == "steam-local-library":
                 version_ref = build_steam_local_library_addon(
@@ -243,7 +243,7 @@ def download_repo(
                     if not downloaded_addon:
                         raise RuntimeError(f"无法下载扩展词库 {slug}: {api_err}")
 
-                parsed_ver, _kept = normalize_addon_dict_yaml(raw_tmp, final_yaml, final_stem)
+                parsed_ver, _kept = normalize_addon_dict_yaml(raw_tmp, final_yaml, final_stem, source_url=str(meta.get("directAssetUrl") or meta.get("fallbackAssetUrl") or meta.get("url") or "").strip(), license_id=str(meta.get("license") or "").strip())
                 raw_tmp.unlink(missing_ok=True)
                 if version_ref == "latest" and parsed_ver and parsed_ver != "1.0":
                     version_ref = parsed_ver
