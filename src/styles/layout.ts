@@ -1679,4 +1679,38 @@ export const kbLayoutUtilityStyles = `
   gap: 6px;
   flex-wrap: wrap;
 }
+
+/* Shuangpin Hero Stage Bezel (compact top hero matching Studio pages, px-only) */
+.kb-sp-hero-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: linear-gradient(180deg, rgba(14, 21, 32, 0.92), rgba(8, 12, 20, 0.95));
+  border: 1px solid rgba(98, 217, 245, 0.22);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.kb-sp-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.kb-sp-hero-title {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #ebfffb;
+  letter-spacing: 0.2px;
+}
+.kb-sp-hero-section .kb-sp-keymap-stage {
+  margin-top: 0px;
+  padding: 8px 9px;
+  gap: 6px;
+}
+.kb-sp-hero-section .kb-sp-key,
+.kb-sp-hero-section .kb-sp-semi-key {
+  min-height: 38px;
+}
 `;

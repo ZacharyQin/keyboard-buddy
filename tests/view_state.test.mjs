@@ -265,12 +265,14 @@ test("input engine rename, QAM ordering, repo update wiring, and 5-stage offline
   const idxQr = qam.indexOf('t("qamShortQr")');
   const idxVoice = qam.indexOf('t("qamShortVoice")');
   const idxEngine = qam.indexOf('t("qamShortLexicon")');
+  const idxShuangpin = qam.indexOf('t("qamShortShuangpin")');
   const idxSwipe = qam.indexOf('t("qamShortSwipe")');
   const idxFloat = qam.indexOf('t("qamShortFloat")');
   const idxCursor = qam.indexOf('t("qamShortCursor")');
   assert.ok(idxQr > 0 && idxQr < idxVoice, "QR must precede Voice");
   assert.ok(idxVoice < idxEngine, "Voice must precede Rime Engine");
-  assert.ok(idxEngine < idxSwipe, "Rime Engine must precede Swipe");
+  assert.ok(idxEngine < idxShuangpin, "Rime Engine must precede Shuangpin");
+  assert.ok(idxShuangpin < idxSwipe, "Shuangpin must precede Swipe");
   assert.ok(idxSwipe < idxFloat, "Swipe must precede Floating OSK");
   assert.ok(idxFloat < idxCursor, "Floating OSK must precede Space Cursor");
 
@@ -304,6 +306,10 @@ test("Standalone Shuangpin settings page covers the 4 mainstream schemes & compl
   assert.equal(encodeSyllableToShuangpin("jing", "ms").compactAlt, "jy");
   const spPageSrc = fs.readFileSync(path.join(rootDir, "src/pages/ShuangpinPage.tsx"), "utf8");
   assert.match(spPageSrc, /ShuangpinInteractiveStage/);
+  const heroPos = spPageSrc.indexOf("kb-sp-hero-section");
+  const schemePos = spPageSrc.indexOf("kb-sp-scheme-grid");
+  const swipePos = spPageSrc.indexOf('title={t("spSwipeCardTitle")}');
+  assert.ok(heroPos > 0 && heroPos < schemePos && schemePos < swipePos, "Hero Stage must sit above Scheme selector and Swipe synergy");
   assert.match(spPageSrc, /previewCandidates\(clean,\s*false,\s*spec\.rimeSchemaId\)/);
   assert.deepEqual(
     SHUANGPIN_SCHEMES.map((s) => s.id),

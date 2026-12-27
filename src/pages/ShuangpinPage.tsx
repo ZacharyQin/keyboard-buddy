@@ -11,6 +11,7 @@ import {
   ActionButton,
   Card,
   FocusGrid,
+  LockedSection,
   SegmentedSwitch,
   StatusPill,
   ToggleRow,
@@ -847,31 +848,15 @@ export function ShuangpinPage({
 
   return (
     <div className="kb-page-stack">
-      <Card
-        title={t("spMasterCardTitle")}
-        right={
-          <div className="kb-u-row kb-u-gap-6">
-            {coreReady && baseRepoShort && (
-              <StatusPill ok={coreActive}>
-                {t("spBaseLexiconPrefix")} · {baseRepoShort}
-              </StatusPill>
-            )}
-            <StatusPill ok={shuangpinEffectiveOn}>
-              {shuangpinPrefOn
-                ? `${t(activeSpec.nameKey)} · ${t("spStatusActiveFmt")}`
-                : t("spStatusFullPinyin")}
-            </StatusPill>
-          </div>
-        }
-      >
-        {!coreReady ? (
+      {/* Uninitialized Bootstrap Banner (shown ONLY before Rime Core Engine is initialized) */}
+      {!coreReady && (
+        <Card title={t("spNeedCoreTitle")}>
           <div className="kb-sp-bootstrap-box">
             <div className="kb-sp-bootstrap-info">
               <span className="kb-tile-icon is-off">
                 <RimeCoreBootstrapIcon active={false} />
               </span>
               <div className="kb-u-minw0">
-                <div className="kb-list-title">{t("spNeedCoreTitle")}</div>
                 <div className="kb-muted">{t("spNeedCoreDesc")}</div>
               </div>
             </div>
@@ -891,59 +876,83 @@ export function ShuangpinPage({
               </ActionButton>
             </div>
           </div>
-        ) : (
-          <>
-            <ToggleRow
-              icon={<ShuangpinKeymapIcon active={shuangpinPrefOn} />}
-              title={t("spMasterToggleTitle")}
-              badge={
-                shuangpinPrefOn ? (
-                  <span className="kb-mono-tag">{t(activeSpec.shortNameKey)}</span>
-                ) : undefined
-              }
-              description={t("spMasterToggleDesc")}
-              checked={shuangpinPrefOn}
-              disabled={!state || taskRunning}
-              onChange={(next) =>
-                void runAction(() => setShuangpinConfig({ enabled: next }))
-              }
-            />
-            {shuangpinPrefOn && !coreActive && (
-              <div className="kb-sp-paused-hint">{t("spPausedEngineHint")}</div>
-            )}
-          </>
-        )}
-      </Card>
+        </Card>
+      )}
 
+      {/* 1. Top Hero Section — Compact 26-Key Interactive Shuangpin Typing & Drill Stage */}
+      <section
+        className="kb-sp-hero-section"
+        data-kb-card-locked={stageCardLocked ? "1" : undefined}
+      >
+        <div className="kb-sp-hero-top">
+          <div className="kb-u-row kb-u-gap-8">
+            <span className="kb-sp-hero-title">{t("spHeroStageTitle")}</span>
+            <span className="kb-mono-tag">{t(activeSpec.nameKey)}</span>
+            <span className="kb-mono-tag">{activeSpec.rimeSchemaId}</span>
+          </div>
+          <div className="kb-u-row kb-u-gap-6">
+            {coreReady && baseRepoShort && (
+              <StatusPill ok={coreActive}>
+                {t("spBaseLexiconPrefix")} · {baseRepoShort}
+              </StatusPill>
+            )}
+            <StatusPill ok={shuangpinEffectiveOn}>
+              {shuangpinPrefOn
+                ? `${t(activeSpec.shortNameKey)} · ${t("spStatusActiveFmt")}`
+                : t("spStatusFullPinyin")}
+            </StatusPill>
+          </div>
+        </div>
+
+        <LockedSection locked={stageCardLocked} reason={t("lockNeedCoreInit")}>
+          <ShuangpinInteractiveStage
+            spec={activeSpec}
+            interactiveReady={coreReady && !taskRunning}
+          />
+        </LockedSection>
+      </section>
+
+      {/* 2. Lower Controls Card 1 — Master Toggle & 4 Mainstream Shuangpin Schemes */}
       <Card
         title={t("spSchemeCardTitle")}
         locked={stageCardLocked}
         lockedReason={t("lockNeedCoreInit")}
-        right={
-          !stageCardLocked ? (
-            <span className="kb-mono-tag">{activeSpec.rimeSchemaId}</span>
-          ) : undefined
-        }
       >
-        <FocusGrid className="kb-sp-scheme-grid">
+        <ToggleRow
+          icon={<ShuangpinKeymapIcon active={shuangpinPrefOn} />}
+          title={t("spMasterToggleTitle")}
+          badge={
+            shuangpinPrefOn ? (
+              <span className="kb-mono-tag">{t(activeSpec.shortNameKey)}</span>
+            ) : undefined
+          }
+          description={t("spMasterToggleDesc")}
+          checked={shuangpinPrefOn}
+          disabled={!state || !coreReady || taskRunning}
+          onChange={(next) =>
+            void runAction(() => setShuangpinConfig({ enabled: next }))
+          }
+        />
+        {shuangpinPrefOn && !coreActive && (
+          <div className="kb-sp-paused-hint">{t("spPausedEngineHint")}</div>
+        )}
+
+        <FocusGrid className="kb-sp-scheme-grid kb-u-mt-8">
           {SHUANGPIN_SCHEMES.map((spec) => (
             <SchemeOptionTile
               key={spec.id}
               spec={spec}
               selected={spec.id === schemeId}
-              disabled={!state || taskRunning}
+              disabled={!state || !coreReady || taskRunning}
               onSelect={(nextScheme) =>
                 void runAction(() => setShuangpinConfig({ scheme: nextScheme }))
               }
             />
           ))}
         </FocusGrid>
-        <ShuangpinInteractiveStage
-          spec={activeSpec}
-          interactiveReady={coreReady && !taskRunning}
-        />
       </Card>
 
+      {/* 3. Lower Controls Card 2 — Swipe Input Synergy */}
       <Card
         title={t("spSwipeCardTitle")}
         locked={swipeCardLocked}

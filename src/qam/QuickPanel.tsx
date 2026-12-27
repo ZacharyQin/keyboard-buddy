@@ -10,6 +10,7 @@ import {
   lanInputStop,
   setCursorConfig,
   setEnabled,
+  setShuangpinConfig,
   setSwipeConfig,
   setVoiceConfig,
 } from "../backend";
@@ -18,6 +19,7 @@ import { kbApp } from "../effect/live.ts";
 import {
   FloatingOskIcon,
   RimeRuntimeChipIcon,
+  ShuangpinKeymapIcon,
   QrCompanionIcon,
   SpaceCursorIcon,
   SwipeTrailIcon,
@@ -109,15 +111,9 @@ export function QuickPanel() {
   const isQrActive = Boolean(lanSession?.active);
   const isQrConnected = Boolean(lanSession?.active && lanSession?.peerConnected);
 
-  const baseShortName = active?.name ? active.name.replace(/\s*[（(].*?[)）]/g, "") : "";
-  const spBadge = isShuangpinEffectivelyActive(state)
-    ? t(getShuangpinSchemeSpec(resolveShuangpinScheme(state)).shortNameKey)
-    : "";
-  const shortSchemaName = spBadge
-    ? baseShortName
-      ? `${baseShortName} · ${spBadge}`
-      : spBadge
-    : baseShortName;
+  const shortSchemaName = active?.name ? active.name.replace(/\s*[（(].*?[)）]/g, "") : "";
+  const isShuangpinOn = isShuangpinEffectivelyActive(state);
+  const spShortLabel = t(getShuangpinSchemeSpec(resolveShuangpinScheme(state)).shortNameKey);
   const swipeModeTag =
     enActive && coreActive ? t("qamTagBilingual") : enActive ? "EN" : coreActive ? t("qamTagPinyin") : "";
 
@@ -257,6 +253,24 @@ export function QuickPanel() {
               </ActionButton>
             </div>
           )}
+
+          <ToggleRow
+            icon={<ShuangpinKeymapIcon active={isShuangpinOn} />}
+            title={t("qamShortShuangpin")}
+            badge={
+              !isLexiconOn ? (
+                <span className="kb-mono-tag">{t("qamTagNeedLexicon")}</span>
+              ) : isShuangpinOn ? (
+                <span className="kb-mono-tag">{spShortLabel}</span>
+              ) : undefined
+            }
+            checked={isShuangpinOn}
+            disabled={!isLexiconOn || taskRunning}
+            onChange={(next) => {
+              if (!isLexiconOn) return;
+              void runAction(() => setShuangpinConfig({ enabled: next }));
+            }}
+          />
 
           <ToggleRow
             icon={<SwipeTrailIcon active={isSwipeOn} />}
