@@ -1,5 +1,6 @@
 import type { CaptureFeedback, TracePoint } from "./feedback.ts";
 import { EXTENDED_LONG_PRESS_MS, VZ_TOUCH, type InputTrace, type KeyboardBinding } from "../osk-core/fiber-probe.ts";
+import { isCompactSymbolPanelOpen } from "../osk-core/watcher.ts";
 import { refreshSwipeGeometryIfMoved, type KeyGeometry, type SwipeGeometry } from "../osk-core/geometry-extractor.ts";
 import {
   acquireLongPressDelayHook,
@@ -118,6 +119,10 @@ export class NativeTouchCapture {
 
   private onTouchStart = (event: TouchEvent): void => {
     if (this.disposed) return;
+    if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
+      if (this.sequence) this.finish("canceled", "symbol panel open");
+      return;
+    }
     if (this.options.isLayoutActive && !this.options.isLayoutActive()) return;
     if (this.sequence) {
       if (!this.sequence.claimed && event.touches.length > 1) {
@@ -186,6 +191,10 @@ export class NativeTouchCapture {
   private onTouchMove = (event: TouchEvent): void => {
     const seq = this.sequence;
     if (!seq) return;
+    if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
+      this.finish("canceled", "symbol panel open");
+      return;
+    }
     if (!seq.claimed && event.touches.length > 1) {
       this.clearSeqTimer(seq);
       this.sequence = undefined;

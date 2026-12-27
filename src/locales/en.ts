@@ -631,6 +631,12 @@ export const en = {
   storageAssetRimeRuntimeOnlyCascadeBase: "Synchronously turns off: Replace Rime Input Engine, Shuangpin Input, and Shuangpin Keycap Mnemonics (installed lexicon repositories and custom_phrase.txt are kept)",
   storageAssetRimeCoreCascadeCtcOff: "Synchronously turns off: Neural Swipe Trajectory Encoder",
   repoAddonUninstallCascadeFmt: "Synchronously turns off dictionary add-on \"{name}\" and recompiles the Rime workspace",
+  compactSymOpenAria: "Open symbols and numbers (?123)",
+  compactSymPanelAria: "Compact symbol keyboard",
+  compactSymPage123Aria: "Numbers and network symbols (?123)",
+  compactSymPageMoreAria: "Programming and bracket symbols (#+=)",
+  compactSymBackAbcAria: "Return to alphabet keyboard (ABC)",
+  compactSymPasteAria: "Paste",
 } as const;
 
 export type MessageKey = keyof typeof en;

@@ -82,6 +82,7 @@ export function isPureNativeStockConfig(cfg: AppearanceConfig): boolean {
   if (!cfg.enabled) return true;
   return (
     !cfg.floating &&
+    !cfg.compactLayout &&
     cfg.themeId === "native-compat" &&
     !cfg.wallpaperId &&
     cfg.keyRadiusPx === 0 &&

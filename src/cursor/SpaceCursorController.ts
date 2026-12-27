@@ -7,6 +7,7 @@ import {
   DEFAULT_LPAD_TOUCH,
   DEFAULT_RPAD_TOUCH,
   discoverDocuments,
+  isCompactSymbolPanelOpen,
   isEditableTextTarget,
   normalizePadButtonArgs,
   purgeLongPressSlots,
@@ -243,7 +244,7 @@ export class SpaceCursorController {
     };
 
     const onTouchStart = (ev: TouchEvent) => {
-      if (this.disposed || !this.enabled || ev.changedTouches.length !== 1) return;
+      if (this.disposed || !this.enabled || ev.changedTouches.length !== 1 || isCompactSymbolPanelOpen(binding.root, panel)) return;
       const touch = ev.changedTouches[0];
       const target = touch.target as HTMLElement | null;
       if (!target || !panel.contains(target)) return;
@@ -311,7 +312,7 @@ export class SpaceCursorController {
     doc.addEventListener("touchcancel", onTouchEndOrCancel, { capture: true, passive: false });
 
     const onPanelVgpDownCapture = (ev: Event) => {
-      if (this.disposed || !this.enabled || padSpaceHand !== undefined || hasImeCandidates()) return;
+      if (this.disposed || !this.enabled || padSpaceHand !== undefined || hasImeCandidates() || isCompactSymbolPanelOpen(binding.root, panel)) return;
       const target = ev.target as HTMLElement | null;
       if (!target || !panel.contains(target)) return;
       const keyEl = target.closest<HTMLElement>("[data-key]");

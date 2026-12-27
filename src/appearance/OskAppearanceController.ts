@@ -1,4 +1,4 @@
-import { kbApp } from "../effect/live.ts";
+import type { KeyboardBuddyApp } from "../effect/runtime.ts";
 import { closeScopeSync, makeCloseableScope, registerScopeFinalizer } from "../effect/services.ts";
 import {
   computeCornerResizeStep,
@@ -52,10 +52,13 @@ import {
   unregisterTrackpadSub,
   unstampKeyboardStructure,
 } from "./dom-stamper.ts";
+import { mountCompactSymbolPanel, type CompactSymbolPanelInstance } from "./compact-symbol-panel.ts";
 import { measureOskImeExtraHeight, mountOskImeChrome } from "./ime-chrome.ts";
 import { buildOskStyleSheetText } from "./osk-stylesheet.ts";
 import { computeQamFloatingOverlayPlan, type ApertureBox } from "./qam-aperture.ts";
 import {
+  bindAppearanceRuntimeApp,
+  getAppearanceRuntimeApp,
   setSoftTriggerLease,
   subscribeSoftTrigger,
   syncSoftTriggerThreshold,
@@ -141,9 +144,11 @@ export class OskAppearanceController {
   private panelResizers = new Map<HTMLElement, ResizeObserver>();
   private dragCleanups = new Map<HTMLElement, () => void>();
   private imeCleanups = new Map<HTMLElement, () => void>();
+  private symPanels = new Map<HTMLElement, CompactSymbolPanelInstance>();
   private focusGuardCleanups = new Map<HTMLElement, () => void>();
   private focusGuardTrackpadInputs = new WeakMap<HTMLElement, object>();
-  private readonly wallpaperCache = new OskWallpaperCache();
+  private readonly app?: KeyboardBuddyApp;
+  private readonly wallpaperCache: OskWallpaperCache;
   private readonly scope = makeCloseableScope();
   private liveCustomPos: { x: number; y: number } | undefined;
   private livePatchHoldUntil = 0;
@@ -152,7 +157,12 @@ export class OskAppearanceController {
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly safetyFuse = new OskSafetyFuse();
 
-  constructor() {
+  constructor(app?: KeyboardBuddyApp) {
+    this.app = app;
+    if (app) {
+      bindAppearanceRuntimeApp(app);
+    }
+    this.wallpaperCache = new OskWallpaperCache(app);
     this.safetyFuse.onTrip(() => {
       if (!this.disposed) {
         this.reconcileAll();
@@ -940,7 +950,9 @@ export class OskAppearanceController {
         if (target && panel.contains(target)) return;
         const detail = asRec((ev as CustomEvent).detail);
         const b = Number(detail?.button);
+        const symOpenHere = Boolean(this.symPanels.get(panel)?.isOpen());
         if (
+          symOpenHere ||
           b === PAD_BTN_SECONDARY ||
           b === PAD_BTN_OPTIONS ||
           ((b === PAD_BTN_BUMPER_LEFT || b === PAD_BTN_BUMPER_RIGHT) && hasActiveImeCandidates())
@@ -991,6 +1003,10 @@ export class OskAppearanceController {
           //    - Y (OPTIONS=4): Space!
           //    - L1/R1 (5/6): Candidate Page Up / Down when .Row_IME has candidates!
           if (!curNav?.BIsEnabled?.()) {
+            const symCtrl = this.symPanels.get(panel);
+            if (symCtrl && isKeyboardCurrentlyShowing() && symCtrl.handleGamepadButton(btn, isDown, isRepeat)) {
+              return;
+            }
             if (btn === PAD_BTN_SECONDARY) {
               if (isDown) {
                 if (!isRepeat && isKeyboardCurrentlyShowing()) {
@@ -1206,6 +1222,8 @@ export class OskAppearanceController {
       this.panelObservers.delete(panel);
       unstampKeyboardStructure(panel);
       panel.removeAttribute("data-kb-osk-panel");
+      panel.removeAttribute("data-kb-sym-open");
+      panel.removeAttribute("data-kb-sym-page");
     } else {
       stampKeyboardStructure(panel, this.getSpStampOptions(kbRoot));
     }
@@ -1274,6 +1292,7 @@ export class OskAppearanceController {
         }
         if (needFullPanelPass) {
           stampKeyboardStructure(panel, this.getSpStampOptions(kbRoot));
+          this.symPanels.get(panel)?.syncHostState(true, panel.getAttribute("data-kb-std-layout") === "1");
           const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
           if (imeRow) imeRow.scrollLeft = 0;
           const liveKb = this.findKeyboardStateNode(kbRoot);
@@ -1818,6 +1837,63 @@ export class OskAppearanceController {
     }
   }
 
+
+  private ensureCompactSymbolPanel(
+    inst: Record<string, any> | undefined,
+    doc: Document,
+    kbRoot: HTMLElement,
+    panel: HTMLElement,
+    wantCompactSym: boolean,
+    keyboardVisible: boolean,
+  ): void {
+    const existing = this.symPanels.get(panel);
+    if (!wantCompactSym) {
+      if (existing) {
+        existing.dispose();
+        this.symPanels.delete(panel);
+      }
+      kbRoot.removeAttribute("data-kb-sym-open");
+      panel.removeAttribute("data-kb-sym-open");
+      panel.removeAttribute("data-kb-sym-page");
+      return;
+    }
+    let sym = existing;
+    if (!sym) {
+      sym = mountCompactSymbolPanel({
+        doc,
+        kbRoot,
+        panel,
+        getCommitContext: () => {
+          const liveKb = this.findKeyboardStateNode(kbRoot);
+          const liveVkm = asRec(inst?.VirtualKeyboardManager) ?? asRec(liveKb?.props?.VirtualKeyboardManager);
+          const win = doc.defaultView as Record<string, any> | null;
+          return {
+            panel,
+            doc,
+            vkm: liveVkm,
+            kbNode: liveKb,
+            clearComposition: () => (this.app ?? getAppearanceRuntimeApp())?.runRpc((rpc) => rpc.ibusClearComposition()),
+            commitViaIbus: (text: string) => {
+              const liveApp = this.app ?? getAppearanceRuntimeApp();
+              return liveApp ? liveApp.runRpc((rpc) => rpc.ibusCommitText(text)) : { ok: false };
+            },
+            getSteamInput: () =>
+              win?.SteamClient?.Input ??
+              (typeof window !== "undefined" ? (window as any).SteamClient?.Input : undefined),
+          };
+        },
+        onLayoutChanged: () => {
+          const liveKb = this.findKeyboardStateNode(kbRoot);
+          if (liveKb) {
+            this.patchedKbNodes.get(liveKb)?.invalidateAndReprojectPads?.();
+          }
+        },
+      });
+      this.symPanels.set(panel, sym);
+    }
+    sym.syncHostState(keyboardVisible, panel.getAttribute("data-kb-std-layout") === "1");
+  }
+
   private ensureDragBar(
     inst: Record<string, any> | undefined,
     doc: Document,
@@ -1830,8 +1906,6 @@ export class OskAppearanceController {
       kbRoot.removeAttribute("data-kb-resize-mode");
       this.dragCleanups.get(panel)?.();
       this.dragCleanups.delete(panel);
-      this.imeCleanups.get(panel)?.();
-      this.imeCleanups.delete(panel);
       existing?.remove();
       for (const rn of Array.from(panel.querySelectorAll('[data-kb-injected="resize"]'))) rn.remove();
       return;
@@ -2665,7 +2739,7 @@ export class OskAppearanceController {
   private schedulePersist(patch: Partial<AppearanceConfig>): void {
     this.livePatchHoldUntil = nowMs() + 1800;
     if (!this.disposed) {
-      kbApp.patchAppearanceLive(patch);
+      (this.app ?? getAppearanceRuntimeApp())?.patchAppearanceLive(patch);
     }
   }
 
@@ -2726,6 +2800,7 @@ export class OskAppearanceController {
     kbRoot.removeAttribute("data-kb-styled");
     kbRoot.removeAttribute("data-kb-floating");
     kbRoot.removeAttribute("data-kb-compact");
+    kbRoot.removeAttribute("data-kb-sym-open");
     kbRoot.removeAttribute("data-kb-sp-semi");
     kbRoot.removeAttribute("data-kb-sp-hints");
     kbRoot.removeAttribute("data-kb-sp-compact");
@@ -2741,6 +2816,10 @@ export class OskAppearanceController {
     const panel = kbRoot.querySelector<HTMLElement>('[data-kb-osk-panel="1"]') || this.findPanel(kbRoot);
     if (panel) {
       this.reconcilePassiveTouchFocus(inst, doc, kbRoot, panel, false);
+      this.symPanels.get(panel)?.dispose();
+      this.symPanels.delete(panel);
+      this.imeCleanups.get(panel)?.();
+      this.imeCleanups.delete(panel);
       this.dragCleanups.get(panel)?.();
       this.dragCleanups.delete(panel);
       this.focusGuardCleanups.get(panel)?.();
@@ -2829,7 +2908,7 @@ export class OskAppearanceController {
       const isDesktopOverlay = Boolean(instance?.IsDesktopOverlayWindow?.());
       const styleActive = Boolean(this.stateReady && this.cfg.enabled && !pureStock);
       const floatingHere = Boolean(styleActive && this.cfg.floating && !isStandalone && !isDesktopOverlay);
-      const compactHere = Boolean(floatingHere && this.cfg.compactLayout);
+      const compactHere = Boolean(styleActive && this.cfg.compactLayout && !isStandalone && !isDesktopOverlay);
       const passiveFocusHere = Boolean(floatingHere && this.cfg.passiveTouchFocus);
 
       this.ensureDocStyle(doc, styleActive || this.shuangpinHintsActive);
@@ -2934,6 +3013,7 @@ export class OskAppearanceController {
         const imeBottomGap = floatingHere ? "5px" : "3px";
         const imeRightGuard = "28px";
         const panelPadCss = floatingHere ? "5px" : "2px";
+        const panelPadBottomCss = floatingHere ? "6px" : "2px";
 
         const imeBaseRgb: [number, number, number] = theme.respectNativeColors ? [14, 20, 27] : theme.keyRgb;
         const imePillAlpha = Number(
@@ -2975,6 +3055,7 @@ export class OskAppearanceController {
         kbRoot.style.setProperty("--kb-ime-bottom-gap", imeBottomGap);
         kbRoot.style.setProperty("--kb-ime-right-guard", imeRightGuard);
         kbRoot.style.setProperty("--kb-panel-pad", panelPadCss);
+        kbRoot.style.setProperty("--kb-panel-pad-bottom", panelPadBottomCss);
         kbRoot.style.setProperty("--kb-ime-pill-bg", rgbaString(imeBaseRgb, imePillAlpha));
         kbRoot.style.setProperty("--kb-ime-primary-border", rgbaString(theme.accentRgb, Math.max(0.28, imePillAlpha * 0.75)));
         kbRoot.style.setProperty("--kb-wallpaper-url", wpCssUrl);
@@ -2998,6 +3079,8 @@ export class OskAppearanceController {
 
         mountOskImeChrome(doc, panel, this.imeCleanups);
         this.reconcileKeyboardStructureAndHooks(kbRoot, panel, instance, doc);
+        const kbVisibleNow = !winVkm || isSteamVkmShowing(winVkm);
+        this.ensureCompactSymbolPanel(instance, doc, kbRoot, panel, compactHere, kbVisibleNow);
         this.ensureUnderlayStack(doc, panel);
         this.ensureDragBar(instance, doc, kbRoot, panel, floatingHere && this.cfg.dragBarEnabled);
         this.reconcilePassiveTouchFocus(instance, doc, kbRoot, panel, passiveFocusHere);
@@ -3048,6 +3131,12 @@ export class OskAppearanceController {
         this.imeCleanups.delete(p);
       }
     }
+    for (const [p, sym] of Array.from(this.symPanels.entries())) {
+      if (!p.isConnected) {
+        sym.dispose();
+        this.symPanels.delete(p);
+      }
+    }
     for (const [p, obs] of Array.from(this.panelObservers.entries())) {
       if (!p.isConnected) {
         obs.disconnect();
@@ -3095,6 +3184,9 @@ export class OskAppearanceController {
 
     for (const fn of this.imeCleanups.values()) fn();
     this.imeCleanups.clear();
+
+    for (const sym of this.symPanels.values()) sym.dispose();
+    this.symPanels.clear();
 
     for (const fn of this.focusGuardCleanups.values()) fn();
     this.focusGuardCleanups.clear();

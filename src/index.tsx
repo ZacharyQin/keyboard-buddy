@@ -58,7 +58,7 @@ export default definePlugin(() => {
     lanInputController.dispose();
   });
 
-  const appearanceController = new OskAppearanceController();
+  const appearanceController = new OskAppearanceController(kbApp);
   registerAppearanceController(appearanceController);
   registerScopeFinalizer(pluginScope, () => {
     registerAppearanceController(undefined);

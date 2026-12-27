@@ -466,6 +466,95 @@ body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
 }
 
 
+
+/* 10-Column Compact Secondary Symbol Panel (?123 <-> #+= <-> ABC) */
+.kb-osk-sym-trigger,
+.kb-osk-sym-panel {
+  display: none;
+}
+[data-kb-compact="1"] [data-kb-osk-panel="1"][data-kb-std-layout="1"]:not([data-kb-sym-open="1"]) [data-kb-row="4"] {
+  padding-left: 12.2% !important;
+  box-sizing: border-box !important;
+}
+[data-kb-compact="1"] [data-kb-osk-panel="1"][data-kb-std-layout="1"]:not([data-kb-sym-open="1"]) > .kb-osk-sym-trigger {
+  position: absolute !important;
+  left: var(--kb-panel-pad, 5px) !important;
+  bottom: var(--kb-panel-pad-bottom, 6px) !important;
+  width: calc((100% - (var(--kb-panel-pad, 5px) * 2)) * 0.122) !important;
+  height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
+  display: flex !important;
+  align-items: stretch !important;
+  justify-content: center !important;
+  z-index: 4 !important;
+  cursor: pointer !important;
+  user-select: none !important;
+  touch-action: none !important;
+}
+[data-kb-compact="1"] [data-kb-osk-panel="1"][data-kb-sym-open="1"] [data-kb-row] {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+[data-kb-compact="1"] [data-kb-osk-panel="1"][data-kb-sym-open="1"] > .kb-osk-sym-panel {
+  position: absolute !important;
+  left: var(--kb-panel-pad, 5px) !important;
+  right: var(--kb-panel-pad, 5px) !important;
+  bottom: var(--kb-panel-pad-bottom, 6px) !important;
+  display: flex !important;
+  flex-direction: column !important;
+  z-index: 5 !important;
+  background: transparent !important;
+  pointer-events: auto !important;
+  user-select: none !important;
+  touch-action: none !important;
+}
+[data-kb-compact="1"] .kb-osk-sym-row {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: stretch !important;
+  width: 100% !important;
+  margin: 0 !important;
+  box-sizing: border-box !important;
+}
+[data-kb-compact="1"] .kb-osk-sym-row[data-kb-sym-row="1"] {
+  padding: 0 1% !important;
+}
+[data-kb-compact="1"] .kb-osk-sym-row[data-kb-sym-row="2"] {
+  padding-left: 1.8% !important;
+}
+[data-kb-compact="1"] .kb-osk-sym-key {
+  height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
+  min-height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
+  max-height: calc(var(--kb-key-height, 42px) + var(--kb-key-gap, 4px)) !important;
+  min-width: 0 !important;
+  cursor: pointer !important;
+}
+[data-kb-compact="1"] .kb-osk-sym-key[data-kb-row0-key="1"] {
+  height: calc(var(--kb-key-height, 42px) * 0.96 + var(--kb-key-gap, 4px)) !important;
+  min-height: calc(var(--kb-key-height, 42px) * 0.96 + var(--kb-key-gap, 4px)) !important;
+  max-height: calc(var(--kb-key-height, 42px) * 0.96 + var(--kb-key-gap, 4px)) !important;
+}
+.kb-osk-sym-trigger > [data-kb-keycap="1"],
+.kb-osk-sym-key > [data-kb-keycap="1"] {
+  background-color: var(--kb-key-bg, rgba(14, 20, 27, 0.94)) !important;
+  color: var(--kb-key-fg, #ffffff) !important;
+}
+.kb-osk-sym-trigger > [data-kb-meta-keycap="1"],
+.kb-osk-sym-key > [data-kb-meta-keycap="1"] {
+  background-color: var(--kb-meta-key-bg, rgba(0, 0, 0, 0.96)) !important;
+}
+[data-kb-styled="1"] [data-kb-keycap="1"][data-kb-sym-accent="1"] {
+  border-color: color-mix(in srgb, var(--kb-accent-color, #62d9f5) 44%, var(--kb-key-border, rgba(255, 255, 255, 0.16))) !important;
+  color: color-mix(in srgb, var(--kb-accent-color, #62d9f5) 76%, var(--kb-key-fg, #f2f6fc)) !important;
+}
+[data-kb-osk-panel="1"][data-kb-pad-active="1"] .kb-osk-sym-trigger[data-kb-pad-hover="1"] > [data-kb-keycap="1"],
+[data-kb-osk-panel="1"][data-kb-pad-active="1"] .kb-osk-sym-key[data-kb-pad-hover="1"] > [data-kb-keycap="1"],
+[data-kb-styled="1"] [data-kb-sym-pressed="1"] > [data-kb-keycap="1"],
+[data-kb-styled="1"] [data-kb-sym-focus="1"] > [data-kb-keycap="1"] {
+  background-color: color-mix(in srgb, var(--kb-accent-color, #62d9f5) 38%, var(--kb-key-bg, rgba(32, 40, 54, 0.94))) !important;
+  border-color: color-mix(in srgb, var(--kb-accent-color, #62d9f5) 86%, rgba(255, 255, 255, 0.44)) !important;
+  color: #ffffff !important;
+}
+
 /* Long-Press Extended Character / Accent / Tint Callout Bar & Stacking Context */
 [data-kb-styled="1"] [data-kb-row-ext="1"] {
   z-index: 40 !important;

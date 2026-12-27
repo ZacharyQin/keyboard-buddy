@@ -40,6 +40,7 @@ export const KB_ROOT_VAR_NAMES = [
   "--kb-ime-pill-bg",
   "--kb-ime-primary-border",
   "--kb-panel-pad",
+  "--kb-panel-pad-bottom",
   "--kb-wallpaper-url",
   "--kb-wallpaper-fit",
   "--kb-wallpaper-posy",

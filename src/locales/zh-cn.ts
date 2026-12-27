@@ -473,4 +473,10 @@ export const zhCn: Record<MessageKey, string> = {
   storageAssetRimeRuntimeOnlyCascadeBase: "将同步关闭：替换 Rime 输入引擎、双拼输入、双拼键帽助记（保留已下载词库仓库与 custom_phrase.txt 个人短语）",
   storageAssetRimeCoreCascadeCtcOff: "同步关闭：神经滑行编码器",
   repoAddonUninstallCascadeFmt: "将同步停用扩展词典「{name}」并重新编译 Rime 词表工作区",
+  compactSymOpenAria: "打开数字与常用符号面板 (?123)",
+  compactSymPanelAria: "十列精简二级符号面板",
+  compactSymPage123Aria: "常用数字与网络路径符号页 (?123)",
+  compactSymPageMoreAria: "进阶编程与括号符号页 (#+=)",
+  compactSymBackAbcAria: "返回字母主键盘 (ABC)",
+  compactSymPasteAria: "粘贴",
 };

@@ -5,6 +5,7 @@ import type { PluginState } from "../types";
 import { cleanupSharedSwipeFeedback, KeyboardFeedback, type FeedbackKey } from "./feedback.ts";
 import {
   extractSwipeGeometry,
+  isCompactSymbolPanelOpen,
   isPinyinKeyboardLayout,
   isSensitiveInputContext,
   refreshSwipeGeometryIfMoved,
@@ -155,7 +156,8 @@ export class InputCoordinator {
     }
     const isPinyinMode = () => isPinyinKeyboardLayout(entry.binding, entry.cachedLanguage);
     const isLayoutActive = () =>
-      isPinyinMode() ? isCoreLexiconActive(this.state) : isEnglishSwipeLexiconActive(this.state);
+      !isCompactSymbolPanelOpen(entry.binding.root, entry.binding.keyboard?.m_keyboardDiv) &&
+      (isPinyinMode() ? isCoreLexiconActive(this.state) : isEnglishSwipeLexiconActive(this.state));
     const syncGeometry = () => this.syncEntryGeometry(entry);
     if (swipe.touchEnabled && !entry.touch) {
       entry.touch = new NativeTouchCapture(entry.binding, entry.geometry, {

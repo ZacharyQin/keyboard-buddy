@@ -1,18 +1,30 @@
-import { kbApp } from "../effect/live.ts";
+import type { KeyboardBuddyApp } from "../effect/runtime.ts";
 import type { SoftTriggerListener } from "../effect/services.ts";
 
+let activeAppearanceApp: KeyboardBuddyApp | undefined;
+
+export function bindAppearanceRuntimeApp(app: KeyboardBuddyApp | undefined): void {
+  activeAppearanceApp = app;
+}
+
+export function getAppearanceRuntimeApp(): KeyboardBuddyApp | undefined {
+  return activeAppearanceApp;
+}
+
 export function subscribeSoftTrigger(handler: SoftTriggerListener): () => void {
-  return kbApp.subscribeSoftTrigger(handler);
+  return activeAppearanceApp ? activeAppearanceApp.subscribeSoftTrigger(handler) : () => {};
 }
 
 export function setSoftTriggerLease(leaseId: string, active: boolean, thresholdPct?: number): void {
-  kbApp.setSoftTriggerLease(leaseId, active, thresholdPct);
+  activeAppearanceApp?.setSoftTriggerLease(leaseId, active, thresholdPct);
 }
 
 export function syncSoftTriggerThreshold(thresholdPct: number): void {
-  kbApp.syncSoftTriggerThreshold(thresholdPct);
+  activeAppearanceApp?.syncSoftTriggerThreshold(thresholdPct);
 }
 
 export function teardownSoftTriggerBridge(): void {
-  void kbApp.teardownSoftTrigger();
+  if (activeAppearanceApp) {
+    void activeAppearanceApp.teardownSoftTrigger();
+  }
 }

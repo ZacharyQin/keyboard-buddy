@@ -24,6 +24,7 @@ import {
 import { refreshSwipeGeometryIfMoved, type KeyGeometry, type SwipeGeometry } from "../osk-core/geometry-extractor.ts";
 import { SoftTriggerArbitrator } from "../osk-core/soft-trigger-arbitrator.ts";
 import { measureKeyboardPanelAndSpan, projectTrackpadAnalog } from "../osk-core/trackpad-mapper.ts";
+import { isCompactSymbolPanelOpen } from "../osk-core/watcher.ts";
 import {
   acquireLongPressDelayHook,
   findExtendedPopupElement,
@@ -445,6 +446,13 @@ export class DualPadSwipeCapture {
 
   private onVgpButtonDown = (event: Event): void => {
     if (this.disposed) return;
+    if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
+      if (this.trace || this.handPressed.left || this.handPressed.right) {
+        this.handPressed = {};
+        this.finish("canceled", "symbol panel open");
+      }
+      return;
+    }
     if (this.options.isLayoutActive && !this.options.isLayoutActive()) return;
     const detail = asRecord((event as CustomEvent).detail);
     const source = detail?.source;
@@ -565,6 +573,13 @@ export class DualPadSwipeCapture {
     const pHand = this.pressHand(normalized.button);
     if (pHand) {
       if (down) {
+        if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
+          if (this.trace || this.handPressed.left || this.handPressed.right) {
+            this.handPressed = {};
+            this.finish("canceled", "symbol panel open");
+          }
+          return;
+        }
         if (this.options.isLayoutActive && !this.options.isLayoutActive()) return;
         if (!this.handPressed[pHand]) {
           const padState = pHand === "left" ? this.binding.keyboard.m_leftTrackpad : this.binding.keyboard.m_rightTrackpad;
@@ -690,6 +705,14 @@ export class DualPadSwipeCapture {
     const coords = this.resolveScreenCoordinates(hand, rawX, rawY);
     if (!coords) return;
     this.lastHoverCoords[hand] = coords;
+
+    if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
+      if (this.trace || this.handPressed.left || this.handPressed.right) {
+        this.handPressed = {};
+        this.finish("canceled", "symbol panel open");
+      }
+      return;
+    }
 
     if (!press || !this.trace) return;
 

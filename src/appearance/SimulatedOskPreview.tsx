@@ -2,6 +2,9 @@ import { Focusable, NavEntryPositionPreferences, TextField } from "@decky/ui";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { voiceCancel, voiceStart, voiceStop } from "../backend.ts";
 import { kbApp } from "../effect/live.ts";
+import { bindAppearanceRuntimeApp } from "./softTriggerBridge.ts";
+
+bindAppearanceRuntimeApp(kbApp);
 import { useSimulatorController } from "../effect/react.ts";
 import { getLocale, t } from "../i18n.ts";
 import { KeyboardFeedback, type FeedbackKey } from "../swipe/feedback.ts";
@@ -44,7 +47,9 @@ import {
   appendCommittedWord,
   BOTTOM_ANCHOR_HOTSPOTS,
   buildCompactRows,
+  buildCompactSymbolRows,
   buildFullRows,
+  type CompactSymbolPageId,
   SHIFT_SYMBOL_MAP,
   TOP_ANCHOR_HOTSPOTS,
 } from "./sim-layouts.ts";
@@ -191,6 +196,7 @@ export function SimulatedOskPreview({
   }, []);
   const [shifted, setShifted] = useState(false);
   const [capsLocked, setCapsLocked] = useState(false);
+  const [simSymPage, setSimSymPage] = useState<CompactSymbolPageId | null>(null);
   const [tapPinyin, setTapPinyin] = useState("");
   const [stagedWord, setStagedWord] = useState("");
   const [simPreedit, setSimPreedit] = useState("");
@@ -657,14 +663,24 @@ export function SimulatedOskPreview({
 
   const theme = useMemo(() => resolveOskTheme(effCfg), [effCfg]);
   const effFloating = Boolean(cfg.enabled && effCfg.floating);
-  const effCompact = Boolean(effFloating && effCfg.compactLayout);
+  const effCompact = Boolean(cfg.enabled && effCfg.compactLayout && (effFloating || !pureStock));
+  useEffect(() => {
+    if (!effCompact && simSymPage !== null) {
+      setSimSymPage(null);
+    }
+  }, [effCompact, simSymPage]);
   const effWidthPct = effFloating ? effCfg.widthPct : 100;
   const effKeyHeightPx = effFloating ? effCfg.keyHeightPx : 44;
   const effKeyGapPx = effFloating ? effCfg.keyGapPx : 3;
   const pasteLabel = getLocale() === "en" ? "Paste" : "粘贴";
   const rows = useMemo(
-    () => (effCompact ? buildCompactRows(simLang, simSpSemiActive) : buildFullRows(simLang, pasteLabel)),
-    [effCompact, simLang, simSpSemiActive, pasteLabel],
+    () =>
+      effCompact
+        ? simSymPage
+          ? buildCompactSymbolRows(simSymPage, pasteLabel)
+          : buildCompactRows(simLang, simSpSemiActive)
+        : buildFullRows(simLang, pasteLabel),
+    [effCompact, simSymPage, simLang, simSpSemiActive, pasteLabel],
   );
 
   // Conditional .Row_IME mounting: 5-row keyboard at rest, grows UPWARD only when preedit/candidates exist (0px key shift!)
@@ -1106,6 +1122,7 @@ export function SimulatedOskPreview({
   };
 
   const collectAlphaFeedbackKeys = (panelEl: HTMLElement): FeedbackKey[] => {
+    if (simSymPage !== null) return [];
     const out: FeedbackKey[] = [];
     for (const node of Array.from(panelEl.querySelectorAll<HTMLElement>("[data-sim-key]"))) {
       const k = node.getAttribute("data-sim-key") || "";
@@ -1132,6 +1149,25 @@ export function SimulatedOskPreview({
 
   const handleSingleKeyTap = (k: string) => {
     if (!k) return;
+    if (k === "CompactSym123") {
+      simAsync.cancelTapPinyin();
+      const pending = stagedWord || (simLang === "zh" && tapPinyin ? simCands[0] || tapPinyin : "");
+      if (pending) {
+        setTypedText((prev) => appendCommittedWord(prev, pending));
+      }
+      clearActiveIme();
+      setShifted(false);
+      setSimSymPage("123");
+      return;
+    }
+    if (k === "CompactSymMore") {
+      setSimSymPage("sym2");
+      return;
+    }
+    if (k === "CompactSymABC") {
+      setSimSymPage(null);
+      return;
+    }
     if (k === "Globe") {
       toggleLanguage();
       return;
@@ -1177,7 +1213,14 @@ export function SimulatedOskPreview({
       }
       return;
     }
-    if (k === "Close" || k === "Tab" || k === "Sym" || k === "Left" || k === "Right" || k === "Paste") {
+    if (k === "Left" || k === "Right") {
+      const inputEl = hudInputWrapRef.current?.querySelector<HTMLInputElement>("input");
+      if (inputEl) {
+        applyClampedDomCursorStep(inputEl, k === "Left" ? -1 : 1, false);
+      }
+      return;
+    }
+    if (k === "Close" || k === "Tab" || k === "Sym" || k === "Paste") {
       return;
     }
 
@@ -1209,9 +1252,10 @@ export function SimulatedOskPreview({
       }
       const keyDef = rows.flat().find((item) => item.id === k);
       const baseGlyph = keyDef?.label || k;
-      const outChar = shifted && (keyDef?.subLabel || SHIFT_SYMBOL_MAP[baseGlyph] || SHIFT_SYMBOL_MAP[k])
-        ? (keyDef?.subLabel || SHIFT_SYMBOL_MAP[baseGlyph] || SHIFT_SYMBOL_MAP[k])
-        : baseGlyph;
+      const outChar =
+        !simSymPage && shifted && (keyDef?.subLabel || SHIFT_SYMBOL_MAP[baseGlyph] || SHIFT_SYMBOL_MAP[k])
+          ? (keyDef?.subLabel || SHIFT_SYMBOL_MAP[baseGlyph] || SHIFT_SYMBOL_MAP[k])
+          : baseGlyph;
 
       const pending = stagedWord || (simLang === "zh" && tapPinyin ? simCands[0] || tapPinyin : "");
       simAsync.cancelTapPinyin();
@@ -1376,7 +1420,7 @@ export function SimulatedOskPreview({
     sess.clientPts.push(nextPt);
 
     // Claim swipe ONLY when starting on [a-z] and exiting startKey by >= 0.52 * keyWidth (exact NativeTouchCapture parity!)
-    if (!sess.claimed && /^[a-z]$/.test(sess.startKey) && sess.startKeyRect) {
+    if (!simSymPage && !sess.claimed && /^[a-z]$/.test(sess.startKey) && sess.startKeyRect) {
       const sr = sess.startKeyRect;
       const hitNode = hitKeyNodeAtPoint(e.clientX, e.clientY);
       const hitId = hitNode?.getAttribute("data-sim-key") || "";
@@ -2215,7 +2259,7 @@ export function SimulatedOskPreview({
                         : k.label;
                   const displaySub = !shifted && k.subLabel ? k.subLabel : undefined;
                   const spHint =
-                    simLang === "zh" && !isUpper && simSpHintsActive && !k.meta && rIdx > 0
+                    !simSymPage && simLang === "zh" && !isUpper && simSpHintsActive && !k.meta && rIdx > 0
                       ? lookupShuangpinKeycapHint(simSpScheme, k.id)
                       : undefined;
                   const spInitText = spHint?.init;
@@ -2274,10 +2318,16 @@ export function SimulatedOskPreview({
                               ? pointerKeyFill
                               : isShiftActive
                                 ? rgbaString(theme.accentRgb, 0.34)
-                                : k.meta
-                                  ? metaKeyFill
-                                  : keyFill,
-                          borderColor: isTapPressed || isShiftActive ? theme.accentHex : keyBorder,
+                                : k.accent
+                                  ? rgbaString(theme.accentRgb, 0.2)
+                                  : k.meta
+                                    ? metaKeyFill
+                                    : keyFill,
+                          borderColor: isTapPressed || isShiftActive
+                            ? theme.accentHex
+                            : k.accent
+                              ? rgbaString(theme.accentRgb, 0.52)
+                              : keyBorder,
                           color: theme.keyTextHex,
                           fontSize: `${k.meta ? simModFontPx : rIdx === 0 ? simNumFontPx : simKeyFontPx}px`,
                           boxShadow: keyShadow,
