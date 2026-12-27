@@ -408,15 +408,13 @@ static void init_syllable_ltrie_for_mode(KbSylPhraseTrie* tr, int mode) {
 
     if (tr->shuangpin_mode != 0) {
         static const char kRowAdjPairs[][2] = {
-            /* Same-row horizontal neighbors */
             {'q','w'},{'w','e'},{'e','r'},{'r','t'},{'t','y'},{'y','u'},{'u','i'},{'i','o'},{'o','p'},
             {'a','s'},{'s','d'},{'d','f'},{'f','g'},{'g','h'},{'h','j'},{'j','k'},{'k','l'},
-            {'z','x'},{'x','c'},{'c','v'},{'v','b'},{'b','n'},{'n','m'},
-            /* Cross-row vertical/diagonal physical QWERTY neighbors */
-            {'q','a'},{'w','a'},{'w','s'},{'e','s'},{'e','d'},{'r','d'},{'r','f'},{'t','f'},{'t','g'},
-            {'y','g'},{'y','h'},{'u','h'},{'u','j'},{'i','j'},{'i','k'},{'o','k'},{'o','l'},{'p','l'},
-            {'a','z'},{'s','z'},{'s','x'},{'d','x'},{'d','c'},{'f','c'},{'f','v'},{'g','v'},{'g','b'},
-            {'h','b'},{'h','n'},{'j','n'},{'j','m'},{'k','m'}
+            {'z','x'},{'x','c'},{'c','v'},{'v','b'},{'b','n'},{'n','m'}
+        };
+        static const char kCrossRowFinalPairs[][2] = {
+            {'w','s'},{'e','d'},{'r','f'},{'t','g'},{'y','h'},{'u','h'},{'u','j'},{'i','j'},{'i','k'},{'o','l'},
+            {'s','x'},{'d','c'},{'f','v'},{'g','b'},{'h','n'},{'j','m'}
         };
         char sp_tbl[PT_MAX_SYLS][2];
         uint8_t sp_ok[PT_MAX_SYLS];
@@ -428,11 +426,22 @@ static void init_syllable_ltrie_for_mode(KbSylPhraseTrie* tr, int mode) {
             for (int j = 0; j < tr->n_syls; ++j) {
                 if (i == j || !sp_ok[j]) continue;
                 if (sp_tbl[i][0] == sp_tbl[j][0] && sp_tbl[i][1] != sp_tbl[j][1]) {
+                    int matched = 0;
                     for (size_t pk = 0; pk < sizeof(kRowAdjPairs) / sizeof(kRowAdjPairs[0]); ++pk) {
                         if ((sp_tbl[i][1] == kRowAdjPairs[pk][0] && sp_tbl[j][1] == kRowAdjPairs[pk][1]) ||
                             (sp_tbl[i][1] == kRowAdjPairs[pk][1] && sp_tbl[j][1] == kRowAdjPairs[pk][0])) {
                             add_elastic_peer(tr, i, j, 0.72f, 1u);
+                            matched = 1;
                             break;
+                        }
+                    }
+                    if (!matched) {
+                        for (size_t pk = 0; pk < sizeof(kCrossRowFinalPairs) / sizeof(kCrossRowFinalPairs[0]); ++pk) {
+                            if ((sp_tbl[i][1] == kCrossRowFinalPairs[pk][0] && sp_tbl[j][1] == kCrossRowFinalPairs[pk][1]) ||
+                                (sp_tbl[i][1] == kCrossRowFinalPairs[pk][1] && sp_tbl[j][1] == kCrossRowFinalPairs[pk][0])) {
+                                add_elastic_peer(tr, i, j, 1.04f, 1u);
+                                break;
+                            }
                         }
                     }
                 } else if (sp_tbl[i][1] == sp_tbl[j][1] && sp_tbl[i][0] != sp_tbl[j][0]) {
