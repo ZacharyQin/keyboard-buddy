@@ -1606,4 +1606,141 @@ export const kbLayoutUtilityStyles = `
   white-space: nowrap;
   overflow: hidden;
 }
+
+/* Self-contained Portal Confirm Modal overrides (defeats Steam GenericConfirmDialog & CSS-Loader Glance double-frame) */
+.kb-modal-pos .DialogContent._DialogLayout.kb-modal-shell,
+.DialogContent._DialogLayout.GenericConfirmDialog.kb-modal-shell,
+.DialogContent.GenericConfirmDialog.kb-modal-shell,
+.kb-modal-shell {
+  box-sizing: border-box !important;
+  width: auto !important;
+  max-width: min(444px, 90vw) !important;
+  min-width: 0px !important;
+  margin: auto !important;
+  padding: 0px !important;
+  border: 0px !important;
+  border-radius: 14px !important;
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  clip-path: none !important;
+  box-shadow: none !important;
+  overflow: visible !important;
+}
+.kb-modal-pos .DialogContent_InnerWidth,
+.kb-modal-shell .DialogContent_InnerWidth,
+.kb-modal-shell .DialogContent_InnerWidth > form {
+  box-sizing: border-box !important;
+  width: auto !important;
+  max-width: none !important;
+  min-width: 0px !important;
+  margin: 0px !important;
+  padding: 0px !important;
+  border: 0px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  overflow: visible !important;
+}
+.kb-modal-pos .ModalPosition_TopBar,
+.kb-modal-pos .ModalPosition_Dismiss {
+  display: none !important;
+}
+.kb-modal-shell .kb-modal-card {
+  box-sizing: border-box !important;
+  width: min(432px, 88vw) !important;
+  margin: 0px auto !important;
+  padding: 18px 20px !important;
+  border-radius: 14px !important;
+  background:
+    radial-gradient(300px 150px at 10% 0%, rgba(255, 107, 59, 0.14), transparent 70%),
+    linear-gradient(180deg, rgba(19, 27, 40, 0.96) 0%, rgba(11, 16, 24, 0.98) 100%) !important;
+  -webkit-backdrop-filter: blur(16px) !important;
+  backdrop-filter: blur(16px) !important;
+  border: 1px solid rgba(255, 107, 59, 0.42) !important;
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.09) !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 10px !important;
+  color: #eef3f8 !important;
+}
+.kb-modal-shell .kb-modal-cascade-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(255, 107, 59, 0.085);
+  border: 1px solid rgba(255, 107, 59, 0.28);
+}
+.kb-modal-shell .kb-modal-cascade-head {
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 800;
+  color: #ffc2ad;
+  letter-spacing: 0.02em;
+}
+.kb-modal-shell .kb-modal-cascade-list {
+  margin: 0px;
+  padding: 0px;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.kb-modal-shell .kb-modal-cascade-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 10.5px;
+  line-height: 15px;
+  color: #eef3f8;
+}
+.kb-modal-shell .kb-modal-cascade-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: #ff7a52;
+  margin-top: 5px;
+  flex-shrink: 0;
+}
+.kb-modal-shell .kb-modal-actions {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-end !important;
+  gap: 10px !important;
+  margin-top: 4px !important;
+}
+.kb-modal-shell .kb-modal-actions .kb-compact-button {
+  min-width: 82px !important;
+  min-height: 31px !important;
+  padding: 6px 14px !important;
+  border-radius: 9px !important;
+  font-size: 11.5px !important;
+}
+.kb-modal-shell .kb-modal-actions .kb-compact-button.kb-btn-default {
+  background: rgba(255, 255, 255, 0.07) !important;
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  color: #e4edf7 !important;
+  box-shadow: none !important;
+}
+.kb-modal-shell .kb-modal-actions .kb-compact-button.kb-btn-danger {
+  background: rgba(255, 107, 59, 0.16) !important;
+  border: 1px solid rgba(255, 107, 59, 0.46) !important;
+  color: #ffc2ad !important;
+  box-shadow: none !important;
+}
+.kb-modal-shell .kb-modal-actions .kb-compact-button.kb-btn-default:not(.disabled):is(.gpfocus, :focus-visible, :hover, :active) {
+  background: rgba(255, 255, 255, 0.15) !important;
+  border-color: rgba(123, 220, 197, 0.92) !important;
+  color: #ffffff !important;
+  box-shadow: 0 0 0 2px rgba(123, 220, 197, 0.44) !important;
+}
+.kb-modal-shell .kb-modal-actions .kb-compact-button.kb-btn-danger:not(.disabled):is(.gpfocus, :focus-visible, :hover, :active) {
+  background: rgba(255, 107, 59, 0.32) !important;
+  border-color: #ff8c69 !important;
+  color: #ffffff !important;
+  box-shadow: 0 0 0 2px rgba(255, 107, 59, 0.48) !important;
+}
 `;

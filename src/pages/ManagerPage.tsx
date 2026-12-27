@@ -5,7 +5,7 @@ import {
   FaAngleDoubleRight,
   FaMicrochip,
   FaChevronLeft,
-  FaFileAlt,
+  FaCog,
   FaHandPointer,
   FaKeyboard,
   FaMicrophone,
@@ -37,7 +37,7 @@ const destinations: Array<{ id: ManagerPageId; label: Parameters<typeof t>[0]; i
   { id: "swipe", label: "navSwipe", icon: FaHandPointer },
   { id: "voice", label: "navVoice", icon: FaMicrophone },
   { id: "appearance", label: "navAppearance", icon: FaPalette },
-  { id: "licenses", label: "navLicenses", icon: FaFileAlt },
+  { id: "licenses", label: "navLicenses", icon: FaCog },
 ];
 
 const pageTitle: Record<ManagerPageId, Parameters<typeof t>[0]> = {

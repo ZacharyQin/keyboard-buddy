@@ -215,21 +215,35 @@ async def import_local_bundle(host: HostContext, bundle_id: str, archive_path: s
 
 async def remove_bundle(host: HostContext, bundle_id: str) -> None:
     from .bundles import remove_bundle
+    from .feature_gates import is_core_lexicon_active
 
-    paths = host.paths()
-    remove_bundle(paths, bundle_id)
-    state = load_state(paths)
-    enabled_bundles = [item for item in (state.get("enabledBundles") or []) if item != bundle_id]
-    rm_updates: dict[str, Any] = {"enabledBundles": enabled_bundles}
-    if bundle_id == "swipe-en-lexicon":
-        rime_on = bool(state.get("enabled")) and paths.librime_so.is_file() and (paths.rime_user_dir / "build" / "default.yaml").is_file()
-        if not rime_on and state.get("swipeEnabled"):
-            rm_updates["swipeEnabled"] = False
-    save_state(paths, rm_updates)
-    await host.reconcile_ibus(
-        paths,
-        force_restart=bundle_id in ("voice-zh-offline", "swipe-ctc-encoder"),
-    )
+    async with host.lock():
+        paths = host.paths()
+        remove_bundle(paths, bundle_id)
+        state = load_state(paths)
+        enabled_bundles = [
+            str(item)
+            for item in (state.get("enabledBundles") or [])
+            if isinstance(item, str) and item != bundle_id
+        ]
+        rm_updates: dict[str, Any] = {"enabledBundles": enabled_bundles}
+        if bundle_id == "swipe-en-lexicon":
+            if not is_core_lexicon_active(paths, state) and state.get("swipeEnabled"):
+                rm_updates["swipeEnabled"] = False
+        elif bundle_id == "voice-zh-offline":
+            voice_raw = dict(state.get("voice") or {}) if isinstance(state.get("voice"), dict) else {}
+            cur_mode = str(voice_raw.get("mode") or "local").strip()
+            if cur_mode not in ("local", "online"):
+                cur_mode = "local"
+            if cur_mode == "local":
+                voice_raw["enabled"] = False
+                rm_updates["voice"] = voice_raw
+        save_state(paths, rm_updates)
+        await host.notify_core_reload(paths)
+        await host.reconcile_ibus(
+            paths,
+            force_restart=bundle_id in ("voice-zh-offline", "swipe-ctc-encoder"),
+        )
 
 
 async def set_swipe_config(

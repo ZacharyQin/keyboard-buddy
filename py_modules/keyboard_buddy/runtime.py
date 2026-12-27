@@ -217,3 +217,46 @@ def remove_runtime(paths: KBPaths) -> None:
     import shutil
     if paths.runtime_dir.exists():
         shutil.rmtree(paths.runtime_dir)
+
+
+def remove_rime_core_and_repos(paths: KBPaths) -> None:
+    """Uninstall librime runtime, installed Rime repositories, and compiled rime-user workspace while preserving custom_phrase.txt."""
+    import shutil
+
+    if paths.runtime_dir.exists() or paths.runtime_dir.is_symlink():
+        if paths.runtime_dir.is_symlink() or not paths.runtime_dir.is_dir():
+            paths.runtime_dir.unlink()
+        else:
+            shutil.rmtree(paths.runtime_dir)
+
+    if paths.repos_dir.exists() or paths.repos_dir.is_symlink():
+        if paths.repos_dir.is_symlink() or not paths.repos_dir.is_dir():
+            paths.repos_dir.unlink()
+        else:
+            shutil.rmtree(paths.repos_dir)
+
+    if paths.repos_state_file.exists() or paths.repos_state_file.is_symlink():
+        paths.repos_state_file.unlink(missing_ok=True)
+
+    if paths.rime_user_dir.is_dir() and not paths.rime_user_dir.is_symlink():
+        for entry in list(paths.rime_user_dir.iterdir()):
+            if entry.name in ("custom_phrase.txt", "installation.yaml", "user.yaml") or entry.name.endswith(".userdb"):
+                continue
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(entry)
+
+    if paths.cache_dir.is_dir() and not paths.cache_dir.is_symlink():
+        for entry in list(paths.cache_dir.iterdir()):
+            name = entry.name
+            if (
+                (name.startswith("pinyin-ptrie-") and name.endswith(".bin"))
+                or (name.startswith("rime-embedded-en-") and name.endswith(".json"))
+                or (name.startswith("pinyin-swipe-skeletons-") and name.endswith(".json"))
+                or name == "pinyin-swipe-lexicon.json"
+            ):
+                if entry.is_symlink() or not entry.is_dir():
+                    entry.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(entry)

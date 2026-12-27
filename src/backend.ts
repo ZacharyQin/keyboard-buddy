@@ -31,6 +31,7 @@ export const bootstrapCoreEngine = callable<[repo_id?: string], PluginState>("bo
 export const installRuntime = callable<[custom_url?: string, custom_sha256?: string], PluginState>("install_runtime");
 export const importLocalRuntime = callable<[archive_path: string], PluginState>("import_local_runtime");
 export const removeRuntimeBundle = callable<[], PluginState>("remove_runtime_bundle");
+export const removeRimeCoreAssets = callable<[], PluginState>("remove_rime_core_assets");
 export const installAndActivateRepo = callable<[repo_id: string], PluginState>("install_and_activate_repo");
 export const activateRepo = callable<[repo_id: string, enabled?: boolean], PluginState>("activate_repo");
 export const updateRepo = callable<[repo_id: string], PluginState>("update_repo");

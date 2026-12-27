@@ -34,7 +34,7 @@ import {
   RimeWorkspaceIcon,
 } from "../FeatureIcons";
 import { t } from "../i18n";
-import { canConfigureLexiconAssets, formatCompactSize, isCoreEngineReady } from "../oskState";
+import { canConfigureLexiconAssets, computeAssetUninstallPlan, formatCompactSize, isCoreEngineReady } from "../oskState";
 import type { PhraseItem, PluginState, RepoItem } from "../types";
 
 export function RepositoriesPage({
@@ -496,6 +496,7 @@ export function RepositoriesPage({
                       confirmDestructive({
                         title: t("runtimeRemoveTitle"),
                         description: t("runtimeRemoveDesc"),
+                        cascadeItems: computeAssetUninstallPlan(state, "rime-runtime-only").cascadeKeys.map((k) => t(k)),
                         okText: t("runtimeRemove"),
                         cancelText: t("commonCancel"),
                         onConfirm: () => runTracked("remove-runtime", () => removeRuntimeBundle()),

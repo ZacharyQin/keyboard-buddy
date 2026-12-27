@@ -190,3 +190,95 @@ export function resolveAppearanceLocks(cfg?: Partial<AppearanceConfig> | null): 
     wallpaperGroupLocked: !enabled || !hasWallpaper,
   };
 }
+
+export type UninstallableAssetId =
+  | "voice-zh-offline"
+  | "swipe-ctc-encoder"
+  | "swipe-en-lexicon"
+  | "rime-core"
+  | "rime-runtime-only";
+
+export interface AssetUninstallPlan {
+  readonly assetId: UninstallableAssetId;
+  readonly installed: boolean;
+  readonly cascadeKeys: readonly (
+    | "storageAssetVoiceCascadePause"
+    | "storageAssetVoiceCascadeOnlineReady"
+    | "storageAssetVoiceCascadeKeepOnline"
+    | "storageAssetCtcCascadeFallback"
+    | "storageAssetEnSwipeCascadeDisableAll"
+    | "storageAssetEnSwipeCascadeKeepZh"
+    | "storageAssetRimeCoreCascadeBase"
+    | "storageAssetRimeCoreCascadeSwipeOff"
+    | "storageAssetRimeCoreCascadeKeepEnSwipe"
+    | "storageAssetRimeRuntimeOnlyCascadeBase"
+  )[];
+}
+
+/** Computes whether an uninstallable heavy asset is installed and the exact localized cascade keys shown in confirmDestructive. */
+export function computeAssetUninstallPlan(
+  state: PluginState | null | undefined,
+  assetId: UninstallableAssetId,
+): AssetUninstallPlan {
+  const bundles = state?.bundles || [];
+  const voiceBundle = bundles.find((b) => b.id === "voice-zh-offline");
+  const ctcBundle = bundles.find((b) => b.id === "swipe-ctc-encoder");
+  const enBundle = bundles.find((b) => b.id === "swipe-en-lexicon");
+
+  if (assetId === "voice-zh-offline") {
+    const installed = Boolean(state?.voice?.offlineInstalled ?? voiceBundle?.installed);
+    const mode = resolveVoiceMode(state);
+    const onlineReady = isOnlineVoiceConfigured(state);
+    const key =
+      mode === "local"
+        ? onlineReady
+          ? "storageAssetVoiceCascadeOnlineReady"
+          : "storageAssetVoiceCascadePause"
+        : "storageAssetVoiceCascadeKeepOnline";
+    return { assetId, installed, cascadeKeys: [key] };
+  }
+
+  if (assetId === "swipe-ctc-encoder") {
+    const installed = Boolean(ctcBundle?.installed ?? state?.swipe?.ctcEncoderInstalled);
+    return {
+      assetId,
+      installed,
+      cascadeKeys: ["storageAssetCtcCascadeFallback"],
+    };
+  }
+
+  if (assetId === "swipe-en-lexicon") {
+    const installed = Boolean(enBundle?.installed ?? state?.swipe?.enLexiconInstalled);
+    const rimeActive = isCoreLexiconActive(state);
+    return {
+      assetId,
+      installed,
+      cascadeKeys: [
+        rimeActive ? "storageAssetEnSwipeCascadeKeepZh" : "storageAssetEnSwipeCascadeDisableAll",
+      ],
+    };
+  }
+
+  if (assetId === "rime-runtime-only") {
+    const installed = Boolean(state?.runtime?.installed);
+    const enActive = isEnglishSwipeLexiconActive(state);
+    return {
+      assetId,
+      installed,
+      cascadeKeys: enActive
+        ? ["storageAssetRimeRuntimeOnlyCascadeBase", "storageAssetRimeCoreCascadeKeepEnSwipe"]
+        : ["storageAssetRimeRuntimeOnlyCascadeBase", "storageAssetRimeCoreCascadeSwipeOff"],
+    };
+  }
+
+  const anyRepoInstalled = Boolean(state?.repositories?.some((r) => r.installed));
+  const installed = Boolean(state?.runtime?.installed || anyRepoInstalled || state?.deployed);
+  const enActive = isEnglishSwipeLexiconActive(state);
+  return {
+    assetId: "rime-core",
+    installed,
+    cascadeKeys: enActive
+      ? ["storageAssetRimeCoreCascadeBase", "storageAssetRimeCoreCascadeKeepEnSwipe"]
+      : ["storageAssetRimeCoreCascadeBase", "storageAssetRimeCoreCascadeSwipeOff"],
+  };
+}

@@ -472,19 +472,24 @@ export function TextInputField({
   );
 }
 
-function KbConfirmDialog({
+export interface ConfirmDestructiveOptions {
+  title: string;
+  description: string;
+  cascadeItems?: readonly string[];
+  okText: string;
+  cancelText: string;
+  onConfirm: () => void;
+}
+
+export function KbConfirmDialog({
   title,
   description,
+  cascadeItems,
   okText,
   cancelText,
   onConfirm,
   closeModal,
-}: {
-  title: string;
-  description: string;
-  okText: string;
-  cancelText: string;
-  onConfirm: () => void;
+}: ConfirmDestructiveOptions & {
   closeModal?: () => void;
 }) {
   const dismiss = () => closeModal?.();
@@ -492,18 +497,42 @@ function KbConfirmDialog({
     onConfirm();
     closeModal?.();
   };
+  const validCascades = (cascadeItems || []).filter((item) => Boolean(item && item.trim()));
   return (
-    <ModalRoot onCancel={dismiss} closeModal={dismiss} bHideCloseIcon className="kb-modal-shell">
+    <ModalRoot
+      onCancel={dismiss}
+      closeModal={dismiss}
+      bHideCloseIcon
+      className="kb-modal-shell"
+      modalClassName="kb-modal-pos"
+    >
       <KeyboardBuddyStyles />
       <div className="kb-modal-card" role="alertdialog" aria-label={title}>
         <span className="kb-modal-badge">{t("appName")}</span>
         <div className="kb-modal-title">{title}</div>
         <div className="kb-modal-desc">{description}</div>
-        <Focusable className="kb-modal-actions" flow-children="row">
-          <ActionButton onClick={dismiss} ariaLabel={cancelText}>
+        {validCascades.length > 0 && (
+          <div className="kb-modal-cascade-box">
+            <div className="kb-modal-cascade-head">{t("confirmCascadeHeader")}</div>
+            <ul className="kb-modal-cascade-list">
+              {validCascades.map((line) => (
+                <li className="kb-modal-cascade-item" key={line}>
+                  <span className="kb-modal-cascade-dot" aria-hidden="true" />
+                  <span>{line}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        <Focusable
+          className="kb-modal-actions"
+          flow-children="row"
+          navEntryPreferPosition={NavEntryPositionPreferences.FIRST}
+        >
+          <ActionButton onClick={dismiss} ariaLabel={cancelText} description={cancelText}>
             {cancelText}
           </ActionButton>
-          <ActionButton variant="danger" onClick={accept} ariaLabel={okText}>
+          <ActionButton variant="danger" onClick={accept} ariaLabel={okText} description={okText}>
             {okText}
           </ActionButton>
         </Focusable>
@@ -515,20 +544,16 @@ function KbConfirmDialog({
 export function confirmDestructive({
   title,
   description,
+  cascadeItems,
   okText,
   cancelText,
   onConfirm,
-}: {
-  title: string;
-  description: string;
-  okText: string;
-  cancelText: string;
-  onConfirm: () => void;
-}) {
+}: ConfirmDestructiveOptions) {
   showModal(
     <KbConfirmDialog
       title={title}
       description={description}
+      cascadeItems={cascadeItems}
       okText={okText}
       cancelText={cancelText}
       onConfirm={onConfirm}

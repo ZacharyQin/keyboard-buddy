@@ -25,6 +25,7 @@ export const LiveKbRpcLayer = Layer.succeed(KbRpc, {
   installRuntime: (url, sha) => wrapRpc("install_runtime", () => backend.installRuntime(url, sha)),
   importLocalRuntime: (p) => wrapRpc("import_local_runtime", () => backend.importLocalRuntime(p)),
   removeRuntimeBundle: () => wrapRpc("remove_runtime_bundle", () => backend.removeRuntimeBundle()),
+  removeRimeCoreAssets: () => wrapRpc("remove_rime_core_assets", () => backend.removeRimeCoreAssets()),
   installAndActivateRepo: (id) => wrapRpc("install_and_activate_repo", () => backend.installAndActivateRepo(id)),
   activateRepo: (id, en) => wrapRpc("activate_repo", () => backend.activateRepo(id, en)),
   updateRepo: (id) => wrapRpc("update_repo", () => backend.updateRepo(id)),

@@ -353,3 +353,136 @@ test("Enhancement dict-addon catalog covers daily trending, Steam Deck tech, loc
     assert.ok(iconsSrc.includes(`repoId === "${id}"`), `FeatureIcons.tsx must render dedicated glyph for ${id}`);
   }
 });
+
+
+test("Settings page rename, default-collapsed licenses, installed asset uninstall plans, and self-contained portal modal styles", async () => {
+  const { computeAssetUninstallPlan } = await import("../src/oskState.ts");
+  const { kbCoreStyles, kbLayoutUtilityStyles, kbStyles } = await import("../src/styles/index.ts");
+
+  // 1. Core stylesheet remains strictly 52,162 bytes without 1px drift
+  assert.equal(kbCoreStyles.length, 52162);
+
+  // 2. Nav & page title renamed to Settings / 设置 with FaCog icon
+  const zh = fs.readFileSync(path.join(rootDir, "src/locales/zh-cn.ts"), "utf8");
+  const en = fs.readFileSync(path.join(rootDir, "src/locales/en.ts"), "utf8");
+  const mgr = fs.readFileSync(path.join(rootDir, "src/pages/ManagerPage.tsx"), "utf8");
+  assert.match(zh, /navLicenses:\s*"设置"/);
+  assert.match(zh, /pageLicensesTitle:\s*"设置"/);
+  assert.match(en, /navLicenses:\s*"Settings"/);
+  assert.match(en, /pageLicensesTitle:\s*"Settings"/);
+  assert.match(mgr, /\{\s*id:\s*"licenses",\s*label:\s*"navLicenses",\s*icon:\s*FaCog\s*\}/);
+  assert.doesNotMatch(mgr, /FaFileAlt/);
+
+  // 3. Open-source license cards default-collapsed behind showLicenses = false toggle on Settings page
+  const licPage = fs.readFileSync(path.join(rootDir, "src/pages/LicensesPage.tsx"), "utf8");
+  assert.match(licPage, /const\s*\[showLicenses,\s*setShowLicenses\]\s*=\s*useState\(false\)/);
+  assert.match(licPage, /licensesSectionToggleShow/);
+  assert.match(licPage, /licensesSectionToggleHide/);
+  assert.match(licPage, /\{showLicenses\s*&&\s*\(/);
+  assert.match(licPage, /<StorageUsagePanel\s+state=\{state\}\s+runAction=\{runAction\}\s*\/>/);
+
+  // 4. KbConfirmDialog mounts self-contained <KeyboardBuddyStyles />, modalClassName="kb-modal-pos", cascade list, and neutralizes Steam GenericConfirmDialog & CSS-Loader Glance double-frame
+  const compSrc = fs.readFileSync(path.join(rootDir, "src/components.tsx"), "utf8");
+  assert.match(compSrc, /modalClassName="kb-modal-pos"/);
+  assert.match(compSrc, /<KeyboardBuddyStyles\s*\/>/);
+  assert.match(compSrc, /kb-modal-cascade-box/);
+  assert.match(compSrc, /confirmCascadeHeader/);
+  assert.match(kbLayoutUtilityStyles, /\.kb-modal-pos\s+\.DialogContent\._DialogLayout\.kb-modal-shell/);
+  assert.match(kbLayoutUtilityStyles, /\.DialogContent\._DialogLayout\.GenericConfirmDialog\.kb-modal-shell/);
+  assert.match(kbLayoutUtilityStyles, /clip-path:\s*none\s*!important/);
+  assert.match(kbStyles, /\.kb-modal-shell\s+\.kb-modal-actions\s+\.kb-compact-button\.kb-btn-danger/);
+
+  // 5. StorageUsagePanel renders uninstall tiles only for installed assets and passes cascadeItems into confirmDestructive
+  const maintSrc = fs.readFileSync(path.join(rootDir, "src/pages/MaintenancePanels.tsx"), "utf8");
+  assert.match(maintSrc, /computeAssetUninstallPlan/);
+  assert.match(maintSrc, /removeRimeCoreAssets/);
+  assert.match(maintSrc, /cascadeItems:\s*item\.cascadeLines/);
+
+  // 6. Pure cascade plan truth-table verification across all 4 heavy assets
+  const baseState = {
+    enabled: true,
+    activeRepoId: "rime-ice",
+    activeSchema: "rime_ice",
+    deployed: true,
+    runtime: { installed: true, librimeVersion: "1.19.0" },
+    repositories: [{ id: "rime-ice", kind: "schema-pack", installed: true, active: true }],
+    bundles: [
+      { id: "voice-zh-offline", installed: true, enabled: true },
+      { id: "swipe-ctc-encoder", installed: true, enabled: true },
+      { id: "swipe-en-lexicon", installed: true, enabled: true },
+    ],
+    swipe: {
+      enabled: true,
+      touchEnabled: true,
+      padsEnabled: true,
+      trailEnabled: true,
+      enLexiconInstalled: true,
+      enLexiconEnabled: true,
+      ctcEncoderInstalled: true,
+      ctcEncoderEnabled: true,
+    },
+    voice: {
+      enabled: true,
+      mode: "local",
+      offlineInstalled: true,
+      provider: "openai_compat",
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-4o-mini-transcribe",
+      language: "zh",
+      holdKey: "SwitchKeys_Layout",
+      physicalShortcut: "both",
+      waveformEnabled: true,
+      hasApiKey: false,
+      apiKeyPreview: "",
+    },
+    shuangpin: { enabled: true, scheme: "flypy", keycapHints: true },
+  };
+
+  // 6a. Offline voice pack: local mode + no API key -> warns Voice Input will pause
+  const voiceLocalNoKey = computeAssetUninstallPlan(baseState, "voice-zh-offline");
+  assert.equal(voiceLocalNoKey.installed, true);
+  assert.deepEqual(voiceLocalNoKey.cascadeKeys, ["storageAssetVoiceCascadePause"]);
+
+  // 6b. Offline voice pack: online mode -> keeps online service active
+  const voiceOnline = computeAssetUninstallPlan(
+    { ...baseState, voice: { ...baseState.voice, mode: "online", hasApiKey: true } },
+    "voice-zh-offline",
+  );
+  assert.deepEqual(voiceOnline.cascadeKeys, ["storageAssetVoiceCascadeKeepOnline"]);
+
+  // 6c. Neural CTC encoder -> falls back to built-in geometric kinematic decoder
+  const ctcPlan = computeAssetUninstallPlan(baseState, "swipe-ctc-encoder");
+  assert.equal(ctcPlan.installed, true);
+  assert.deepEqual(ctcPlan.cascadeKeys, ["storageAssetCtcCascadeFallback"]);
+
+  // 6d. English swipe lexicon when Rime is active -> keeps Chinese Pinyin swipe
+  const enWithRime = computeAssetUninstallPlan(baseState, "swipe-en-lexicon");
+  assert.equal(enWithRime.installed, true);
+  assert.deepEqual(enWithRime.cascadeKeys, ["storageAssetEnSwipeCascadeKeepZh"]);
+
+  // 6e. English swipe lexicon when Rime is OFF -> disables Swipe master switch + pads/touch
+  const enWithoutRime = computeAssetUninstallPlan({ ...baseState, enabled: false }, "swipe-en-lexicon");
+  assert.deepEqual(enWithoutRime.cascadeKeys, ["storageAssetEnSwipeCascadeDisableAll"]);
+
+  // 6f. Rime core + repos when English swipe lexicon is active -> turns off Rime + Shuangpin + Keycap hints, keeps EN swipe
+  const rimeWithEn = computeAssetUninstallPlan(baseState, "rime-core");
+  assert.equal(rimeWithEn.installed, true);
+  assert.deepEqual(rimeWithEn.cascadeKeys, [
+    "storageAssetRimeCoreCascadeBase",
+    "storageAssetRimeCoreCascadeKeepEnSwipe",
+  ]);
+
+  // 6g. Rime core + repos when English swipe lexicon is NOT enabled -> also turns off Swipe Input!
+  const rimeWithoutEn = computeAssetUninstallPlan(
+    {
+      ...baseState,
+      bundles: baseState.bundles.map((b) => (b.id === "swipe-en-lexicon" ? { ...b, enabled: false } : b)),
+      swipe: { ...baseState.swipe, enLexiconEnabled: false },
+    },
+    "rime-core",
+  );
+  assert.deepEqual(rimeWithoutEn.cascadeKeys, [
+    "storageAssetRimeCoreCascadeBase",
+    "storageAssetRimeCoreCascadeSwipeOff",
+  ]);
+});

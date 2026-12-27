@@ -93,15 +93,50 @@ async def import_local_runtime(host: HostContext, archive_path: str) -> None:
             raise
 
 
+def _build_rime_disable_cascade(paths: Any, st: dict[str, Any], clear_repos: bool) -> dict[str, Any]:
+    from .feature_gates import is_en_swipe_lexicon_active
+
+    sp_raw = st.get("shuangpin")
+    sp_next = dict(sp_raw) if isinstance(sp_raw, dict) else {}
+    sp_next["enabled"] = False
+    sp_next["keycapHints"] = False
+
+    updates: dict[str, Any] = {
+        "enabled": False,
+        "shuangpin": sp_next,
+        "reloadEpoch": int(st.get("reloadEpoch") or 0) + 1,
+    }
+    if clear_repos:
+        updates["activeRepoId"] = None
+        updates["activeSchema"] = "rime_ice"
+        updates["enabledAddons"] = []
+    if not is_en_swipe_lexicon_active(paths, st) and st.get("swipeEnabled"):
+        updates["swipeEnabled"] = False
+    return updates
+
+
 async def remove_runtime_bundle(host: HostContext) -> None:
     from .runtime import remove_runtime
 
-    paths = host.paths()
-    st = load_state(paths)
-    if st.get("enabled"):
-        save_state(paths, {"enabled": False})
+    async with host.lock():
+        paths = host.paths()
+        st = load_state(paths)
+        await host.pause_core_before_rime_deploy(paths)
+        await run_ephemeral_worker(remove_runtime, paths)
+        save_state(paths, _build_rime_disable_cascade(paths, st, clear_repos=False))
         await host.reconcile_ibus(paths, force_restart=True)
-    await run_ephemeral_worker(remove_runtime, paths)
+
+
+async def remove_rime_core_assets(host: HostContext) -> None:
+    from .runtime import remove_rime_core_and_repos
+
+    async with host.lock():
+        paths = host.paths()
+        st = load_state(paths)
+        await host.pause_core_before_rime_deploy(paths)
+        await run_ephemeral_worker(remove_rime_core_and_repos, paths)
+        save_state(paths, _build_rime_disable_cascade(paths, st, clear_repos=True))
+        await host.reconcile_ibus(paths, force_restart=True)
 
 
 async def bootstrap_core_engine(host: HostContext, repo_id: str = "rime-ice") -> None:

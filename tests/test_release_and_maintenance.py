@@ -157,5 +157,148 @@ class TestReleaseAndMaintenance(unittest.TestCase):
         asyncio.run(scenario())
 
 
+    def test_settings_asset_uninstaller_cascades_and_preserves_custom_phrases(self) -> None:
+        from unittest.mock import AsyncMock, patch
+        from keyboard_buddy.paths import load_state, save_state
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp) / "kb-data"
+                plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+                paths = plugin._host.paths()
+
+                # 1) Offline Voice Pack uninstall in local mode without API key -> disables voice.enabled & notifies reload_state
+                vdir = paths.bundles_dir / "voice-zh-offline"
+                (vdir / "paraformer").mkdir(parents=True, exist_ok=True)
+                for rel in (
+                    "libonnxruntime.so",
+                    "firered_stream_vad.aicv",
+                    "lexicon.aicl",
+                    "bert_mlm.aicb",
+                    "firered_punc.aicb",
+                    "paraformer/model.int8.ort",
+                    "paraformer/tokens.txt",
+                ):
+                    (vdir / rel).write_bytes(b"stub")
+                save_state(
+                    paths,
+                    {
+                        "enabledBundles": ["voice-zh-offline", "swipe-ctc-encoder", "swipe-en-lexicon"],
+                        "voice": {"enabled": True, "mode": "local"},
+                    },
+                )
+                with patch.object(plugin._host, "notify_core_reload", new=AsyncMock()) as mock_reload:
+                    st_after_voice = await plugin.remove_bundle("voice-zh-offline")
+                    self.assertGreaterEqual(mock_reload.await_count, 1)
+                self.assertFalse(vdir.exists())
+                self.assertNotIn("voice-zh-offline", load_state(paths)["enabledBundles"])
+                self.assertFalse(st_after_voice["voice"]["offlineInstalled"])
+                self.assertFalse(st_after_voice["voice"]["enabled"])
+
+                # 2) Neural CTC Encoder uninstall -> removes bundle, removes from enabledBundles, notifies reload_state, falls back cleanly
+                ctc_dir = paths.bundles_dir / "swipe-ctc-encoder"
+                ctc_dir.mkdir(parents=True, exist_ok=True)
+                (ctc_dir / "libkb_swipe_ctc.so").write_bytes(b"ctc-stub")
+                with patch.object(plugin._host, "notify_core_reload", new=AsyncMock()) as mock_reload_ctc:
+                    st_after_ctc = await plugin.remove_bundle("swipe-ctc-encoder")
+                    self.assertGreaterEqual(mock_reload_ctc.await_count, 1)
+                self.assertFalse(ctc_dir.exists())
+                self.assertNotIn("swipe-ctc-encoder", load_state(paths)["enabledBundles"])
+                self.assertFalse(st_after_ctc["swipe"]["ctcEncoderInstalled"])
+                self.assertFalse(st_after_ctc["swipe"]["ctcEncoderEnabled"])
+
+                # 3) English Swipe Lexicon uninstall:
+                # 3a) When Rime Chinese engine is active -> keeps swipeEnabled = True, disables enLexiconEnabled
+                paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                paths.librime_so.write_bytes(b"\x7fELFmock")
+                (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
+                (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list: []\n", encoding="utf-8")
+                en_dir = paths.bundles_dir / "swipe-en-lexicon"
+                en_dir.mkdir(parents=True, exist_ok=True)
+                (en_dir / "en.json").write_text('{"version":"v1","entries":[["deck",10]]}', encoding="utf-8")
+                save_state(
+                    paths,
+                    {
+                        "enabled": True,
+                        "activeRepoId": "rime-ice",
+                        "swipeEnabled": True,
+                        "enabledBundles": ["swipe-en-lexicon"],
+                    },
+                )
+                st_en_rime_on = await plugin.remove_bundle("swipe-en-lexicon")
+                self.assertFalse(en_dir.exists())
+                self.assertFalse(st_en_rime_on["swipe"]["enLexiconEnabled"])
+                self.assertTrue(st_en_rime_on["swipe"]["enabled"], "Chinese Rime active must keep swipeEnabled True")
+
+                # 3b) When Rime Chinese engine is OFF -> deleting English Swipe Lexicon cascades swipeEnabled = False
+                en_dir.mkdir(parents=True, exist_ok=True)
+                (en_dir / "en.json").write_text('{"version":"v1","entries":[["deck",10]]}', encoding="utf-8")
+                save_state(
+                    paths,
+                    {
+                        "enabled": False,
+                        "swipeEnabled": True,
+                        "enabledBundles": ["swipe-en-lexicon"],
+                    },
+                )
+                st_en_rime_off = await plugin.remove_bundle("swipe-en-lexicon")
+                self.assertFalse(st_en_rime_off["swipe"]["enLexiconEnabled"])
+                self.assertFalse(st_en_rime_off["swipe"]["enabled"], "No active lexicon must cascade swipeEnabled False")
+
+                # 4) Rime Core Runtime + Installed Repos 1-click uninstall ->
+                #    deletes runtime/, repos/, rime-user/build/, preserves custom_phrase.txt,
+                #    and atomically cascades enabled=False, shuangpin.enabled=False, shuangpin.keycapHints=False, swipeEnabled=False!
+                paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                paths.librime_so.write_bytes(b"\x7fELFmock")
+                (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
+                (paths.repos_dir / "rime-ice" / "rime_ice.schema.yaml").write_text("schema:\n", encoding="utf-8")
+                paths.repos_state_file.write_text('{"rime-ice":{"installedAt":1}}', encoding="utf-8")
+                (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
+                (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list: []\n", encoding="utf-8")
+                paths.cache_dir.mkdir(parents=True, exist_ok=True)
+                paths.ptrie_cache_file.write_bytes(b"KBPTmock")
+                paths.custom_phrase_file.write_text("保留短语\tblsy\t100000\n", encoding="utf-8")
+                save_state(
+                    paths,
+                    {
+                        "enabled": True,
+                        "activeRepoId": "rime-ice",
+                        "activeSchema": "double_pinyin_flypy",
+                        "enabledAddons": ["mw2fcitx-moegirl"],
+                        "swipeEnabled": True,
+                        "enabledBundles": [],
+                        "shuangpin": {"enabled": True, "scheme": "flypy", "keycapHints": True, "keycapHintsPref": True},
+                    },
+                )
+
+                st_after_rime = await plugin.remove_rime_core_assets()
+                self.assertFalse(paths.runtime_dir.exists())
+                self.assertFalse(paths.repos_dir.exists())
+                self.assertFalse(paths.repos_state_file.exists())
+                self.assertFalse((paths.rime_user_dir / "build").exists())
+                self.assertFalse(paths.ptrie_cache_file.exists())
+                # custom_phrase.txt MUST remain intact!
+                self.assertTrue(paths.custom_phrase_file.is_file())
+                self.assertIn("保留短语", paths.custom_phrase_file.read_text(encoding="utf-8"))
+
+                raw_disk_state = load_state(paths)
+                self.assertFalse(raw_disk_state["enabled"])
+                self.assertIsNone(raw_disk_state["activeRepoId"])
+                self.assertEqual(raw_disk_state["enabledAddons"], [])
+                self.assertFalse(raw_disk_state["shuangpin"]["enabled"])
+                self.assertFalse(raw_disk_state["shuangpin"]["keycapHints"])
+                self.assertFalse(raw_disk_state["swipeEnabled"])
+
+                self.assertFalse(st_after_rime["enabled"])
+                self.assertFalse(st_after_rime["deployed"])
+                self.assertFalse(st_after_rime["runtime"]["installed"])
+                self.assertFalse(st_after_rime["shuangpin"]["enabled"])
+                self.assertFalse(st_after_rime["shuangpin"]["keycapHints"])
+                self.assertFalse(st_after_rime["swipe"]["enabled"])
+                self.assertEqual(st_after_rime["phraseCount"], 1)
+
+        asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     unittest.main()

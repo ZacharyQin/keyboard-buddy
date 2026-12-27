@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { FaTrashAlt } from "react-icons/fa";
 import {
   checkForUpdates,
   clearStorageCategory,
@@ -8,18 +9,35 @@ import {
   getUpdateStatus,
   installUpdate,
   prepareNativeInstall,
+  removeBundle,
+  removeRimeCoreAssets,
   restartPluginLoader,
   startDiagnosticShare,
   stopDiagnosticShare,
 } from "../backend";
-import { ActionButton, Card, ErrorBanner, FocusGrid, StatusPill } from "../components";
+import { ActionButton, Card, confirmDestructive, ErrorBanner, FocusGrid, StatusPill } from "../components";
+import {
+  EnglishLexiconIcon,
+  NeuralEncoderIcon,
+  OfflineVoiceEngineIcon,
+  RimeRuntimeChipIcon,
+} from "../FeatureIcons";
 import { getLocale, t, useLocale } from "../i18n";
 import type { MessageKey } from "../locales/en";
+import {
+  computeAssetUninstallPlan,
+  isCoreLexiconActive,
+  isEnglishSwipeLexiconActive,
+  isSwipeCtcEffectivelyActive,
+  isVoiceEffectivelyActive,
+  type UninstallableAssetId,
+} from "../oskState";
 import { encodeQrMatrix, qrToSvgPath } from "../qr/qrCode";
 import type {
   DiagnosticExportPayload,
   DiagnosticShareState,
   FrontendErrorEntry,
+  PluginState,
   StorageCategoryId,
   StorageUsagePayload,
   UpdateStatusPayload,
@@ -223,9 +241,16 @@ export function UpdatePanel() {
   );
 }
 
-export function StorageUsagePanel() {
+export function StorageUsagePanel({
+  state,
+  runAction,
+}: {
+  state?: PluginState | null;
+  runAction?: (action: () => Promise<PluginState | void>) => Promise<void>;
+} = {}) {
   const [usage, setUsage] = useState<StorageUsagePayload | null>(null);
   const [busy, setBusy] = useState(false);
+  const [uninstallingId, setUninstallingId] = useState<UninstallableAssetId | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -240,10 +265,18 @@ export function StorageUsagePanel() {
 
   useEffect(() => {
     void refresh();
-  }, []);
+  }, [
+    state?.enabled,
+    state?.deployed,
+    state?.activeRepoId,
+    state?.runtime?.installed,
+    state?.voice?.offlineInstalled,
+    state?.swipe?.enLexiconInstalled,
+    state?.swipe?.ctcEncoderInstalled,
+  ]);
 
   const handleClear = async (category: string) => {
-    if (busy) return;
+    if (busy || uninstallingId) return;
     setBusy(true);
     setError(null);
     setMessage(null);
@@ -263,10 +296,116 @@ export function StorageUsagePanel() {
     }
   };
 
+  const executeUninstall = async (assetId: UninstallableAssetId) => {
+    if (busy || uninstallingId) return;
+    setUninstallingId(assetId);
+    setError(null);
+    setMessage(null);
+    try {
+      const action =
+        assetId === "rime-core"
+          ? () => removeRimeCoreAssets()
+          : () => removeBundle(assetId);
+      if (runAction) {
+        await runAction(action);
+      } else {
+        await action();
+      }
+      await refresh();
+    } catch (err) {
+      recordFrontendError(`storage.uninstall.${assetId}`, err);
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUninstallingId(null);
+    }
+  };
+
   const total = usage?.totalBytes || 0;
   const reclaimable = usage?.reclaimableBytes || 0;
   const dlBytes = usage?.categories.find((c) => c.id === "downloadCache")?.bytes || 0;
   const traceBytes = usage?.categories.find((c) => c.id === "devTraces")?.bytes || 0;
+  const voiceBytes = usage?.categories.find((c) => c.id === "offlineVoice")?.bytes || 0;
+  const rimeBytes =
+    (usage?.categories.find((c) => c.id === "runtime")?.bytes || 0) +
+    (usage?.categories.find((c) => c.id === "rimeData")?.bytes || 0);
+
+  const voicePlan = computeAssetUninstallPlan(state, "voice-zh-offline");
+  const ctcPlan = computeAssetUninstallPlan(state, "swipe-ctc-encoder");
+  const enPlan = computeAssetUninstallPlan(state, "swipe-en-lexicon");
+  const rimePlan = computeAssetUninstallPlan(state, "rime-core");
+
+  const ctcBundleSize = state?.bundles?.find((b) => b.id === "swipe-ctc-encoder")?.expectedSize || 1735153;
+  const enBundleSize = state?.bundles?.find((b) => b.id === "swipe-en-lexicon")?.expectedSize || 78401;
+
+  const installedItems: Array<{
+    id: UninstallableAssetId;
+    title: string;
+    desc: string;
+    sizeText: string;
+    active: boolean;
+    icon: ReactNode;
+    confirmTitle: string;
+    confirmDesc: string;
+    cascadeLines: string[];
+  }> = [];
+
+  if (voicePlan.installed) {
+    installedItems.push({
+      id: "voice-zh-offline",
+      title: t("storageAssetVoiceTitle"),
+      desc: t("storageAssetVoiceDesc"),
+      sizeText: formatBytes(voiceBytes || 488626535),
+      active: isVoiceEffectivelyActive(state),
+      icon: <OfflineVoiceEngineIcon active={isVoiceEffectivelyActive(state)} />,
+      confirmTitle: t("storageAssetVoiceRemoveTitle"),
+      confirmDesc: t("storageAssetVoiceRemoveDesc"),
+      cascadeLines: voicePlan.cascadeKeys.map((k) => t(k)),
+    });
+  }
+
+  if (ctcPlan.installed) {
+    installedItems.push({
+      id: "swipe-ctc-encoder",
+      title: t("storageAssetCtcTitle"),
+      desc: t("storageAssetCtcDesc"),
+      sizeText: formatBytes(ctcBundleSize),
+      active: isSwipeCtcEffectivelyActive(state),
+      icon: <NeuralEncoderIcon active={isSwipeCtcEffectivelyActive(state)} />,
+      confirmTitle: t("storageAssetCtcRemoveTitle"),
+      confirmDesc: t("storageAssetCtcRemoveDesc"),
+      cascadeLines: ctcPlan.cascadeKeys.map((k) => t(k)),
+    });
+  }
+
+  if (enPlan.installed) {
+    installedItems.push({
+      id: "swipe-en-lexicon",
+      title: t("storageAssetEnSwipeTitle"),
+      desc: t("storageAssetEnSwipeDesc"),
+      sizeText: formatBytes(enBundleSize),
+      active: isEnglishSwipeLexiconActive(state),
+      icon: <EnglishLexiconIcon active={isEnglishSwipeLexiconActive(state)} />,
+      confirmTitle: t("storageAssetEnSwipeRemoveTitle"),
+      confirmDesc: t("storageAssetEnSwipeRemoveDesc"),
+      cascadeLines: enPlan.cascadeKeys.map((k) => t(k)),
+    });
+  }
+
+  if (rimePlan.installed) {
+    installedItems.push({
+      id: "rime-core",
+      title: t("storageAssetRimeCoreTitle"),
+      desc: t("storageAssetRimeCoreDesc"),
+      sizeText: rimeBytes > 0 ? formatBytes(rimeBytes) : "",
+      active: isCoreLexiconActive(state),
+      icon: <RimeRuntimeChipIcon active={isCoreLexiconActive(state)} />,
+      confirmTitle: t("storageAssetRimeCoreRemoveTitle"),
+      confirmDesc: t("storageAssetRimeCoreRemoveDesc"),
+      cascadeLines: rimePlan.cascadeKeys.map((k) => t(k)),
+    });
+  }
+
+  const anyBusy = busy || uninstallingId !== null || state?.task?.status === "running";
 
   return (
     <Card
@@ -322,6 +461,62 @@ export function StorageUsagePanel() {
           ))}
         </div>
       )}
+
+      {installedItems.length > 0 && (
+        <div style={{ marginTop: 10, marginBottom: 10 }}>
+          <div className="kb-list-title" style={{ marginBottom: 6 }}>
+            {t("storageInstalledAssetsTitle")}
+          </div>
+          <FocusGrid style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+            {installedItems.map((item) => (
+              <div
+                className={`kb-bento-tile${item.active ? " highlight" : ""}`}
+                key={item.id}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                }}
+              >
+                <div className="kb-u-minw0" style={{ display: "flex", alignItems: "center", gap: 10, flex: 1 }}>
+                  <span className={`kb-tile-icon ${item.active ? "is-on" : "is-off"}`}>
+                    {item.icon}
+                  </span>
+                  <div className="kb-u-minw0" style={{ flex: 1 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <span className="kb-list-title">{item.title}</span>
+                      {item.sizeText && <span className="kb-mono-tag">{item.sizeText}</span>}
+                    </div>
+                    <div className="kb-list-desc" style={{ marginTop: 2 }}>
+                      {item.desc}
+                    </div>
+                  </div>
+                </div>
+                <ActionButton
+                  variant="danger"
+                  disabled={anyBusy}
+                  ariaLabel={`${t("storageUninstallBtn")} ${item.title}`}
+                  onClick={() =>
+                    confirmDestructive({
+                      title: item.confirmTitle,
+                      description: item.confirmDesc,
+                      cascadeItems: item.cascadeLines,
+                      okText: t("storageUninstallBtn"),
+                      cancelText: t("commonCancel"),
+                      onConfirm: () => void executeUninstall(item.id),
+                    })
+                  }
+                >
+                  <FaTrashAlt aria-hidden="true" />{" "}
+                  {uninstallingId === item.id ? t("storageUninstallingBtn") : t("storageUninstallBtn")}
+                </ActionButton>
+              </div>
+            ))}
+          </FocusGrid>
+        </div>
+      )}
+
       {message && (
         <div className="kb-muted" style={{ marginBottom: 6 }}>
           {message}
@@ -330,17 +525,17 @@ export function StorageUsagePanel() {
       {error && <ErrorBanner error={error} />}
       <FocusGrid style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
         {dlBytes > 0 && (
-          <ActionButton onClick={() => void handleClear("downloadCache")} disabled={busy}>
+          <ActionButton onClick={() => void handleClear("downloadCache")} disabled={anyBusy}>
             {t("storageCleanCacheBtn")}
           </ActionButton>
         )}
         {traceBytes > 0 && (
-          <ActionButton onClick={() => void handleClear("devTraces")} disabled={busy}>
+          <ActionButton onClick={() => void handleClear("devTraces")} disabled={anyBusy}>
             {t("storageCleanTracesBtn")}
           </ActionButton>
         )}
         {reclaimable > 0 && (
-          <ActionButton variant="primary" onClick={() => void handleClear("allSafe")} disabled={busy}>
+          <ActionButton variant="primary" onClick={() => void handleClear("allSafe")} disabled={anyBusy}>
             {t("storageCleanAllBtn", { size: formatBytes(reclaimable) })}
           </ActionButton>
         )}

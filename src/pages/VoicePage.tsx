@@ -56,7 +56,8 @@ import {
   TextInputField,
   ToggleRow,
 } from "../components";
-import { isVoiceEffectivelyActive, isVoiceEngineReady, resolveVoiceMode } from "../oskState";
+import { computeAssetUninstallPlan,
+  isVoiceEffectivelyActive, isVoiceEngineReady, resolveVoiceMode } from "../oskState";
 import { kbApp } from "../effect/live.ts";
 import { OfflineSelfTestIcon, OfflineStageGlyph, OfflineVoiceEngineIcon } from "../FeatureIcons";
 import { t } from "../i18n";
@@ -428,8 +429,9 @@ export function VoicePage({
 
   const handleRemoveOfflineWorkflow = () => {
     confirmDestructive({
-      title: t("voiceLocalRemoveBtn"),
-      description: t("voiceLocalUninstalledTitle"),
+      title: t("storageAssetVoiceRemoveTitle"),
+      description: t("storageAssetVoiceRemoveDesc"),
+      cascadeItems: computeAssetUninstallPlan(state, "voice-zh-offline").cascadeKeys.map((k) => t(k)),
       okText: t("commonDelete"),
       cancelText: t("commonCancel"),
       onConfirm: () => {

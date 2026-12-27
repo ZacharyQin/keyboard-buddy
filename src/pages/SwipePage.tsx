@@ -6,6 +6,7 @@ import { ActionButton, Card, confirmDestructive, FocusGrid, LockedSection, Statu
 import { t } from "../i18n";
 import {
   canConfigureSwipeCtc,
+  computeAssetUninstallPlan,
   canEnableSwipeInput,
   formatCompactSize,
   isCoreLexiconActive,
@@ -59,6 +60,7 @@ export function SwipePage({
     confirmDestructive({
       title: t("swipeRemoveTitle"),
       description: t("swipeRemoveDesc"),
+      cascadeItems: computeAssetUninstallPlan(state, EN_BUNDLE_ID).cascadeKeys.map((k) => t(k)),
       okText: t("commonDelete"),
       cancelText: t("commonCancel"),
       onConfirm: () => runBundle(EN_BUNDLE_ID, () => removeBundle(EN_BUNDLE_ID)),
@@ -68,6 +70,7 @@ export function SwipePage({
     confirmDestructive({
       title: t("swipeCtcRemoveTitle"),
       description: t("swipeCtcRemoveDesc"),
+      cascadeItems: computeAssetUninstallPlan(state, CTC_BUNDLE_ID).cascadeKeys.map((k) => t(k)),
       okText: t("commonDelete"),
       cancelText: t("commonCancel"),
       onConfirm: () => runBundle(CTC_BUNDLE_ID, () => removeBundle(CTC_BUNDLE_ID)),

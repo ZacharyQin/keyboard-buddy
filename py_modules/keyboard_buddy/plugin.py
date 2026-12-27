@@ -106,6 +106,9 @@ class Plugin:
     async def remove_runtime_bundle(self) -> dict[str, Any]:
         await rpc_lexicon.remove_runtime_bundle(self._host)
         return await self.get_state()
+    async def remove_rime_core_assets(self) -> dict[str, Any]:
+        await rpc_lexicon.remove_rime_core_assets(self._host)
+        return await self.get_state()
     async def bootstrap_core_engine(self, repo_id: str = "rime-ice") -> dict[str, Any]:
         await rpc_lexicon.bootstrap_core_engine(self._host, repo_id)
         return await self.get_state()
