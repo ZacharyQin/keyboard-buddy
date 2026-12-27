@@ -88,15 +88,12 @@ function SchemeOptionTile({
   const sectionLocked = useSectionLocked();
   const effDisabled = disabled || sectionLocked;
   const body = (
-    <>
-      <div className="kb-sp-scheme-top">
-        <span className="kb-sp-scheme-name">{t(spec.nameKey)}</span>
-        <span className={`kb-sp-scheme-radio${selected ? " is-on" : ""}`} aria-hidden="true">
-          <i />
-        </span>
-      </div>
-      <div className="kb-sp-scheme-desc">{t(spec.descKey)}</div>
-    </>
+    <div className="kb-sp-scheme-top">
+      <span className="kb-sp-scheme-name">{t(spec.nameKey)}</span>
+      <span className={`kb-sp-scheme-radio${selected ? " is-on" : ""}`} aria-hidden="true">
+        <i />
+      </span>
+    </div>
   );
 
   if (effDisabled) {
@@ -238,8 +235,6 @@ function ShuangpinInteractiveStage({
   const sectionLocked = useSectionLocked();
   const [stageMode, setStageMode] = useState<ShuangpinStageMode>("drill");
   const [drillIdx, setDrillIdx] = useState<number>(0);
-  const [solvedCount, setSolvedCount] = useState<number>(0);
-  const [solvedIds, setSolvedIds] = useState<Record<string, boolean>>({});
   const [rawCode, setRawCode] = useState<string>("");
   const [committedText, setCommittedText] = useState<string>("");
   const [preedit, setPreedit] = useState<string>("");
@@ -261,7 +256,6 @@ function ShuangpinInteractiveStage({
     [activeDrill, spec.id],
   );
 
-  // Reset transient composition when switching Shuangpin scheme
   useEffect(() => {
     reqSeqRef.current += 1;
     setRawCode("");
@@ -273,7 +267,6 @@ function ShuangpinInteractiveStage({
     }
   }, [spec.id]);
 
-  // Query live librime previewCandidates whenever rawCode changes (tap input)
   useEffect(() => {
     if (fromSwipe) return;
     const clean = rawCode.trim();
@@ -306,16 +299,6 @@ function ShuangpinInteractiveStage({
 
   const drillComplete = stageMode === "drill" && matchedLen >= activeDrill.chars.length;
 
-  useEffect(() => {
-    if (!drillComplete) return;
-    const key = `${spec.id}:${activeDrill.id}`;
-    if (!solvedIds[key]) {
-      setSolvedIds((prev) => ({ ...prev, [key]: true }));
-      setSolvedCount((c) => c + 1);
-    }
-  }, [drillComplete, spec.id, activeDrill.id, solvedIds]);
-
-  // Compute Next-Key Spotlight on the 26-key (+ `;`) keyboard in Guided Drill mode
   const guideSpotlight = useMemo((): { keys: Record<string, "init" | "final">; readyToCommit: boolean } => {
     if (stageMode !== "drill" || drillComplete || sectionLocked) {
       return { keys: {}, readyToCommit: false };
@@ -447,7 +430,6 @@ function ShuangpinInteractiveStage({
     setFromSwipe(false);
   };
 
-  // Pointer Tap + Swipe Gesture capture directly on the 26-key Mnemonic Stage
   const handleRowsPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (sectionLocked || !interactiveReady) return;
     const host = rowsHostRef.current;
@@ -581,7 +563,7 @@ function ShuangpinInteractiveStage({
         }
       }}
     >
-      {/* 1. Stage Mode Switcher & Legend Bar */}
+      {/* Band 1: Mode Switch + Inline Drill Target Chips + Next Button */}
       <div className="kb-sp-keymap-head">
         <div className="kb-sp-head-left">
           <SegmentedSwitch<ShuangpinStageMode>
@@ -595,126 +577,123 @@ function ShuangpinInteractiveStage({
               handleClear();
             }}
           />
-          <div className="kb-sp-legend-group">
-            <span className="kb-sp-legend-item is-init">
-              <i />
-              {t("spKeymapLegendInit")} V=zh · I=ch · U=sh
-            </span>
-            {spec.usesOZeroInitial && (
-              <span className="kb-sp-legend-item is-zero">
-                <i />
-                {t("spKeymapLegendZero")} O
-              </span>
-            )}
-          </div>
-        </div>
 
-        <div className="kb-sp-head-right">
-          {stageMode === "drill" ? (
-            <>
-              <span className="kb-mono-tag">
-                {drillIdx + 1}/{SHUANGPIN_DRILLS.length} · {t("spStageSolvedFmt", { count: solvedCount })}
-              </span>
-              <ActionButton onClick={advanceDrill} ariaLabel={t("spStageNextDrillBtn")}>
-                <FaRedoAlt aria-hidden="true" /> {t("spStageNextDrillBtn")}
-              </ActionButton>
-            </>
-          ) : (
-            <div className="kb-sp-example-group">
-              {spec.examples.map((ex) => (
-                <span className="kb-sp-example-chip" key={ex.word}>
-                  <b>{ex.word}</b>
-                  <code>{ex.keys}</code>
-                </span>
-              ))}
+          {stageMode === "drill" && (
+            <div className={`kb-sp-drill-chars${drillComplete ? " is-complete" : ""}`}>
+              {activeDrill.chars.map((ch, idx) => {
+                const isDone = idx < matchedLen;
+                const isCurrent = !drillComplete && idx === matchedLen;
+                const enc = drillCodes[idx];
+                return (
+                  <div
+                    key={`${activeDrill.id}-${idx}`}
+                    className={`kb-sp-drill-chip${isDone ? " is-done" : ""}${isCurrent ? " is-current" : ""}`}
+                  >
+                    <span className="kb-sp-drill-hanzi">
+                      {ch}
+                      {isDone && <FaCheck className="kb-sp-drill-check" aria-hidden="true" />}
+                    </span>
+                    <span className="kb-sp-drill-meta">
+                      <span className="kb-sp-drill-py">{activeDrill.syllables[idx]}</span>
+                      <code className="kb-sp-drill-code">{enc.display}</code>
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
-      </div>
 
-      {/* 2. Guided Drill Target Phrase Strip */}
-      {stageMode === "drill" && (
-        <div className={`kb-sp-drill-strip${drillComplete ? " is-complete" : ""}`}>
-          <div className="kb-sp-drill-chars">
-            {activeDrill.chars.map((ch, idx) => {
-              const isDone = idx < matchedLen;
-              const isCurrent = !drillComplete && idx === matchedLen;
-              const enc = drillCodes[idx];
-              return (
-                <div
-                  key={`${activeDrill.id}-${idx}`}
-                  className={`kb-sp-drill-char${isDone ? " is-done" : ""}${isCurrent ? " is-current" : ""}`}
-                >
-                  <span className="kb-sp-drill-hanzi">
-                    {ch}
-                    {isDone && <FaCheck className="kb-sp-drill-check" aria-hidden="true" />}
-                  </span>
-                  <span className="kb-sp-drill-py">{activeDrill.syllables[idx]}</span>
-                  <code className="kb-sp-drill-code">{enc.display}</code>
-                </div>
-              );
-            })}
-          </div>
-          {drillComplete && (
-            <div className="kb-sp-drill-banner">{t("spStageDrillDone")}</div>
-          )}
-        </div>
-      )}
-
-      {/* 3. Live Output & Real Rime Candidate Ribbon */}
-      <div className="kb-sp-live-console">
-        <div className="kb-sp-live-buffer">
-          {committedText || rawCode ? (
-            <>
-              {committedText && <span className="kb-sp-committed">{committedText}</span>}
-              {rawCode && (
-                <span className="kb-sp-composing">
-                  {fromSwipe && <em className="kb-sp-swipe-pill">{t("spStageSwipeTag")}</em>}
-                  <code>{rawCode}</code>
-                  {preedit && preedit !== rawCode && (
-                    <span className="kb-sp-preedit-sub">({preedit})</span>
-                  )}
-                </span>
-              )}
-              <i className="kb-sp-caret" aria-hidden="true" />
-            </>
-          ) : (
-            <span className="kb-sp-placeholder">
-              {stageMode === "drill" ? t("spStageDrillPlaceholder") : t("spStageFreePlaceholder")}
+        {stageMode === "drill" && (
+          <div className="kb-sp-head-right">
+            <span className="kb-mono-tag">
+              {drillIdx + 1}/{SHUANGPIN_DRILLS.length}
             </span>
-          )}
-        </div>
-
-        {candidates.length > 0 && (
-          <Focusable
-            className="kb-sp-cand-ribbon"
-            flow-children="row"
-            navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
-          >
-            {candidates.map((cand, idx) => {
-              const isSpot = idx === 0 && guideSpotlight.readyToCommit;
-              return (
-                <Focusable
-                  key={`${cand}-${idx}`}
-                  noFocusRing
-                  className={`kb-sp-cand-chip${idx === 0 ? " is-top" : ""}${isSpot ? " is-guide-next" : ""}`}
-                  onActivate={() => commitCandidate(cand)}
-                  onOKButton={() => commitCandidate(cand)}
-                  onOKActionDescription={cand}
-                  onClick={() => commitCandidate(cand)}
-                  role="button"
-                  aria-label={`${idx + 1}. ${cand}`}
-                >
-                  <span className="kb-sp-cand-idx">{idx + 1}</span>
-                  <span className="kb-sp-cand-txt">{cand}</span>
-                </Focusable>
-              );
-            })}
-          </Focusable>
+            <ActionButton onClick={advanceDrill} ariaLabel={t("spStageNextDrillBtn")}>
+              <FaRedoAlt aria-hidden="true" /> {t("spStageNextDrillBtn")}
+            </ActionButton>
+          </div>
         )}
       </div>
 
-      {/* 4. Interactive 26-Key (+ `;` on MS/Sogou) Mnemonic Keyboard with Live Swipe Overlay */}
+      {/* Band 2: Single-Row Input Bar, Inline Candidates & Key Actions */}
+      <div className="kb-sp-live-console">
+        <div className="kb-sp-console-main">
+          <div className="kb-sp-live-buffer">
+            {committedText && <span className="kb-sp-committed">{committedText}</span>}
+            {rawCode && (
+              <span className="kb-sp-composing">
+                <code>{rawCode}</code>
+                {preedit && preedit !== rawCode && (
+                  <span className="kb-sp-preedit-sub">{preedit}</span>
+                )}
+              </span>
+            )}
+            <i className="kb-sp-caret" aria-hidden="true" />
+          </div>
+
+          {candidates.length > 0 && (
+            <Focusable
+              className="kb-sp-cand-ribbon"
+              flow-children="row"
+              navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
+            >
+              {candidates.map((cand, idx) => {
+                const isSpot = idx === 0 && guideSpotlight.readyToCommit;
+                return (
+                  <Focusable
+                    key={`${cand}-${idx}`}
+                    noFocusRing
+                    className={`kb-sp-cand-chip${idx === 0 ? " is-top" : ""}${isSpot ? " is-guide-next" : ""}`}
+                    onActivate={() => commitCandidate(cand)}
+                    onOKButton={() => commitCandidate(cand)}
+                    onOKActionDescription={cand}
+                    onClick={() => commitCandidate(cand)}
+                    role="button"
+                    aria-label={`${idx + 1}. ${cand}`}
+                  >
+                    <span className="kb-sp-cand-idx">{idx + 1}</span>
+                    <span className="kb-sp-cand-txt">{cand}</span>
+                  </Focusable>
+                );
+              })}
+            </Focusable>
+          )}
+        </div>
+
+        <Focusable
+          className="kb-sp-stage-actions"
+          flow-children="row"
+          navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
+        >
+          <ActionButton
+            variant={guideSpotlight.readyToCommit || drillComplete ? "primary" : "default"}
+            disabled={!drillComplete && !rawCode && candidates.length === 0 && !committedText}
+            onClick={handleSpace}
+            ariaLabel={drillComplete ? t("spStageNextOnSpace") : t("spStageSpaceCommit")}
+          >
+            ␣{drillComplete ? ` ${t("spStageNextOnSpace")}` : ""}
+          </ActionButton>
+          <ActionButton
+            disabled={!rawCode && !committedText}
+            onClick={handleBackspace}
+            ariaLabel={t("spStageBackspace")}
+          >
+            <FaBackspace aria-hidden="true" />
+          </ActionButton>
+          {(rawCode || committedText) && (
+            <ActionButton
+              variant="ghost"
+              onClick={handleClear}
+              ariaLabel={t("spStageClear")}
+            >
+              {t("spStageClear")}
+            </ActionButton>
+          )}
+        </Focusable>
+      </div>
+
+      {/* Band 3: Interactive 26-Key (+ `;` on MS/Sogou) Keyboard */}
       <div
         ref={rowsHostRef}
         className="kb-sp-keymap-rows"
@@ -781,42 +760,6 @@ function ShuangpinInteractiveStage({
           );
         })}
       </div>
-
-      {/* 5. Stage Action Bar & Mnemonic Notes */}
-      <div className="kb-sp-stage-bar">
-        <div className="kb-sp-keymap-foot">
-          <span>
-            {spec.usesOZeroInitial ? t("spKeymapZeroONote") : t("spKeymapZeroVowelNote")}
-          </span>
-          {spec.usesSemicolonIng && <span>{t("spKeymapCompactIngNote")}</span>}
-        </div>
-        <Focusable
-          className="kb-sp-stage-actions"
-          flow-children="row"
-          navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
-        >
-          <ActionButton
-            variant={guideSpotlight.readyToCommit || drillComplete ? "primary" : "default"}
-            disabled={!drillComplete && !rawCode && candidates.length === 0 && !committedText}
-            onClick={handleSpace}
-          >
-            ␣ {drillComplete ? t("spStageNextOnSpace") : t("spStageSpaceCommit")}
-          </ActionButton>
-          <ActionButton
-            disabled={!rawCode && !committedText}
-            onClick={handleBackspace}
-          >
-            <FaBackspace aria-hidden="true" /> {t("spStageBackspace")}
-          </ActionButton>
-          <ActionButton
-            variant="ghost"
-            disabled={!rawCode && !committedText}
-            onClick={handleClear}
-          >
-            {t("spStageClear")}
-          </ActionButton>
-        </Focusable>
-      </div>
     </div>
   );
 }
@@ -837,28 +780,20 @@ export function ShuangpinPage({
   const swipeFollow = Boolean(state?.shuangpin?.swipeFollow);
   const taskRunning = state?.task?.status === "running";
 
-  const activeRepo = state?.repositories?.find((r) => r.id === state.activeRepoId);
-  const baseRepoShort = activeRepo?.name
-    ? activeRepo.name.replace(/\s*[（(].*?[)）]/g, "")
-    : "";
-
   const stageCardLocked = !coreReady;
   const swipeCardLocked = !coreReady || !shuangpinPrefOn;
   const swipeLockReason = !coreReady ? t("lockNeedCoreInit") : t("lockNeedShuangpinOn");
 
   return (
     <div className="kb-page-stack">
-      {/* Uninitialized Bootstrap Banner (shown ONLY before Rime Core Engine is initialized) */}
       {!coreReady && (
-        <Card title={t("spNeedCoreTitle")}>
+        <Card>
           <div className="kb-sp-bootstrap-box">
             <div className="kb-sp-bootstrap-info">
               <span className="kb-tile-icon is-off">
                 <RimeCoreBootstrapIcon active={false} />
               </span>
-              <div className="kb-u-minw0">
-                <div className="kb-muted">{t("spNeedCoreDesc")}</div>
-              </div>
+              <span className="kb-sp-scheme-name">{t("spNeedCoreTitle")}</span>
             </div>
             <div className="kb-u-row kb-u-gap-8">
               <ActionButton
@@ -879,32 +814,12 @@ export function ShuangpinPage({
         </Card>
       )}
 
-      {/* 1. Top Hero Section — Compact 26-Key Interactive Shuangpin Typing & Drill Stage */}
+      {/* 1. Self-Evident Top Hero Stage (Zero Header Bar, Zero Technical Badges) */}
       <section
         className="kb-sp-hero-section"
         data-kb-card-locked={stageCardLocked ? "1" : undefined}
       >
-        <div className="kb-sp-hero-top">
-          <div className="kb-u-row kb-u-gap-8">
-            <span className="kb-sp-hero-title">{t("spHeroStageTitle")}</span>
-            <span className="kb-mono-tag">{t(activeSpec.nameKey)}</span>
-            <span className="kb-mono-tag">{activeSpec.rimeSchemaId}</span>
-          </div>
-          <div className="kb-u-row kb-u-gap-6">
-            {coreReady && baseRepoShort && (
-              <StatusPill ok={coreActive}>
-                {t("spBaseLexiconPrefix")} · {baseRepoShort}
-              </StatusPill>
-            )}
-            <StatusPill ok={shuangpinEffectiveOn}>
-              {shuangpinPrefOn
-                ? `${t(activeSpec.shortNameKey)} · ${t("spStatusActiveFmt")}`
-                : t("spStatusFullPinyin")}
-            </StatusPill>
-          </div>
-        </div>
-
-        <LockedSection locked={stageCardLocked} reason={t("lockNeedCoreInit")}>
+        <LockedSection locked={stageCardLocked}>
           <ShuangpinInteractiveStage
             spec={activeSpec}
             interactiveReady={coreReady && !taskRunning}
@@ -912,30 +827,25 @@ export function ShuangpinPage({
         </LockedSection>
       </section>
 
-      {/* 2. Lower Controls Card 1 — Master Toggle & 4 Mainstream Shuangpin Schemes */}
+      {/* 2. Master Switch + 4-Column Single-Row Scheme Selector */}
       <Card
-        title={t("spSchemeCardTitle")}
         locked={stageCardLocked}
         lockedReason={t("lockNeedCoreInit")}
       >
         <ToggleRow
-          icon={<ShuangpinKeymapIcon active={shuangpinPrefOn} />}
+          icon={<ShuangpinKeymapIcon active={shuangpinEffectiveOn} />}
           title={t("spMasterToggleTitle")}
           badge={
-            shuangpinPrefOn ? (
-              <span className="kb-mono-tag">{t(activeSpec.shortNameKey)}</span>
+            shuangpinPrefOn && !coreActive ? (
+              <StatusPill ok={false}>{t("qamTagNeedLexicon")}</StatusPill>
             ) : undefined
           }
-          description={t("spMasterToggleDesc")}
           checked={shuangpinPrefOn}
           disabled={!state || !coreReady || taskRunning}
           onChange={(next) =>
             void runAction(() => setShuangpinConfig({ enabled: next }))
           }
         />
-        {shuangpinPrefOn && !coreActive && (
-          <div className="kb-sp-paused-hint">{t("spPausedEngineHint")}</div>
-        )}
 
         <FocusGrid className="kb-sp-scheme-grid kb-u-mt-8">
           {SHUANGPIN_SCHEMES.map((spec) => (
@@ -952,23 +862,14 @@ export function ShuangpinPage({
         </FocusGrid>
       </Card>
 
-      {/* 3. Lower Controls Card 2 — Swipe Input Synergy */}
+      {/* 3. Swipe Input Synergy */}
       <Card
-        title={t("spSwipeCardTitle")}
         locked={swipeCardLocked}
         lockedReason={swipeLockReason}
-        right={
-          !swipeCardLocked ? (
-            <StatusPill ok={true}>
-              {swipeFollow ? t("spSwipeModeAllSp") : t("spSwipeModeTapSpSwipePy")}
-            </StatusPill>
-          ) : undefined
-        }
       >
         <ToggleRow
           icon={<SwipeTrailIcon active={swipeFollow} />}
           title={t("spSwipeFollowTitle")}
-          description={t("spSwipeFollowDesc")}
           checked={swipeFollow}
           disabled={!state || taskRunning}
           onChange={(next) =>
