@@ -378,6 +378,10 @@ function makeMockNode(tag, attrs = {}, cls = []) {
             match = ch.tagName === "IMG";
           } else if (sel === "span") {
             match = ch.tagName === "SPAN";
+          } else if (sel.startsWith("[data-kb-")) {
+            match = sel
+              .split(",")
+              .some((part) => ch.hasAttribute(part.trim().slice(1, -1)));
           }
           if (match) out.push(ch);
           visit(ch);
@@ -690,4 +694,53 @@ test("Shuangpin keycap mnemonics stamp 2-tier adaptive initial/final attributes 
   const css = buildOskStyleSheetText();
   assert.match(css, /\[data-kb-sp-hints="1"\] \.Layout_schinese \[data-kb-keycap="1"\]\[data-kb-sp-init\]::before/);
   assert.match(css, /\[data-kb-sp-hints="1"\] \.Layout_schinese \[data-kb-keycap="1"\]\[data-kb-sp-sub\]::after/);
+});
+
+test("Shrunk floating keyboard replaces cramped modifier text with React-safe currentColor vector icons and respects native SVGs", async () => {
+  const { shouldUseCompactModifierIcons, unstampKeyboardStructure } = await import("../src/appearance/dom-stamper.ts");
+
+  assert.equal(shouldUseCompactModifierIcons(false, 44, 30, true), false, "Docked/stock 100% keeps native text & badges");
+  assert.equal(shouldUseCompactModifierIcons(true, 80, 42, true), false, "Wide 80% compact keeps text");
+  assert.equal(shouldUseCompactModifierIcons(true, 54, 42, true), true, "54% phone-compact switches to icons");
+  assert.equal(shouldUseCompactModifierIcons(true, 44, 30, true), true, "44% x 30px shrunk switches to icons");
+  assert.equal(shouldUseCompactModifierIcons(true, 72, 42, false), true, "72% 14-column shrunk switches to icons");
+
+  const panel = makeMockNode("div", { "data-kb-osk-panel": "1" });
+  const row0 = makeMockNode("div", { role: "row" }, ["Row_0", "Panel"]);
+  const row2 = makeMockNode("div", { role: "row" }, ["Row_2", "Panel"]);
+
+  // Standard SteamOS text-based Backspace key (with controller glyph img)
+  const bsBtn = makeMockNode("div", { role: "button", "data-key": "Backspace", "data-key-row": "0" });
+  const bsFace = makeMockNode("div");
+  const bsGlyphWrap = makeMockNode("div");
+  bsGlyphWrap.appendChild(makeMockNode("img"));
+  const bsSpan = makeMockNode("span");
+  bsSpan.textContent = "Backspace";
+  bsFace.appendChild(bsGlyphWrap);
+  bsFace.appendChild(bsSpan);
+  bsBtn.appendChild(bsFace);
+  row0.appendChild(bsBtn);
+
+  // Hypothetical future SteamOS / 3P theme Enter key that ALREADY contains an inline <svg>
+  const enterSvgBtn = makeMockNode("div", { role: "button", "data-key": "Enter", "data-key-row": "2" });
+  const enterSvgFace = makeMockNode("div");
+  enterSvgFace.appendChild(makeMockNode("svg"));
+  enterSvgBtn.appendChild(enterSvgFace);
+  row2.appendChild(enterSvgBtn);
+
+  panel.appendChild(row0);
+  panel.appendChild(row2);
+
+  stampKeyboardStructure(panel);
+  assert.equal(bsFace.getAttribute("data-kb-mod-icon"), "backspace", "Text Backspace stamps data-kb-mod-icon");
+  assert.equal(bsSpan.textContent, "Backspace", "React-owned span textContent must NEVER be mutated");
+  assert.equal(enterSvgFace.getAttribute("data-kb-mod-icon"), null, "Native/3P inline <svg> key must NOT double-stamp mod icon");
+
+  unstampKeyboardStructure(panel);
+  assert.equal(bsFace.getAttribute("data-kb-mod-icon"), null, "unstamp cleans data-kb-mod-icon cleanly");
+
+  const css = buildOskStyleSheetText();
+  assert.match(css, /\[data-kb-styled="1"\]\[data-kb-mod-icons="1"\] \[data-kb-keycap="1"\]\[data-kb-mod-icon="backspace"\]::after/);
+  assert.match(css, /\[data-kb-styled="1"\]\[data-kb-mod-icons="1"\] \[data-kb-keycap="1"\]\[data-kb-mod-icon="enter"\]::after/);
+  assert.match(css, /\[data-kb-styled="1"\]\[data-kb-mod-icons="1"\] \[data-kb-keycap="1"\]\[data-kb-mod-icon="shift"\]::after/);
 });

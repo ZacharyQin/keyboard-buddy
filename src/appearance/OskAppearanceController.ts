@@ -45,6 +45,7 @@ import {
   PAD_BTN_TRIGGER_RIGHT,
   REPEATABLE_PAD_KEYS,
   type ShuangpinStampOptions,
+  shouldUseCompactModifierIcons,
   stampKeyButton,
   stampKeyboardStructure,
   toggleAttr,
@@ -2728,6 +2729,7 @@ export class OskAppearanceController {
     kbRoot.removeAttribute("data-kb-sp-semi");
     kbRoot.removeAttribute("data-kb-sp-hints");
     kbRoot.removeAttribute("data-kb-sp-compact");
+    kbRoot.removeAttribute("data-kb-mod-icons");
     kbRoot.removeAttribute("data-kb-no-focus");
     kbRoot.removeAttribute("data-kb-custom-colors");
     kbRoot.removeAttribute("data-kb-dragging");
@@ -2896,6 +2898,9 @@ export class OskAppearanceController {
 
         const effWidthPct = floatingHere ? this.cfg.widthPct : 100;
         const effKeyH = floatingHere ? this.cfg.keyHeightPx : 44;
+        const modIconsHere = shouldUseCompactModifierIcons(floatingHere, effWidthPct, effKeyH, compactHere);
+        if (modIconsHere) kbRoot.setAttribute("data-kb-mod-icons", "1");
+        else kbRoot.removeAttribute("data-kb-mod-icons");
         const spCompactHere = shouldUseCompactShuangpinHints(
           effWidthPct,
           compactHere,

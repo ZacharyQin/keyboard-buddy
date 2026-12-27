@@ -26,7 +26,19 @@ import type {
   VoiceHoldKeyId,
   VoicePhysicalShortcutId,
 } from "../types.ts";
+import { shouldUseCompactModifierIcons } from "./dom-stamper.ts";
 import { SimKeyIcon } from "./SimKeyIcon.tsx";
+import type { SimIconKind } from "./sim-layouts.ts";
+
+const SIM_MOD_ICON_MAP: Readonly<Record<string, SimIconKind>> = {
+  Backspace: "backspace",
+  Enter: "enter",
+  Shift: "shift",
+  ShiftR: "shift",
+  Tab: "tab",
+  Caps: "caps",
+  Paste: "paste",
+};
 import { VoiceBorderWaveformRenderer } from "../voice/voice-waveform.ts";
 import {
   appendCommittedWord,
@@ -754,6 +766,7 @@ export function SimulatedOskPreview({
   const simSpSubFontPx = Math.max(5.5, Number((baseSpSubFont * unitScale).toFixed(1)));
   const simSpInitFontPx = Math.max(5.2, Number(((baseSpSubFont - 0.4) * unitScale).toFixed(1)));
   const simSpCompact = shouldUseCompactShuangpinHints(effWidthPct, effCompact, effCompact && simSpSemiActive);
+  const simModIcons = shouldUseCompactModifierIcons(effFloating, effWidthPct, effKeyHeightPx, effCompact);
   const simModFontPx = Math.max(7.0, Number((baseMainFont * 0.76 * unitScale).toFixed(1)));
   const simIconPx = Math.max(11, Math.round(baseMainFont * 1.14 * unitScale));
 
@@ -2232,10 +2245,11 @@ export function SimulatedOskPreview({
                             {displaySub}
                           </span>
                         )}
-                        {k.icon ? (
+                        {(k.icon || (simModIcons ? SIM_MOD_ICON_MAP[k.id] : undefined)) ? (
                           <SimKeyIcon
-                            kind={k.icon}
+                            kind={(k.icon || SIM_MOD_ICON_MAP[k.id])!}
                             size={simIconPx}
+                            filled={isShiftActive}
                             langBadge={k.icon === "globe" ? (simLang === "zh" ? "中" : "EN") : undefined}
                           />
                         ) : isSpaceKey && (isSpaceSpotlightKey || isSimSpaceScrubbing) ? (

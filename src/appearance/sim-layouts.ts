@@ -1,7 +1,18 @@
 import type { t } from "../i18n.ts";
 import type { OskAnchorPreset } from "../types.ts";
 
-export type SimIconKind = "smiley" | "globe" | "arrow-left" | "arrow-right" | "dismiss";
+export type SimIconKind =
+  | "smiley"
+  | "globe"
+  | "arrow-left"
+  | "arrow-right"
+  | "dismiss"
+  | "backspace"
+  | "enter"
+  | "shift"
+  | "tab"
+  | "caps"
+  | "paste";
 
 export interface SimKeyDef {
   id: string;

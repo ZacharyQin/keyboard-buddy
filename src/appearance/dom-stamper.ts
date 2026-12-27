@@ -133,6 +133,33 @@ export const MOD_LABEL_EXACT_KEYS = new Set([
   "CapsLock",
 ]);
 
+export type ModifierIconKind = "backspace" | "enter" | "shift" | "tab" | "caps" | "paste";
+
+export const MOD_ICON_BY_KEY: Readonly<Record<string, ModifierIconKind>> = {
+  Backspace: "backspace",
+  Enter: "enter",
+  Shift: "shift",
+  Tab: "tab",
+  CapsLock: "caps",
+  VKPaste: "paste",
+};
+
+/**
+ * Switches word-labeled modifier keys (`Backspace`, `Enter`, `Shift`, `Tab`, `CapsLock`, `VKPaste`)
+ * to crisp vector icons when floating keyboard width or key height is shrunk enough that multi-letter
+ * labels become cramped, while preserving 100% native text & gamepad badges on full/wide layouts.
+ */
+export function shouldUseCompactModifierIcons(
+  floating: boolean,
+  effWidthPct: number,
+  effKeyHeightPx: number,
+  compactLayout: boolean,
+): boolean {
+  if (!floating) return false;
+  const thresholdPct = compactLayout ? 68 : 76;
+  return effWidthPct <= thresholdPct || effKeyHeightPx <= 35;
+}
+
 export const REPEATABLE_PAD_KEYS = new Set(["Backspace", "ArrowLeft", "ArrowRight"]);
 
 export const KB_STAMP_ATTRS = [
@@ -151,6 +178,7 @@ export const KB_STAMP_ATTRS = [
   "data-kb-compact-lshift",
   "data-kb-keycap",
   "data-kb-meta-keycap",
+  "data-kb-mod-icon",
   "data-kb-sp-init",
   "data-kb-sp-sub",
   "data-kb-key-svg",
@@ -288,9 +316,12 @@ export function stampKeyButton(btn: HTMLElement, rowIdxHint = -1, spOpts?: Shuan
   toggleAttr(face, "data-kb-keycap", true);
   toggleAttr(face, "data-kb-meta-keycap", isMeta);
 
-  for (const svg of Array.from(face.querySelectorAll("svg"))) {
+  const svgs = Array.from(face.querySelectorAll("svg"));
+  for (const svg of svgs) {
     toggleAttr(svg, "data-kb-key-svg", true);
   }
+  const modIcon = !isEmojiTab && svgs.length === 0 ? MOD_ICON_BY_KEY[dk] : undefined;
+  toggleAttr(face, "data-kb-mod-icon", Boolean(modIcon), modIcon || "");
   for (const img of Array.from(face.querySelectorAll("img"))) {
     toggleAttr(img, "data-kb-key-img", !isEmojiTab);
   }

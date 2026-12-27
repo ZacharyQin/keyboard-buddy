@@ -185,6 +185,58 @@ body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
   letter-spacing: -0.02em !important;
 }
 
+/* Shrunk-Keyboard React-Safe Modifier Vector Icons (zero DOM mutation, inherits currentColor) */
+[data-kb-styled="1"][data-kb-mod-icons="1"] [data-kb-keycap="1"][data-kb-mod-icon] [data-kb-key-label="1"],
+[data-kb-styled="1"][data-kb-mod-icons="1"] [data-kb-keycap="1"][data-kb-mod-icon] [data-kb-key-sub="1"] {
+  opacity: 0 !important;
+  font-size: 0 !important;
+}
+[data-kb-styled="1"][data-kb-mod-icons="1"] [data-kb-keycap="1"][data-kb-mod-icon] [data-kb-key-img="1"] {
+  display: none !important;
+}
+[data-kb-styled="1"][data-kb-mod-icons="1"] [data-kb-keycap="1"][data-kb-mod-icon]::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: calc(var(--kb-key-icon-size, 15px) * 1.08);
+  height: calc(var(--kb-key-icon-size, 15px) * 1.08);
+  transform: translate(-50%, -50%);
+  background-color: currentColor;
+  opacity: 0.92;
+  pointer-events: none;
+  -webkit-mask-position: center;
+  -webkit-mask-size: contain;
+  -webkit-mask-repeat: no-repeat;
+  mask-position: center;
+  mask-size: contain;
+  mask-repeat: no-repeat;
+}
+[data-kb-styled="1"][data-kb-mod-icons="1"] [data-kb-keycap="1"][data-kb-mod-icon="backspace"]::after {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Cpath d='M7.3 4.8 L2.4 10 L7.3 15.2 H16.2 A1.5 1.5 0 0 0 17.7 13.7 V6.3 A1.5 1.5 0 0 0 16.2 4.8 Z M10.1 7.9 L14.1 12.1 M14.1 7.9 L10.1 12.1' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Cpath d='M7.3 4.8 L2.4 10 L7.3 15.2 H16.2 A1.5 1.5 0 0 0 17.7 13.7 V6.3 A1.5 1.5 0 0 0 16.2 4.8 Z M10.1 7.9 L14.1 12.1 M14.1 7.9 L10.1 12.1' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+[data-kb-styled="1"][data-kb-mod-icons="1"] [data-kb-keycap="1"][data-kb-mod-icon="enter"]::after {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Cpath d='M15.8 5.2 V10.2 A1.8 1.8 0 0 1 14 12 H4.4 M7.8 8.7 L4.2 12 L7.8 15.3' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Cpath d='M15.8 5.2 V10.2 A1.8 1.8 0 0 1 14 12 H4.4 M7.8 8.7 L4.2 12 L7.8 15.3' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+[data-kb-styled="1"][data-kb-mod-icons="1"] [data-kb-keycap="1"][data-kb-mod-icon="shift"]::after {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Cpath d='M10 3.5 L3.8 10.2 H7.3 V15.8 H12.7 V10.2 H16.2 Z' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Cpath d='M10 3.5 L3.8 10.2 H7.3 V15.8 H12.7 V10.2 H16.2 Z' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+[data-kb-styled="1"][data-kb-mod-icons="1"] [data-kb-keycap="1"][data-kb-mod-icon="tab"]::after {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Cpath d='M3.2 10 H13.4 M9.8 6.4 L13.6 10 L9.8 13.6 M16.4 5.4 V14.6' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Cpath d='M3.2 10 H13.4 M9.8 6.4 L13.6 10 L9.8 13.6 M16.4 5.4 V14.6' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+[data-kb-styled="1"][data-kb-mod-icons="1"] [data-kb-keycap="1"][data-kb-mod-icon="caps"]::after {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Cpath d='M10 3.0 L4.4 9.0 H7.5 V13.0 H12.5 V9.0 H15.6 Z M7.2 16.2 H12.8' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Cpath d='M10 3.0 L4.4 9.0 H7.5 V13.0 H12.5 V9.0 H15.6 Z M7.2 16.2 H12.8' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+[data-kb-styled="1"][data-kb-mod-icons="1"] [data-kb-keycap="1"][data-kb-mod-icon="paste"]::after {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Cpath d='M7.2 4.8 H5.6 A1.4 1.4 0 0 0 4.2 6.2 V15.6 A1.4 1.4 0 0 0 5.6 17 H14.4 A1.4 1.4 0 0 0 15.8 15.6 V6.2 A1.4 1.4 0 0 0 14.4 4.8 H12.8 M7.6 3.4 H12.4 V5.8 H7.6 Z' stroke='black' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Cpath d='M7.2 4.8 H5.6 A1.4 1.4 0 0 0 4.2 6.2 V15.6 A1.4 1.4 0 0 0 5.6 17 H14.4 A1.4 1.4 0 0 0 15.8 15.6 V6.2 A1.4 1.4 0 0 0 14.4 4.8 H12.8 M7.6 3.4 H12.4 V5.8 H7.6 Z' stroke='black' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
 /* Apple iOS 2-Tier Pinyin Syllable Lip + Non-Truncating Scroll Ribbon + Expandable Candidate Sheet */
 [data-kb-styled="1"] [data-kb-ime-aux="1"],
 [data-kb-styled="1"] [data-kb-ime-empty="1"] {
@@ -886,7 +938,8 @@ body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
 [data-kb-cursor-scrub="1"] [data-kb-key-svg="1"],
 [data-kb-cursor-scrub="1"] [data-kb-arrow-span="1"],
 [data-kb-cursor-scrub="1"] [data-kb-keycap="1"][data-kb-sp-init]::before,
-[data-kb-cursor-scrub="1"] [data-kb-keycap="1"][data-kb-sp-sub]::after {
+[data-kb-cursor-scrub="1"] [data-kb-keycap="1"][data-kb-sp-sub]::after,
+[data-kb-cursor-scrub="1"] [data-kb-keycap="1"][data-kb-mod-icon]::after {
   opacity: 0.18 !important;
   transition: opacity 110ms ease !important;
 }
