@@ -11,8 +11,11 @@ import {
   evaluateGlimmSweepSample,
   sampleRoundedRectPerimeter,
   VOICE_COMMIT_SWEEP_MS,
+  VOICE_STALE_LISTENING_MS,
   VoiceBorderWaveformRenderer,
 } from "../src/voice/voice-waveform.ts";
+import { VoiceController } from "../src/voice/VoiceController.ts";
+import { VOICE_KEY_HOLD_MS } from "../src/voice/context-detector.ts";
 import { createKeyboardBuddyApp } from "../src/effect/runtime.ts";
 import { KbEvents, KbRpc } from "../src/effect/services.ts";
 import {
@@ -1004,4 +1007,351 @@ test("Voice Studio stage uses real ASR pipeline when ready and occludes wave & h
   assert.equal(punchedOps.border, 1, "borderCanvas must punch out keycap silhouettes via destination-out");
   assert.equal(punchedOps.gap, 1, "gapCanvas must punch out keycap silhouettes via destination-out");
   renderer.dispose();
+});
+
+
+test("VoiceBorderWaveformRenderer migrates rAF across multi-window visibility changes and auto-resets orphaned listening state", () => {
+  let winANow = 90000;
+  let winBNow = 2000;
+  let rafA = null;
+  let rafB = null;
+  let canceledA = 0;
+  let autoResets = 0;
+
+  const makeMockCtx = () => ({
+    globalCompositeOperation: "source-over",
+    clearRect() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    quadraticCurveTo() {},
+    closePath() {},
+    stroke() {},
+    fill() {},
+    createLinearGradient() {
+      return { addColorStop() {} };
+    },
+  });
+
+  const makePanel = (doc, rect = { width: 600, height: 220, left: 0, top: 0, right: 600, bottom: 220 }) => {
+    const attrs = new Map();
+    const children = [];
+    const el = {
+      tagName: "DIV",
+      className: "kb-osk-panel",
+      isConnected: true,
+      ownerDocument: doc,
+      style: { borderRadius: "10px", getPropertyValue: () => "#62d9f5" },
+      get firstChild() { return children[0] ?? null; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(c) { children.push(c); return c; },
+      insertBefore(c) { children.unshift(c); return c; },
+      remove() {},
+      closest() { return el; },
+      getBoundingClientRect() { return rect; },
+      getContext() { return makeMockCtx(); },
+      querySelector(sel) {
+        if (sel.includes("kb-osk-voice-border")) return children.find((c) => c.className === "kb-osk-voice-border") ?? null;
+        if (sel.includes("kb-osk-voice-pill")) return children.find((c) => c.className === "kb-osk-voice-pill") ?? null;
+        if (sel.includes("kb-osk-voice-gap-fallback")) return children.find((c) => c.className === "kb-osk-voice-gap-fallback") ?? null;
+        return null;
+      },
+      querySelectorAll() { return []; },
+    };
+    return el;
+  };
+
+  const docA = { visibilityState: "visible", defaultView: null, createElement: null };
+  const winA = {
+    performance: { now: () => winANow },
+    getComputedStyle: () => ({ borderRadius: "10px" }),
+    requestAnimationFrame(cb) { rafA = cb; return 11; },
+    cancelAnimationFrame() { canceledA += 1; rafA = null; },
+  };
+  docA.defaultView = winA;
+  docA.createElement = () => makePanel(docA);
+
+  const docB = { visibilityState: "visible", defaultView: null, createElement: null };
+  const winB = {
+    performance: { now: () => winBNow },
+    getComputedStyle: () => ({ borderRadius: "10px" }),
+    requestAnimationFrame(cb) { rafB = cb; return 22; },
+    cancelAnimationFrame() { rafB = null; },
+  };
+  docB.defaultView = winB;
+  docB.createElement = () => makePanel(docB);
+
+  const panelA = makePanel(docA);
+  const panelB = makePanel(docB);
+  const renderer = new VoiceBorderWaveformRenderer(() => {
+    autoResets += 1;
+  });
+
+  // 1. Attach panelA on winA and enter listening; then hide docA and attach panelB on winB (different performance.now origin!)
+  renderer.attachPanel(panelA);
+  renderer.onVoiceEvent({ phase: "listening", sessionId: 1, level: 0.4 }, true);
+  assert.ok(typeof rafA === "function");
+
+  docA.visibilityState = "hidden";
+  renderer.attachPanel(panelB);
+  assert.ok(canceledA >= 1, "stalled hidden window rAF must be canceled when migrating to visible window");
+  assert.ok(typeof rafB === "function", "rAF loop must migrate to visible window winB");
+
+  // 2. Committed sweep expires cleanly on winB despite winA=90000 vs winB=2000 clock rebase
+  renderer.onVoiceEvent({ phase: "committed", sessionId: 1, text: "测试" }, true);
+  assert.equal(panelB.getAttribute("data-kb-voice-active"), "1");
+  winBNow += VOICE_COMMIT_SWEEP_MS + 20;
+  const sweepTick = rafB;
+  rafB = null;
+  sweepTick(winBNow);
+  assert.equal(renderer.getPhase(), "idle");
+  assert.equal(panelB.getAttribute("data-kb-voice-active"), null);
+
+  // 3. Stale orphaned listening state (> VOICE_STALE_LISTENING_MS without backend frames) auto-resets and fires onAutoReset
+  renderer.onVoiceEvent({ phase: "listening", sessionId: 2, level: 0.2 }, true);
+  assert.equal(panelB.getAttribute("data-kb-voice-active"), "1");
+  winBNow += VOICE_STALE_LISTENING_MS + 50;
+  const staleTick = rafB;
+  rafB = null;
+  staleTick(winBNow);
+  assert.equal(renderer.getPhase(), "idle");
+  assert.equal(panelB.getAttribute("data-kb-voice-active"), null);
+  assert.equal(autoResets, 1, "stale listening watchdog must notify VoiceController via onAutoReset");
+
+  renderer.dispose();
+});
+
+test("VoiceController releases Gamepad A (button=1) PTT cleanly, ignores D-pad on voice key, recovers when voiceStop returns stopping:false, and cancels on OSK collapse", async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const rpcCalls = [];
+  let nextStopResponse = { ok: true, sessionId: 1, stopping: true };
+
+  const rpcLayer = Layer.succeed(KbRpc, {
+    getState: () => Effect.die("unused"),
+    setTriggerWatch: () => Effect.succeed({ ok: true, active: false, thresholdPct: 35, device: null }),
+    voiceStart: (source, _dev, ctx) =>
+      Effect.sync(() => {
+        rpcCalls.push({ op: "start", source, ctx });
+        return { ok: true, sessionId: 1 };
+      }),
+    voiceStop: () =>
+      Effect.sync(() => {
+        rpcCalls.push({ op: "stop" });
+        return nextStopResponse;
+      }),
+    voiceCancel: () =>
+      Effect.sync(() => {
+        rpcCalls.push({ op: "cancel" });
+        return { ok: true };
+      }),
+  });
+  const eventsLayer = Layer.succeed(KbEvents, {
+    subscribeSoftTrigger: () => Effect.void,
+    subscribeVoiceState: () => Effect.void,
+  });
+  const app = createKeyboardBuddyApp(Layer.mergeAll(rpcLayer, eventsLayer));
+
+  // Minimal DOM + EventTarget harness for VoiceController.attachBinding
+  const makeTarget = () => {
+    const map = new Map();
+    return {
+      addEventListener(type, fn) {
+        if (!map.has(type)) map.set(type, new Set());
+        map.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        map.get(type)?.delete(fn);
+      },
+      dispatch(ev) {
+        for (const fn of Array.from(map.get(ev.type) ?? [])) {
+          fn(ev);
+          if (ev._immediateStopped) break;
+        }
+      },
+    };
+  };
+
+  let panelRect = { width: 376, height: 180, left: 0, top: 0, right: 376, bottom: 180 };
+  let vkmShowing = true;
+  const vkmListeners = new Set();
+
+  const docTarget = makeTarget();
+  const panelTarget = makeTarget();
+  const mockWin = {
+    performance: { now: () => Date.now() },
+    getComputedStyle: () => ({ borderRadius: "10px" }),
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+  };
+
+  const makeSimpleEl = (tag, cls = "") => {
+    const attrs = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      className: cls,
+      width: 0,
+      height: 0,
+      textContent: "",
+      style: { setProperty() {}, removeProperty() {}, getPropertyValue: () => "#62d9f5" },
+      ownerDocument: null,
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      remove() {},
+      getContext() {
+        return {
+          globalCompositeOperation: "source-over",
+          clearRect() {},
+          beginPath() {},
+          moveTo() {},
+          lineTo() {},
+          quadraticCurveTo() {},
+          closePath() {},
+          stroke() {},
+          fill() {},
+          createLinearGradient: () => ({ addColorStop() {} }),
+        };
+      },
+    };
+  };
+
+  const doc = {
+    visibilityState: "visible",
+    defaultView: mockWin,
+    head: { appendChild() {} },
+    documentElement: { appendChild() {} },
+    querySelector: () => null,
+    createElement(tag) {
+      const e = makeSimpleEl(tag);
+      e.ownerDocument = doc;
+      return e;
+    },
+    addEventListener: docTarget.addEventListener,
+    removeEventListener: docTarget.removeEventListener,
+  };
+
+  const voiceKeyEl = {
+    getAttribute(k) { return k === "data-key" ? "SwitchKeys_Layout" : null; },
+    setAttribute() {},
+    removeAttribute() {},
+    closest(sel) { return sel === "[data-key]" ? voiceKeyEl : null; },
+  };
+
+  const panelAttrs = new Map();
+  const panelChildren = [];
+  const panel = {
+    isConnected: true,
+    ownerDocument: doc,
+    style: { setProperty() {}, removeProperty() {}, getPropertyValue: () => "#62d9f5" },
+    get firstChild() { return panelChildren[0] ?? null; },
+    contains(node) { return node === voiceKeyEl || node === panel; },
+    setAttribute(k, v) { panelAttrs.set(k, String(v)); },
+    getAttribute(k) { return panelAttrs.get(k) ?? null; },
+    removeAttribute(k) { panelAttrs.delete(k); },
+    appendChild(c) { panelChildren.push(c); return c; },
+    insertBefore(c) { panelChildren.unshift(c); return c; },
+    closest() { return panel; },
+    getBoundingClientRect() { return panelRect; },
+    querySelector(sel) {
+      if (sel === '[data-key="SwitchKeys_Layout"]') return voiceKeyEl;
+      if (sel.includes("kb-osk-voice-border")) return panelChildren.find((c) => c.className === "kb-osk-voice-border") ?? null;
+      if (sel.includes("kb-osk-voice-pill")) return panelChildren.find((c) => c.className === "kb-osk-voice-pill") ?? null;
+      if (sel.includes("kb-osk-voice-gap-fallback")) return panelChildren.find((c) => c.className === "kb-osk-voice-gap-fallback") ?? null;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === '[data-kb-voice-key="1"]') return [voiceKeyEl];
+      return [];
+    },
+    addEventListener: panelTarget.addEventListener,
+    removeEventListener: panelTarget.removeEventListener,
+  };
+
+  const binding = {
+    id: 77,
+    root: panel,
+    keyboard: { m_keyboardDiv: panel },
+    padButtons: { left: 19, right: 21 },
+    manager: {
+      m_ownerWindow: mockWin,
+      m_bIsVirtualKeyboardShowing: {
+        get Value() { return vkmShowing; },
+        Subscribe(fn) {
+          vkmListeners.add(fn);
+          return () => vkmListeners.delete(fn);
+        },
+      },
+      HandleVirtualKeyDown() {},
+    },
+  };
+
+  const vc = new VoiceController(app);
+  vc.setState({
+    voice: {
+      enabled: true,
+      mode: "local",
+      offlineInstalled: true,
+      waveformEnabled: true,
+      holdKey: "SwitchKeys_Layout",
+      physicalShortcut: "both",
+    },
+    bundles: [{ id: "voice-zh-offline", installed: true, enabled: true }],
+  });
+  // Directly attach our test binding
+  vc.attachBinding(binding);
+
+  const makeVgpEvent = (type, button, source = 1, target = voiceKeyEl) => ({
+    type,
+    target,
+    detail: { button, source },
+    defaultPrevented: false,
+    _immediateStopped: false,
+    preventDefault() { this.defaultPrevented = true; },
+    stopImmediatePropagation() { this._immediateStopped = true; },
+  });
+
+  // 1. D-pad Down (button = 10) on focused voice key MUST NOT be swallowed or start PTT
+  const dpadEv = makeVgpEvent("vgp_onbuttondown", 10, 1);
+  panelTarget.dispatch(dpadEv);
+  assert.equal(dpadEv.defaultPrevented, false, "D-pad navigation on voice key must pass through");
+
+  // 2. Gamepad A (button = 1, source = 1) hold >= VOICE_KEY_HOLD_MS starts PTT, and releasing A stops PTT + recovers if stopping:false
+  nextStopResponse = { ok: true, sessionId: 0, stopping: false };
+  const aDown = makeVgpEvent("vgp_onbuttondown", 1, 1);
+  panelTarget.dispatch(aDown);
+  assert.equal(aDown.defaultPrevented, true);
+  await sleep(VOICE_KEY_HOLD_MS + 35);
+  assert.equal(rpcCalls.filter((c) => c.op === "start").length, 1);
+  assert.equal(panel.getAttribute("data-kb-voice-active"), "1", "optimistic ● REC must activate on hold");
+
+  // Release Gamepad A (even if focus target moved off voiceKeyEl onto doc!)
+  const aUp = makeVgpEvent("vgp_onbuttonup", 1, 1, panel);
+  docTarget.dispatch(aUp);
+  await sleep(20);
+  assert.equal(rpcCalls.filter((c) => c.op === "stop").length, 1, "releasing A button must call voiceStop()");
+  assert.equal(
+    panel.getAttribute("data-kb-voice-active"),
+    null,
+    "when voiceStop returns stopping:false, orphaned ● REC waveform must clear immediately",
+  );
+
+  // 3. Subsequent Gamepad A hold works immediately (padVoiceHand & pttHeld were unlocked) and OSK collapse cancels PTT
+  nextStopResponse = { ok: true, sessionId: 2, stopping: true };
+  panelTarget.dispatch(makeVgpEvent("vgp_onbuttondown", 1, 1));
+  await sleep(VOICE_KEY_HOLD_MS + 35);
+  assert.equal(rpcCalls.filter((c) => c.op === "start").length, 2, "second hold must not be blocked by stale padVoiceHand");
+  assert.equal(panel.getAttribute("data-kb-voice-active"), "1");
+
+  // Simulate SteamOS hiding/collapsing the OSK mid-hold without DOM unmount
+  vkmShowing = false;
+  panelRect = { width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 };
+  for (const fn of vkmListeners) fn();
+  await sleep(20);
+  assert.equal(rpcCalls.filter((c) => c.op === "cancel").length, 1, "OSK hide mid-hold must cancel PTT");
+  assert.equal(panel.getAttribute("data-kb-voice-active"), null, "OSK hide must clear stuck data-kb-voice-active");
+
+  vc.dispose();
+  await app.dispose();
 });

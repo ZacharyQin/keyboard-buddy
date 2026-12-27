@@ -229,8 +229,11 @@ pub struct ParaPrewarmState {
 
 pub type ParaPrewarmSlot = Arc<Mutex<Option<ParaPrewarmState>>>;
 
+static PREWARM_CLEAR_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn clear_prewarm_slot(slot: &ParaPrewarmSlot) {
-    if let Ok(mut guard) = slot.lock() {
+    PREWARM_CLEAR_EPOCH.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut guard) = slot.try_lock() {
         if guard.take().is_some() {
             trim_heap_memory();
         }
@@ -243,14 +246,15 @@ pub fn spawn_para_prewarm(
     bundle_dir: PathBuf,
     cancel_flag: Arc<AtomicBool>,
 ) {
+    let epoch0 = PREWARM_CLEAR_EPOCH.load(Ordering::Acquire);
     std::thread::spawn(move || {
-        if cancel_flag.load(Ordering::Relaxed) {
+        if cancel_flag.load(Ordering::Relaxed) || PREWARM_CLEAR_EPOCH.load(Ordering::Acquire) != epoch0 {
             return;
         }
         let Ok(mut guard) = slot.lock() else {
             return;
         };
-        if cancel_flag.load(Ordering::Relaxed) {
+        if cancel_flag.load(Ordering::Relaxed) || PREWARM_CLEAR_EPOCH.load(Ordering::Acquire) != epoch0 {
             if guard.take().is_some() {
                 trim_heap_memory();
             }
@@ -264,7 +268,7 @@ pub fn spawn_para_prewarm(
         let baseline = current_rss_mb();
         let baseline_anon = current_anon_mb();
         if let Ok(rec) = ParaRecognizer::load(&bundle_dir, 1) {
-            if cancel_flag.load(Ordering::Relaxed) {
+            if cancel_flag.load(Ordering::Relaxed) || PREWARM_CLEAR_EPOCH.load(Ordering::Acquire) != epoch0 {
                 drop(rec);
                 trim_heap_memory();
             } else {

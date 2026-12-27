@@ -1,6 +1,8 @@
 import type { VoiceLivePhase, VoiceStateEvent } from "../types.ts";
 
 export const VOICE_COMMIT_SWEEP_MS = 520;
+export const VOICE_STALE_LISTENING_MS = 3500;
+export const VOICE_STALE_TRANSCRIBING_MS = 35000;
 export const VOICE_SWEEP_BAND_TIGHT = 14;
 export const VOICE_SWEEP_ARCH_HEIGHT = 0.075;
 export const DEFAULT_VOICE_WAVEFORM_OPACITY_PCT = 38;
@@ -426,6 +428,7 @@ function punchOutKeycapMasks(
 }
 
 export class VoiceBorderWaveformRenderer {
+  private readonly onAutoReset?: () => void;
   private phase: VoiceLivePhase = "idle";
   private targetLevel = 0;
   private smoothLevel = 0;
@@ -433,13 +436,26 @@ export class VoiceBorderWaveformRenderer {
   private smoothBands = [0, 0, 0, 0, 0, 0, 0, 0];
   private sweepStartMs = 0;
   private flashUntil = 0;
+  private lastEventAtMs = 0;
   private statusText = "";
   private opacityPct = DEFAULT_VOICE_WAVEFORM_OPACITY_PCT;
   private scalePct = DEFAULT_VOICE_WAVEFORM_SCALE_PCT;
   private colorPref = DEFAULT_VOICE_WAVEFORM_COLOR;
   private rafId: number | undefined;
+  private rafWin: Window | undefined;
   private win: Window | undefined;
+  private clockWin: Window | undefined;
+  private lastClockNow = 0;
+  private safetyTimer: ReturnType<typeof setTimeout> | undefined;
   private panels = new Set<HTMLElement>();
+
+  constructor(onAutoReset?: () => void) {
+    this.onAutoReset = onAutoReset;
+  }
+
+  getPhase(): VoiceLivePhase {
+    return this.phase;
+  }
   private keycapMaskCache = new WeakMap<
     HTMLElement,
     { w: number; h: number; sig: number; masks: KeycapMaskRect[] }
@@ -526,10 +542,90 @@ export class VoiceBorderWaveformRenderer {
     return this.colorPref;
   }
 
+  private resolveActiveWindow(): Window | undefined {
+    let fallbackWin: Window | undefined;
+    for (const panel of this.panels) {
+      if (!panel.isConnected) continue;
+      const doc = panel.ownerDocument;
+      const w = doc?.defaultView ?? undefined;
+      if (!w || typeof w.requestAnimationFrame !== "function") continue;
+      if (!fallbackWin) fallbackWin = w;
+      if (doc?.visibilityState !== "hidden") {
+        const r = panel.getBoundingClientRect?.();
+        if (!r || (r.width >= 40 && r.height >= 40)) {
+          this.win = w;
+          return w;
+        }
+      }
+    }
+    if (fallbackWin) {
+      this.win = fallbackWin;
+      return fallbackWin;
+    }
+    return this.win ?? (typeof window !== "undefined" ? window : undefined);
+  }
+
+  private readClockNow(w: Window | undefined): number {
+    const rawNow =
+      typeof w?.performance?.now === "function"
+        ? w.performance.now()
+        : typeof performance !== "undefined"
+          ? performance.now()
+          : Date.now();
+    if (w && this.clockWin && w !== this.clockWin) {
+      const shift = rawNow - this.lastClockNow;
+      if (this.sweepStartMs > 0) this.sweepStartMs += shift;
+      if (this.flashUntil > 0) this.flashUntil += shift;
+      if (this.lastEventAtMs > 0) this.lastEventAtMs += shift;
+    }
+    if (w) this.clockWin = w;
+    this.lastClockNow = rawNow;
+    return rawNow;
+  }
+
+  private clearSafetyTimer(): void {
+    if (this.safetyTimer !== undefined) {
+      clearTimeout(this.safetyTimer);
+      this.safetyTimer = undefined;
+    }
+  }
+
+  private scheduleSafetyTimer(delayMs: number, triggerAutoReset: boolean): void {
+    this.clearSafetyTimer();
+    const timer = setTimeout(() => {
+      this.safetyTimer = undefined;
+      if (this.phase === "idle") return;
+      const w = this.resolveActiveWindow();
+      const now = this.readClockNow(w);
+      if (
+        (this.phase === "committed" || this.phase === "error") &&
+        this.flashUntil > 0 &&
+        now >= this.flashUntil - 8
+      ) {
+        this.reset();
+        return;
+      }
+      if (this.phase === "listening" && now - this.lastEventAtMs >= VOICE_STALE_LISTENING_MS - 16) {
+        this.reset();
+        if (triggerAutoReset) this.onAutoReset?.();
+        return;
+      }
+      if (this.phase === "transcribing" && now - this.lastEventAtMs >= VOICE_STALE_TRANSCRIBING_MS - 32) {
+        this.reset();
+        if (triggerAutoReset) this.onAutoReset?.();
+      }
+    }, delayMs);
+    (timer as unknown as { unref?: () => void })?.unref?.();
+    this.safetyTimer = timer;
+  }
+
   attachPanel(panel: HTMLElement): void {
     this.panels.add(panel);
-    if (!this.win) {
-      this.win = panel.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : undefined);
+    const panelWin = panel.ownerDocument?.defaultView ?? undefined;
+    if (panelWin && (!this.win || panel.ownerDocument?.visibilityState !== "hidden")) {
+      this.win = panelWin;
+    } else if (!this.win && typeof window !== "undefined") {
+      this.win = window;
     }
     if (this.phase !== "idle") {
       this.ensurePanelDom(panel);
@@ -543,6 +639,9 @@ export class VoiceBorderWaveformRenderer {
     this.cleanupPanelDom(panel);
     if (this.panels.size === 0) {
       this.stopLoop();
+    } else if (this.rafWin && panel.ownerDocument?.defaultView === this.rafWin && this.phase !== "idle") {
+      this.stopLoop();
+      this.ensureLoop();
     }
   }
 
@@ -551,13 +650,9 @@ export class VoiceBorderWaveformRenderer {
       this.reset();
       return;
     }
-    const w = this.win ?? (typeof window !== "undefined" ? window : undefined);
-    const now =
-      typeof w?.performance?.now === "function"
-        ? w.performance.now()
-        : typeof performance !== "undefined"
-          ? performance.now()
-          : Date.now();
+    const w = this.resolveActiveWindow();
+    const now = this.readClockNow(w);
+    this.lastEventAtMs = now;
     this.phase = evt.phase;
     if (evt.phase === "listening") {
       const lv = Math.max(0, Math.min(1, Number.isFinite(Number(evt.level)) ? Number(evt.level) : 0));
@@ -575,6 +670,7 @@ export class VoiceBorderWaveformRenderer {
       this.statusText = "listening";
       this.sweepStartMs = 0;
       this.flashUntil = 0;
+      this.scheduleSafetyTimer(VOICE_STALE_LISTENING_MS + 60, true);
       this.activateAllPanels();
       this.ensureLoop();
       return;
@@ -585,6 +681,7 @@ export class VoiceBorderWaveformRenderer {
       this.statusText = "transcribing";
       this.sweepStartMs = 0;
       this.flashUntil = 0;
+      this.scheduleSafetyTimer(VOICE_STALE_TRANSCRIBING_MS + 100, true);
       this.activateAllPanels();
       this.ensureLoop();
       return;
@@ -600,6 +697,7 @@ export class VoiceBorderWaveformRenderer {
       this.statusText = "committed";
       this.sweepStartMs = now;
       this.flashUntil = now + VOICE_COMMIT_SWEEP_MS;
+      this.scheduleSafetyTimer(VOICE_COMMIT_SWEEP_MS + 60, false);
       this.activateAllPanels();
       this.ensureLoop();
       return;
@@ -610,6 +708,7 @@ export class VoiceBorderWaveformRenderer {
       this.statusText = evt.error ? String(evt.error).slice(0, 44) : "error";
       this.sweepStartMs = 0;
       this.flashUntil = now + 1850;
+      this.scheduleSafetyTimer(1920, false);
       this.activateAllPanels();
       this.ensureLoop();
       return;
@@ -620,6 +719,7 @@ export class VoiceBorderWaveformRenderer {
   }
 
   reset(): void {
+    this.clearSafetyTimer();
     this.phase = "idle";
     this.targetLevel = 0;
     this.smoothLevel = 0;
@@ -629,6 +729,7 @@ export class VoiceBorderWaveformRenderer {
     }
     this.sweepStartMs = 0;
     this.flashUntil = 0;
+    this.lastEventAtMs = 0;
     this.statusText = "";
     this.stopLoop();
     for (const panel of this.panels) {
@@ -637,6 +738,7 @@ export class VoiceBorderWaveformRenderer {
   }
 
   dispose(): void {
+    this.clearSafetyTimer();
     this.stopLoop();
     for (const panel of Array.from(this.panels)) {
       this.cleanupPanelDom(panel);
@@ -827,17 +929,48 @@ export class VoiceBorderWaveformRenderer {
   }
 
   private ensureLoop(): void {
-    if (this.rafId !== undefined) return;
-    const w = this.win ?? (typeof window !== "undefined" ? window : undefined);
+    const activeW = this.resolveActiveWindow();
+    if (this.rafId !== undefined) {
+      if (!activeW || this.rafWin === activeW) return;
+      this.stopLoop();
+    }
+    const w = activeW;
     if (!w || typeof w.requestAnimationFrame !== "function") return;
     const tick = (ts: number) => {
       this.rafId = undefined;
+      this.rafWin = undefined;
       if (this.phase === "idle" || this.panels.size === 0) {
         this.reset();
         return;
       }
-      if ((this.phase === "committed" || this.phase === "error") && this.flashUntil > 0 && ts >= this.flashUntil) {
+      const nextW = this.resolveActiveWindow() ?? w;
+      const now =
+        nextW === this.clockWin && typeof nextW?.performance?.now === "function"
+          ? this.readClockNow(nextW)
+          : Number.isFinite(ts) && ts > 0 && !this.clockWin
+            ? ts
+            : this.readClockNow(nextW);
+
+      if ((this.phase === "committed" || this.phase === "error") && this.flashUntil > 0 && now >= this.flashUntil) {
         this.reset();
+        return;
+      }
+      if (
+        this.phase === "listening" &&
+        this.lastEventAtMs > 0 &&
+        now - this.lastEventAtMs >= VOICE_STALE_LISTENING_MS
+      ) {
+        this.reset();
+        this.onAutoReset?.();
+        return;
+      }
+      if (
+        this.phase === "transcribing" &&
+        this.lastEventAtMs > 0 &&
+        now - this.lastEventAtMs >= VOICE_STALE_TRANSCRIBING_MS
+      ) {
+        this.reset();
+        this.onAutoReset?.();
         return;
       }
 
@@ -848,27 +981,30 @@ export class VoiceBorderWaveformRenderer {
         this.smoothBands[i] += (this.targetBands[i] - this.smoothBands[i]) * alphaB;
       }
 
-      const tSec = ts * 0.001;
+      const tSec = now * 0.001;
       for (const panel of Array.from(this.panels)) {
         if (!panel.isConnected) {
           this.panels.delete(panel);
           continue;
         }
-        this.renderPanel(panel, tSec, ts);
+        this.renderPanel(panel, tSec, now);
       }
 
-      if (this.panels.size > 0) {
-        this.rafId = w.requestAnimationFrame(tick);
+      if (this.panels.size > 0 && typeof nextW?.requestAnimationFrame === "function") {
+        this.rafWin = nextW;
+        this.rafId = nextW.requestAnimationFrame(tick);
       }
     };
+    this.rafWin = w;
     this.rafId = w.requestAnimationFrame(tick);
   }
 
   private stopLoop(): void {
     if (this.rafId !== undefined) {
-      const w = this.win ?? (typeof window !== "undefined" ? window : undefined);
+      const w = this.rafWin ?? this.win ?? (typeof window !== "undefined" ? window : undefined);
       w?.cancelAnimationFrame?.(this.rafId);
       this.rafId = undefined;
+      this.rafWin = undefined;
     }
   }
 

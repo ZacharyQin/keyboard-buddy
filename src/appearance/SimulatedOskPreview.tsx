@@ -204,6 +204,8 @@ export function SimulatedOskPreview({
   const [heldStageVoiceKey, setHeldStageVoiceKey] = useState("");
   const [isSimSpaceScrubbing, setIsSimSpaceScrubbing] = useState(false);
   const stageVoiceActiveRef = useRef(false);
+  const stageVoiceHeldRef = useRef(false);
+  const stageVoiceGenRef = useRef(0);
   const voiceRendererRef = useRef<VoiceBorderWaveformRenderer | null>(null);
   const voiceDemoSessionRef = useRef(100);
   const voiceDemoTimersRef = useRef<{
@@ -255,6 +257,7 @@ export function SimulatedOskPreview({
       if (simVoiceHoldTimerRef.current !== null) clearTimeout(simVoiceHoldTimerRef.current);
       if (simSpaceTimerRef.current !== null) clearTimeout(simSpaceTimerRef.current);
       if (simResizeIdleRef.current !== null) clearTimeout(simResizeIdleRef.current);
+      stageVoiceHeldRef.current = false;
       if (stageVoiceActiveRef.current) {
         stageVoiceActiveRef.current = false;
         void voiceCancel().catch(() => {});
@@ -287,7 +290,12 @@ export function SimulatedOskPreview({
       voiceRendererRef.current = null;
       return;
     }
-    const renderer = new VoiceBorderWaveformRenderer();
+    const renderer = new VoiceBorderWaveformRenderer(() => {
+      stageVoiceHeldRef.current = false;
+      stageVoiceActiveRef.current = false;
+      simVoiceHoldLatchedRef.current = false;
+      setHeldStageVoiceKey("");
+    });
     renderer.setOpacityPct(voiceStudio?.waveformOpacityPct ?? 38);
     renderer.setScalePct(voiceStudio?.waveformScalePct ?? 100);
     renderer.setColorHex(voiceStudio?.waveformColor);
@@ -330,12 +338,35 @@ export function SimulatedOskPreview({
     return () => unsub();
   }, [hasVoiceStudio, voiceStudio?.waveformEnabled]);
 
+  const issueStageVoiceStop = (genAtStop: number) => {
+    void voiceStop()
+      .then((res) => {
+        if (stageVoiceHeldRef.current || stageVoiceGenRef.current !== genAtStop) return;
+        const rec = res as unknown as Record<string, unknown> | undefined;
+        if (!rec || !rec.ok || rec.stopping === false) {
+          stageVoiceActiveRef.current = false;
+          if (voiceRendererRef.current?.getPhase() === "listening") {
+            voiceRendererRef.current.reset();
+          }
+        }
+      })
+      .catch(() => {
+        if (!stageVoiceHeldRef.current && stageVoiceGenRef.current === genAtStop) {
+          stageVoiceActiveRef.current = false;
+          voiceRendererRef.current?.reset();
+        }
+      });
+  };
+
   const startStageVoice = (source: string, heldKeyId = "") => {
+    if (realOskOpen) return;
     clearVoiceDemoTimers(false);
     if (heldKeyId) setHeldStageVoiceKey(heldKeyId);
     const renderer = voiceRendererRef.current;
     if (isLiveVoiceReady) {
-      if (stageVoiceActiveRef.current) return;
+      if (stageVoiceHeldRef.current) return;
+      const gen = (stageVoiceGenRef.current += 1);
+      stageVoiceHeldRef.current = true;
       stageVoiceActiveRef.current = true;
       if (renderer && voiceStudio?.waveformEnabled) {
         renderer.onVoiceEvent(
@@ -345,18 +376,27 @@ export function SimulatedOskPreview({
       }
       void voiceStart(source, false, "prose")
         .then((res) => {
-          if (res && !res.ok) {
+          if (stageVoiceGenRef.current !== gen) return;
+          if (!res || !res.ok) {
+            stageVoiceHeldRef.current = false;
             stageVoiceActiveRef.current = false;
             setHeldStageVoiceKey("");
             renderer?.onVoiceEvent(
-              { phase: "error", sessionId: 0, stageOnly: true, error: res.error || "Voice unavailable" },
+              { phase: "error", sessionId: 0, stageOnly: true, error: res?.error || "Voice unavailable" },
               Boolean(voiceStudio?.waveformEnabled),
             );
+            return;
+          }
+          if (!stageVoiceHeldRef.current) {
+            issueStageVoiceStop(gen);
           }
         })
         .catch(() => {
+          if (stageVoiceGenRef.current !== gen) return;
+          stageVoiceHeldRef.current = false;
           stageVoiceActiveRef.current = false;
           setHeldStageVoiceKey("");
+          renderer?.reset();
         });
       return;
     }
@@ -380,10 +420,10 @@ export function SimulatedOskPreview({
 
   const stopStageVoice = () => {
     setHeldStageVoiceKey("");
-    if (stageVoiceActiveRef.current) {
-      void voiceStop().catch(() => {
-        stageVoiceActiveRef.current = false;
-      });
+    const wasHeld = stageVoiceHeldRef.current;
+    stageVoiceHeldRef.current = false;
+    if (wasHeld || stageVoiceActiveRef.current) {
+      issueStageVoiceStop(stageVoiceGenRef.current);
       return;
     }
     clearVoiceDemoTimers(true);
@@ -417,6 +457,8 @@ export function SimulatedOskPreview({
   };
 
   const cancelStageVoice = () => {
+    stageVoiceGenRef.current += 1;
+    stageVoiceHeldRef.current = false;
     setHeldStageVoiceKey("");
     simVoiceHoldLatchedRef.current = false;
     if (stageVoiceActiveRef.current) {
@@ -425,6 +467,12 @@ export function SimulatedOskPreview({
     }
     clearVoiceDemoTimers(true);
   };
+
+  useEffect(() => {
+    if (realOskOpen && (stageVoiceHeldRef.current || stageVoiceActiveRef.current || simVoiceHoldLatchedRef.current)) {
+      cancelStageVoice();
+    }
+  }, [realOskOpen]);
 
   useEffect(() => {
     const renderer = voiceRendererRef.current;

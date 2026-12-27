@@ -180,6 +180,7 @@ class HostContext:
                 await asyncio.sleep(0.4)
                 continue
             writer: asyncio.StreamWriter | None = None
+            was_subscribed = False
             try:
                 reader, writer = await asyncio.open_unix_connection(str(sock))
                 writer.write(b'{"action":"subscribe_events"}\n')
@@ -189,6 +190,7 @@ class HostContext:
                     await asyncio.sleep(0.3)
                     continue
                 self._sub_event().set()
+                was_subscribed = True
                 while not self.stopping:
                     raw = await reader.readline()
                     if not raw:
@@ -224,6 +226,10 @@ class HostContext:
                         await writer.wait_closed()
                     except Exception:
                         pass
+                if was_subscribed and not self.stopping:
+                    await self.emit_voice_state(
+                        {"event": "voice_state", "phase": "idle", "sessionId": 0}
+                    )
 
     async def emit_soft_trigger(self, side: str, is_down: bool) -> None:
         try:

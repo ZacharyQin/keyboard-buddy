@@ -594,9 +594,14 @@ export function useSimulatedTrackpadBridge(params: {
         }
       }
 
-      if (!isHeroOnScreen() || isAnyRealVkmShowing()) return;
+      const heroActiveNow = isHeroOnScreen() && !isAnyRealVkmShowing();
+      if (isDown && !heroActiveNow) return;
 
       if (btn === 3) {
+        if (!isDown) {
+          clearXBtnTimers();
+          return;
+        }
         // X button -> Backspace in Hero preview unless a KbSliderTile currently holds focus (where X resets slider!)
         const activeEl = doc.activeElement as HTMLElement | null;
         const onSliderTile = Boolean(activeEl?.closest?.(".kb-slider-tile"));
@@ -617,14 +622,12 @@ export function useSimulatedTrackpadBridge(params: {
               }, 75);
             }, 420);
           }
-        } else {
-          clearXBtnTimers();
         }
         return;
       }
 
       if (btn === 4) {
-        if (isDown) {
+        if (isDown && heroActiveNow) {
           const curBr = latestSimBridgeRef.current;
           const hasHeroText = Boolean(curBr.typedText || curBr.stagedWord || curBr.tapPinyin);
           if (hasHeroText || padActive.left || padActive.right) {
@@ -808,9 +811,35 @@ export function useSimulatedTrackpadBridge(params: {
       }
     };
 
+    const releaseAllStagePresses = () => {
+      clearXBtnTimers();
+      clearHandoff();
+      let cancelVoice = chordTracker.forceReleaseIfActive() === "stop";
+      for (const h of ["left", "right"] as const) {
+        clearBackspaceTimers(h);
+        clearVoiceHoldTimer(h);
+        const cur = pressed[h];
+        if (cur) {
+          if (cur.kind === "voice_hold" && cur.latched) cancelVoice = true;
+          delete pressed[h];
+        }
+      }
+      if (padSwipeSess) {
+        padSwipeSess.feedback?.finish("canceled");
+        padSwipeSess = null;
+      }
+      setPressedTapKey("");
+      if (cancelVoice) {
+        latestSimBridgeRef.current.cancelStageVoice?.();
+      }
+    };
+
     const syncActionset = () => {
       if (disposed) return;
       const shouldOwn = isHeroOnScreen() && !isAnyRealVkmShowing();
+      if (!shouldOwn) {
+        releaseAllStagePresses();
+      }
       const pullPct = latestSimBridgeRef.current.triggerSoftPullPct ?? 35;
       setSoftTriggerLease("hero-sim", shouldOwn && pullPct < 92, pullPct);
       try {

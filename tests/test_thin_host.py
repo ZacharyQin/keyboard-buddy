@@ -118,5 +118,61 @@ print(json.dumps({
             self.assertTrue(payload["hasSwipeState"])
 
 
+
+    def test_event_subscriber_disconnect_emits_idle_voice_state(self) -> None:
+        import asyncio
+        import json
+
+        if str(REPO_ROOT / "py_modules") not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT / "py_modules"))
+        from keyboard_buddy.rpc_host import HostContext
+
+        async def scenario() -> list[dict]:
+            with tempfile.TemporaryDirectory() as tmp:
+                host = HostContext(plugin_dir=REPO_ROOT, data_dir_override=Path(tmp))
+                sock_file = host.paths().ibus_socket_file
+                sock_file.parent.mkdir(parents=True, exist_ok=True)
+                voice_events: list[dict] = []
+                got_idle = asyncio.Event()
+
+                async def tracked_emit(payload: dict) -> None:
+                    voice_events.append(dict(payload))
+                    if payload.get("phase") == "idle":
+                        host.stopping = True
+                        got_idle.set()
+
+                host.emit_voice_state = tracked_emit  # type: ignore[method-assign]
+
+                async def handle_client(
+                    reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+                ) -> None:
+                    line = await reader.readline()
+                    req = json.loads(line.decode("utf-8"))
+                    assert req.get("action") == "subscribe_events"
+                    writer.write(b'{"ok":true}\n')
+                    writer.write(
+                        b'{"event":"voice_state","phase":"listening","sessionId":7,"level":0.4}\n'
+                    )
+                    await writer.drain()
+                    await asyncio.sleep(0.03)
+                    writer.close()
+                    await writer.wait_closed()
+
+                server = await asyncio.start_unix_server(handle_client, path=str(sock_file))
+                try:
+                    task = asyncio.create_task(host._event_subscriber_loop())
+                    await asyncio.wait_for(got_idle.wait(), timeout=2.0)
+                    await asyncio.wait_for(task, timeout=2.0)
+                finally:
+                    server.close()
+                    await server.wait_closed()
+                return voice_events
+
+        events = asyncio.run(scenario())
+        self.assertGreaterEqual(len(events), 2)
+        self.assertEqual(events[0]["phase"], "listening")
+        self.assertEqual(events[-1], {"event": "voice_state", "phase": "idle", "sessionId": 0})
+
+
 if __name__ == "__main__":
     unittest.main()

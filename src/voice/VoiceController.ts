@@ -132,6 +132,7 @@ function ensureVoiceDocStyle(doc: Document): void {
 interface VoiceBindingEntry {
   binding: KeyboardBinding;
   panel: HTMLElement;
+  resetHolds: (cancelActivePtt: boolean) => void;
   cleanup: () => void;
 }
 
@@ -140,15 +141,23 @@ export class VoiceController {
   private state?: PluginState;
   private watcher?: NativeWatcher;
   private attached = new Map<number, VoiceBindingEntry>();
-  private readonly waveform = new VoiceBorderWaveformRenderer();
+  private readonly waveform = new VoiceBorderWaveformRenderer(() => this.handleWaveformAutoReset());
   private unsubVoiceEvents?: () => void;
   private activeVoiceBinding?: KeyboardBinding;
   private pttHeld = false;
+  private pttGen = 0;
   private disposed = false;
 
   constructor(app: KeyboardBuddyApp) {
     this.app = app;
     this.unsubVoiceEvents = this.app.subscribeVoiceState((evt) => this.handleVoiceEvent(evt));
+  }
+
+  private handleWaveformAutoReset(): void {
+    this.pttHeld = false;
+    for (const entry of this.attached.values()) {
+      entry.resetHolds(false);
+    }
   }
 
   setState(state?: PluginState): void {
@@ -226,6 +235,7 @@ export class VoiceController {
     if (isSensitiveInputContext(binding)) return;
     const panel = this.attached.get(binding.id)?.panel;
     const inputContext = detectVoiceInputContext(binding, panel);
+    const gen = ++this.pttGen;
     this.pttHeld = true;
     this.activeVoiceBinding = binding;
     if (this.waveformEnabled) {
@@ -238,26 +248,54 @@ export class VoiceController {
           : Effect.succeed({ ok: false, error: "voiceStart unavailable" }),
       )
       .then((res) => {
-        if (res && !res.ok) {
+        if (this.disposed || gen !== this.pttGen) return;
+        if (!res || !res.ok) {
           this.pttHeld = false;
           this.waveform.onVoiceEvent(
-            { phase: "error", sessionId: 0, error: res.error || "Voice unavailable" },
+            { phase: "error", sessionId: 0, error: res?.error || "Voice unavailable" },
             this.waveformEnabled,
           );
+          return;
+        }
+        if (!this.pttHeld) {
+          this.issueVoiceStopRpc(gen);
         }
       })
       .catch(() => {
+        if (this.disposed || gen !== this.pttGen) return;
         this.pttHeld = false;
+        this.waveform.reset();
+      });
+  }
+
+  private issueVoiceStopRpc(genAtStop: number): void {
+    void this.app
+      .runRpc((rpc) => (rpc.voiceStop ? rpc.voiceStop() : Effect.succeed({ ok: false })))
+      .then((res) => {
+        if (this.disposed || this.pttHeld || this.pttGen !== genAtStop) return;
+        const rec = asRecord(res);
+        if (!rec || !rec.ok || rec.stopping === false) {
+          if (this.waveform.getPhase() === "listening") {
+            this.waveform.reset();
+          }
+        }
+      })
+      .catch(() => {
+        if (!this.disposed && !this.pttHeld && this.pttGen === genAtStop) {
+          this.waveform.reset();
+        }
       });
   }
 
   private stopVoicePtt(): void {
-    if (!this.pttHeld) return;
+    const wasHeld = this.pttHeld;
     this.pttHeld = false;
-    void this.app.runRpc((rpc) => (rpc.voiceStop ? rpc.voiceStop() : Effect.succeed({ ok: false }))).catch(() => {});
+    if (!wasHeld && this.waveform.getPhase() !== "listening") return;
+    this.issueVoiceStopRpc(this.pttGen);
   }
 
   private cancelVoicePtt(): void {
+    this.pttGen += 1;
     this.pttHeld = false;
     this.waveform.reset();
     void this.app.runRpc((rpc) => (rpc.voiceCancel ? rpc.voiceCancel() : Effect.succeed({ ok: false }))).catch(() => {});
@@ -287,8 +325,16 @@ export class VoiceController {
 
   private isBindingVisible(panel: HTMLElement): boolean {
     if (!panel.isConnected) return false;
+    if (panel.ownerDocument?.visibilityState === "hidden") return false;
     const r = panel.getBoundingClientRect();
     return r.width > 40 && r.height > 40;
+  }
+
+  private hasAnyVisibleAttachedPanel(): boolean {
+    for (const entry of this.attached.values()) {
+      if (this.isBindingVisible(entry.panel)) return true;
+    }
+    return false;
   }
 
   private attachBinding(binding: KeyboardBinding): void {
@@ -309,13 +355,51 @@ export class VoiceController {
     let touchVoiceLatched = false;
     let touchVoiceTimer: ReturnType<typeof setTimeout> | undefined;
 
-    let padVoiceHand: "left" | "right" | undefined;
+    let padVoiceHand: "left" | "right" | "ok" | undefined;
     let padVoiceEl: HTMLElement | undefined;
     let padVoiceLatched = false;
     let padVoiceTimer: ReturnType<typeof setTimeout> | undefined;
 
     const clearTimer = (t: ReturnType<typeof setTimeout> | undefined) => {
       if (t !== undefined) clearTimeout(t);
+    };
+
+    const releasePadVoiceHold = (isCancel: boolean) => {
+      if (padVoiceHand === undefined) return;
+      clearTimer(padVoiceTimer);
+      padVoiceTimer = undefined;
+      const keyEl = padVoiceEl;
+      const wasLatched = padVoiceLatched;
+      padVoiceHand = undefined;
+      padVoiceEl = undefined;
+      padVoiceLatched = false;
+      if (wasLatched) {
+        if (isCancel) this.cancelVoicePtt();
+        else this.stopVoicePtt();
+      } else if (!isCancel && keyEl && this.isBindingVisible(panel)) {
+        const dk = keyEl.getAttribute("data-key") || "SwitchKeys_Layout";
+        triggerNativeKeyTap(binding, keyEl, dk);
+      }
+    };
+
+    const resetHolds = (cancelActivePtt: boolean) => {
+      clearTimer(touchVoiceTimer);
+      touchVoiceTimer = undefined;
+      const hadTouchLatch = touchVoiceLatched;
+      touchVoiceId = undefined;
+      touchVoiceLatched = false;
+
+      const hadPadHold = padVoiceHand !== undefined;
+      if (hadPadHold) {
+        releasePadVoiceHold(true);
+      }
+      const hadChord = chordTracker.forceReleaseIfActive() === "stop";
+      if (
+        cancelActivePtt &&
+        (hadTouchLatch || hadChord || (this.activeVoiceBinding?.id === binding.id && this.pttHeld))
+      ) {
+        this.cancelVoicePtt();
+      }
     };
 
     const onTouchStart = (ev: TouchEvent) => {
@@ -370,6 +454,11 @@ export class VoiceController {
 
     const onPanelVgpDownCapture = (ev: Event) => {
       if (this.disposed || !this.voiceEnabled || padVoiceHand !== undefined) return;
+      const detail = asRecord((ev as CustomEvent).detail);
+      const btn = Number(detail?.button);
+      // Only intercept OK / A / trackpad-OK activation (GamepadButton.OK === 1); let D-pad, B, X, Y pass cleanly!
+      if (!Number.isFinite(btn) || btn !== 1) return;
+
       const target = ev.target as HTMLElement | null;
       if (!target || !panel.contains(target)) return;
       const keyEl = target.closest<HTMLElement>("[data-key]");
@@ -377,9 +466,8 @@ export class VoiceController {
       const voiceEl = resolveVoiceHoldKeyElement(panel, this.holdKeyPref);
       if (!voiceEl || keyEl !== voiceEl) return;
 
-      const detail = asRecord((ev as CustomEvent).detail);
       const src = Number(detail?.source);
-      const hand: "left" | "right" = src === 5 ? "left" : "right";
+      const hand: "left" | "right" | "ok" = src === 5 ? "left" : src === 6 ? "right" : "ok";
 
       ev.stopImmediatePropagation();
       ev.preventDefault();
@@ -395,23 +483,18 @@ export class VoiceController {
       }, VOICE_KEY_HOLD_MS);
     };
 
-    const onPanelVgpUpCapture = (ev: Event) => {
-      if (padVoiceHand !== undefined) {
-        const target = ev.target as HTMLElement | null;
-        if (target && panel.contains(target)) {
-          ev.stopImmediatePropagation();
-          ev.preventDefault();
-        }
-      }
-    };
-
     panel.addEventListener("vgp_onbuttondown", onPanelVgpDownCapture, true);
-    panel.addEventListener("vgp_onbuttonup", onPanelVgpUpCapture, true);
 
     const onDocVgpCapture = (ev: Event) => {
-      if (!this.voiceEnabled || !this.isBindingVisible(panel)) return;
       const detail = asRecord((ev as CustomEvent).detail);
       const b = Number(detail?.button);
+      if (ev.type === "vgp_onbuttonup" && padVoiceHand !== undefined && (!Number.isFinite(b) || b === 1)) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        releasePadVoiceHold(false);
+        return;
+      }
+      if (!this.voiceEnabled || !this.isBindingVisible(panel)) return;
       const mode = this.physicalShortcutPref;
       if (
         (b === PAD_BTN_RSTICK_CLICK && (mode === "both" || mode === "r3")) ||
@@ -438,28 +521,21 @@ export class VoiceController {
         if (!norm || (isDown && norm.bRepeat)) return;
         const btn = norm.button;
 
-        if (!isDown) {
+        if (!isDown && padVoiceHand !== undefined) {
           const releasedLeft = btn === PAD_BTN_LPAD_CLICK || btn === PAD_BTN_TRIGGER_LEFT;
           const releasedRight = btn === PAD_BTN_RPAD_CLICK || btn === PAD_BTN_TRIGGER_RIGHT;
-          if ((padVoiceHand === "left" && releasedLeft) || (padVoiceHand === "right" && releasedRight)) {
-            clearTimer(padVoiceTimer);
-            padVoiceTimer = undefined;
-            const keyEl = padVoiceEl;
-            const wasLatched = padVoiceLatched;
-            padVoiceHand = undefined;
-            padVoiceEl = undefined;
-            padVoiceLatched = false;
-            if (wasLatched) {
-              this.stopVoicePtt();
-            } else if (keyEl) {
-              const dk = keyEl.getAttribute("data-key") || "SwitchKeys_Layout";
-              triggerNativeKeyTap(binding, keyEl, dk);
-            }
+          const releasedOk = btn === 1;
+          if (
+            (padVoiceHand === "left" && (releasedLeft || releasedOk)) ||
+            (padVoiceHand === "right" && (releasedRight || releasedOk)) ||
+            (padVoiceHand === "ok" && releasedOk)
+          ) {
+            releasePadVoiceHold(false);
           }
         }
 
-        if (this.voiceEnabled && this.isBindingVisible(panel)) {
-          const act = chordTracker.onButton(btn, isDown, this.physicalShortcutPref);
+        if (!isDown || (this.voiceEnabled && this.isBindingVisible(panel))) {
+          const act = chordTracker.onButton(btn, isDown, this.voiceEnabled ? this.physicalShortcutPref : "off");
           if (act === "start") {
             this.startVoicePtt(binding, "gamepad_chord");
           } else if (act === "stop") {
@@ -476,14 +552,61 @@ export class VoiceController {
       }
     }
 
+    let wasPanelVisible = this.isBindingVisible(panel);
+    const checkPanelVisibility = () => {
+      if (this.disposed) return;
+      const vkm = asRecord(binding.manager);
+      const vkmShowingObj = asRecord(vkm?.m_bIsVirtualKeyboardShowing);
+      const vkmExplicitlyHidden =
+        typeof vkm?.m_bIsVirtualKeyboardShowing === "boolean"
+          ? !vkm.m_bIsVirtualKeyboardShowing
+          : typeof vkmShowingObj?.Value === "boolean"
+            ? !vkmShowingObj.Value
+            : false;
+      const nowVisible = !vkmExplicitlyHidden && this.isBindingVisible(panel);
+      if (!nowVisible && (wasPanelVisible || padVoiceHand !== undefined || touchVoiceId !== undefined || chordTracker.isActive())) {
+        resetHolds(true);
+        if (!this.pttHeld && !this.hasAnyVisibleAttachedPanel() && this.waveform.getPhase() === "listening") {
+          this.waveform.reset();
+        }
+      }
+      wasPanelVisible = nowVisible;
+    };
+
+    const ResizeObsCtor =
+      (doc.defaultView as unknown as { ResizeObserver?: typeof ResizeObserver } | null)?.ResizeObserver ??
+      (typeof ResizeObserver !== "undefined" ? ResizeObserver : undefined);
+    let resizeObs: ResizeObserver | undefined;
+    if (typeof ResizeObsCtor === "function") {
+      try {
+        resizeObs = new ResizeObsCtor(() => checkPanelVisibility());
+        resizeObs.observe(panel);
+      } catch {
+        resizeObs = undefined;
+      }
+    }
+
+    let unsubVkmShowing: (() => void) | undefined;
+    try {
+      const subObj = asRecord(asRecord(binding.manager)?.m_bIsVirtualKeyboardShowing);
+      if (subObj && typeof subObj.Subscribe === "function") {
+        const sub = subObj.Subscribe(() => checkPanelVisibility());
+        unsubVkmShowing = () => unregisterSubscription(sub);
+      }
+    } catch {
+      unsubVkmShowing = undefined;
+    }
+    doc.addEventListener("visibilitychange", checkPanelVisibility);
+
     const cleanup = () => {
-      clearTimer(touchVoiceTimer);
-      clearTimer(padVoiceTimer);
+      resetHolds(false);
+      resizeObs?.disconnect();
+      unsubVkmShowing?.();
+      doc.removeEventListener("visibilitychange", checkPanelVisibility);
       doc.removeEventListener("touchstart", onTouchStart, true);
       doc.removeEventListener("touchend", onTouchEnd, true);
       doc.removeEventListener("touchcancel", onTouchCancel, true);
       panel.removeEventListener("vgp_onbuttondown", onPanelVgpDownCapture, true);
-      panel.removeEventListener("vgp_onbuttonup", onPanelVgpUpCapture, true);
       doc.removeEventListener("vgp_onbuttondown", onDocVgpCapture, true);
       doc.removeEventListener("vgp_onbuttonup", onDocVgpCapture, true);
       for (const s of subs) unregisterSubscription(s);
@@ -493,7 +616,7 @@ export class VoiceController {
       this.waveform.detachPanel(panel);
     };
 
-    this.attached.set(binding.id, { binding, panel, cleanup });
+    this.attached.set(binding.id, { binding, panel, resetHolds, cleanup });
   }
 
   private detachBinding(id: number): void {
