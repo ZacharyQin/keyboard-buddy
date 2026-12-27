@@ -5,7 +5,8 @@
 //! - `firered_punc.aicb` (97.6 MiB lazy mmap): 12-layer INT8 BERT (`FireRedPunc`) for unpunctuated text
 
 use super::simd::{
-    dot_f32, dot_i8_1x1, exact_gelu, qgemm_per_row, quantize_one_row, quantize_rows,
+    dot_f32, dot_i8_1x1, enter_worker_pool, gelu_inplace, layer_norm_inplace as simd_layer_norm_inplace,
+    par_for, qgemm_per_row, quantize_one_row, quantize_rows,
 };
 use super::mmap::Mmap;
 use std::collections::{HashMap, HashSet};
@@ -609,7 +610,27 @@ impl BertModel {
                 }
             };
 
-            {
+            if total_rows >= 12 {
+                #[derive(Clone, Copy)]
+                struct SendAttnPtr(*mut f32);
+                unsafe impl Send for SendAttnPtr {}
+                unsafe impl Sync for SendAttnPtr {}
+                let attn_ptr = SendAttnPtr(attn.as_mut_ptr());
+                const ATTN_CHUNK: usize = 6;
+                let n_chunks = total_rows.div_ceil(ATTN_CHUNK);
+                par_for(n_chunks, |ci| {
+                    let ap = attn_ptr;
+                    let mut scores = vec![0.0f32; max_win];
+                    let r0 = ci * ATTN_CHUNK;
+                    let r1 = (r0 + ATTN_CHUNK).min(total_rows);
+                    for ri in r0..r1 {
+                        let dst_row = unsafe {
+                            std::slice::from_raw_parts_mut(ap.0.add(ri * BERT_D), BERT_D)
+                        };
+                        compute_row(&mut scores, (ri, dst_row));
+                    }
+                });
+            } else {
                 let mut scores = vec![0.0f32; max_win];
                 for (ri, dst_row) in attn.chunks_exact_mut(BERT_D).enumerate() {
                     compute_row(&mut scores, (ri, dst_row));
@@ -627,9 +648,7 @@ impl BertModel {
             );
 
             let mut ff = self.linear(&quantize_rows(&hidden, BERT_D), &lyr.ff1);
-            for val in &mut ff {
-                *val = exact_gelu(*val);
-            }
+            gelu_inplace(&mut ff);
             let ff_out = self.linear(&quantize_rows(&ff, BERT_FF), &lyr.ff2);
             for (d, &s) in hidden.iter_mut().zip(ff_out.iter()) {
                 *d += s;
@@ -683,9 +702,7 @@ impl BertModel {
             }
 
             let mut t_out = self.linear(&quantize_rows(&m_acts, BERT_D), trans);
-            for val in &mut t_out {
-                *val = exact_gelu(*val);
-            }
+            gelu_inplace(&mut t_out);
             layer_norm_inplace(
                 &mut t_out,
                 self.f32s(*ln_w, BERT_D),
@@ -763,10 +780,9 @@ fn layer_norm_one(row: &mut [f32], gamma: &[f32], beta: &[f32]) {
     }
 }
 
+#[inline]
 fn layer_norm_inplace(x: &mut [f32], gamma: &[f32], beta: &[f32]) {
-    for row in x.chunks_exact_mut(BERT_D) {
-        layer_norm_one(row, gamma, beta);
-    }
+    simd_layer_norm_inplace(x, BERT_D, gamma, beta);
 }
 
 #[allow(dead_code)]
@@ -1253,6 +1269,7 @@ impl SpeechCleaner {
     }
 
     pub fn repair_stage4(&self, text: &str) -> String {
+        let _pool = enter_worker_pool(4);
         self.repair(text)
     }
 
@@ -1260,6 +1277,7 @@ impl SpeechCleaner {
         if !restore_punc {
             return strip_copular_echo(repaired).trim().to_string();
         }
+        let _pool = enter_worker_pool(4);
         let seeded = self.restore_punc_if_missing(repaired);
         let puncted = punctuate_rules(&seeded);
         strip_copular_echo(&puncted)

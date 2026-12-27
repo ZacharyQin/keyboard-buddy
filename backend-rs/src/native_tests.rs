@@ -1197,3 +1197,80 @@ fn shuangpin_codec_and_ptrie_mode_switch() {
     unsafe { kb_swipe_ctc_ptrie_destroy(ptr) };
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+
+#[test]
+fn test_offline_voice_simd_and_worker_pool_parity() {
+    use crate::offline_voice::simd::{
+        enter_worker_pool, exact_gelu, gelu_inplace, layer_norm_inplace, layer_norm_row_scalar,
+        qgemm_per_row, quantize_one_row, quantize_one_row_scalar, quantize_rows,
+    };
+
+    // 1. AVX2 vs scalar row quantization across odd & BERT dimensions
+    for len in [1usize, 15, 31, 32, 33, 127, 768, 1031, 3072] {
+        let src: Vec<f32> = (0..len)
+            .map(|i| (((i as f32) * 1.73205 - (len as f32) * 0.61) * 0.037).sin() * 14.3)
+            .collect();
+        let mut q_simd = vec![0i8; len];
+        let mut q_ref = vec![0i8; len];
+        let mut s_simd = 0.0f32;
+        let mut s_ref = 0.0f32;
+        quantize_one_row(&src, &mut q_simd, &mut s_simd);
+        quantize_one_row_scalar(&src, &mut q_ref, &mut s_ref);
+        assert!((s_simd - s_ref).abs() <= 1e-6, "scale mismatch len={len}: {s_simd} vs {s_ref}");
+        assert_eq!(q_simd, q_ref, "AVX2 quantize must be bit-identical to scalar round() at len={len}");
+    }
+
+    // 2. Scoped 4-worker pool + re-entrant guard: GELU, LayerNorm, and 2D-tiled INT8 QGEMM parity
+    let n_vals = 20_000usize;
+    let mut gelu_buf: Vec<f32> = (0..n_vals)
+        .map(|i| -15.0 + 30.0 * (i as f32) / (n_vals as f32))
+        .collect();
+    let gelu_ref: Vec<f32> = gelu_buf.iter().map(|&v| exact_gelu(v)).collect();
+
+    let rows = 67usize;
+    let cols = 768usize;
+    let out_n = 196usize;
+    let mut ln_simd: Vec<f32> = (0..rows * cols)
+        .map(|i| (((i * 131 + 17) % 1009) as f32 - 504.0) * 0.013)
+        .collect();
+    let mut ln_ref = ln_simd.clone();
+    let gamma: Vec<f32> = (0..cols).map(|i| 0.75 + (i as f32) * 0.0005).collect();
+    let beta: Vec<f32> = (0..cols).map(|i| -0.2 + (i as f32) * 0.0004).collect();
+    for r in 0..rows {
+        layer_norm_row_scalar(&mut ln_ref[r * cols..(r + 1) * cols], &gamma, &beta);
+    }
+
+    // Reference single-threaded QGEMM (before entering pool)
+    let act_st = quantize_rows(&ln_ref, cols);
+    let weights: Vec<i8> = (0..out_n * cols)
+        .map(|i| (((i * 73 + 29) % 251) as i32 - 125) as i8)
+        .collect();
+    let w_scales: Vec<f32> = (0..out_n).map(|i| 0.004 + (i as f32) * 0.00003).collect();
+    let bias: Vec<f32> = (0..out_n).map(|i| (i as f32) * 0.01 - 0.5).collect();
+    let gemm_st = qgemm_per_row(&act_st, &weights, out_n, &w_scales, Some(&bias));
+
+    {
+        let _outer_pool = enter_worker_pool(4);
+        let _inner_noop = enter_worker_pool(4);
+        gelu_inplace(&mut gelu_buf);
+        layer_norm_inplace(&mut ln_simd, cols, &gamma, &beta);
+        let act_mt = quantize_rows(&ln_ref, cols);
+        assert_eq!(act_mt.data, act_st.data);
+        assert_eq!(act_mt.row_scales, act_st.row_scales);
+        let gemm_mt = qgemm_per_row(&act_mt, &weights, out_n, &w_scales, Some(&bias));
+        assert_eq!(gemm_mt, gemm_st, "multi-core 2D-tiled QGEMM must match single-thread bit-for-bit");
+    }
+
+    let max_gelu_err = gelu_buf
+        .iter()
+        .zip(gelu_ref.iter())
+        .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+    assert!(max_gelu_err < 5e-6, "max_gelu_err={max_gelu_err}");
+
+    let max_ln_err = ln_simd
+        .iter()
+        .zip(ln_ref.iter())
+        .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+    assert!(max_ln_err < 1e-5, "max_ln_err={max_ln_err}");
+}

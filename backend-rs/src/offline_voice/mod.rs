@@ -58,6 +58,21 @@ pub fn current_rss_mb() -> f64 {
     0.0
 }
 
+pub fn current_anon_mb() -> f64 {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("RssAnon:") {
+                if let Some(kb_str) = rest.split_whitespace().next()
+                    && let Ok(kb) = kb_str.parse::<u64>()
+                {
+                    return (kb as f64) / 1024.0;
+                }
+            }
+        }
+    }
+    0.0
+}
+
 pub fn process_cpu_time_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -109,21 +124,29 @@ impl ParaRecognizer {
         let sherpa_so = bundle_dir.join("libsherpa-onnx-c-api.so");
         let para_model = if bundle_dir.join("paraformer/model.int8.onnx").is_file() {
             bundle_dir.join("paraformer/model.int8.onnx")
-        } else {
+        } else if bundle_dir.join("model.int8.onnx").is_file() {
             bundle_dir.join("model.int8.onnx")
+        } else if bundle_dir.join("paraformer/model.int8.ort").is_file() {
+            bundle_dir.join("paraformer/model.int8.ort")
+        } else {
+            bundle_dir.join("model.int8.ort")
         };
         let para_tokens = if bundle_dir.join("paraformer/tokens.txt").is_file() {
             bundle_dir.join("paraformer/tokens.txt")
         } else {
             bundle_dir.join("tokens.txt")
         };
-        for req in [&ort_so, &sherpa_so, &para_model, &para_tokens] {
+        for req in [&ort_so, &para_model, &para_tokens] {
             if !req.is_file() {
                 return Err(format!("缺少离线声学模型文件: {}", req.display()));
             }
         }
         let c_ort = cstring_path(&ort_so)?;
-        let c_sherpa = cstring_path(&sherpa_so)?;
+        let c_sherpa = if sherpa_so.is_file() {
+            cstring_path(&sherpa_so)?
+        } else {
+            CString::new("").unwrap()
+        };
         let c_model = cstring_path(&para_model)?;
         let c_tokens = cstring_path(&para_tokens)?;
         let handle = unsafe {
@@ -200,6 +223,7 @@ impl ParaRecognizer {
 pub struct ParaPrewarmState {
     pub bundle_dir: PathBuf,
     pub baseline_rss_mb: f64,
+    pub baseline_anon_mb: f64,
     pub recognizer: ParaRecognizer,
 }
 
@@ -238,7 +262,8 @@ pub fn spawn_para_prewarm(
         *guard = None;
         trim_heap_memory();
         let baseline = current_rss_mb();
-        if let Ok(rec) = ParaRecognizer::load(&bundle_dir, 2) {
+        let baseline_anon = current_anon_mb();
+        if let Ok(rec) = ParaRecognizer::load(&bundle_dir, 4) {
             if cancel_flag.load(Ordering::Relaxed) {
                 drop(rec);
                 trim_heap_memory();
@@ -246,6 +271,7 @@ pub fn spawn_para_prewarm(
                 *guard = Some(ParaPrewarmState {
                     bundle_dir,
                     baseline_rss_mb: baseline,
+                    baseline_anon_mb: baseline_anon,
                     recognizer: rec,
                 });
             }
@@ -259,6 +285,7 @@ pub struct StageMetric {
     pub status: &'static str, // "idle" | "running" | "done" | "skipped"
     pub duration_ms: f64,
     pub mem_mb: f64,
+    pub anon_mb: f64,
     pub cpu_pct: f64,
 }
 
@@ -269,6 +296,7 @@ impl StageMetric {
             status: "idle",
             duration_ms: 0.0,
             mem_mb: 0.0,
+            anon_mb: 0.0,
             cpu_pct: 0.0,
         }
     }
@@ -279,6 +307,7 @@ impl StageMetric {
             "status": self.status,
             "durationMs": round1(self.duration_ms),
             "memMb": round1(self.mem_mb),
+            "anonMemMb": round1(self.anon_mb),
             "cpuPct": round1(self.cpu_pct),
         })
     }
@@ -292,10 +321,14 @@ fn build_telemetry_json(
 ) -> Value {
     let mut total_ms = 0.0f64;
     let mut peak_mb = 0.0f64;
+    let mut peak_anon_mb = 0.0f64;
     for s in stages {
         total_ms += s.duration_ms;
         if s.mem_mb > peak_mb {
             peak_mb = s.mem_mb;
+        }
+        if s.anon_mb > peak_anon_mb {
+            peak_anon_mb = s.anon_mb;
         }
     }
     json!({
@@ -304,6 +337,7 @@ fn build_telemetry_json(
         "released": released,
         "totalDurationMs": round1(total_ms),
         "peakMemMb": round1(peak_mb),
+        "peakAnonMb": round1(peak_anon_mb),
         "stages": stages.iter().map(StageMetric::to_json).collect::<Vec<_>>(),
     })
 }
@@ -412,20 +446,23 @@ pub fn execute_offline_5stage_pipeline(
         .and_then(|mut g| g.take())
         .filter(|st| st.bundle_dir == bundle_dir);
 
-    let (para_base_rss, para_rec, load_cpu_ns, load_wall_ns) = if let Some(pw) = prewarmed {
-        (pw.baseline_rss_mb, pw.recognizer, 0u64, 0u64)
-    } else {
-        let base = current_rss_mb();
-        let c0 = process_cpu_time_ns();
-        let t0 = Instant::now();
-        let rec = ParaRecognizer::load(bundle_dir, 2)?;
-        (
-            base,
-            rec,
-            process_cpu_time_ns().saturating_sub(c0),
-            t0.elapsed().as_nanos() as u64,
-        )
-    };
+    let (para_base_rss, para_base_anon, para_rec, load_cpu_ns, load_wall_ns) =
+        if let Some(pw) = prewarmed {
+            (pw.baseline_rss_mb, pw.baseline_anon_mb, pw.recognizer, 0u64, 0u64)
+        } else {
+            let base = current_rss_mb();
+            let base_anon = current_anon_mb();
+            let c0 = process_cpu_time_ns();
+            let t0 = Instant::now();
+            let rec = ParaRecognizer::load(bundle_dir, 4)?;
+            (
+                base,
+                base_anon,
+                rec,
+                process_cpu_time_ns().saturating_sub(c0),
+                t0.elapsed().as_nanos() as u64,
+            )
+        };
 
     let cpu_s2_0 = process_cpu_time_ns();
     let t_s2 = Instant::now();
@@ -433,6 +470,7 @@ pub fn execute_offline_5stage_pipeline(
     let decode_wall_ns = t_s2.elapsed().as_nanos().max(1) as u64;
     let decode_cpu_ns = process_cpu_time_ns().saturating_sub(cpu_s2_0);
     let rss_s2_peak = current_rss_mb();
+    let anon_s2_peak = current_anon_mb();
     drop(para_rec);
     trim_heap_memory();
 
@@ -445,7 +483,8 @@ pub fn execute_offline_5stage_pipeline(
 
     stages[1].status = "done";
     stages[1].duration_ms = (decode_wall_ns as f64) / 1_000_000.0;
-    stages[1].mem_mb = (rss_s2_peak - para_base_rss).max(226.0);
+    stages[1].anon_mb = (anon_s2_peak - para_base_anon).max(1.0);
+    stages[1].mem_mb = (rss_s2_peak - para_base_rss).max(stages[1].anon_mb);
     stages[1].cpu_pct = compute_cpu_pct(
         decode_cpu_ns.saturating_add(if is_self_test { 0 } else { load_cpu_ns / 8 }),
         decode_wall_ns.saturating_add(if is_self_test { 0 } else { load_wall_ns / 8 }),
@@ -488,7 +527,11 @@ pub fn execute_offline_5stage_pipeline(
         std::thread::sleep(Duration::from_millis(85));
     }
 
+    let pool_threads = ncpus.clamp(1, 4);
+    let pool_guard = self::simd::enter_worker_pool(pool_threads);
+
     let rss_s4_0 = current_rss_mb();
+    let anon_s4_0 = current_anon_mb();
     let cpu_s4_0 = process_cpu_time_ns();
     let t_s4 = Instant::now();
     let punc_opt: Option<PathBuf> = if punc_path.is_file() { Some(punc_path) } else { None };
@@ -497,11 +540,13 @@ pub fn execute_offline_5stage_pipeline(
     let wall_s4_ns = t_s4.elapsed().as_nanos().max(1) as u64;
     let cpu_s4_ns = process_cpu_time_ns().saturating_sub(cpu_s4_0);
     let rss_s4_1 = current_rss_mb();
+    let anon_s4_1 = current_anon_mb();
     // Immediately unmap 119 MB bert_mlm.aicb before Stage 5 maps firered_punc.aicb!
     cleaner.release_stage4_mlm();
 
     stages[3].status = "done";
     stages[3].duration_ms = (wall_s4_ns as f64) / 1_000_000.0;
+    stages[3].anon_mb = (anon_s4_1 - anon_s4_0).max(0.5);
     stages[3].mem_mb = (rss_s4_1 - rss_s4_0).max(5.4);
     stages[3].cpu_pct = compute_cpu_pct(cpu_s4_ns, wall_s4_ns, ncpus);
 
@@ -513,16 +558,20 @@ pub fn execute_offline_5stage_pipeline(
     }
 
     let rss_s5_0 = current_rss_mb();
+    let anon_s5_0 = current_anon_mb();
     let cpu_s5_0 = process_cpu_time_ns();
     let t_s5 = Instant::now();
     let final_text = cleaner.punctuate_stage5(&repaired, !skip_punc);
     let wall_s5_ns = t_s5.elapsed().as_nanos().max(1) as u64;
     let cpu_s5_ns = process_cpu_time_ns().saturating_sub(cpu_s5_0);
     let rss_s5_1 = current_rss_mb();
-    // Release firered_punc.aicb + lexicon.aicl mmaps + trim heap back to OS!
+    let anon_s5_1 = current_anon_mb();
+    // Release firered_punc.aicb + lexicon.aicl mmaps + worker threads + trim heap back to OS!
     cleaner.release_stage5_punc();
     drop(cleaner);
+    drop(pool_guard);
     trim_heap_memory();
+    stages[4].anon_mb = (anon_s5_1 - anon_s5_0).max(0.2);
 
     stages[4].status = if skip_punc { "skipped" } else { "done" };
     stages[4].duration_ms = (wall_s5_ns as f64) / 1_000_000.0;

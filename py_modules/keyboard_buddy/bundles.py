@@ -90,7 +90,6 @@ def _bundle_entry(plugin_dir: Path, bundle_id: str) -> dict[str, Any]:
 
 _VOICE_OFFLINE_REQUIRED_FILES = (
     "libkb_voice_offline.so",
-    "libsherpa-onnx-c-api.so",
     "libonnxruntime.so",
     "firered_stream_vad.aicv",
     "lexicon.aicl",
@@ -110,10 +109,14 @@ def is_voice_offline_bundle_ready(bundle_dir: Path) -> bool:
     para_dir = bundle_dir / "paraformer"
     if para_dir.is_symlink():
         return False
-    model_ok = (
-        (para_dir / "model.int8.onnx").is_file() and not (para_dir / "model.int8.onnx").is_symlink()
-    ) or (
-        (bundle_dir / "model.int8.onnx").is_file() and not (bundle_dir / "model.int8.onnx").is_symlink()
+    model_ok = any(
+        fp.is_file() and not fp.is_symlink()
+        for fp in (
+            para_dir / "model.int8.onnx",
+            bundle_dir / "model.int8.onnx",
+            para_dir / "model.int8.ort",
+            bundle_dir / "model.int8.ort",
+        )
     )
     tokens_ok = (
         (para_dir / "tokens.txt").is_file() and not (para_dir / "tokens.txt").is_symlink()
@@ -198,6 +201,8 @@ def _validate_archive_contents(staging: Path, bundle_id: str) -> tuple[int, dict
             raise ValueError("Invalid voice-zh-offline bundle: missing required 5-stage offline voice assets")
         for so_name in ("libkb_voice_offline.so", "libsherpa-onnx-c-api.so", "libonnxruntime.so"):
             so_fp = staging / so_name
+            if so_name == "libsherpa-onnx-c-api.so" and not so_fp.exists():
+                continue
             head = so_fp.read_bytes()[:16]
             if len(head) < 16 or not head.startswith(b"\x7fELF\x02"):
                 raise ValueError(f"Invalid voice-zh-offline bundle: {so_name} is not an ELF64 shared object")

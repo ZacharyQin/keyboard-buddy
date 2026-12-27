@@ -149,9 +149,8 @@ impl Drop for PulseRecorder {
 }
 
 
-const OFFLINE_REQUIRED_FILES: [&str; 7] = [
+const OFFLINE_REQUIRED_FILES: [&str; 6] = [
     "libkb_voice_offline.so",
-    "libsherpa-onnx-c-api.so",
     "libonnxruntime.so",
     "firered_stream_vad.aicv",
     "lexicon.aicl",
@@ -190,7 +189,9 @@ pub fn is_offline_voice_bundle_ready(paths: &KBPaths) -> bool {
         return false;
     }
     let model_ok = is_regular_non_symlink(&para_sub.join("model.int8.onnx"))
-        || is_regular_non_symlink(&dir.join("model.int8.onnx"));
+        || is_regular_non_symlink(&dir.join("model.int8.onnx"))
+        || is_regular_non_symlink(&para_sub.join("model.int8.ort"))
+        || is_regular_non_symlink(&dir.join("model.int8.ort"));
     let tokens_ok =
         is_regular_non_symlink(&para_sub.join("tokens.txt")) || is_regular_non_symlink(&dir.join("tokens.txt"));
     model_ok && tokens_ok
