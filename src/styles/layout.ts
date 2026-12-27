@@ -1743,4 +1743,18 @@ export const kbLayoutUtilityStyles = `
   color: #ffffff !important;
   box-shadow: 0 0 0 2px rgba(255, 107, 59, 0.48) !important;
 }
+
+/* Mirror Rescue bottom input scroll runway above docked / floating virtual keyboard (px-only) */
+.kb-fullpage .kb-content.kb-rescue-kb-lift,
+.kb-fullpage .kb-content:has([data-kb-mirror-rescue="1"]) {
+  padding-bottom: 340px !important;
+  scroll-padding-bottom: 340px !important;
+}
+.kb-diag-nic-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
 `;

@@ -3,7 +3,7 @@ use crate::paths::{KBPaths, atomic_write_bytes, load_state};
 use serde_json::{Map, Value, json};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -164,66 +164,8 @@ fn random_pin_4() -> String {
     format!("{:04}", 1000 + (nanos % 9000))
 }
 
-fn rank_ipv4(ip: Ipv4Addr) -> u8 {
-    let oct = ip.octets();
-    if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() {
-        return 0;
-    }
-    if oct[0] == 192 && oct[1] == 168 {
-        return 5;
-    }
-    if oct[0] == 10 {
-        return 4;
-    }
-    if oct[0] == 172 && (16..=31).contains(&oct[1]) {
-        return 4;
-    }
-    if oct[0] == 100 && (64..=127).contains(&oct[1]) {
-        return 2;
-    }
-    3
-}
-
-fn enumerate_lan_ipv4_via_ifaddrs() -> Option<Ipv4Addr> {
-    unsafe {
-        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
-            return None;
-        }
-        let mut best: Option<(u8, Ipv4Addr)> = None;
-        let mut cur = ifap;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            let flags = ifa.ifa_flags as i32;
-            if (flags & libc::IFF_UP) != 0
-                && (flags & libc::IFF_LOOPBACK) == 0
-                && !ifa.ifa_addr.is_null()
-                && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
-            {
-                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                let r = rank_ipv4(ip);
-                if r > 0 && best.map(|(br, _)| r > br).unwrap_or(true) {
-                    best = Some((r, ip));
-                }
-            }
-            cur = ifa.ifa_next;
-        }
-        libc::freeifaddrs(ifap);
-        best.map(|(_, ip)| ip)
-    }
-}
-
 pub fn detect_lan_ipv4() -> Ipv4Addr {
-    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0")
-        && socket.connect("192.0.2.1:80").is_ok()
-        && let Ok(local) = socket.local_addr()
-        && let IpAddr::V4(ip) = local.ip()
-        && rank_ipv4(ip) >= 3
-    {
-        return ip;
-    }
-    enumerate_lan_ipv4_via_ifaddrs().unwrap_or(Ipv4Addr::LOCALHOST)
+    crate::net_ifaddrs::detect_best_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST)
 }
 
 fn round2(v: f64) -> f64 {

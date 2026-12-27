@@ -141,6 +141,7 @@ export interface KeyboardBuddyApp {
   setSoftTriggerLease(leaseId: string, active: boolean, thresholdPct?: number): void;
   syncSoftTriggerThreshold(thresholdPct: number): void;
   emitSoftTriggerForTest(side: SoftTriggerSide, isDown: boolean): void;
+  getSoftTriggerDiagStats(): { readonly listenerCount: number; readonly activeLeaseCount: number };
   teardownSoftTrigger(): Promise<void>;
   subscribeVoiceState(listener: VoiceStateListener): () => void;
   emitVoiceStateForTest(event: VoiceStateEvent): void;
@@ -958,6 +959,12 @@ export function createKeyboardBuddyApp(
     setSoftTriggerLease,
     syncSoftTriggerThreshold,
     emitSoftTriggerForTest: dispatchSoftTrigger,
+    getSoftTriggerDiagStats() {
+      return {
+        listenerCount: softTriggerListeners.size,
+        activeLeaseCount: activeTriggerLeases.size,
+      };
+    },
     teardownSoftTrigger,
     subscribeVoiceState,
     emitVoiceStateForTest: dispatchVoiceState,

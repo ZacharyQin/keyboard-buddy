@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from .rpc_host import HostContext
 
 from .feature_gates import can_configure_swipe_ctc, can_enable_swipe_input
-from .ibus_ipc import async_send_ibus_command, is_ibus_socket_ready
+from .ibus_ipc import async_probe_core_daemon, async_send_ibus_command, is_ibus_socket_file
 from .paths import load_state, save_state
 from .rpc_host import run_ephemeral_worker
 
@@ -69,7 +69,7 @@ async def build_swipe_state(paths: KBPaths, state: dict[str, Any], bundles: list
     ctc_installed = any(item.get("id") == "swipe-ctc-encoder" and item.get("installed") for item in bundles)
     enabled_bundles = {str(item) for item in (state.get("enabledBundles") or []) if isinstance(item, str)}
     spellings_count = read_ptrie_cached_count(paths)
-    sock_ready = is_ibus_socket_ready(paths.ibus_socket_file)
+    sock_ready = bool((await async_probe_core_daemon(paths.ibus_socket_file, timeout=0.35))['alive'])
     trace_stats: dict[str, Any] | None = None
     if sock_ready:
         await async_send_ibus_command(paths.ibus_socket_file, {"action": "flush_traces"}, timeout=0.6)
@@ -273,7 +273,7 @@ async def set_swipe_config(
     if trace_recording_enabled is not None:
         updates["swipeTraceRecordingEnabled"] = bool(trace_recording_enabled)
     save_state(paths, updates)
-    if trace_recording_enabled is False and is_ibus_socket_ready(paths.ibus_socket_file):
+    if trace_recording_enabled is False and is_ibus_socket_file(paths.ibus_socket_file):
         await async_send_ibus_command(paths.ibus_socket_file, {"action": "clear_trace_state"})
     await host.reconcile_ibus(paths, force_restart=False)
 
@@ -282,7 +282,7 @@ async def set_swipe_trace_recording(host: HostContext, enabled: bool) -> None:
     paths = host.paths()
     want = bool(enabled)
     save_state(paths, {"swipeTraceRecordingEnabled": want})
-    if not want and is_ibus_socket_ready(paths.ibus_socket_file):
+    if not want and is_ibus_socket_file(paths.ibus_socket_file):
         await async_send_ibus_command(paths.ibus_socket_file, {"action": "clear_trace_state"})
     await host.notify_core_reload(paths)
 
@@ -290,7 +290,7 @@ async def set_swipe_trace_recording(host: HostContext, enabled: bool) -> None:
 async def clear_swipe_traces(host: HostContext) -> None:
     paths = host.paths()
     cleared_via_ipc = False
-    if is_ibus_socket_ready(paths.ibus_socket_file):
+    if is_ibus_socket_file(paths.ibus_socket_file):
         res = await async_send_ibus_command(paths.ibus_socket_file, {"action": "clear_traces"})
         cleared_via_ipc = bool(res.get("ok"))
     if not cleared_via_ipc:

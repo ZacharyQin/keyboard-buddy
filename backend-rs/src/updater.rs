@@ -1,13 +1,18 @@
 //! Signed multi-CDN plugin OTA self-updater with strict SemVer 2.0.0 anti-rollback,
-//! Ed25519 + SHA-256 verification, loopback native Decky installer handoff, and atomic fallback.
+//! Ed25519 + SHA-256 verification, non-root `canDirectInstall` & same-`st_dev` probing,
+//! `statvfs` disk-space gating, and loopback native Decky installer handoff.
 use crate::ed25519::{decode_signature_64, verify};
-use crate::paths::{KBPaths, VERSION, atomic_write_bytes, load_state};
+use crate::paths::{KBPaths, VERSION, atomic_write_bytes, load_state, save_user_download_anchored};
+use crate::storage::ensure_disk_space_for_path;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering as CmpOrdering;
+use std::ffi::CString;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -399,11 +404,113 @@ impl ReleaseManifest {
             "assetName": self.asset_name,
             "sha256": self.sha256,
             "size": self.size,
+            "mirrors": self.mirrors,
             "notes": {
                 "en": self.notes_en,
                 "zh-cn": self.notes_zh,
             },
         })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DirectInstallCapability {
+    pub can_direct_install: bool,
+    pub reason: &'static str,
+    pub work_dir: Option<PathBuf>,
+}
+
+fn dir_has_wx_access(dir: &Path) -> bool {
+    let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+/// Honestly probes whether the current process UID can atomically swap `plugin_dir` in place
+/// without hitting `EACCES` (e.g. non-root `deck (1000)` under `root:root 755` `homebrew/plugins`)
+/// or `EXDEV` (cross-filesystem `rename`).
+pub fn probe_direct_install_capability(paths: &KBPaths, plugin_dir: &Path) -> DirectInstallCapability {
+    let Some(parent) = plugin_dir.parent() else {
+        return DirectInstallCapability {
+            can_direct_install: false,
+            reason: "missing_parent",
+            work_dir: None,
+        };
+    };
+    let eff_parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let Ok(parent_meta) = fs::metadata(eff_parent) else {
+        return DirectInstallCapability {
+            can_direct_install: false,
+            reason: "missing_parent",
+            work_dir: None,
+        };
+    };
+    if !parent_meta.is_dir() || !dir_has_wx_access(eff_parent) {
+        return DirectInstallCapability {
+            can_direct_install: false,
+            reason: "parent_not_writable",
+            work_dir: None,
+        };
+    }
+
+    let euid = unsafe { libc::geteuid() };
+    if let Ok(pmeta) = fs::symlink_metadata(plugin_dir) {
+        // Sticky bit on parent directory (`0o1000`) forbids unprivileged rename unless euid owns parent or target
+        if euid != 0
+            && (parent_meta.mode() & 0o1000) != 0
+            && parent_meta.uid() != euid
+            && pmeta.uid() != euid
+        {
+            return DirectInstallCapability {
+                can_direct_install: false,
+                reason: "sticky_bit_restricted",
+                work_dir: None,
+            };
+        }
+        // Removing backup after swap requires write permission inside existing plugin_dir when non-root
+        if euid != 0 && pmeta.is_dir() && (pmeta.uid() != euid || !dir_has_wx_access(plugin_dir)) {
+            return DirectInstallCapability {
+                can_direct_install: false,
+                reason: "plugin_dir_not_owned",
+                work_dir: None,
+            };
+        }
+    }
+
+    let target_dev = parent_meta.dev();
+    let candidates = [
+        paths.cache_dir(),
+        paths.data_dir.clone(),
+        paths.home.join(".cache/keyboard-buddy-updater"),
+        eff_parent.to_path_buf(),
+    ];
+
+    for cand in candidates {
+        if !cand.exists() {
+            let _ = fs::create_dir_all(&cand);
+        }
+        if let Ok(cmeta) = fs::metadata(&cand)
+            && cmeta.is_dir()
+            && cmeta.dev() == target_dev
+            && dir_has_wx_access(&cand)
+        {
+            return DirectInstallCapability {
+                can_direct_install: true,
+                reason: "ok",
+                work_dir: Some(cand),
+            };
+        }
+    }
+
+    DirectInstallCapability {
+        can_direct_install: false,
+        reason: "cross_device_no_staging",
+        work_dir: None,
     }
 }
 
@@ -449,7 +556,7 @@ fn manifest_candidates(mirror_prefix: &str) -> Vec<(String, String)> {
     out
 }
 
-fn asset_candidates(manifest: &ReleaseManifest, mirror_prefix: &str) -> Vec<(String, String)> {
+pub fn asset_candidates(manifest: &ReleaseManifest, mirror_prefix: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut push_unique = |name: String, url: String| {
         if !out.iter().any(|(_, u)| u == &url) {
@@ -492,6 +599,15 @@ fn now_epoch_secs() -> u64 {
 }
 
 pub fn get_updater_status(paths: &KBPaths) -> Value {
+    get_updater_status_for_plugin(paths, None)
+}
+
+pub fn get_updater_status_for_plugin(paths: &KBPaths, plugin_dir: Option<&Path>) -> Value {
+    let eff_plugin_dir = plugin_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths.home.join("homebrew/plugins/keyboard-buddy"));
+    let cap = probe_direct_install_capability(paths, &eff_plugin_dir);
+
     let disk = read_updater_disk_state(paths);
     let mirror = active_mirror_prefix(paths);
     let installed_ver = disk
@@ -521,34 +637,42 @@ pub fn get_updater_status(paths: &KBPaths) -> Value {
     } else {
         false
     };
+    let release_url = if !latest_ver.is_empty() {
+        Value::String(format!(
+            "https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v{latest_ver}"
+        ))
+    } else {
+        Value::Null
+    };
     json!({
         "ok": true,
         "currentVersion": CURRENT_VERSION,
         "updateAvailable": update_available,
         "restartRequired": restart_required,
+        "canDirectInstall": cap.can_direct_install,
+        "directInstallReason": cap.reason,
         "installedVersion": if installed_ver.is_empty() { Value::Null } else { json!(installed_ver) },
         "highestSeenVersion": disk.get("highestSeenVersion").and_then(Value::as_str).unwrap_or(CURRENT_VERSION),
         "lastCheckedAt": disk.get("lastCheckedAt").and_then(Value::as_u64).unwrap_or(0),
         "lastSource": disk.get("lastSource").cloned().unwrap_or(Value::Null),
         "lastError": disk.get("lastError").cloned().unwrap_or(Value::Null),
+        "lastAttempts": disk.get("lastAttempts").cloned().unwrap_or_else(|| json!([])),
         "mirrorPrefix": mirror,
+        "releaseUrl": release_url,
         "latest": latest_val,
     })
 }
 
-pub fn check_for_updates_with(
+type VerifiedManifestFetchResult =
+    Result<(String, ReleaseManifest, Vec<Value>), (String, Vec<Value>)>;
+
+fn fetch_live_verified_manifest(
     paths: &KBPaths,
-    force: bool,
     fetcher: &dyn HttpFetcher,
     pubkey: &[u8; 32],
-) -> Value {
+) -> VerifiedManifestFetchResult {
     let mut disk = read_updater_disk_state(paths);
     let now = now_epoch_secs();
-    let last_checked = disk.get("lastCheckedAt").and_then(Value::as_u64).unwrap_or(0);
-    if !force && last_checked > 0 && now.saturating_sub(last_checked) < CHECK_INTERVAL_SECS {
-        return get_updater_status(paths);
-    }
-
     let mirror = active_mirror_prefix(paths);
     let highest_str = disk
         .get("highestSeenVersion")
@@ -564,6 +688,7 @@ pub fn check_for_updates_with(
 
     let mut best: Option<(String, ReleaseManifest)> = None;
     let mut errors: Vec<String> = Vec::new();
+    let mut attempts: Vec<Value> = Vec::new();
 
     for (src_name, base) in manifest_candidates(&mirror) {
         let m_url = format!("{base}/latest.json");
@@ -571,6 +696,7 @@ pub fn check_for_updates_with(
         let m_bytes = match fetcher.get(&m_url, Duration::from_secs(MANIFEST_TIMEOUT_SECS), MAX_MANIFEST_BYTES) {
             Ok(b) => b,
             Err(e) => {
+                attempts.push(json!({"source": src_name, "stage": "manifest", "ok": false, "error": e}));
                 errors.push(format!("{src_name}: {e}"));
                 continue;
             }
@@ -578,6 +704,7 @@ pub fn check_for_updates_with(
         let s_bytes = match fetcher.get(&s_url, Duration::from_secs(MANIFEST_TIMEOUT_SECS), MAX_SIG_BYTES) {
             Ok(b) => b,
             Err(e) => {
+                attempts.push(json!({"source": src_name, "stage": "signature", "ok": false, "error": e}));
                 errors.push(format!("{src_name} (sig): {e}"));
                 continue;
             }
@@ -585,12 +712,21 @@ pub fn check_for_updates_with(
         match ReleaseManifest::parse_verified(&m_bytes, &s_bytes, pubkey) {
             Ok(manifest) => {
                 if manifest.semver < highest_floor {
-                    errors.push(format!(
-                        "{src_name}: rejected rollback version {} (< floor)",
+                    let msg = format!(
+                        "rejected rollback version {} (< floor)",
                         manifest.version
-                    ));
+                    );
+                    attempts.push(json!({"source": src_name, "stage": "verify", "ok": false, "error": msg}));
+                    errors.push(format!("{src_name}: {msg}"));
                     continue;
                 }
+                attempts.push(json!({
+                    "source": src_name,
+                    "stage": "verify",
+                    "ok": true,
+                    "version": manifest.version,
+                    "mirrorCount": manifest.mirrors.len(),
+                }));
                 let replace = match &best {
                     None => true,
                     Some((_, cur)) => manifest.semver > cur.semver,
@@ -598,18 +734,19 @@ pub fn check_for_updates_with(
                 if replace {
                     best = Some((src_name, manifest));
                 }
-                // Fast exit once a verified mirror responds cleanly unless another mirror might be checked
                 if best.is_some() && errors.is_empty() {
                     break;
                 }
             }
             Err(e) => {
+                attempts.push(json!({"source": src_name, "stage": "verify", "ok": false, "error": e}));
                 errors.push(format!("{src_name}: {e}"));
             }
         }
     }
 
     disk.insert("lastCheckedAt".into(), json!(now));
+    disk.insert("lastAttempts".into(), Value::Array(attempts.clone()));
     if let Some((src_name, manifest)) = best {
         let new_floor = if manifest.semver > highest_floor {
             manifest.version.clone()
@@ -617,25 +754,59 @@ pub fn check_for_updates_with(
             highest_str
         };
         disk.insert("highestSeenVersion".into(), json!(new_floor));
-        disk.insert("lastSource".into(), json!(src_name));
+        disk.insert("lastSource".into(), json!(src_name.clone()));
         disk.insert("lastError".into(), Value::Null);
         disk.insert("latest".into(), manifest.to_json());
         write_updater_disk_state(paths, &disk);
-        get_updater_status(paths)
+        Ok((src_name, manifest, attempts))
     } else {
         let msg = if errors.is_empty() {
             "No update mirrors available".to_string()
         } else {
-            format!("未能从更新源获取签名清单（{}）", errors.into_iter().take(2).collect::<Vec<_>>().join("；"))
+            format!(
+                "未能从更新源获取签名清单（{}）",
+                errors.into_iter().take(2).collect::<Vec<_>>().join("；")
+            )
         };
-        disk.insert("lastError".into(), json!(msg));
+        disk.insert("lastError".into(), json!(msg.clone()));
         write_updater_disk_state(paths, &disk);
-        let mut st = get_updater_status(paths);
-        if let Some(obj) = st.as_object_mut() {
-            obj.insert("ok".into(), json!(false));
-            obj.insert("error".into(), json!(msg));
+        Err((msg, attempts))
+    }
+}
+
+pub fn check_for_updates_with(
+    paths: &KBPaths,
+    force: bool,
+    fetcher: &dyn HttpFetcher,
+    pubkey: &[u8; 32],
+) -> Value {
+    check_for_updates_with_for_plugin(paths, None, force, fetcher, pubkey)
+}
+
+pub fn check_for_updates_with_for_plugin(
+    paths: &KBPaths,
+    plugin_dir: Option<&Path>,
+    force: bool,
+    fetcher: &dyn HttpFetcher,
+    pubkey: &[u8; 32],
+) -> Value {
+    let disk = read_updater_disk_state(paths);
+    let now = now_epoch_secs();
+    let last_checked = disk.get("lastCheckedAt").and_then(Value::as_u64).unwrap_or(0);
+    if !force && last_checked > 0 && now.saturating_sub(last_checked) < CHECK_INTERVAL_SECS {
+        return get_updater_status_for_plugin(paths, plugin_dir);
+    }
+    match fetch_live_verified_manifest(paths, fetcher, pubkey) {
+        Ok(_) => get_updater_status_for_plugin(paths, plugin_dir),
+        Err((msg, attempts)) => {
+            let mut st = get_updater_status_for_plugin(paths, plugin_dir);
+            if let Some(obj) = st.as_object_mut() {
+                obj.insert("ok".into(), json!(false));
+                obj.insert("error".into(), json!(msg));
+                obj.insert("lastAttempts".into(), Value::Array(attempts));
+            }
+            st
         }
-        st
     }
 }
 
@@ -723,36 +894,21 @@ pub fn stage_verified_update_zip_with(
     fetcher: &dyn HttpFetcher,
     pubkey: &[u8; 32],
 ) -> Result<Value, String> {
-    let check_res = check_for_updates_with(paths, true, fetcher, pubkey);
-    let latest_obj = check_res
-        .get("latest")
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            check_res
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("No verified release manifest available")
-                .to_string()
-        })?;
-    let version = latest_obj.get("version").and_then(Value::as_str).unwrap_or("").to_string();
-    if !is_newer_version(CURRENT_VERSION, &version)? {
+    // H05 / D7: Require a LIVE Ed25519-verified manifest from this run; NEVER fall back to
+    // historical `disk["latest"]` on check failure, and keep full `manifest.mirrors` intact!
+    let (_manifest_source, manifest, mut attempts) =
+        fetch_live_verified_manifest(paths, fetcher, pubkey).map_err(|(msg, _)| msg)?;
+
+    if !is_newer_version(CURRENT_VERSION, &manifest.version)? {
         return Err(format!("Current version v{CURRENT_VERSION} is already up to date"));
     }
-    let asset_name = latest_obj.get("assetName").and_then(Value::as_str).unwrap_or("").to_string();
-    let expected_sha = latest_obj.get("sha256").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-    let expected_size = latest_obj.get("size").and_then(Value::as_u64).unwrap_or(0);
 
-    let manifest = ReleaseManifest {
-        version: version.clone(),
-        semver: SemVer::parse(&version)?,
-        published_at: latest_obj.get("publishedAt").and_then(Value::as_str).unwrap_or("").to_string(),
-        asset_name: asset_name.clone(),
-        sha256: expected_sha.clone(),
-        size: expected_size,
-        notes_en: String::new(),
-        notes_zh: String::new(),
-        mirrors: Vec::new(),
-    };
+    // Peak coexistence: compressed ZIP + extracted tree (~2.5x) + 16 MiB safety margin
+    let peak_bytes = manifest
+        .size
+        .saturating_mul(4)
+        .saturating_add(16 * 1024 * 1024);
+    ensure_disk_space_for_path(&paths.cache_dir(), peak_bytes, "plugin update package")?;
 
     let mirror = active_mirror_prefix(paths);
     let mut matched: Option<(String, Vec<u8>)> = None;
@@ -760,19 +916,26 @@ pub fn stage_verified_update_zip_with(
     for (src_name, url) in asset_candidates(&manifest, &mirror) {
         match fetcher.get(&url, Duration::from_secs(ASSET_TIMEOUT_SECS), MAX_ARCHIVE_BYTES) {
             Ok(bytes) => {
-                if (bytes.len() as u64) != expected_size {
-                    dl_errors.push(format!("{src_name}: size mismatch ({} != {expected_size})", bytes.len()));
+                if (bytes.len() as u64) != manifest.size {
+                    let msg = format!("size mismatch ({} != {})", bytes.len(), manifest.size);
+                    attempts.push(json!({"source": src_name, "stage": "asset", "url": url, "ok": false, "error": msg}));
+                    dl_errors.push(format!("{src_name}: {msg}"));
                     continue;
                 }
                 let digest = sha256_hex(&bytes);
-                if digest != expected_sha {
+                if digest != manifest.sha256 {
+                    attempts.push(json!({"source": src_name, "stage": "asset", "url": url, "ok": false, "error": "SHA-256 mismatch"}));
                     dl_errors.push(format!("{src_name}: SHA-256 mismatch"));
                     continue;
                 }
+                attempts.push(json!({"source": src_name, "stage": "asset", "url": url, "ok": true}));
                 matched = Some((src_name, bytes));
                 break;
             }
-            Err(e) => dl_errors.push(format!("{src_name}: {e}")),
+            Err(e) => {
+                attempts.push(json!({"source": src_name, "stage": "asset", "url": url, "ok": false, "error": e}));
+                dl_errors.push(format!("{src_name}: {e}"));
+            }
         }
     }
     let (source_name, zip_bytes) = matched.ok_or_else(|| {
@@ -785,25 +948,51 @@ pub fn stage_verified_update_zip_with(
     fs::create_dir_all(paths.cache_dir()).map_err(|e| e.to_string())?;
     let op_id = random_hex_128();
     let stage_dir = paths.cache_dir().join(format!(".updater-stage-{op_id}"));
-    let staged_zip = paths.cache_dir().join(format!(".updater-verified-{version}.zip"));
+    let staged_zip = paths.cache_dir().join(format!(".updater-verified-{}.zip", manifest.version));
     atomic_write_bytes(&staged_zip, &zip_bytes, 0o600).map_err(|e| e.to_string())?;
 
-    let verify_res = extract_and_smoke_test_zip(&staged_zip, &stage_dir, &version);
+    let verify_res = extract_and_smoke_test_zip(&staged_zip, &stage_dir, &manifest.version);
     let _ = fs::remove_dir_all(&stage_dir);
     if let Err(err) = verify_res {
         let _ = fs::remove_file(&staged_zip);
         return Err(err);
     }
 
+    // Export an anchored copy to ~/Downloads/keyboard-buddy-<ver>.zip so non-root Decky ZIP install is immediately ready
+    let local_zip_display = save_user_download_anchored(
+        paths,
+        "updates",
+        &manifest.asset_name,
+        &zip_bytes,
+        0o600,
+    )
+    .ok()
+    .map(|out_path| {
+        if out_path.starts_with(&paths.home) {
+            format!("~/{}", out_path.strip_prefix(&paths.home).unwrap().to_string_lossy())
+        } else {
+            out_path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+        }
+    })
+    .unwrap_or_default();
+
+    let mut disk = read_updater_disk_state(paths);
+    disk.insert("lastAttempts".into(), Value::Array(attempts.clone()));
+    write_updater_disk_state(paths, &disk);
+
     Ok(json!({
         "ok": true,
         "name": "Keyboard Buddy",
-        "version": version,
-        "assetName": asset_name,
-        "sha256": expected_sha,
-        "size": expected_size,
+        "version": manifest.version,
+        "assetName": manifest.asset_name,
+        "sha256": manifest.sha256,
+        "size": manifest.size,
         "source": source_name,
+        "mirrors": manifest.mirrors,
+        "attempts": attempts,
         "zipPath": staged_zip.to_string_lossy(),
+        "localZipDisplayPath": local_zip_display,
+        "releaseUrl": format!("https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v{}", manifest.version),
     }))
 }
 
@@ -813,17 +1002,33 @@ pub fn install_update_direct_with(
     fetcher: &dyn HttpFetcher,
     pubkey: &[u8; 32],
 ) -> Result<Value, String> {
+    // H04: Pre-flight non-root & same-st_dev check BEFORE downloading archive
+    let cap = probe_direct_install_capability(paths, plugin_dir);
+    let Some(work_dir) = cap.work_dir.filter(|_| cap.can_direct_install) else {
+        return Err(format!(
+            "Direct plugin install is unavailable ({}) — running as non-root without write permission on plugin parent directory; use Decky native installer or install verified ZIP from ~/Downloads",
+            cap.reason
+        ));
+    };
+
     let staged = stage_verified_update_zip_with(paths, fetcher, pubkey)?;
     let version = staged.get("version").and_then(Value::as_str).unwrap_or("").to_string();
     let source = staged.get("source").and_then(Value::as_str).unwrap_or("").to_string();
+    let size = staged.get("size").and_then(Value::as_u64).unwrap_or(0);
     let zip_path = PathBuf::from(staged.get("zipPath").and_then(Value::as_str).unwrap_or(""));
 
+    ensure_disk_space_for_path(
+        &work_dir,
+        size.saturating_mul(3).saturating_add(16 * 1024 * 1024),
+        "plugin activation",
+    )?;
+
     let op_id = random_hex_128();
-    let stage_dir = paths.cache_dir().join(format!(".updater-install-{op_id}"));
-    let backup_dir = paths.cache_dir().join(format!(".updater-backup-{op_id}"));
+    let stage_dir = work_dir.join(format!(".updater-install-{op_id}"));
+    let backup_dir = work_dir.join(format!(".updater-backup-{op_id}"));
     extract_and_smoke_test_zip(&zip_path, &stage_dir, &version)?;
 
-    // Atomic directory swap keeping backup outside homebrew/plugins so Decky never scans duplicates
+    // Atomic directory swap on verified same-st_dev work_dir (prevents EXDEV & EACCES surprises)
     let swap_res = (|| -> Result<(), String> {
         if plugin_dir.exists() {
             fs::rename(plugin_dir, &backup_dir)
@@ -849,7 +1054,7 @@ pub fn install_update_direct_with(
     disk.insert("restartRequired".into(), json!(true));
     disk.insert("lastError".into(), Value::Null);
     write_updater_disk_state(paths, &disk);
-    Ok(get_updater_status(paths))
+    Ok(get_updater_status_for_plugin(paths, Some(plugin_dir)))
 }
 
 pub struct LoopbackHandoffServer {
@@ -960,6 +1165,7 @@ pub fn start_loopback_handoff(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
 
     struct MockFetcher {
         map: HashMap<String, Vec<u8>>,
@@ -989,7 +1195,86 @@ mod tests {
     }
 
     #[test]
-    fn verifies_signed_manifest_blocks_downgrade_and_serves_loopback_handoff() {
+    fn non_root_can_direct_install_probe_and_failed_check_blocks_stale_manifest_reuse() {
+        let tmp = std::env::temp_dir().join(format!("kb-updater-h04-test-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let paths = KBPaths {
+            uid: unsafe { libc::getuid() },
+            home: tmp.join("home"),
+            data_dir: tmp.join("home/.local/share/keyboard-buddy"),
+        };
+        fs::create_dir_all(&paths.data_dir).unwrap();
+
+        // 1) Writable plugin parent on same filesystem -> canDirectInstall == true
+        let writable_plugins = tmp.join("home/homebrew/plugins");
+        fs::create_dir_all(&writable_plugins).unwrap();
+        let plugin_dir = writable_plugins.join("keyboard-buddy");
+        fs::create_dir_all(&plugin_dir).unwrap();
+
+        let st_writable = get_updater_status_for_plugin(&paths, Some(&plugin_dir));
+        assert_eq!(st_writable["canDirectInstall"].as_bool(), Some(true));
+
+        // 2) Non-writable 0o555 plugin parent (simulating root:root 755 for UID=1000 deck) -> canDirectInstall == false!
+        if unsafe { libc::geteuid() } != 0 {
+            let ro_plugins = tmp.join("ro_plugins");
+            let ro_plugin_dir = ro_plugins.join("keyboard-buddy");
+            fs::create_dir_all(&ro_plugin_dir).unwrap();
+            fs::set_permissions(&ro_plugins, fs::Permissions::from_mode(0o555)).unwrap();
+
+            let st_ro = get_updater_status_for_plugin(&paths, Some(&ro_plugin_dir));
+            assert_eq!(
+                st_ro["canDirectInstall"].as_bool(),
+                Some(false),
+                "Read-only plugin parent must report canDirectInstall=false: {st_ro}"
+            );
+            assert_eq!(st_ro["directInstallReason"].as_str(), Some("parent_not_writable"));
+
+            let empty_fetcher = MockFetcher { map: HashMap::new() };
+            let err = install_update_direct_with(&paths, &ro_plugin_dir, &empty_fetcher, &RELEASE_PUBLIC_KEY)
+                .unwrap_err();
+            assert!(err.contains("parent_not_writable"), "err={err}");
+
+            fs::set_permissions(&ro_plugins, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // 3) H05 / D7: Seed historical `latest` in updater-state.json, then fail live update check.
+        // `stage_verified_update_zip_with` MUST reject instead of reusing stale `latest`!
+        let mut stale_disk = Map::new();
+        stale_disk.insert("highestSeenVersion".into(), json!("0.2.0"));
+        stale_disk.insert(
+            "latest".into(),
+            json!({
+                "version": "0.2.0",
+                "publishedAt": "2026-12-01T00:00:00Z",
+                "assetName": "keyboard-buddy-0.2.0.zip",
+                "sha256": "a".repeat(64),
+                "size": 128,
+                "mirrors": ["https://update.192168233.xyz/keyboard-buddy/keyboard-buddy-0.2.0.zip"],
+                "notes": {"en": "stale", "zh-cn": "stale"},
+            }),
+        );
+        write_updater_disk_state(&paths, &stale_disk);
+
+        // Even if the asset URL IS reachable in MockFetcher, manifest check fails -> MUST fail!
+        let mut broken_manifest_map = HashMap::new();
+        broken_manifest_map.insert(
+            "https://update.192168233.xyz/keyboard-buddy/keyboard-buddy-0.2.0.zip".into(),
+            vec![0u8; 128],
+        );
+        let broken_fetcher = MockFetcher { map: broken_manifest_map };
+        let stage_err = stage_verified_update_zip_with(&paths, &broken_fetcher, &RELEASE_PUBLIC_KEY);
+        assert!(
+            stage_err.is_err(),
+            "stage_verified_update_zip_with must NEVER reuse stale latest when live manifest check fails"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verifies_signed_manifest_preserves_mirrors_blocks_downgrade_and_serves_loopback_handoff() {
         let tmp = std::env::temp_dir().join(format!("kb-updater-test-{}", unsafe { libc::getpid() }));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -1001,7 +1286,6 @@ mod tests {
         };
         fs::create_dir_all(&paths.data_dir).unwrap();
 
-        // Generate transient Ed25519 keypair via openssl for manifest verification test
         let key_pem = tmp.join("test-ed25519.pem");
         let gen_st = Command::new("openssl")
             .args(["genpkey", "-algorithm", "ED25519", "-out", &key_pem.to_string_lossy()])
@@ -1016,6 +1300,8 @@ mod tests {
         let mut pubkey = [0u8; 32];
         pubkey.copy_from_slice(&pub_der[pub_der.len() - 32..]);
 
+        let custom_mirror_url =
+            "https://objects.githubusercontent.com/github-production-release-asset/keyboard-buddy-0.2.0.zip";
         let zip_bytes = b"PK\x03\x04fake-zip-payload-for-handoff".to_vec();
         let zip_sha = sha256_hex(&zip_bytes);
         let manifest_json = serde_json::to_vec_pretty(&json!({
@@ -1027,7 +1313,7 @@ mod tests {
             "size": zip_bytes.len(),
             "notes": {"en": "OTA test", "zh-cn": "自更新测试"},
             "mirrors": [
-                "https://fastly.jsdelivr.net/gh/ZacharyQin/keyboard-buddy@dist/keyboard-buddy-0.2.0.zip"
+                custom_mirror_url
             ]
         }))
         .unwrap();
@@ -1057,11 +1343,11 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(
             "https://fastly.jsdelivr.net/gh/ZacharyQin/keyboard-buddy@dist/latest.json".into(),
-            manifest_json,
+            manifest_json.clone(),
         );
         map.insert(
             "https://fastly.jsdelivr.net/gh/ZacharyQin/keyboard-buddy@dist/latest.json.sig".into(),
-            sig_hex.into_bytes(),
+            sig_hex.clone().into_bytes(),
         );
         let fetcher = MockFetcher { map };
 
@@ -1070,6 +1356,20 @@ mod tests {
         assert_eq!(st["updateAvailable"].as_bool(), Some(true));
         assert_eq!(st["latest"]["version"].as_str(), Some("0.2.0"));
         assert_eq!(st["highestSeenVersion"].as_str(), Some("0.2.0"));
+        // D7: Verify `mirrors` array is preserved in persisted latest manifest JSON
+        assert_eq!(
+            st["latest"]["mirrors"][0].as_str(),
+            Some(custom_mirror_url),
+            "Manifest mirrors must be preserved in latest JSON"
+        );
+        assert!(
+            st["lastAttempts"].as_array().map(|a| !a.is_empty()).unwrap_or(false),
+            "Mirror verification attempts must be recorded"
+        );
+
+        let parsed_manifest = ReleaseManifest::parse_verified(&manifest_json, sig_hex.as_bytes(), &pubkey).unwrap();
+        let cands = asset_candidates(&parsed_manifest, "");
+        assert!(cands.iter().any(|(_, u)| u == custom_mirror_url));
 
         // Verify loopback handoff server serves exact ZIP bytes once and rejects wrong paths
         let zip_file = tmp.join("keyboard-buddy-0.2.0.zip");

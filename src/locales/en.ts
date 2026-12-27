@@ -588,7 +588,7 @@ export const en = {
   storageCatDevTraces: "Debug Swipe & Voice Traces",
   storageFilesFmt: "{count} files",
   diagCardTitle: "Privacy Diagnostics & Phone QR Feedback",
-  diagPrivacyHint: "Strict zero-input-content whitelist: exports only version, IBus/systemd status, and bundle hashes. Zero keystrokes, candidates, custom phrases, voice audio/text, API keys, or serials.",
+  diagPrivacyHint: "Strict zero-input-content whitelist: exports only version, IBus/systemd/audio/hidraw status, bundle hashes, and redacted plugin error summaries. Zero keystrokes, candidates, custom phrases, voice audio/text, API keys, or serials.",
   diagExportBtn: "Export Diagnostics",
   diagExportingBtn: "Exporting...",
   diagQrStartBtn: "Phone QR Pickup",
@@ -631,6 +631,17 @@ export const en = {
   storageAssetRimeRuntimeOnlyCascadeBase: "Synchronously turns off: Replace Rime Input Engine, Shuangpin Input, and Shuangpin Keycap Mnemonics (installed lexicon repositories and custom_phrase.txt are kept)",
   storageAssetRimeCoreCascadeCtcOff: "Synchronously turns off: Neural Swipe Trajectory Encoder",
   repoAddonUninstallCascadeFmt: "Synchronously turns off dictionary add-on \"{name}\" and recompiles the Rime workspace",
+  storageCatIbus: "IBus Service & Launcher",
+  storageCatWallpapers: "Custom Keyboard Wallpapers",
+  storageFreeDiskFmt: "Free {size}",
+  updaterManualZipBtn: "Download Verified v{version} ZIP",
+  updaterManualZipReadyFmt: "Verified v{version} package saved to {path}",
+  updaterManualZipHint: "Non-root plugin mode cannot overwrite system plugin folders directly. Open Decky Settings -> Developer -> Install Plugin from ZIP and select the saved ZIP package above.",
+  updaterOpenReleaseBtn: "GitHub Release",
+  diagOpenIssueBtn: "Report Issue",
+  diagStopFailedFmt: "Could not confirm QR share stop ({error})",
+  diagSwitchNicLabel: "LAN Interface",
+  licensesOpenLink: "Open Link",
 } as const;
 
 export type MessageKey = keyof typeof en;

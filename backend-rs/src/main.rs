@@ -1,4 +1,4 @@
-use keyboard_buddy_core::diagnostics::export_diagnostic_report;
+use keyboard_buddy_core::diagnostics::export_diagnostic_report_with;
 use keyboard_buddy_core::ibus_dbus::{connect_ibus_channel, resolve_ibus_address};
 use keyboard_buddy_core::paths::{
     KBPaths, MAX_CRASHES, VERSION, check_modes, fallback_to_native_execv, read_recent_crashes,
@@ -7,8 +7,8 @@ use keyboard_buddy_core::paths::{
 use keyboard_buddy_core::server::CoreDaemon;
 use keyboard_buddy_core::storage::{clear_storage_category, compute_storage_usage};
 use keyboard_buddy_core::updater::{
-    CurlFetcher, RELEASE_PUBLIC_KEY, check_for_updates_with, get_updater_status,
-    install_update_direct_with, stage_verified_update_zip_with,
+    CurlFetcher, RELEASE_PUBLIC_KEY, check_for_updates_with_for_plugin,
+    get_updater_status_for_plugin, install_update_direct_with, stage_verified_update_zip_with,
 };
 use serde_json::{Value, json};
 use std::io::Read;
@@ -28,10 +28,16 @@ fn run_maintenance_oneshot(paths: &KBPaths, plugin_dir_opt: Option<PathBuf>) {
     let action = req.get("action").and_then(Value::as_str).unwrap_or("");
 
     let resp = match action {
-        "updater_status" => get_updater_status(paths),
+        "updater_status" => get_updater_status_for_plugin(paths, Some(&plugin_dir)),
         "updater_check" => {
             let force = req.get("force").and_then(Value::as_bool).unwrap_or(true);
-            check_for_updates_with(paths, force, &CurlFetcher, &RELEASE_PUBLIC_KEY)
+            check_for_updates_with_for_plugin(
+                paths,
+                Some(&plugin_dir),
+                force,
+                &CurlFetcher,
+                &RELEASE_PUBLIC_KEY,
+            )
         }
         "updater_stage_zip" => match stage_verified_update_zip_with(paths, &CurlFetcher, &RELEASE_PUBLIC_KEY) {
             Ok(v) => v,
@@ -49,7 +55,8 @@ fn run_maintenance_oneshot(paths: &KBPaths, plugin_dir_opt: Option<PathBuf>) {
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            match export_diagnostic_report(paths, &plugin_dir, fe) {
+            let fe_probe = req.get("frontendProbe");
+            match export_diagnostic_report_with(paths, &plugin_dir, fe, fe_probe, None) {
                 Ok(v) => v,
                 Err(e) => json!({"ok": false, "error": e}),
             }

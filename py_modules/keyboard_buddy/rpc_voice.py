@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from .rpc_host import HostContext
 
 from .feature_gates import is_voice_engine_ready
-from .ibus_ipc import async_send_ibus_command, is_ibus_socket_ready
+from .ibus_ipc import async_send_ibus_command, is_ibus_socket_file
 from .paths import atomic_write_json, load_state, save_state
 
 _VALID_VOICE_MODES = ("local", "online")
@@ -248,7 +248,7 @@ async def voice_start(
 
 async def voice_stop(host: HostContext) -> dict[str, Any]:
     paths = host.paths()
-    if is_ibus_socket_ready(paths.ibus_socket_file):
+    if is_ibus_socket_file(paths.ibus_socket_file):
         return await host.call_core_ipc(paths, {"action": "voice_stop"}, 2.0)
     return {"ok": False, "error": "Native core daemon is not running"}
 
@@ -258,7 +258,7 @@ async def clear_voice_recordings(host: HostContext) -> None:
 
     paths = host.paths()
     cleared_via_ipc = False
-    if is_ibus_socket_ready(paths.ibus_socket_file):
+    if is_ibus_socket_file(paths.ibus_socket_file):
         res = await async_send_ibus_command(paths.ibus_socket_file, {"action": "clear_voice_traces"}, 1.5)
         cleared_via_ipc = bool(res.get("ok"))
     if not cleared_via_ipc:
@@ -269,6 +269,6 @@ async def clear_voice_recordings(host: HostContext) -> None:
 
 async def voice_cancel(host: HostContext) -> dict[str, Any]:
     paths = host.paths()
-    if is_ibus_socket_ready(paths.ibus_socket_file):
+    if is_ibus_socket_file(paths.ibus_socket_file):
         return await async_send_ibus_command(paths.ibus_socket_file, {"action": "voice_cancel"}, 1.5)
     return {"ok": True, "canceled": False}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 TYPE_CHECKING = False
@@ -9,8 +10,8 @@ if TYPE_CHECKING:
     from typing import Any
     from .rpc_host import HostContext
 
-from .ibus_ipc import async_send_ibus_command, is_ibus_socket_ready
-from .paths import clean_subprocess_env
+from .ibus_ipc import async_send_ibus_command, is_ibus_socket_file
+from .paths import build_target_user_subprocess_env
 from .version import __version__ as PLUGIN_VERSION
 
 
@@ -23,13 +24,7 @@ async def _run_maintenance_cli(
     core_bin = host.core_binary_path()
     if not core_bin.is_file() or not os.access(core_bin, os.X_OK):
         return {"ok": False, "error": "Native keyboard-buddy-core binary is not built yet"}
-    env = clean_subprocess_env(
-        {
-            "KB_DATA_DIR": str(paths.data_dir),
-            "KB_HOME_DIR": str(paths.user.home),
-            "HOME": str(paths.user.home),
-        }
-    )
+    env, priv_kwargs = build_target_user_subprocess_env(paths)
     proc = await asyncio.create_subprocess_exec(
         str(core_bin),
         "--maintenance",
@@ -41,6 +36,7 @@ async def _run_maintenance_cli(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=env,
+        **priv_kwargs,
     )
     req_bytes = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     try:
@@ -84,7 +80,9 @@ async def prepare_native_install(host: HostContext) -> dict[str, Any]:
         if not staged.get("ok"):
             return staged
         paths = host.paths()
-        return await host.call_core_ipc(
+        local_zip = str(staged.get("localZipDisplayPath") or "")
+        rel_url = str(staged.get("releaseUrl") or "")
+        handoff = await host.call_core_ipc(
             paths,
             {
                 "action": "updater_handoff_start",
@@ -94,9 +92,18 @@ async def prepare_native_install(host: HostContext) -> dict[str, Any]:
                 "version": str(staged.get("version") or ""),
                 "size": int(staged.get("size") or 0),
                 "source": str(staged.get("source") or ""),
+                "localZipDisplayPath": local_zip,
+                "releaseUrl": rel_url,
             },
             4.0,
         )
+        if local_zip and not handoff.get("localZipDisplayPath"):
+            handoff["localZipDisplayPath"] = local_zip
+        if rel_url and not handoff.get("releaseUrl"):
+            handoff["releaseUrl"] = rel_url
+        if not handoff.get("version"):
+            handoff["version"] = str(staged.get("version") or "")
+        return handoff
 
 
 async def install_update(host: HostContext) -> dict[str, Any]:
@@ -130,13 +137,13 @@ async def restart_plugin_loader(host: HostContext) -> dict[str, Any]:
 async def export_diagnostics(
     host: HostContext,
     frontend_errors: list[dict[str, Any]] | None = None,
+    frontend_probe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     clean_errs = [e for e in (frontend_errors or []) if isinstance(e, dict)][:20]
-    return await _run_maintenance_cli(
-        host,
-        {"action": "diag_export", "frontendErrors": clean_errs},
-        timeout_sec=10.0,
-    )
+    req: dict[str, Any] = {"action": "diag_export", "frontendErrors": clean_errs}
+    if isinstance(frontend_probe, dict):
+        req["frontendProbe"] = frontend_probe
+    return await _run_maintenance_cli(host, req, timeout_sec=12.0)
 
 
 async def start_diagnostic_share(
@@ -145,6 +152,7 @@ async def start_diagnostic_share(
     locale: str = "zh-cn",
     ttl_seconds: int = 600,
     bind_local_only: bool = False,
+    frontend_probe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     paths = host.paths()
     clean_errs = [e for e in (frontend_errors or []) if isinstance(e, dict)][:20]
@@ -152,36 +160,117 @@ async def start_diagnostic_share(
         ttl = max(30, min(1800, int(ttl_seconds)))
     except (TypeError, ValueError):
         ttl = 600
-    return await host.call_core_ipc(
-        paths,
-        {
-            "action": "diag_share_start",
-            "pluginDir": str(host.plugin_dir),
-            "frontendErrors": clean_errs,
-            "locale": str(locale or "zh-cn"),
-            "ttlSeconds": ttl,
-            "bindLocalOnly": bool(bind_local_only),
-        },
-        4.0,
-    )
+    req: dict[str, Any] = {
+        "action": "diag_share_start",
+        "pluginDir": str(host.plugin_dir),
+        "frontendErrors": clean_errs,
+        "locale": str(locale or "zh-cn"),
+        "ttlSeconds": ttl,
+        "bindLocalOnly": bool(bind_local_only),
+    }
+    if isinstance(frontend_probe, dict):
+        req["frontendProbe"] = frontend_probe
+    return await host.call_core_ipc(paths, req, 8.0)
 
 
 async def stop_diagnostic_share(host: HostContext) -> dict[str, Any]:
     paths = host.paths()
-    if is_ibus_socket_ready(paths.ibus_socket_file):
-        res = await async_send_ibus_command(paths.ibus_socket_file, {"action": "diag_share_stop"}, 1.5)
-        if res.get("ok"):
-            return res
-    return {"ok": True, "active": False, "url": "", "port": 0, "fileName": "", "remainingSeconds": 0}
+    sock = paths.ibus_socket_file
+    if not sock.exists():
+        return {
+            "ok": True,
+            "active": False,
+            "stopping": False,
+            "status": "stopped",
+            "url": "",
+            "port": 0,
+            "fileName": "",
+            "remainingSeconds": 0,
+        }
+    if not is_ibus_socket_file(sock):
+        return {
+            "ok": False,
+            "active": False,
+            "stopping": False,
+            "status": "unreachable",
+            "error": "Core daemon IPC path is not a Unix socket",
+            "url": "",
+            "port": 0,
+            "fileName": "",
+            "remainingSeconds": 0,
+        }
+    res = await async_send_ibus_command(sock, {"action": "diag_share_stop"}, 2.5)
+    if res.get("ok") is True:
+        stopping = bool(res.get("stopping", False))
+        res.setdefault("stopping", stopping)
+        res.setdefault("status", "stopping" if stopping else "stopped")
+        return res
+    return {
+        "ok": False,
+        "active": bool(res.get("active", False)),
+        "stopping": False,
+        "status": "timeout" if res.get("timedOut") else "unreachable",
+        "transportError": bool(res.get("transportError", False)),
+        "error": str(res.get("error") or "Failed to reach core daemon to stop diagnostic share"),
+        "url": "",
+        "port": 0,
+        "fileName": "",
+        "remainingSeconds": 0,
+    }
 
 
 async def get_diagnostic_share_status(host: HostContext) -> dict[str, Any]:
     paths = host.paths()
-    if is_ibus_socket_ready(paths.ibus_socket_file):
-        res = await async_send_ibus_command(paths.ibus_socket_file, {"action": "diag_share_status"}, 1.5)
-        if res.get("ok"):
-            return res
-    return {"ok": True, "active": False, "url": "", "port": 0, "fileName": "", "remainingSeconds": 0}
+    sock = paths.ibus_socket_file
+    if not sock.exists():
+        return {
+            "ok": True,
+            "active": False,
+            "stopping": False,
+            "status": "stopped",
+            "url": "",
+            "port": 0,
+            "fileName": "",
+            "remainingSeconds": 0,
+        }
+    if not is_ibus_socket_file(sock):
+        return {
+            "ok": False,
+            "active": False,
+            "stopping": False,
+            "status": "unreachable",
+            "error": "Core daemon IPC path is not a Unix socket",
+            "url": "",
+            "port": 0,
+            "fileName": "",
+            "remainingSeconds": 0,
+        }
+    res = await async_send_ibus_command(sock, {"action": "diag_share_status"}, 1.8)
+    if res.get("ok") is True:
+        return res
+    if res.get("errno") in (errno.ECONNREFUSED, errno.ENOENT):
+        return {
+            "ok": True,
+            "active": False,
+            "stopping": False,
+            "status": "stopped",
+            "url": "",
+            "port": 0,
+            "fileName": "",
+            "remainingSeconds": 0,
+        }
+    return {
+        "ok": False,
+        "active": False,
+        "stopping": False,
+        "status": "timeout" if res.get("timedOut") else "unreachable",
+        "transportError": bool(res.get("transportError", False)),
+        "error": str(res.get("error") or "Failed to query diagnostic share status"),
+        "url": "",
+        "port": 0,
+        "fileName": "",
+        "remainingSeconds": 0,
+    }
 
 
 async def get_storage_usage(host: HostContext) -> dict[str, Any]:

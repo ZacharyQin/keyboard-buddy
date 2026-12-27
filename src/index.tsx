@@ -2,15 +2,27 @@ import { definePlugin, routerHook } from "@decky/api";
 import { staticClasses } from "@decky/ui";
 import { useEffect } from "react";
 import { FaKeyboard } from "react-icons/fa";
-import { OskAppearanceController, registerAppearanceController } from "./appearance/OskAppearanceController.ts";
+import {
+  getAppearanceDiagnosticSnapshot,
+  OskAppearanceController,
+  registerAppearanceController,
+} from "./appearance/OskAppearanceController.ts";
 import { SpaceCursorController } from "./cursor/SpaceCursorController.ts";
-import { LanInputController } from "./lan/LanInputController.ts";
+import {
+  installPluginScopedErrorCollector,
+  registerFrontendProbeProviders,
+} from "./diagnosticsProbe.ts";
 import { kbApp } from "./effect/live.ts";
 import { closeScopeSync, makeCloseableScope, registerScopeFinalizer } from "./effect/services.ts";
+import { LanInputController } from "./lan/LanInputController.ts";
 import { MANAGER_ROUTE } from "./navigation.ts";
 import { ManagerPage } from "./pages/ManagerPage.tsx";
 import { QuickPanel } from "./qam/QuickPanel.tsx";
-import { InputCoordinator, registerInputCoordinator } from "./swipe/InputCoordinator.ts";
+import {
+  getSwipeDiagnosticSnapshot,
+  InputCoordinator,
+  registerInputCoordinator,
+} from "./swipe/InputCoordinator.ts";
 import { VoiceController } from "./voice/VoiceController.ts";
 
 function FullPageRoute() {
@@ -35,6 +47,9 @@ function FullPageRoute() {
 
 export default definePlugin(() => {
   const pluginScope = makeCloseableScope();
+
+  const removeErrCollector = installPluginScopedErrorCollector();
+  registerScopeFinalizer(pluginScope, removeErrCollector);
 
   const inputCoordinator = new InputCoordinator();
   registerInputCoordinator(inputCoordinator);
@@ -63,6 +78,15 @@ export default definePlugin(() => {
   registerScopeFinalizer(pluginScope, () => {
     registerAppearanceController(undefined);
     appearanceController.dispose();
+  });
+
+  registerFrontendProbeProviders({
+    getAppearanceSnapshot: getAppearanceDiagnosticSnapshot,
+    getSwipeSnapshot: getSwipeDiagnosticSnapshot,
+    getSoftTriggerStats: () => kbApp.getSoftTriggerDiagStats(),
+  });
+  registerScopeFinalizer(pluginScope, () => {
+    registerFrontendProbeProviders({});
   });
 
   const unsubState = kbApp.subscribeEffectiveState((state) => {

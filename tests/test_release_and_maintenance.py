@@ -373,5 +373,154 @@ class TestReleaseAndMaintenance(unittest.TestCase):
         asyncio.run(scenario())
 
 
+    def test_h03_live_ping_handshake_retires_stale_fingerprint_daemon_and_verifies_stop_share_errors(self) -> None:
+        import os
+        import socket
+        from unittest.mock import patch
+        from keyboard_buddy.ibus_ipc import compute_binary_fingerprint, is_ibus_socket_ready
+        from keyboard_buddy.paths import build_target_user_subprocess_env, ensure_disk_space
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                # Short path under /tmp so AF_UNIX sun_path (<108 bytes) never overflows
+                tdir = Path(tmp)
+                plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=tdir)
+                host = plugin._host
+                paths = host.paths()
+                core_bin = host.core_binary_path()
+
+                # 1) H07: Verify build_target_user_subprocess_env session env & root-only user/group switch
+                with patch("os.geteuid", return_value=1000):
+                    env_nonroot, priv_nonroot = build_target_user_subprocess_env(paths)
+                    self.assertEqual(priv_nonroot, {}, "Non-root UID=1000 plugin must NEVER pass user/group kwargs")
+                    self.assertEqual(env_nonroot["HOME"], str(paths.user.home))
+                    self.assertEqual(env_nonroot["USER"], paths.user.username)
+                    self.assertEqual(env_nonroot["LOGNAME"], paths.user.username)
+                    self.assertIn("XDG_RUNTIME_DIR", env_nonroot)
+                    self.assertIn("DBUS_SESSION_BUS_ADDRESS", env_nonroot)
+
+                if paths.user.uid > 0:
+                    with patch("os.geteuid", return_value=0):
+                        _, priv_root = build_target_user_subprocess_env(paths)
+                        self.assertEqual(priv_root.get("user"), paths.user.uid)
+                        self.assertEqual(priv_root.get("group"), paths.user.gid)
+
+                # 2) H6: Verify ensure_disk_space intercepts insufficient disk space via statvfs before download
+                class FakeStatVfs:
+                    f_bavail = 512
+                    f_frsize = 4096  # 2 MiB free
+
+                import errno
+                with patch("os.statvfs", return_value=FakeStatVfs()):
+                    with self.assertRaises(OSError) as ctx:
+                        ensure_disk_space(paths.data_dir, 64 * 1024 * 1024, "voice-zh-offline")
+                    self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+                    self.assertIn("Insufficient disk space", str(ctx.exception))
+
+                # 3) D4/H08: stop_diagnostic_share must NEVER fake ok:True when socket is dead/unreachable or times out
+                paths.ibus_socket_file.parent.mkdir(parents=True, exist_ok=True)
+                # 3a) Unlistening stale AF_UNIX socket file (ECONNREFUSED)
+                stale_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                stale_sock.bind(str(paths.ibus_socket_file))
+                stale_sock.close()  # leaves socket inode on disk with nobody listening
+                self.assertTrue(paths.ibus_socket_file.exists())
+                self.assertFalse(is_ibus_socket_ready(paths.ibus_socket_file), "Dead socket inode must fail live ping")
+
+                dead_stop = await plugin.stop_diagnostic_share()
+                self.assertFalse(dead_stop["ok"], f"Dead socket must report ok=False, got {dead_stop}")
+                self.assertEqual(dead_stop["status"], "unreachable")
+                paths.ibus_socket_file.unlink(missing_ok=True)
+
+                # 3b) Hung socket that accepts but stalls past timeout -> status == "timeout", ok == False
+                async def hung_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                    try:
+                        await asyncio.sleep(5.0)
+                    finally:
+                        writer.close()
+
+                hung_srv = await asyncio.start_unix_server(hung_handler, path=str(paths.ibus_socket_file))
+                try:
+                    with patch("keyboard_buddy.rpc_maintenance.async_send_ibus_command") as mock_ipc:
+                        mock_ipc.return_value = {"ok": False, "timedOut": True, "transportError": True, "error": "Socket timed out"}
+                        timeout_stop = await plugin.stop_diagnostic_share()
+                        self.assertFalse(timeout_stop["ok"])
+                        self.assertEqual(timeout_stop["status"], "timeout")
+                finally:
+                    hung_srv.close()
+                    await hung_srv.wait_closed()
+                    paths.ibus_socket_file.unlink(missing_ok=True)
+
+                # 4) H03: Stale daemon serving mismatched buildFingerprint is retired and replaced by current binary
+                if core_bin.is_file() and os.access(core_bin, os.X_OK):
+                    real_fp = compute_binary_fingerprint(core_bin)
+                    self.assertRegex(real_fp, r"^\d+:[0-9a-f]{8}$")
+
+                    shutdown_received = asyncio.Event()
+                    stale_srv_holder: list[asyncio.AbstractServer] = []
+
+                    async def stale_daemon_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                        try:
+                            line = await reader.readline()
+                            req = json.loads(line.decode("utf-8") or "{}")
+                            if req.get("action") == "ping":
+                                resp = {"ok": True, "version": "0.0.1-old", "buildFingerprint": "123:deadbeef"}
+                                writer.write((json.dumps(resp) + "\n").encode("utf-8"))
+                                await writer.drain()
+                            elif req.get("action") == "shutdown":
+                                writer.write(b'{"ok":true}\n')
+                                await writer.drain()
+                                shutdown_received.set()
+                                if stale_srv_holder:
+                                    stale_srv_holder[0].close()
+                                paths.ibus_socket_file.unlink(missing_ok=True)
+                        except ConnectionError:
+                            pass
+                        finally:
+                            writer.close()
+
+                    stale_srv = await asyncio.start_unix_server(stale_daemon_handler, path=str(paths.ibus_socket_file))
+                    stale_srv_holder.append(stale_srv)
+                    try:
+                        # Live ping with expected_fingerprint MUST reject the stale daemon
+                        self.assertFalse(
+                            is_ibus_socket_ready(
+                                paths.ibus_socket_file,
+                                expected_version=host.expected_core_fingerprint() and "0.1.0",
+                                expected_fingerprint=real_fp,
+                            )
+                        )
+                        ready = await host.ensure_core_daemon(paths)
+                        self.assertTrue(ready, "ensure_core_daemon must retire stale daemon and spawn matching current daemon")
+                        self.assertTrue(shutdown_received.is_set(), "Stale daemon must receive graceful shutdown")
+                        self.assertTrue(
+                            is_ibus_socket_ready(
+                                paths.ibus_socket_file,
+                                expected_version="0.1.0",
+                                expected_fingerprint=real_fp,
+                            )
+                        )
+
+                        # Also exercise non-blocking diag_share_start & diag_share_stop on the live CoreDaemon!
+                        share_started = await plugin.start_diagnostic_share(
+                            [{"at": 1, "source": "plugin", "message": "ok"}],
+                            "zh-cn",
+                            60,
+                            True,
+                            {"deckyVersion": "3.1.5", "vkmReachable": True},
+                        )
+                        self.assertTrue(share_started.get("ok"), f"share_started={share_started}")
+                        self.assertTrue(share_started.get("active"))
+                        self.assertTrue(isinstance(share_started.get("candidates"), list))
+
+                        share_stopped = await plugin.stop_diagnostic_share()
+                        self.assertTrue(share_stopped.get("ok"), f"share_stopped={share_stopped}")
+                        self.assertFalse(share_stopped.get("active"))
+                    finally:
+                        stale_srv.close()
+                        await host.unload()
+
+        asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     unittest.main()

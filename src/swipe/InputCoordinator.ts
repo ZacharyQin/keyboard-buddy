@@ -34,6 +34,15 @@ export function registerInputCoordinator(coordinator: InputCoordinator | undefin
 export function notifySwipeStateChanged(state?: PluginState): void {
   activeCoordinator?.setState(state);
 }
+export function getSwipeDiagnosticSnapshot(): {
+  watcherActive: boolean;
+  knownOskBindings: number;
+  activeSwipeBindings: number;
+} {
+  return activeCoordinator
+    ? activeCoordinator.getDiagnosticSnapshot()
+    : { watcherActive: false, knownOskBindings: 0, activeSwipeBindings: 0 };
+}
 
 /**
  * Thin OSK swipe sensor coordinator:
@@ -47,6 +56,18 @@ export class InputCoordinator {
   private bindings = new Map<number, BindingEntry>();
   private generation = 0;
   private disposed = false;
+
+  getDiagnosticSnapshot(): {
+    watcherActive: boolean;
+    knownOskBindings: number;
+    activeSwipeBindings: number;
+  } {
+    return {
+      watcherActive: Boolean(this.watcher),
+      knownOskBindings: this.knownBindings.size,
+      activeSwipeBindings: this.bindings.size,
+    };
+  }
 
   setState(state?: PluginState): void {
     if (this.disposed) return;

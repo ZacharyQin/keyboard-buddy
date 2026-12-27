@@ -14,6 +14,7 @@ from .paths import (
     KBPaths,
     atomic_write_json,
     create_ssl_context,
+    ensure_disk_space,
     ensure_owned_by_target_user,
     load_state,
     save_state,
@@ -246,6 +247,9 @@ def install_bundle_archive(
         raise ValueError(f"Bundle SHA-256 mismatch: expected {expected}, got {actual}")
 
     bundle_root = paths.bundles_dir
+    arch_size = archive.stat().st_size
+    unpacked_peak = max(arch_size * 3, 488_626_535 if safe_id == 'voice-zh-offline' else arch_size * 3) + 16 * 1024 * 1024
+    ensure_disk_space(bundle_root, unpacked_peak, label=f'bundle {safe_id}')
     bundle_root.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{safe_id}.stage-", dir=str(bundle_root)))
     backup: Path | None = None
@@ -329,6 +333,10 @@ def download_and_install_bundle(
     expected_size = int(entry.get("size") or 0)
     chunks = entry.get("chunks") if isinstance(entry.get("chunks"), list) else None
 
+    unpacked_est = int(entry.get('unpackedSize') or max(expected_size * 3, 4 * 1024 * 1024))
+    already_cached = bool(filename and (paths.cache_dir / filename).is_file())
+    peak_needed = (0 if already_cached else expected_size) + unpacked_est + 32 * 1024 * 1024
+    ensure_disk_space(paths.data_dir, peak_needed, label=f'bundle {bundle_id}')
     dl_path = fetch_verified_asset(
         asset_id=f"bundle-{bundle_id}",
         filename=filename,

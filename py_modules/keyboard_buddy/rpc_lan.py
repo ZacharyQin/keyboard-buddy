@@ -6,7 +6,7 @@ if TYPE_CHECKING:
     from typing import Any
     from .rpc_host import HostContext
 
-from .ibus_ipc import async_send_ibus_command, is_ibus_socket_ready
+from .ibus_ipc import async_send_ibus_command, is_ibus_socket_file
 
 
 def _inactive_lan_status() -> dict[str, Any]:
@@ -57,7 +57,7 @@ async def lan_input_start(
 
 async def lan_input_stop(host: HostContext) -> dict[str, Any]:
     paths = host.paths()
-    if is_ibus_socket_ready(paths.ibus_socket_file):
+    if is_ibus_socket_file(paths.ibus_socket_file):
         res = await async_send_ibus_command(paths.ibus_socket_file, {"action": "lan_input_stop"}, 1.5)
         if res.get("ok"):
             return res
@@ -66,7 +66,7 @@ async def lan_input_stop(host: HostContext) -> dict[str, Any]:
 
 async def lan_input_status(host: HostContext) -> dict[str, Any]:
     paths = host.paths()
-    if is_ibus_socket_ready(paths.ibus_socket_file):
+    if is_ibus_socket_file(paths.ibus_socket_file):
         res = await async_send_ibus_command(paths.ibus_socket_file, {"action": "lan_input_status"}, 1.5)
         if res.get("ok"):
             return res

@@ -1,4 +1,4 @@
-use crate::diagnostics::DiagnosticShareManager;
+use crate::diagnostics::{DaemonLiveSnapshot, DiagnosticShareManager};
 use crate::engine_state::{EnglishEngineInstance, PinyinEngineInstance, UiAction};
 use crate::updater::{LoopbackHandoffServer, start_loopback_handoff};
 use crate::lan_input::{LanInputEngine, LanInputWorkerEvent};
@@ -7,7 +7,7 @@ use crate::ibus_dbus::{
     IBUS_FACTORY_IFACE, IBUS_FACTORY_PATH, IBUS_SERVICE_IFACE, build_ui_signal, connect_ibus_channel,
     extract_content_type_tuple, resolve_ibus_address,
 };
-use crate::paths::{KBPaths, VERSION, load_state};
+use crate::paths::{KBPaths, PROTOCOL_VERSION, VERSION, current_binary_identity, load_state};
 use crate::rime_ffi::{
     RimeLibrary, RimeSessionId, merge_bilingual_pinyin_candidates, rerank_pinyin_paths_with_rime,
 };
@@ -28,6 +28,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,7 +50,7 @@ pub struct CoreDaemon {
     pub trigger: NeptuneTriggerMonitor,
     pub voice: VoiceEngine,
     pub lan_input: LanInputEngine,
-    pub diag_share: DiagnosticShareManager,
+    pub diag_share: Arc<DiagnosticShareManager>,
     updater_handoff: Option<LoopbackHandoffServer>,
     pinyin_engines: Vec<PinyinEngineInstance>,
     english_engines: Vec<EnglishEngineInstance>,
@@ -111,7 +112,7 @@ impl CoreDaemon {
             trigger: NeptuneTriggerMonitor::new(soft_pull),
             voice: VoiceEngine::new(),
             lan_input: LanInputEngine::new(),
-            diag_share: DiagnosticShareManager::new(),
+            diag_share: Arc::new(DiagnosticShareManager::new()),
             updater_handoff: None,
             pinyin_engines: Vec::new(),
             english_engines: Vec::new(),
@@ -176,6 +177,38 @@ impl CoreDaemon {
         let chan = connect_ibus_channel(&addr, claim_bus_name)?;
         self.dbus_chan = Some(chan);
         Ok(())
+    }
+
+    /// Zero-I/O, zero-syscall in-memory snapshot for diagnostic collection without ever
+    /// self-connecting to `ibus.sock` or blocking the input event loop.
+    pub fn capture_live_snapshot(&self) -> DaemonLiveSnapshot {
+        let focused_str = match self.focused {
+            FocusedKind::Pinyin(id) if self.pinyin_engines.iter().any(|e| e.id == id) => "pinyin",
+            FocusedKind::English(id) if self.english_engines.iter().any(|e| e.id == id) => "en",
+            _ => "none",
+        };
+        let py_idx = self.active_pinyin_idx();
+        let py_enabled = py_idx.map(|i| self.pinyin_engines[i].enabled_flag).unwrap_or(false);
+        let schema = py_idx
+            .map(|i| self.pinyin_engines[i].schema_id.clone())
+            .unwrap_or_else(|| self.active_schema.clone());
+        let (bin_size, bin_fp) = current_binary_identity();
+        DaemonLiveSnapshot {
+            reachable: true,
+            source: "in_process",
+            version: VERSION.to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            binary_size: bin_size,
+            build_fingerprint: bin_fp.to_string(),
+            ibus_mode: self.ibus_mode,
+            ibus_connected: self.dbus_chan.is_some(),
+            enabled: py_enabled || !self.english_engines.is_empty(),
+            schema,
+            focused_engine: focused_str.to_string(),
+            english_engine_active: !self.english_engines.is_empty(),
+            encoder: self.swipe.encoder_name_in_memory().to_string(),
+            trigger_open: self.trigger.is_open(),
+        }
     }
 
     fn emit_ui_actions(&self, engine_path: &str, actions: &[UiAction]) {
@@ -885,10 +918,15 @@ impl CoreDaemon {
                     .map(|i| self.pinyin_engines[i].schema_id.clone())
                     .unwrap_or_else(|| self.active_schema.clone());
                 let enc = self.swipe.encoder_name(&self.paths);
+                let (bin_size, bin_fp) = current_binary_identity();
                 json!({
                     "ok": true,
                     "backend": "rust",
                     "version": VERSION,
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "binarySize": bin_size,
+                    "buildFingerprint": bin_fp,
+                    "ibusMode": self.ibus_mode,
                     "ibusConnected": self.dbus_chan.is_some(),
                     "enabled": py_enabled || !self.english_engines.is_empty(),
                     "schema": schema,
@@ -896,6 +934,7 @@ impl CoreDaemon {
                     "hasFocusedEngine": focused_str != "none",
                     "englishEngineActive": !self.english_engines.is_empty(),
                     "encoder": enc,
+                    "triggerOpen": self.trigger.is_open(),
                 })
             }
 
@@ -1616,7 +1655,18 @@ impl CoreDaemon {
                     .and_then(Value::as_array)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                self.diag_share.start(&self.paths, &plugin_dir, fe, locale, local_only, ttl)
+                let fe_probe = req.get("frontendProbe");
+                let snap = self.capture_live_snapshot();
+                self.diag_share.start_with_context(
+                    &self.paths,
+                    &plugin_dir,
+                    fe,
+                    fe_probe,
+                    Some(&snap),
+                    locale,
+                    local_only,
+                    ttl,
+                )
             }
 
             "diag_share_stop" => self.diag_share.stop(),
@@ -1630,6 +1680,8 @@ impl CoreDaemon {
                 let version = req.get("version").and_then(Value::as_str).unwrap_or("");
                 let size = req.get("size").and_then(Value::as_u64).unwrap_or(0);
                 let source = req.get("source").and_then(Value::as_str).unwrap_or("");
+                let local_zip_display = req.get("localZipDisplayPath").and_then(Value::as_str).unwrap_or("");
+                let release_url = req.get("releaseUrl").and_then(Value::as_str).unwrap_or("");
                 match start_loopback_handoff(Path::new(zip_path), asset_name, sha256) {
                     Ok((url, srv_handle)) => {
                         self.updater_handoff = Some(srv_handle);
@@ -1641,6 +1693,8 @@ impl CoreDaemon {
                             "sha256": sha256,
                             "size": size,
                             "source": source,
+                            "localZipDisplayPath": local_zip_display,
+                            "releaseUrl": release_url,
                             "ttlSeconds": 180,
                         })
                     }
@@ -1716,13 +1770,64 @@ impl CoreDaemon {
             let _ = stream.write_all(b"{\"ok\":false,\"error\":\"Malformed JSON\"}\n");
             return;
         };
-        if req.get("action").and_then(Value::as_str) == Some("subscribe_events") {
+        let action_name = req.get("action").and_then(Value::as_str).unwrap_or("");
+        if action_name == "subscribe_events" {
             let _ = stream.set_read_timeout(None);
             let _ = stream.set_nonblocking(true);
-            let ack = format!("{}\n", json!({"ok": true, "subscribed": true, "version": VERSION}));
+            let (_, bin_fp) = current_binary_identity();
+            let ack = format!(
+                "{}\n",
+                json!({
+                    "ok": true,
+                    "subscribed": true,
+                    "version": VERSION,
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "buildFingerprint": bin_fp,
+                })
+            );
             if stream.write_all(ack.as_bytes()).is_ok() {
                 self.subscribers.push(stream);
             }
+            return;
+        }
+        if action_name == "diag_share_start" {
+            // D3 / D4: Snapshot in-memory state (< 10 us) and move heavy collection + disk write
+            // off the single-threaded HID / IBus / Voice input event loop!
+            let snap = self.capture_live_snapshot();
+            let paths_bg = self.paths.clone();
+            let diag_mgr = Arc::clone(&self.diag_share);
+            let req_bg = req;
+            let _ = std::thread::spawn(move || {
+                let ttl = req_bg.get("ttlSeconds").and_then(Value::as_u64).unwrap_or(600);
+                let locale = req_bg.get("locale").and_then(Value::as_str).unwrap_or("zh-cn");
+                let local_only = req_bg.get("bindLocalOnly").and_then(Value::as_bool).unwrap_or(false);
+                let plugin_dir = req_bg
+                    .get("pluginDir")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| paths_bg.home.join("homebrew/plugins/keyboard-buddy"));
+                let fe = req_bg
+                    .get("frontendErrors")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let fe_probe = req_bg.get("frontendProbe");
+                let resp = diag_mgr.start_with_context(
+                    &paths_bg,
+                    &plugin_dir,
+                    fe,
+                    fe_probe,
+                    Some(&snap),
+                    locale,
+                    local_only,
+                    ttl,
+                );
+                if let Ok(mut bytes) = serde_json::to_vec(&resp) {
+                    bytes.push(b'\n');
+                    let _ = stream.write_all(&bytes);
+                }
+            });
             return;
         }
         let resp = self.handle_ipc_request(&req);

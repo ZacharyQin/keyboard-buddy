@@ -15,6 +15,7 @@ from .paths import (
     KBPaths,
     atomic_write_json,
     create_ssl_context,
+    ensure_disk_space,
     ensure_owned_by_target_user,
     load_state,
     run_as_target_user,
@@ -124,6 +125,12 @@ def download_repo(
     except ValueError:
         mirror_prefix = ""
 
+    peak_repo_bytes = (
+        (estimated_size * 2 + 16 * 1024 * 1024)
+        if meta['kind'] == 'dict-addon'
+        else (estimated_size * 3 + 32 * 1024 * 1024)
+    )
+    ensure_disk_space(paths.repos_dir, peak_repo_bytes, label=f'repository {repo_id}')
     paths.repos_dir.mkdir(parents=True, exist_ok=True)
     target_dir = paths.repos_dir / repo_id
     stage_dir = Path(tempfile.mkdtemp(prefix=f".repo-{repo_id}-", dir=str(paths.repos_dir)))
@@ -506,6 +513,7 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
     schema_id = resolve_effective_rime_schema(base_default_schema, state)
     if state.get("activeSchema") != schema_id:
         save_state(paths, {"activeSchema": schema_id})
+    ensure_disk_space(paths.rime_user_dir, 32 * 1024 * 1024, label='Rime workspace deploy')
     paths.rime_user_dir.mkdir(parents=True, exist_ok=True)
 
     preserved_phrase = None

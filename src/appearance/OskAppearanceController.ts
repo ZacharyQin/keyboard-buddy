@@ -117,6 +117,35 @@ export function notifyAppearanceStateChanged(state?: PluginState): void {
  * 0ms synchronous in-memory appearance patch broadcast from AppearancePage / QuickPanel.
  * Eliminates 2.4s polling delay when toggling Style Engine ON/OFF or scrubbing sliders.
  */
+export interface AppearanceDiagnosticSnapshot {
+  steamUiWindowCount: number;
+  vkmReachable: boolean;
+  vkmShowing: boolean;
+  oskDomPresent: boolean;
+  oskStandardRowsFound: boolean;
+  oskRowCount: number;
+  passiveFocusContract: { tested: boolean; ok: boolean; missing: string[] };
+  trackpadPipelineContract: { tested: boolean; ok: boolean; missing: string[] };
+  safetyFuse: { tripped: boolean; reason: string };
+}
+
+export function getAppearanceDiagnosticSnapshot(): AppearanceDiagnosticSnapshot {
+  if (activeAppearanceController) {
+    return activeAppearanceController.getDiagnosticSnapshot();
+  }
+  return {
+    steamUiWindowCount: 0,
+    vkmReachable: false,
+    vkmShowing: false,
+    oskDomPresent: false,
+    oskStandardRowsFound: false,
+    oskRowCount: 0,
+    passiveFocusContract: { tested: false, ok: false, missing: [] },
+    trackpadPipelineContract: { tested: false, ok: false, missing: [] },
+    safetyFuse: { tripped: false, reason: "" },
+  };
+}
+
 export function notifyAppearancePatchLive(patch: Partial<AppearanceConfig>): void {
   activeAppearanceController?.applyLivePatch(patch);
 }
@@ -257,6 +286,83 @@ export class OskAppearanceController {
 
   private resolveWindowWallpaperUrl(doc: Document, wallpaperId: string): string {
     return this.wallpaperCache.resolveWindowUrl(doc, wallpaperId, this.cfg.enabled, () => this.reconcileAll());
+  }
+
+  getDiagnosticSnapshot(): AppearanceDiagnosticSnapshot {
+    let windows: Array<{ instance?: Record<string, any>; doc: Document }> = [];
+    try {
+      windows = this.discoverSteamWindows();
+    } catch {
+      windows = [];
+    }
+    let vkmReachable = false;
+    let vkmShowing = false;
+    let oskDomPresent = false;
+    let oskStandardRowsFound = false;
+    let oskRowCount = 0;
+    let passiveFocusContract: { tested: boolean; ok: boolean; missing: string[] } = {
+      tested: false,
+      ok: false,
+      missing: [],
+    };
+    let trackpadPipelineContract: { tested: boolean; ok: boolean; missing: string[] } = {
+      tested: false,
+      ok: false,
+      missing: [],
+    };
+
+    for (const entry of windows) {
+      const vkm = asRec(entry.instance?.VirtualKeyboardManager);
+      if (vkm) {
+        vkmReachable = true;
+        if (isSteamVkmShowing(vkm)) {
+          vkmShowing = true;
+        }
+      }
+      try {
+        const kbRoot = entry.doc.querySelector<HTMLElement>('[id="virtual keyboard"]');
+        if (kbRoot) {
+          oskDomPresent = true;
+          const rows = kbRoot.querySelectorAll('.VirtualKeyboardRow:not([data-kb-ext-row="1"])');
+          if (rows.length > oskRowCount) {
+            oskRowCount = rows.length;
+          }
+          if (
+            rows.length >= 3 ||
+            Boolean(kbRoot.querySelector('[data-key="a"], [data-key="q"]'))
+          ) {
+            oskStandardRowsFound = true;
+          }
+          if (!passiveFocusContract.tested) {
+            const kbNode = this.findKeyboardStateNode(kbRoot);
+            if (kbNode) {
+              const navTree = asRec(kbNode?.m_keyboardNavRef?.current?.NavTree?.());
+              const pf = probePassiveFocusContract(kbNode, navTree);
+              const tp = probeTrackpadPipelineContract(kbNode);
+              passiveFocusContract = { tested: true, ok: pf.ok, missing: pf.missing.slice(0, 12) };
+              trackpadPipelineContract = { tested: true, ok: tp.ok, missing: tp.missing.slice(0, 12) };
+            }
+          }
+        }
+      } catch {
+        /* read-only DOM/Fiber inspection never throws outward */
+      }
+    }
+
+    return {
+      steamUiWindowCount: windows.length,
+      vkmReachable,
+      vkmShowing,
+      oskDomPresent,
+      oskStandardRowsFound,
+      oskRowCount,
+      passiveFocusContract,
+      trackpadPipelineContract,
+      safetyFuse: {
+        tripped: this.safetyFuse.isTripped(),
+        reason: this.safetyFuse.reason().slice(0, 120),
+      },
+    };
   }
 
   private discoverSteamWindows(): Array<{ instance?: Record<string, any>; doc: Document }> {

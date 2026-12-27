@@ -5,6 +5,7 @@ import type {
   LanInputSessionState,
   DiagnosticExportPayload,
   DiagnosticShareState,
+  FrontendDiagnosticProbe,
   FrontendErrorEntry,
   LicenseInfo,
   NativeInstallHandoff,
@@ -116,9 +117,18 @@ export const prepareNativeInstall = callable<[], NativeInstallHandoff>("prepare_
 export const installUpdate = callable<[], UpdateStatusPayload>("install_update");
 export const restartPluginLoader = callable<[], { ok: boolean; restarting?: boolean; error?: string }>("restart_plugin_loader");
 
-export const exportDiagnostics = callable<[frontend_errors?: FrontendErrorEntry[]], DiagnosticExportPayload>("export_diagnostics");
+export const exportDiagnostics = callable<
+  [frontend_errors?: FrontendErrorEntry[], frontend_probe?: FrontendDiagnosticProbe],
+  DiagnosticExportPayload
+>("export_diagnostics");
 export const startDiagnosticShare = callable<
-  [frontend_errors?: FrontendErrorEntry[], locale?: string, ttl_seconds?: number, bind_local_only?: boolean],
+  [
+    frontend_errors?: FrontendErrorEntry[],
+    locale?: string,
+    ttl_seconds?: number,
+    bind_local_only?: boolean,
+    frontend_probe?: FrontendDiagnosticProbe,
+  ],
   DiagnosticShareState
 >("start_diagnostic_share");
 export const stopDiagnosticShare = callable<[], DiagnosticShareState>("stop_diagnostic_share");

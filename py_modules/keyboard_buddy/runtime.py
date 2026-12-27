@@ -16,7 +16,7 @@ from .cdn_fetch import (
     fetch_verified_asset,
     sha256_file,
 )
-from .paths import KBPaths, atomic_write_json, ensure_owned_by_target_user, load_state, save_state
+from .paths import KBPaths, atomic_write_json, ensure_disk_space, ensure_owned_by_target_user, load_state, save_state
 
 
 def current_arch_key() -> str:
@@ -116,6 +116,7 @@ def install_runtime_archive(
             f"Runtime SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}"
         )
 
+    ensure_disk_space(paths.data_dir, archive_path.stat().st_size * 3 + 16 * 1024 * 1024, label='librime runtime')
     paths.data_dir.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".runtime-stage-", dir=str(paths.data_dir)))
     backup: Path | None = None
@@ -184,6 +185,7 @@ def download_and_install_runtime(
     expected_size = int(artifact.get("size") or 0)
     chunks = artifact.get("chunks") if isinstance(artifact.get("chunks"), list) else None
 
+    ensure_disk_space(paths.data_dir, expected_size * 4 + 32 * 1024 * 1024, label='librime runtime')
     dl_path = fetch_verified_asset(
         asset_id=f"runtime-{arch}",
         filename=filename,

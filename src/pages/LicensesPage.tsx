@@ -1,10 +1,16 @@
-import { useEffect, useState } from "react";
-import { FaChevronDown, FaChevronUp, FaFileContract } from "react-icons/fa";
+import { useEffect, useRef, useState } from "react";
+import { FaChevronDown, FaChevronUp, FaExternalLinkAlt, FaFileContract } from "react-icons/fa";
 import { getLicenses, setMirrorPrefix } from "../backend";
 import { ActionButton, Card, EmptyState, FocusGrid, TextInputField } from "../components";
-import { t } from "../i18n";
+import { computeRescueScrollTop } from "../diagnosticsProbe";
+import { t, useLocale } from "../i18n";
+import { canNavigateExternalWeb, openExternalWeb } from "../navigation";
 import type { LicenseInfo, PluginState } from "../types";
 import { DiagnosticsPanel, StorageUsagePanel, UpdatePanel } from "./MaintenancePanels";
+
+function isHttpUrl(raw: string | undefined): boolean {
+  return typeof raw === "string" && /^https?:\/\//i.test(raw.trim());
+}
 
 export function LicensesPage({
   state,
@@ -13,11 +19,68 @@ export function LicensesPage({
   state?: PluginState | null;
   runAction?: (action: () => Promise<PluginState | void>) => Promise<void>;
 } = {}) {
+  const locale = useLocale();
   const [info, setInfo] = useState<LicenseInfo | null>(null);
   const [selected, setSelected] = useState<{ name: string; text: string } | null>(null);
   const [showLicenses, setShowLicenses] = useState(false);
   const [showRescue, setShowRescue] = useState(false);
   const [prefixInput, setPrefixInput] = useState(state?.mirrorPrefix || "");
+
+  const rescueBoxRef = useRef<HTMLDivElement | null>(null);
+  const liftTimersRef = useRef<number[]>([]);
+
+  const clearLiftTimers = () => {
+    for (const id of liftTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    liftTimersRef.current = [];
+  };
+
+  const liftRescueAboveKeyboard = (behavior: ScrollBehavior = "smooth") => {
+    const box = rescueBoxRef.current;
+    const scroller = (box?.closest(".kb-content") ??
+      document.querySelector(".kb-fullpage .kb-content")) as HTMLElement | null;
+    if (!box || !scroller) return;
+    const boxRect = box.getBoundingClientRect();
+    const scrollerRect = scroller.getBoundingClientRect();
+    const targetTop = computeRescueScrollTop(scroller.scrollTop, boxRect.top, scrollerRect.top, 18);
+    if (typeof scroller.scrollTo === "function") {
+      scroller.scrollTo({ top: targetTop, behavior });
+    } else {
+      scroller.scrollTop = targetTop;
+    }
+  };
+
+  const scheduleRescueLift = () => {
+    clearLiftTimers();
+    liftRescueAboveKeyboard("smooth");
+    liftTimersRef.current = [
+      window.setTimeout(() => liftRescueAboveKeyboard("smooth"), 120),
+      window.setTimeout(() => liftRescueAboveKeyboard("smooth"), 360),
+    ];
+  };
+
+  useEffect(() => {
+    const box = rescueBoxRef.current;
+    const scroller = (box?.closest(".kb-content") ??
+      (typeof document !== "undefined" ? document.querySelector(".kb-fullpage .kb-content") : null)) as HTMLElement | null;
+    if (!showRescue) {
+      clearLiftTimers();
+      scroller?.classList.remove("kb-rescue-kb-lift");
+      return;
+    }
+    scroller?.classList.add("kb-rescue-kb-lift");
+    scheduleRescueLift();
+    const onViewportResize = () => liftRescueAboveKeyboard("auto");
+    window.addEventListener("resize", onViewportResize);
+    window.visualViewport?.addEventListener("resize", onViewportResize);
+    return () => {
+      clearLiftTimers();
+      window.removeEventListener("resize", onViewportResize);
+      window.visualViewport?.removeEventListener("resize", onViewportResize);
+      scroller?.classList.remove("kb-rescue-kb-lift");
+    };
+  }, [showRescue, locale]);
 
   useEffect(() => {
     if (!showLicenses || info) return;
@@ -46,6 +109,7 @@ export function LicensesPage({
   }
 
   const activeMirror = (state?.mirrorPrefix || "").trim();
+  const externalWebReady = canNavigateExternalWeb();
 
   return (
     <>
@@ -71,40 +135,51 @@ export function LicensesPage({
           </FocusGrid>
 
           {showRescue && (
-            <Card title={t("mirrorRescueToggle")}>
-              <div className="kb-list-desc" style={{ marginBottom: 6 }}>
-                {t("mirrorRescueHint")}
-              </div>
-              <div className="kb-muted" style={{ marginBottom: 8 }}>
-                {activeMirror ? t("mirrorRescueActive", { url: activeMirror }) : t("mirrorRescueDefault")}
-              </div>
-              <TextInputField
-                label={t("mirrorRescueLabel")}
-                prefix="HTTPS"
-                mono
-                value={prefixInput}
-                placeholder={t("mirrorRescuePlaceholder")}
-                onChange={setPrefixInput}
-              />
-              <FocusGrid style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
-                {activeMirror && (
+            <div
+              ref={rescueBoxRef}
+              data-kb-mirror-rescue="1"
+              onFocusCapture={() => scheduleRescueLift()}
+              onClick={() => liftRescueAboveKeyboard("smooth")}
+            >
+              <Card title={t("mirrorRescueToggle")}>
+                <div className="kb-list-desc" style={{ marginBottom: 6 }}>
+                  {t("mirrorRescueHint")}
+                </div>
+                <div className="kb-muted" style={{ marginBottom: 8 }}>
+                  {activeMirror ? t("mirrorRescueActive", { url: activeMirror }) : t("mirrorRescueDefault")}
+                </div>
+                <TextInputField
+                  label={t("mirrorRescueLabel")}
+                  prefix="HTTPS"
+                  mono
+                  value={prefixInput}
+                  placeholder={t("mirrorRescuePlaceholder")}
+                  onChange={(next) => {
+                    setPrefixInput(next);
+                    liftRescueAboveKeyboard("auto");
+                  }}
+                  onEnter={() => void runAction(() => setMirrorPrefix(prefixInput.trim()))}
+                />
+                <FocusGrid style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
+                  {activeMirror && (
+                    <ActionButton
+                      onClick={() => {
+                        setPrefixInput("");
+                        void runAction(() => setMirrorPrefix(""));
+                      }}
+                    >
+                      {t("mirrorRescueClear")}
+                    </ActionButton>
+                  )}
                   <ActionButton
-                    onClick={() => {
-                      setPrefixInput("");
-                      void runAction(() => setMirrorPrefix(""));
-                    }}
+                    variant="primary"
+                    onClick={() => void runAction(() => setMirrorPrefix(prefixInput.trim()))}
                   >
-                    {t("mirrorRescueClear")}
+                    {t("mirrorRescueSave")}
                   </ActionButton>
-                )}
-                <ActionButton
-                  variant="primary"
-                  onClick={() => void runAction(() => setMirrorPrefix(prefixInput.trim()))}
-                >
-                  {t("mirrorRescueSave")}
-                </ActionButton>
-              </FocusGrid>
-            </Card>
+                </FocusGrid>
+              </Card>
+            </div>
           )}
         </div>
       )}
@@ -129,7 +204,11 @@ export function LicensesPage({
             {info?.pluginNotices?.length ? (
               <FocusGrid
                 className="kb-studio-grid-2"
-                focusable={Boolean(info.pluginNotices.some((item) => Boolean(item.text)))}
+                focusable={Boolean(
+                  info.pluginNotices.some(
+                    (item) => Boolean(item.text) || (externalWebReady && isHttpUrl(item.source)),
+                  ),
+                )}
               >
                 {info.pluginNotices.map((item) => (
                   <div className="kb-bento-tile" key={item.id}>
@@ -143,12 +222,21 @@ export function LicensesPage({
                     <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px" }}>
                       {item.source}
                     </div>
-                    {item.text && (
-                      <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                        <ActionButton onClick={() => setSelected({ name: `${item.name} (${item.license})`, text: item.text })}>
-                          {t("licensesRead")}
-                        </ActionButton>
-                      </div>
+                    {(item.text || (externalWebReady && isHttpUrl(item.source))) && (
+                      <FocusGrid style={{ display: "flex", justifyContent: "flex-end", gap: 6, flexWrap: "wrap" }}>
+                        {externalWebReady && isHttpUrl(item.source) && (
+                          <ActionButton onClick={() => void openExternalWeb(item.source)}>
+                            <FaExternalLinkAlt aria-hidden="true" /> {t("licensesOpenLink")}
+                          </ActionButton>
+                        )}
+                        {item.text && (
+                          <ActionButton
+                            onClick={() => setSelected({ name: `${item.name} (${item.license})`, text: item.text })}
+                          >
+                            {t("licensesRead")}
+                          </ActionButton>
+                        )}
+                      </FocusGrid>
                     )}
                   </div>
                 ))}
@@ -166,13 +254,23 @@ export function LicensesPage({
                 <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px", marginTop: 2 }}>
                   {info.sourceArchive.url}
                 </div>
+                {externalWebReady && isHttpUrl(info.sourceArchive.url) && (
+                  <FocusGrid style={{ display: "flex", justifyContent: "flex-end", marginTop: 4 }}>
+                    <ActionButton onClick={() => void openExternalWeb(info.sourceArchive?.url || "")}>
+                      <FaExternalLinkAlt aria-hidden="true" /> {t("licensesOpenLink")}
+                    </ActionButton>
+                  </FocusGrid>
+                )}
               </div>
             )}
           </Card>
 
           <Card title={t("licensesRepos")}>
             {info?.repositories.length ? (
-              <div className="kb-studio-grid-2">
+              <FocusGrid
+                className="kb-studio-grid-2"
+                focusable={Boolean(externalWebReady && info.repositories.some((item) => isHttpUrl(item.url)))}
+              >
                 {info.repositories.map((item) => (
                   <div className="kb-bento-tile" key={item.id}>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -182,9 +280,16 @@ export function LicensesPage({
                     <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px" }}>
                       {item.url}
                     </div>
+                    {externalWebReady && isHttpUrl(item.url) && (
+                      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                        <ActionButton onClick={() => void openExternalWeb(item.url)}>
+                          <FaExternalLinkAlt aria-hidden="true" /> {t("licensesOpenLink")}
+                        </ActionButton>
+                      </div>
+                    )}
                   </div>
                 ))}
-              </div>
+              </FocusGrid>
             ) : (
               <EmptyState>{t("commonNone")}</EmptyState>
             )}

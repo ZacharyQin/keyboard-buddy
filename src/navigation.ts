@@ -1,4 +1,5 @@
 import { Navigation } from "@decky/ui";
+import { canNavigateExternalWebHost, openExternalWebHost } from "./diagnosticsProbe.ts";
 import type { ManagerPageId } from "./types";
 import { getView, updateView } from "./viewState";
 
@@ -15,4 +16,12 @@ export function closeManager(): void {
   updateView({ fromQam: false, focus: "nav" });
   Navigation.NavigateBack();
   if (fromQam) window.setTimeout(() => (Navigation as unknown as { OpenQuickAccessMenu?: (tab: number) => void }).OpenQuickAccessMenu?.(999), 140);
+}
+
+export function canNavigateExternalWeb(nav: unknown = Navigation): boolean {
+  return canNavigateExternalWebHost(nav);
+}
+
+export function openExternalWeb(url: string, nav: unknown = Navigation): boolean {
+  return openExternalWebHost(url, nav);
 }

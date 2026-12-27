@@ -105,6 +105,93 @@ impl TriggerSchmittState {
     }
 }
 
+/// Parses `/sys/class/hidraw/hidrawN/device/uevent` strictly inspecting ONLY `HID_ID=` and
+/// `HID_PHYS=` / `DEVPATH=` lines while explicitly skipping `HID_UNIQ=` (serial numbers).
+fn parse_neptune_uevent_score(uev: &str) -> Option<i32> {
+    let mut is_neptune = false;
+    let mut score = 0i32;
+    for line in uev.lines() {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let k = key.trim();
+        if k.eq_ignore_ascii_case("HID_UNIQ") {
+            // Privacy invariant: NEVER read or inspect device serial numbers.
+            continue;
+        }
+        if k.eq_ignore_ascii_case("HID_ID") {
+            let up = val.to_ascii_uppercase();
+            if up.contains("000028DE") && up.contains("00001205") {
+                is_neptune = true;
+            }
+        } else if k.eq_ignore_ascii_case("HID_PHYS") || k.eq_ignore_ascii_case("DEVPATH") {
+            let up = val.to_ascii_uppercase();
+            if up.contains("G0103") {
+                score += 4;
+            }
+            if up.contains("/INPUT2") {
+                score += 2;
+            }
+        }
+    }
+    if is_neptune { Some(score) } else { None }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NeptuneHidrawProbe {
+    pub status: &'static str, // "ready" | "permission_denied" | "not_present"
+    pub matched_nodes: usize,
+    pub readable_nodes: usize,
+}
+
+pub fn probe_neptune_hidraw_at(sys_hidraw: &Path, dev_dir: &Path) -> NeptuneHidrawProbe {
+    let Ok(entries) = fs::read_dir(sys_hidraw) else {
+        return NeptuneHidrawProbe {
+            status: "not_present",
+            matched_nodes: 0,
+            readable_nodes: 0,
+        };
+    };
+    let mut matched_nodes = 0usize;
+    let mut readable_nodes = 0usize;
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if !name_str.starts_with("hidraw") {
+            continue;
+        }
+        let uevent_path = ent.path().join("device/uevent");
+        let Ok(uev) = fs::read_to_string(&uevent_path) else { continue };
+        if parse_neptune_uevent_score(&uev).is_none() {
+            continue;
+        }
+        matched_nodes += 1;
+        let dev_path = dev_dir.join(name_str);
+        if let Ok(c_dev) = CString::new(dev_path.to_string_lossy().as_bytes()) {
+            let can_read = unsafe { libc::access(c_dev.as_ptr(), libc::R_OK) == 0 };
+            if can_read {
+                readable_nodes += 1;
+            }
+        }
+    }
+    let status = if matched_nodes == 0 {
+        "not_present"
+    } else if readable_nodes > 0 {
+        "ready"
+    } else {
+        "permission_denied"
+    };
+    NeptuneHidrawProbe {
+        status,
+        matched_nodes,
+        readable_nodes,
+    }
+}
+
+pub fn probe_neptune_hidraw() -> NeptuneHidrawProbe {
+    probe_neptune_hidraw_at(Path::new("/sys/class/hidraw"), Path::new("/dev"))
+}
+
 pub fn discover_neptune_hidraw() -> Option<String> {
     let sys_hidraw = Path::new("/sys/class/hidraw");
     let entries = fs::read_dir(sys_hidraw).ok()?;
@@ -118,22 +205,12 @@ pub fn discover_neptune_hidraw() -> Option<String> {
         }
         let uevent_path = ent.path().join("device/uevent");
         let Ok(uev) = fs::read_to_string(&uevent_path) else { continue };
-        let upper = uev.to_ascii_uppercase();
-        if !upper.contains("000028DE") || !upper.contains("00001205") {
-            continue;
-        }
+        let Some(score) = parse_neptune_uevent_score(&uev) else { continue };
         let dev_path = format!("/dev/{name_str}");
         let Ok(c_dev) = CString::new(dev_path.as_str()) else { continue };
         let can_read = unsafe { libc::access(c_dev.as_ptr(), libc::R_OK) == 0 };
         if !can_read {
             continue;
-        }
-        let mut score = 0;
-        if upper.contains("G0103") {
-            score += 4;
-        }
-        if upper.contains("/INPUT2") {
-            score += 2;
         }
         candidates.push((score, dev_path));
     }
@@ -309,5 +386,48 @@ impl NeptuneTriggerMonitor {
 impl Drop for NeptuneTriggerMonitor {
     fn drop(&mut self) {
         self.detach_fd();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn neptune_hidraw_probe_classifies_ready_permission_denied_and_not_present_without_serials() {
+        let tmp = std::env::temp_dir().join(format!("kb-hidraw-probe-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&tmp);
+        let sys_dir = tmp.join("sys");
+        let dev_dir = tmp.join("dev");
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::create_dir_all(&dev_dir).unwrap();
+
+        // 1) Empty -> not_present
+        assert_eq!(probe_neptune_hidraw_at(&sys_dir, &dev_dir).status, "not_present");
+
+        // 2) Matching VID:PID 28DE:1205 with secret HID_UNIQ serial, but missing/unreadable dev node -> permission_denied
+        let h0 = sys_dir.join("hidraw0/device");
+        fs::create_dir_all(&h0).unwrap();
+        fs::write(
+            h0.join("uevent"),
+            "DRIVER=hid-steam\nHID_ID=0003:000028DE:00001205\nHID_PHYS=usb-0000/input2\nHID_UNIQ=DECK-SERIAL-9999\n",
+        )
+        .unwrap();
+        assert_eq!(probe_neptune_hidraw_at(&sys_dir, &dev_dir).status, "permission_denied");
+
+        if unsafe { libc::geteuid() } != 0 {
+            let dev0 = dev_dir.join("hidraw0");
+            fs::write(&dev0, b"").unwrap();
+            fs::set_permissions(&dev0, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(probe_neptune_hidraw_at(&sys_dir, &dev_dir).status, "permission_denied");
+            fs::set_permissions(&dev0, fs::Permissions::from_mode(0o600)).unwrap();
+            let p_ready = probe_neptune_hidraw_at(&sys_dir, &dev_dir);
+            assert_eq!(p_ready.status, "ready");
+            assert_eq!(p_ready.matched_nodes, 1);
+            assert_eq!(p_ready.readable_nodes, 1);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

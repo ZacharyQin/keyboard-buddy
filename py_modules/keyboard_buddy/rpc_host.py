@@ -9,9 +9,15 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any, Callable
 
-from .ibus_ipc import async_send_ibus_command, is_ibus_socket_ready
+from .ibus_ipc import (
+    async_probe_core_daemon,
+    async_send_ibus_command,
+    compute_binary_fingerprint,
+    is_ibus_socket_file,
+)
 from .ibus_service import async_reconcile_ibus_deployment, desired_ibus_engines, sync_ibus_assets
-from .paths import KBPaths, clean_subprocess_env
+from .paths import KBPaths, build_target_user_subprocess_env
+from .version import __version__ as PLUGIN_VERSION
 
 
 async def run_ephemeral_worker(fn: Callable[..., Any], *args: Any) -> Any:
@@ -86,6 +92,10 @@ class HostContext:
                 return cand
         return self.plugin_dir / "bin" / "keyboard-buddy-core"
 
+    def expected_core_fingerprint(self) -> str:
+        core_bin = self.core_binary_path()
+        return compute_binary_fingerprint(core_bin) if core_bin.is_file() else ""
+
     def set_task(self, status: str, phase: str = "", message: str = "", progress: int = 0) -> None:
         self.task = {
             "status": status,
@@ -99,41 +109,102 @@ class HostContext:
             return bool(await self._ensure_daemon_hook(paths))
         return await self.ensure_core_daemon_impl(paths)
 
+    async def _retire_stale_daemon(self, paths: KBPaths, probe: dict[str, Any]) -> None:
+        sock = paths.ibus_socket_file
+        if probe.get("alive"):
+            await async_send_ibus_command(sock, {"action": "shutdown"}, 0.8)
+        proc = self._daemon_proc
+        self._daemon_proc = None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=0.8)
+            except Exception:
+                pass
+        if (
+            (probe.get("ibusMode") or probe.get("ibusConnected"))
+            and self.data_dir_override is None
+            and desired_ibus_engines(paths)
+        ):
+            await async_reconcile_ibus_deployment(self.plugin_dir, paths, True)
+        for _ in range(10):
+            if not is_ibus_socket_file(sock):
+                break
+            reprobe = await async_probe_core_daemon(
+                sock,
+                expected_version=PLUGIN_VERSION,
+                expected_fingerprint=self.expected_core_fingerprint() or None,
+            )
+            if not reprobe["alive"] or reprobe["inSync"]:
+                break
+            await asyncio.sleep(0.03)
+        reprobe_final = await async_probe_core_daemon(
+            sock,
+            expected_version=PLUGIN_VERSION,
+            expected_fingerprint=self.expected_core_fingerprint() or None,
+        )
+        if not reprobe_final["alive"] and reprobe_final["socketExists"]:
+            try:
+                sock.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     async def ensure_core_daemon_impl(self, paths: KBPaths) -> bool:
         sock = paths.ibus_socket_file
-        if is_ibus_socket_ready(sock):
+        core_bin = self.core_binary_path()
+        has_bin = core_bin.is_file() and os.access(core_bin, os.X_OK)
+        expected_fp = compute_binary_fingerprint(core_bin) if has_bin else None
+        expected_ver = PLUGIN_VERSION if has_bin else None
+
+        probe = await async_probe_core_daemon(
+            sock,
+            expected_version=expected_ver,
+            expected_fingerprint=expected_fp,
+        )
+        if probe["alive"] and probe["inSync"]:
             await self._await_event_subscriber_ready()
             return True
-        core_bin = self.core_binary_path()
-        if not core_bin.is_file() or not os.access(core_bin, os.X_OK):
+
+        if probe["alive"] and not probe["inSync"]:
+            if not has_bin:
+                # Synthetic socket mock without local native binary
+                await self._await_event_subscriber_ready()
+                return True
+            await self._retire_stale_daemon(paths, probe)
+            after_retire = await async_probe_core_daemon(
+                sock,
+                expected_version=expected_ver,
+                expected_fingerprint=expected_fp,
+            )
+            if after_retire["alive"] and after_retire["inSync"]:
+                await self._await_event_subscriber_ready()
+                return True
+
+        if not has_bin:
             return False
+
         if self._daemon_proc is not None and self._daemon_proc.returncode is None:
-            for _ in range(10):
-                if is_ibus_socket_ready(sock):
+            for _ in range(12):
+                p = await async_probe_core_daemon(
+                    sock,
+                    expected_version=expected_ver,
+                    expected_fingerprint=expected_fp,
+                )
+                if p["alive"] and p["inSync"]:
                     await self._await_event_subscriber_ready()
                     return True
                 await asyncio.sleep(0.025)
-            ok = is_ibus_socket_ready(sock)
-            if ok:
-                await self._await_event_subscriber_ready()
-            return ok
 
-        extra_env: dict[str, str] = {
-            "KB_DATA_DIR": str(paths.data_dir),
-            "KB_IBUS_SOCKET": str(sock),
-            "HOME": str(paths.user.home),
-        }
-        run_dir = Path(f"/run/user/{paths.user.uid}")
-        if run_dir.is_dir():
-            extra_env.setdefault("XDG_RUNTIME_DIR", str(run_dir))
-            extra_env.setdefault("PIPEWIRE_RUNTIME_DIR", str(run_dir))
-            if (run_dir / "pulse").is_dir():
-                extra_env.setdefault("PULSE_RUNTIME_PATH", str(run_dir / "pulse"))
-        env = clean_subprocess_env(extra_env)
-        priv_kwargs: dict[str, Any] = {}
-        if os.geteuid() == 0 and paths.user.uid > 0:
-            priv_kwargs["user"] = paths.user.uid
-            priv_kwargs["group"] = paths.user.gid
+        if is_ibus_socket_file(sock):
+            try:
+                sock.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        env, priv_kwargs = build_target_user_subprocess_env(paths)
         try:
             self._daemon_proc = await asyncio.create_subprocess_exec(
                 str(core_bin),
@@ -149,17 +220,28 @@ class HostContext:
         except OSError:
             return False
 
-        for _ in range(18):
-            if is_ibus_socket_ready(sock):
+        for _ in range(24):
+            p = await async_probe_core_daemon(
+                sock,
+                expected_version=expected_ver,
+                expected_fingerprint=expected_fp,
+            )
+            if p["alive"] and p["inSync"]:
                 await self._await_event_subscriber_ready()
                 return True
             if self._daemon_proc.returncode is not None:
                 break
             await asyncio.sleep(0.025)
-        ok = is_ibus_socket_ready(sock)
-        if ok:
+
+        final_p = await async_probe_core_daemon(
+            sock,
+            expected_version=expected_ver,
+            expected_fingerprint=expected_fp,
+        )
+        if final_p["alive"] and final_p["inSync"]:
             await self._await_event_subscriber_ready()
-        return ok
+            return True
+        return False
 
     def ensure_event_subscriber(self) -> None:
         if self.stopping:
@@ -276,24 +358,61 @@ class HostContext:
         except Exception:
             pass
 
-    async def notify_core_reload(self, paths: KBPaths) -> None:
-        if is_ibus_socket_ready(paths.ibus_socket_file):
-            await async_send_ibus_command(paths.ibus_socket_file, {"action": "reload_state"}, 1.5)
+    async def notify_core_reload(self, paths: KBPaths) -> bool:
+        if is_ibus_socket_file(paths.ibus_socket_file):
+            res = await async_send_ibus_command(paths.ibus_socket_file, {"action": "reload_state"}, 1.5)
+            return bool(res.get("ok"))
+        return False
 
     async def pause_core_before_rime_deploy(self, paths: KBPaths) -> None:
-        if is_ibus_socket_ready(paths.ibus_socket_file):
+        if is_ibus_socket_file(paths.ibus_socket_file):
             await async_send_ibus_command(paths.ibus_socket_file, {"action": "shutdown"}, 1.5)
             await asyncio.sleep(0.05)
 
-    async def reconcile_ibus(self, paths: KBPaths, force_restart: bool = False) -> None:
+    async def reconcile_ibus(self, paths: KBPaths, force_restart: bool = False) -> dict[str, Any]:
         engines = desired_ibus_engines(paths)
         if self.data_dir_override is not None:
             sync_ibus_assets(self.plugin_dir, paths, engine_names=engines)
-            return
-        need_restart = force_restart or (bool(engines) and not is_ibus_socket_ready(paths.ibus_socket_file))
-        await async_reconcile_ibus_deployment(self.plugin_dir, paths, need_restart)
-        await self.ensure_core_daemon(paths)
-        await self.notify_core_reload(paths)
+            return {
+                "ok": True,
+                "daemonReloaded": True,
+                "serviceRestarted": False,
+                "dropinInstalled": False,
+                "daemonReady": True,
+                "reloaded": True,
+                "error": "",
+            }
+
+        expected_fp = self.expected_core_fingerprint() or None
+        probe = await async_probe_core_daemon(
+            paths.ibus_socket_file,
+            expected_version=PLUGIN_VERSION if expected_fp else None,
+            expected_fingerprint=expected_fp,
+        )
+        stale_daemon = bool(probe["alive"] and not probe["inSync"])
+        if stale_daemon:
+            await async_send_ibus_command(paths.ibus_socket_file, {"action": "shutdown"}, 0.8)
+
+        need_restart = (
+            force_restart
+            or stale_daemon
+            or (bool(engines) and (not probe["alive"] or not probe["inSync"]))
+        )
+        rec = await async_reconcile_ibus_deployment(self.plugin_dir, paths, need_restart)
+        daemon_ok = await self.ensure_core_daemon(paths)
+        reloaded = await self.notify_core_reload(paths) if daemon_ok else False
+        err = str(rec.get("error") or "")
+        if not err and not daemon_ok and self.core_binary_path().is_file():
+            err = "Core daemon live ping handshake failed after reconcile_ibus"
+        return {
+            "ok": bool(not err and (daemon_ok or not self.core_binary_path().is_file())),
+            "daemonReloaded": bool(rec.get("daemonReloaded", True)),
+            "serviceRestarted": bool(rec.get("serviceRestarted", False)),
+            "dropinInstalled": bool(rec.get("dropinInstalled", False)),
+            "daemonReady": daemon_ok,
+            "reloaded": reloaded,
+            "error": err,
+        }
 
     async def call_core_ipc(
         self,
@@ -327,7 +446,7 @@ class HostContext:
         self._daemon_proc = None
         if proc is not None and proc.returncode is None:
             paths = self.paths()
-            if is_ibus_socket_ready(paths.ibus_socket_file):
+            if is_ibus_socket_file(paths.ibus_socket_file):
                 await async_send_ibus_command(paths.ibus_socket_file, {"action": "shutdown"}, 0.8)
             try:
                 proc.terminate()

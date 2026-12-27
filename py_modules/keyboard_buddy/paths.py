@@ -375,3 +375,75 @@ def create_ssl_context() -> Any:
         if cafile and os.path.isfile(cafile):
             return ssl.create_default_context(cafile=cafile)
     return ssl.create_default_context()
+
+
+def build_target_user_subprocess_env(
+    paths: KBPaths,
+    extra: dict[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Build session-aligned environment & conditional user/group kwargs (only when euid == 0)."""
+    run_dir = Path(f"/run/user/{paths.user.uid}")
+    user_env: dict[str, str] = {
+        "KB_DATA_DIR": str(paths.data_dir),
+        "KB_HOME_DIR": str(paths.user.home),
+        "KB_IBUS_SOCKET": str(paths.ibus_socket_file),
+        "HOME": str(paths.user.home),
+        "USER": paths.user.username,
+        "LOGNAME": paths.user.username,
+    }
+    if run_dir.is_dir():
+        user_env["XDG_RUNTIME_DIR"] = str(run_dir)
+        user_env.setdefault("PIPEWIRE_RUNTIME_DIR", str(run_dir))
+        user_env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={run_dir}/bus"
+        if (run_dir / "pulse").is_dir():
+            user_env.setdefault("PULSE_RUNTIME_PATH", str(run_dir / "pulse"))
+    elif "XDG_RUNTIME_DIR" in os.environ:
+        user_env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
+        if "DBUS_SESSION_BUS_ADDRESS" in os.environ:
+            user_env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    if extra:
+        user_env.update(extra)
+    env = clean_subprocess_env(user_env)
+    priv_kwargs: dict[str, Any] = {}
+    if os.geteuid() == 0 and paths.user.uid > 0:
+        priv_kwargs["user"] = paths.user.uid
+        priv_kwargs["group"] = paths.user.gid
+    return env, priv_kwargs
+
+
+def get_available_disk_bytes(target_path: Path | str) -> int | None:
+    """Query unprivileged free bytes via `os.statvfs`, walking up parents if `target_path` does not exist yet."""
+    cur = Path(target_path)
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    if not cur.exists():
+        cur = Path(".")
+    try:
+        st = os.statvfs(cur)
+        unit = int(st.f_frsize or st.f_bsize or 4096)
+        return int(st.f_bavail) * unit
+    except OSError:
+        return None
+
+
+def ensure_disk_space(
+    target_path: Path | str,
+    required_bytes: int,
+    label: str = "install",
+    *,
+    available_override: int | None = None,
+) -> int:
+    """Pre-check peak archive + extraction free disk space before downloading or unpacking."""
+    import errno
+
+    avail = available_override if available_override is not None else get_available_disk_bytes(target_path)
+    req = max(0, int(required_bytes))
+    if avail is not None and avail < req:
+        req_mib = req / (1024.0 * 1024.0)
+        avail_mib = avail / (1024.0 * 1024.0)
+        raise OSError(
+            errno.ENOSPC,
+            f"磁盘可用空间不足（{label} 峰值需要约 {req_mib:.1f} MiB，当前仅剩 {avail_mib:.1f} MiB），请先清理缓存后重试 / "
+            f"Insufficient disk space for {label}: requires {req_mib:.1f} MiB peak free space, only {avail_mib:.1f} MiB available",
+        )
+    return int(avail) if avail is not None else (1 << 60)
