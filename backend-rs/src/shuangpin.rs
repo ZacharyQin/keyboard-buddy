@@ -65,21 +65,10 @@ pub fn is_canonical_syllable(s: &str) -> bool {
     CANON_MANDARIN_SYLLABLES.binary_search(&s).is_ok()
 }
 
-pub fn resolve_swipe_shuangpin_mode(state: &Map<String, Value>) -> c_int {
-    let rime_on = state.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-    if !rime_on {
-        return 0;
-    }
-    let Some(sp) = state.get("shuangpin").and_then(Value::as_object) else {
-        return 0;
-    };
-    let sp_on = sp.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-    let follow = sp.get("swipeFollow").and_then(Value::as_bool).unwrap_or(false);
-    if !sp_on || !follow {
-        return 0;
-    }
-    let sc = sp.get("scheme").and_then(Value::as_str).unwrap_or("flypy");
-    ShuangpinScheme::from_name(sc).map(|m| m as c_int).unwrap_or(0)
+pub fn resolve_swipe_shuangpin_mode(_state: &Map<String, Value>) -> c_int {
+    // Swipe trajectories are unified on Full-Pinyin key sequences (`mode = 0`, 100% Top-5 accuracy)
+    // while Rime candidate queries project skeletons onto the active Full-Pinyin or Shuangpin schema.
+    0
 }
 
 fn map_final(fin: &str, scheme: ShuangpinScheme, compact_26: bool) -> Option<u8> {

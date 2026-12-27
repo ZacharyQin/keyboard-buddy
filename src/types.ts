@@ -279,13 +279,11 @@ export type ShuangpinSchemeId = "flypy" | "zrm" | "ms" | "sogou";
 export interface ShuangpinSettingsState {
   enabled: boolean;
   scheme: ShuangpinSchemeId;
-  swipeFollow: boolean;
 }
 
 export interface ShuangpinConfigPatch {
   enabled?: boolean;
   scheme?: ShuangpinSchemeId;
-  swipeFollow?: boolean;
 }
 
 export interface CursorSettingsState {

@@ -196,7 +196,7 @@ class FeatureGateStateMachineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root_d = Path(td)
             paths = KBPaths.resolve(root_d / "data")
-            st0 = {"enabled": False, "activeRepoId": None, "shuangpin": {"enabled": True, "scheme": "flypy", "swipeFollow": False}}
+            st0 = {"enabled": False, "activeRepoId": None, "shuangpin": {"enabled": True, "scheme": "flypy"}}
             self.assertFalse(can_configure_shuangpin(paths, st0))
             self.assertFalse(is_shuangpin_effectively_active(paths, st0))
 
@@ -287,12 +287,8 @@ class FeatureGateStateMachineTests(unittest.TestCase):
                 self.assertEqual(int(st_ms.get("reloadEpoch") or 0), epoch_after_prebuild)
                 self.assertEqual(calls, ["reload_only"])
 
-                # 3. Toggling swipeFollow ONLY performs lightweight core reload
-                calls.clear()
-                asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"swipeFollow": True}))
-                st2 = load_state(paths)
-                self.assertTrue(st2["shuangpin"]["swipeFollow"])
-                self.assertEqual(calls, ["reload_only"])
+                # 3. Legacy swipeFollow keys are stripped and swipe stays unified on Full-Pinyin
+                self.assertNotIn("swipeFollow", st_ms["shuangpin"])
 
                 # 4. Turning OFF Shuangpin -> restores Full Pinyin (rime_ice) INSTANTLY without redeploy or IBus restart!
                 calls.clear()

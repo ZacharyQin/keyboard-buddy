@@ -1122,17 +1122,11 @@ fn shuangpin_codec_and_ptrie_mode_switch() {
     assert_eq!(encode_skeleton_for_rime_schema("ang'er", "double_pinyin_sogou"), "oh'or");
     assert_eq!(encode_skeleton_for_rime_schema("shuang'pin", "rime_ice"), "shuang'pin");
 
-    let st_off = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
+    let st_sp = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
         "enabled": true,
-        "shuangpin": {"enabled": true, "scheme": "flypy", "swipeFollow": false}
+        "shuangpin": {"enabled": true, "scheme": "flypy"}
     })).unwrap();
-    assert_eq!(resolve_swipe_shuangpin_mode(&st_off), 0);
-
-    let st_on = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
-        "enabled": true,
-        "shuangpin": {"enabled": true, "scheme": "flypy", "swipeFollow": true}
-    })).unwrap();
-    assert_eq!(resolve_swipe_shuangpin_mode(&st_on), 1);
+    assert_eq!(resolve_swipe_shuangpin_mode(&st_sp), 0);
 
     // 2. Live PTrie dynamic Shuangpin L-Trie hot-swap without rebuilding P-Trie
     let tmp = std::env::temp_dir().join(format!("kb-sp-ptrie-{}", std::process::id()));

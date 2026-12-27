@@ -20,7 +20,6 @@ import {
 import {
   RimeCoreBootstrapIcon,
   ShuangpinKeymapIcon,
-  SwipeTrailIcon,
 } from "../FeatureIcons";
 import { t } from "../i18n";
 import {
@@ -776,12 +775,9 @@ export function ShuangpinPage({
   const shuangpinEffectiveOn = isShuangpinEffectivelyActive(state);
   const schemeId = resolveShuangpinScheme(state);
   const activeSpec = getShuangpinSchemeSpec(schemeId);
-  const swipeFollow = Boolean(state?.shuangpin?.swipeFollow);
   const taskRunning = state?.task?.status === "running";
 
   const stageCardLocked = !coreReady;
-  const swipeCardLocked = !coreReady || !shuangpinPrefOn;
-  const swipeLockReason = !coreReady ? t("lockNeedCoreInit") : t("lockNeedShuangpinOn");
 
   return (
     <div className="kb-page-stack">
@@ -861,21 +857,6 @@ export function ShuangpinPage({
         </FocusGrid>
       </Card>
 
-      {/* 3. Swipe Input Synergy */}
-      <Card
-        locked={swipeCardLocked}
-        lockedReason={swipeLockReason}
-      >
-        <ToggleRow
-          icon={<SwipeTrailIcon active={swipeFollow} />}
-          title={t("spSwipeFollowTitle")}
-          checked={swipeFollow}
-          disabled={!state || taskRunning}
-          onChange={(next) =>
-            void runAction(() => setShuangpinConfig({ swipeFollow: next }))
-          }
-        />
-      </Card>
     </div>
   );
 }

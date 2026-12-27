@@ -66,7 +66,7 @@ function buildMockState(bits) {
       hasApiKey: bits.voiceApiKey,
     },
     cursor: { spaceCursorEnabled: true },
-    shuangpin: { enabled: bits.swipePref, scheme: "flypy", swipeFollow: bits.ctcEnabled },
+    shuangpin: { enabled: bits.swipePref, scheme: "flypy" },
     appearance: {
       enabled: bits.appEnabled,
       floating: bits.floating,
@@ -246,7 +246,7 @@ test("Cross-Surface Gate Parity & Block-Level <LockedSection> Audit across QAM, 
   assert.match(shuangpinPage, /canConfigureShuangpin/);
   assert.match(shuangpinPage, /isShuangpinEffectivelyActive/);
   assert.match(shuangpinPage, /locked=\{stageCardLocked\}/);
-  assert.match(shuangpinPage, /locked=\{swipeCardLocked\}/);
+  assert.doesNotMatch(shuangpinPage, /swipeFollow/, "swipeFollow toggle must stay converged away");
 });
 
 import { isVirtualKeyboardRelevantMutation } from "../src/osk-core/watcher.ts";

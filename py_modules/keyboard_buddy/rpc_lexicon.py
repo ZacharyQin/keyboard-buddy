@@ -535,8 +535,6 @@ async def set_shuangpin_config(host: HostContext, patch: dict[str, Any]) -> None
             cand_sc = str(p["scheme"]).strip().lower()
             if cand_sc in VALID_SHUANGPIN_SCHEMES:
                 nxt["scheme"] = cand_sc
-        if "swipeFollow" in p and p["swipeFollow"] is not None:
-            nxt["swipeFollow"] = bool(p["swipeFollow"])
 
         catalog = {r["id"]: r for r in load_recommended_repos(host.plugin_dir)}
         active_repo = str(st.get("activeRepoId") or "rime-ice")

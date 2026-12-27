@@ -619,10 +619,48 @@ where
     const MAX_LEXICAL_BONUS: f64 = 1.08; // 0.72 + 0.12 * 3
     const RUNNER_UP_WINDOW: f64 = 1.85;
 
-    let mut evaluated: Vec<(f64, DecodedCandidate, Vec<String>)> = Vec::with_capacity(6);
+    let mut expanded_paths: Vec<DecodedCandidate> = Vec::with_capacity(8);
+    for cand in paths.iter().take(6) {
+        if !expanded_paths.iter().any(|x| x.text == cand.text) {
+            expanded_paths.push(cand.clone());
+        }
+        let parts: Vec<&str> = cand.text.trim_matches('\'').split('\'').filter(|p| !p.is_empty()).collect();
+        if parts.len() >= 2 {
+            for bi in 0..(parts.len() - 1) {
+                let left = parts[bi];
+                let right = parts[bi + 1];
+                // Case A: fan'gan -> fang'an (shift 'g' across apostrophe)
+                if left.ends_with('n') && !left.ends_with("ng") && right.starts_with('g') && right.len() >= 2 {
+                    let nl = format!("{left}g");
+                    let nr = &right[1..];
+                    if crate::shuangpin::is_canonical_syllable(&nl) && crate::shuangpin::is_canonical_syllable(nr) {
+                        let mut alt = parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+                        alt[bi] = nl;
+                        alt[bi + 1] = nr.to_string();
+                        let alt_txt = alt.join("'");
+                        if !expanded_paths.iter().any(|x| x.text == alt_txt) && expanded_paths.len() < 8 {
+                            expanded_paths.push(DecodedCandidate { text: alt_txt, cost: cand.cost + 0.08, ..cand.clone() });
+                        }
+                    }
+                    // Case B: an'gui -> ang'gui (CTC collapsed double 'gg' across syllable boundary)
+                    let nl_gg = format!("{left}g");
+                    if crate::shuangpin::is_canonical_syllable(&nl_gg) && crate::shuangpin::is_canonical_syllable(right) {
+                        let mut alt = parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+                        alt[bi] = nl_gg;
+                        let alt_txt = alt.join("'");
+                        if !expanded_paths.iter().any(|x| x.text == alt_txt) && expanded_paths.len() < 8 {
+                            expanded_paths.push(DecodedCandidate { text: alt_txt, cost: cand.cost + 0.14, ..cand.clone() });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut evaluated: Vec<(f64, DecodedCandidate, Vec<String>)> = Vec::with_capacity(8);
     let mut best_fused_so_far = f64::INFINITY;
 
-    for (idx, cand) in paths.iter().take(6).enumerate() {
+    for (idx, cand) in expanded_paths.iter().enumerate() {
         let code = cand.text.trim_matches('\'');
         if code.is_empty() {
             continue;

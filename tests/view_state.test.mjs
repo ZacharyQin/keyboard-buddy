@@ -308,8 +308,8 @@ test("Standalone Shuangpin settings page covers the 4 mainstream schemes & compl
   assert.match(spPageSrc, /ShuangpinInteractiveStage/);
   const heroPos = spPageSrc.indexOf("kb-sp-hero-section");
   const schemePos = spPageSrc.indexOf("kb-sp-scheme-grid");
-  const swipePos = spPageSrc.indexOf('t("spSwipeFollowTitle")');
-  assert.ok(heroPos > 0 && heroPos < schemePos && schemePos < swipePos, "Hero Stage must sit above Scheme selector and Swipe synergy");
+  assert.ok(heroPos > 0 && heroPos < schemePos, "Hero Stage must sit above Scheme selector");
+  assert.doesNotMatch(spPageSrc, /spSwipeFollowTitle|swipeFollow/, "SwipeFollow card must be removed");
   assert.doesNotMatch(spPageSrc, /kb-sp-hero-top/, "Hero Stage must not render a redundant title/badge header bar");
   assert.doesNotMatch(spPageSrc, /spBaseLexiconPrefix/, "Hero Stage must not render redundant base lexicon status pills");
   assert.doesNotMatch(spPageSrc, /kb-sp-scheme-desc/, "Scheme selector tiles must stay self-evident without explanatory prose");
