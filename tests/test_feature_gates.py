@@ -242,28 +242,65 @@ class FeatureGateStateMachineTests(unittest.TestCase):
                 calls.append(fn.__name__)
                 return {}
 
-            with patch.object(rpc_lexicon, "run_ephemeral_worker", side_effect=fake_worker):
-                # Turn ON Shuangpin (flypy) -> switches activeSchema to double_pinyin_flypy & deploys Rime
+            from keyboard_buddy.shuangpin import all_workspace_schema_ids, are_all_shuangpin_schemas_prebuilt
+
+            async def fake_worker_with_prebuild(fn, *args):
+                calls.append(fn.__name__)
+                if fn.__name__ == "run_rime_deploy_subprocess":
+                    # Simulate librime writing all 5 .prism.bin & .schema.yaml artifacts into rime-user/build/
+                    bdir = paths.rime_user_dir / "build"
+                    bdir.mkdir(parents=True, exist_ok=True)
+                    sids = all_workspace_schema_ids("rime_ice")
+                    (bdir / "default.yaml").write_text(
+                        "schema_list:\n" + "\n".join(f"- schema: {s}" for s in sids) + "\n",
+                        encoding="utf-8",
+                    )
+                    for s in sids:
+                        (bdir / f"{s}.prism.bin").write_bytes(b"PRISM")
+                        (bdir / f"{s}.schema.yaml").write_text(f"schema:\n  schema_id: {s}\n", encoding="utf-8")
+                return {}
+
+            with patch.object(rpc_lexicon, "run_ephemeral_worker", side_effect=fake_worker_with_prebuild):
+                # 1. First switch on un-prebuilt workspace performs ONE-TIME 5-schema prebuild
+                self.assertFalse(are_all_shuangpin_schemas_prebuilt(paths, "rime_ice"))
                 asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"enabled": True, "scheme": "flypy"}))
                 st1 = load_state(paths)
                 self.assertEqual(st1["activeSchema"], "double_pinyin_flypy")
                 self.assertTrue(is_shuangpin_effectively_active(paths, st1))
                 self.assertEqual(calls, ["pause", "assemble_rime_workspace", "run_rime_deploy_subprocess", "reconcile"])
+                self.assertTrue(are_all_shuangpin_schemas_prebuilt(paths, "rime_ice"))
+                epoch_after_prebuild = int(st1.get("reloadEpoch") or 0)
 
-                # Toggling swipeFollow ONLY skips Rime redeploy and performs lightweight core reload
+                # 2. Switching scheme (flypy -> ms) now takes the ZERO-REDEPLOY in-memory select_schema fast path!
+                calls.clear()
+                asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"scheme": "ms"}))
+                st_ms = load_state(paths)
+                self.assertEqual(st_ms["activeSchema"], "double_pinyin_mspy")
+                self.assertEqual(int(st_ms.get("reloadEpoch") or 0), epoch_after_prebuild)
+                self.assertEqual(calls, ["reload_only"])
+
+                # 3. Toggling swipeFollow ONLY performs lightweight core reload
                 calls.clear()
                 asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"swipeFollow": True}))
                 st2 = load_state(paths)
                 self.assertTrue(st2["shuangpin"]["swipeFollow"])
                 self.assertEqual(calls, ["reload_only"])
 
-                # Turn OFF Shuangpin -> restores Full Pinyin (rime_ice) immediately
+                # 4. Turning OFF Shuangpin -> restores Full Pinyin (rime_ice) INSTANTLY without redeploy or IBus restart!
                 calls.clear()
                 asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"enabled": False}))
                 st3 = load_state(paths)
                 self.assertEqual(st3["activeSchema"], "rime_ice")
                 self.assertFalse(is_shuangpin_effectively_active(paths, st3))
-                self.assertEqual(calls, ["pause", "assemble_rime_workspace", "run_rime_deploy_subprocess", "reconcile"])
+                self.assertEqual(int(st3.get("reloadEpoch") or 0), epoch_after_prebuild)
+                self.assertEqual(calls, ["reload_only"])
+
+                # 5. Turning ON Shuangpin again -> ALSO instant reload_only (< 20 ms)!
+                calls.clear()
+                asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"enabled": True}))
+                st4 = load_state(paths)
+                self.assertEqual(st4["activeSchema"], "double_pinyin_mspy")
+                self.assertEqual(calls, ["reload_only"])
 
 
 if __name__ == "__main__":

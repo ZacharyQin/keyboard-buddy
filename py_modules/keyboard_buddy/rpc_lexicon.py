@@ -383,18 +383,24 @@ async def remove_custom_phrase(host: HostContext, word: str, code: str) -> list[
     return items
 
 
-async def preview_candidates(host: HostContext, pinyin: str, traditional: bool = False) -> dict[str, Any]:
+async def preview_candidates(
+    host: HostContext,
+    pinyin: str,
+    traditional: bool = False,
+    schema_id: str | None = None,
+) -> dict[str, Any]:
     paths = host.paths()
     clean = "".join(ch for ch in (pinyin or "").strip().lower() if 0x21 <= ord(ch) <= 0x7E)[:48]
     if not clean:
         return {"input": "", "preedit": "", "candidates": []}
     if not paths.librime_so.is_file() or not (paths.rime_user_dir / "build" / "default.yaml").is_file():
         raise ValueError("运行时或 Rime 方案尚未部署就绪")
+    req_schema = str(schema_id).strip()[:64] if isinstance(schema_id, str) and schema_id.strip() else ""
     if await host.ensure_core_daemon(paths):
-        ipc_res = await async_send_ibus_command(
-            paths.ibus_socket_file,
-            {"action": "preview_pinyin", "pinyin": clean, "traditional": bool(traditional)},
-        )
+        ipc_payload: dict[str, Any] = {"action": "preview_pinyin", "pinyin": clean, "traditional": bool(traditional)}
+        if req_schema:
+            ipc_payload["schema"] = req_schema
+        ipc_res = await async_send_ibus_command(paths.ibus_socket_file, ipc_payload)
         if ipc_res.get("ok"):
             return {
                 "input": clean,
@@ -403,7 +409,7 @@ async def preview_candidates(host: HostContext, pinyin: str, traditional: bool =
             }
 
     st = load_state(paths)
-    schema = str(st.get("activeSchema") or "rime_ice")
+    schema = req_schema or str(st.get("activeSchema") or "rime_ice")
     script = "\n".join([
         "import json, sys",
         "from pathlib import Path",
@@ -508,8 +514,10 @@ async def set_shuangpin_config(host: HostContext, patch: dict[str, Any]) -> None
     from .shuangpin import (
         SHUANGPIN_DISPLAY_NAMES,
         VALID_SHUANGPIN_SCHEMES,
+        are_all_shuangpin_schemas_prebuilt,
         normalize_shuangpin_state,
         resolve_effective_rime_schema,
+        sync_custom_phrase_double,
     )
 
     async with host.lock():
@@ -541,24 +549,35 @@ async def set_shuangpin_config(host: HostContext, patch: dict[str, Any]) -> None
             or next_effective_schema != prev_effective_schema
         )
 
+        if nxt["scheme"] != cur["scheme"] or schema_changed:
+            sync_custom_phrase_double(paths, nxt["scheme"])
+
+        needs_one_time_prebuild = (
+            schema_changed
+            and paths.librime_so.is_file()
+            and bool(st.get("activeRepoId"))
+            and not are_all_shuangpin_schemas_prebuilt(paths, base_default)
+        )
+
+        # Keep reloadEpoch untouched on prebuilt hot-switches so keyboard-buddy-core takes the
+        # in-memory `librime::select_schema` fast path (< 20 ms, zero ibus-daemon restart)!
         save_state(
             paths,
             {
                 "shuangpin": nxt,
                 "activeSchema": next_effective_schema,
-                "reloadEpoch": int(st.get("reloadEpoch") or 0) + 1,
             },
         )
 
-        if schema_changed and paths.librime_so.is_file() and st.get("activeRepoId"):
+        if needs_one_time_prebuild:
             label = SHUANGPIN_DISPLAY_NAMES.get(nxt["scheme"], "双拼") if nxt["enabled"] else "全拼"
-            host.set_task("running", "deploying", f"正在编译并切换至{label}模式...", 58)
+            host.set_task("running", "deploying", "正在首次预编译全拼与四套双拼索引（仅需一次）...", 58)
             try:
                 await host.pause_core_before_rime_deploy(paths)
                 await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
                 await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
                 await host.reconcile_ibus(paths, force_restart=True)
-                host.set_task("idle", "done", f"已切换至{label}模式", 100)
+                host.set_task("idle", "done", f"已完成预编译并切换至{label}模式", 100)
             except Exception as e:
                 host.set_task("error", "error", str(e), 0)
                 raise

@@ -34,7 +34,7 @@ export const setShuangpinConfig = callable<[patch: ShuangpinConfigPatch], Plugin
 export const getCustomPhrases = callable<[], PhraseItem[]>("get_custom_phrases");
 export const saveCustomPhrase = callable<[word: string, code: string, weight?: number], PhraseItem[]>("save_custom_phrase");
 export const removeCustomPhrase = callable<[word: string, code: string], PhraseItem[]>("remove_custom_phrase");
-export const previewCandidates = callable<[pinyin: string, traditional?: boolean], PreviewResult>("preview_candidates");
+export const previewCandidates = callable<[pinyin: string, traditional?: boolean, schema_id?: string], PreviewResult>("preview_candidates");
 export const getLicenses = callable<[], LicenseInfo>("get_licenses");
 export const setSwipeConfig = callable<
   [

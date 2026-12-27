@@ -245,7 +245,8 @@ test("Cross-Surface Gate Parity & Block-Level <LockedSection> Audit across QAM, 
   assert.deepEqual(navIds, ["repos", "shuangpin", "swipe", "voice", "appearance", "licenses"]);
   assert.match(shuangpinPage, /canConfigureShuangpin/);
   assert.match(shuangpinPage, /isShuangpinEffectivelyActive/);
-  assert.equal((shuangpinPage.match(/locked=\{subCardsLocked\}/g) || []).length, 2);
+  assert.match(shuangpinPage, /locked=\{stageCardLocked\}/);
+  assert.match(shuangpinPage, /locked=\{swipeCardLocked\}/);
 });
 
 import { isVirtualKeyboardRelevantMutation } from "../src/osk-core/watcher.ts";

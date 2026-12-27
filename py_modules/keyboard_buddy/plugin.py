@@ -148,8 +148,8 @@ class Plugin:
     async def remove_custom_phrase(self, word: str, code: str) -> list[dict[str, Any]]:
         return await rpc_lexicon.remove_custom_phrase(self._host, word, code)
 
-    async def preview_candidates(self, pinyin: str, traditional: bool = False) -> dict[str, Any]:
-        return await rpc_lexicon.preview_candidates(self._host, pinyin, traditional)
+    async def preview_candidates(self, pinyin: str, traditional: bool = False, schema_id: str | None = None) -> dict[str, Any]:
+        return await rpc_lexicon.preview_candidates(self._host, pinyin, traditional, schema_id)
 
     async def get_licenses(self) -> dict[str, Any]:
         return await rpc_lexicon.get_licenses(self._host)

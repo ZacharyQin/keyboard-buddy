@@ -305,6 +305,8 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
 
     from .shuangpin import (
         RIME_ALGEBRA_LINES,
+        SHUANGPIN_RIME_SCHEMA_IDS,
+        all_workspace_schema_ids,
         normalize_shuangpin_state,
         resolve_effective_rime_schema,
         sync_custom_phrase_double,
@@ -354,55 +356,81 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
             dict_stem = dict_file.name[: -len(".dict.yaml")]
             addon_dict_names.append(dict_stem)
 
-    if sp_state["enabled"]:
-        target_schema_file = paths.rime_user_dir / f"{schema_id}.schema.yaml"
-        base_schema_file = paths.rime_user_dir / f"{base_default_schema}.schema.yaml"
-        if not target_schema_file.is_file() and base_schema_file.is_file():
-            target_schema_file.write_text(
+    # Pre-stage all 4 mainstream Shuangpin schemas alongside the primary Full-Pinyin schema
+    # so switching Full-Pinyin <-> Shuangpin or switching among the 4 schemes uses librime
+    # in-memory `select_schema` in < 20 ms with zero redeploy!
+    base_schema_file = paths.rime_user_dir / f"{base_default_schema}.schema.yaml"
+    base_schema_raw = (
+        base_schema_file.read_text(encoding="utf-8", errors="replace")
+        if base_schema_file.is_file()
+        else ""
+    )
+    for sp_key, sp_sid in SHUANGPIN_RIME_SCHEMA_IDS.items():
+        sp_schema_file = paths.rime_user_dir / f"{sp_sid}.schema.yaml"
+        if not sp_schema_file.is_file() and base_schema_raw:
+            sp_schema_file.write_text(
                 synthesize_fallback_shuangpin_schema(
-                    base_schema_file.read_text(encoding="utf-8", errors="replace"),
+                    base_schema_raw,
                     base_default_schema,
-                    schema_id,
-                    sp_state["scheme"],
+                    sp_sid,
+                    sp_key,
                 ),
                 encoding="utf-8",
             )
     sync_custom_phrase_double(paths, sp_state["scheme"])
 
-    schema_patch_lines = [
-        "patch:",
-        "  menu/page_size: 5",
-    ]
+    merged_name: str | None = None
     if addon_dict_names:
-        base_dict = detect_base_dictionary(paths.rime_user_dir / f"{schema_id}.schema.yaml", base_default_schema)
-        merged_name = f"kb_merged_{schema_id}"
+        base_dict = detect_base_dictionary(base_schema_file, base_default_schema)
+        merged_name = f"kb_merged_{base_default_schema}"
         imports = "\n".join(f"  - {d}" for d in [base_dict, *addon_dict_names])
         (paths.rime_user_dir / f"{merged_name}.dict.yaml").write_text(
             f'---\nname: {merged_name}\nversion: "1.0"\nsort: by_weight\nimport_tables:\n{imports}\n...\n',
             encoding="utf-8",
         )
-        schema_patch_lines.append(f"  translator/dictionary: {merged_name}")
 
-    # Inject canonical Shuangpin algebra (adds 26-key compact `Y -> ing` alias for MS/Sogou & supports synthesized schemas)
-    if sp_state["enabled"]:
-        alg_lines = RIME_ALGEBRA_LINES.get(sp_state["scheme"]) or RIME_ALGEBRA_LINES["flypy"]
-        alphabet = (
-            "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA;`"
-            if sp_state["scheme"] in ("ms", "sogou")
-            else "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA`"
-        )
-        schema_patch_lines.append(f'  speller/alphabet: "{alphabet}"')
-        schema_patch_lines.append('  speller/initials: "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA"')
-        schema_patch_lines.append("  speller/algebra:")
-        for rule in alg_lines:
-            schema_patch_lines.append(f"    - {rule}")
-
-    (paths.rime_user_dir / "default.custom.yaml").write_text(
-        f"patch:\n  schema_list:\n    - schema: {schema_id}\n  menu/page_size: 5\n",
+    # 1. Primary Full-Pinyin custom patch
+    base_patch_lines = [
+        "patch:",
+        "  menu/page_size: 5",
+        f"  translator/prism: {base_default_schema}",
+    ]
+    if merged_name:
+        base_patch_lines.append(f"  translator/dictionary: {merged_name}")
+    (paths.rime_user_dir / f"{base_default_schema}.custom.yaml").write_text(
+        "\n".join(base_patch_lines) + "\n",
         encoding="utf-8",
     )
-    (paths.rime_user_dir / f"{schema_id}.custom.yaml").write_text(
-        "\n".join(schema_patch_lines) + "\n",
+
+    # 2. All 4 Shuangpin custom patches (sharing the exact same dictionary table, isolating only prism + speller)
+    for sp_key, sp_sid in SHUANGPIN_RIME_SCHEMA_IDS.items():
+        alg_lines = RIME_ALGEBRA_LINES.get(sp_key) or RIME_ALGEBRA_LINES["flypy"]
+        alphabet = (
+            "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA;`"
+            if sp_key in ("ms", "sogou")
+            else "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA`"
+        )
+        sp_patch = [
+            "patch:",
+            "  menu/page_size: 5",
+            f"  translator/prism: {sp_sid}",
+        ]
+        if merged_name:
+            sp_patch.append(f"  translator/dictionary: {merged_name}")
+        sp_patch.append(f'  speller/alphabet: "{alphabet}"')
+        sp_patch.append('  speller/initials: "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA"')
+        sp_patch.append("  speller/algebra:")
+        for rule in alg_lines:
+            sp_patch.append(f"    - {rule}")
+        (paths.rime_user_dir / f"{sp_sid}.custom.yaml").write_text(
+            "\n".join(sp_patch) + "\n",
+            encoding="utf-8",
+        )
+
+    all_sids = all_workspace_schema_ids(base_default_schema, schema_id)
+    schema_list_yaml = "\n".join(f"    - schema: {sid}" for sid in all_sids)
+    (paths.rime_user_dir / "default.custom.yaml").write_text(
+        f"patch:\n  schema_list:\n{schema_list_yaml}\n  menu/page_size: 5\n",
         encoding="utf-8",
     )
     ensure_owned_by_target_user(paths.rime_user_dir, paths.user)

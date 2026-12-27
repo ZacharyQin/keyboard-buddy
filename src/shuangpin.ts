@@ -20,6 +20,170 @@ export interface ShuangpinSchemeSpec {
   rows: [ShuangpinKeyCell[], ShuangpinKeyCell[], ShuangpinKeyCell[]];
 }
 
+export interface ShuangpinDrillItem {
+  id: string;
+  phrase: string;
+  chars: string[];
+  syllables: string[];
+}
+
+export interface EncodedShuangpinSyllable {
+  /** Primary 2-char lowercase code (uses `;` for MS/Sogou `ing`). */
+  primary: string;
+  /** Compact 26-key 2-char lowercase alias when different (e.g. `jy` for `j;` in MS/Sogou). */
+  compactAlt?: string;
+  /** Human-readable uppercase label for drill cards (`UL` or `J;/JY`). */
+  display: string;
+}
+
+const FINALS_BY_SCHEME: Record<ShuangpinSchemeId, Record<string, string>> = {
+  flypy: {
+    a: "a", e: "e", i: "i", o: "o", u: "u", v: "v",
+    iu: "q", ei: "w", uan: "r", van: "r", ue: "t", ve: "t",
+    un: "y", vn: "y", uo: "o", ie: "p", ong: "s", iong: "s",
+    ai: "d", en: "f", eng: "g", ang: "h", an: "j",
+    ing: "k", uai: "k", iang: "l", uang: "l", ian: "m",
+    ou: "z", ia: "x", ua: "x", iao: "n", ao: "c",
+    ui: "v", in: "b",
+  },
+  zrm: {
+    a: "a", e: "e", i: "i", o: "o", u: "u", v: "v",
+    iu: "q", ia: "w", ua: "w", uan: "r", van: "r", ue: "t", ve: "t",
+    ing: "y", uai: "y", uo: "o", un: "p", vn: "p",
+    ong: "s", iong: "s", iang: "d", uang: "d", en: "f", eng: "g",
+    ang: "h", an: "j", ao: "k", ai: "l", ian: "m",
+    ei: "z", ie: "x", iao: "c", ui: "v", ou: "b", in: "n",
+  },
+  ms: {
+    a: "a", e: "e", i: "i", o: "o", u: "u", v: "y",
+    iu: "q", ia: "w", ua: "w", uan: "r", van: "r", ue: "t", ve: "t",
+    uai: "y", uo: "o", un: "p", vn: "p",
+    ong: "s", iong: "s", iang: "d", uang: "d", en: "f", eng: "g",
+    ang: "h", an: "j", ao: "k", ai: "l", ian: "m",
+    ei: "z", ie: "x", iao: "c", ui: "v", ou: "b", in: "n",
+    ing: ";",
+  },
+  sogou: {
+    a: "a", e: "e", i: "i", o: "o", u: "u", v: "y",
+    iu: "q", ia: "w", ua: "w", uan: "r", van: "r", ue: "t", ve: "t",
+    uai: "y", uo: "o", un: "p", vn: "p",
+    ong: "s", iong: "s", iang: "d", uang: "d", en: "f", eng: "g",
+    ang: "h", an: "j", ao: "k", ai: "l", ian: "m",
+    ei: "z", ie: "x", iao: "c", ui: "v", ou: "b", in: "n",
+    ing: ";",
+  },
+};
+
+const ZERO_INIT_BY_SCHEME: Record<ShuangpinSchemeId, Record<string, string>> = {
+  flypy: {
+    a: "aa", ai: "ad", an: "aj", ang: "ah", ao: "ac",
+    e: "ee", ei: "ew", en: "ef", eng: "eg", er: "er",
+    o: "oo", ou: "oz",
+  },
+  zrm: {
+    a: "aa", ai: "al", an: "aj", ang: "ah", ao: "ak",
+    e: "ee", ei: "ez", en: "ef", eng: "eg", er: "er",
+    o: "oo", ou: "ob",
+  },
+  ms: {
+    a: "oa", ai: "ol", an: "oj", ang: "oh", ao: "ok",
+    e: "oe", ei: "oz", en: "of", eng: "og", er: "or",
+    o: "oo", ou: "ob",
+  },
+  sogou: {
+    a: "oa", ai: "ol", an: "oj", ang: "oh", ao: "ok",
+    e: "oe", ei: "oz", en: "of", eng: "og", er: "or",
+    o: "oo", ou: "ob",
+  },
+};
+
+export function encodeSyllableToShuangpin(
+  syllable: string,
+  schemeId: ShuangpinSchemeId,
+): EncodedShuangpinSyllable {
+  const s = syllable.trim().toLowerCase().replace("ü", "v");
+  const zMap = ZERO_INIT_BY_SCHEME[schemeId] || ZERO_INIT_BY_SCHEME.flypy;
+  if (zMap[s]) {
+    const z = zMap[s];
+    return { primary: z, display: z.toUpperCase() };
+  }
+  let ini = s[0] || "";
+  let fin = s.slice(1);
+  if (s.startsWith("zh")) {
+    ini = "v";
+    fin = s.slice(2);
+  } else if (s.startsWith("ch")) {
+    ini = "i";
+    fin = s.slice(2);
+  } else if (s.startsWith("sh")) {
+    ini = "u";
+    fin = s.slice(2);
+  }
+  const fMap = FINALS_BY_SCHEME[schemeId] || FINALS_BY_SCHEME.flypy;
+  const fch = fMap[fin] || fin[0] || "";
+  const primary = `${ini}${fch}`;
+  if (fch === ";") {
+    const alt = `${ini}y`;
+    return {
+      primary,
+      compactAlt: alt,
+      display: `${primary.toUpperCase()}/${alt.toUpperCase()}`,
+    };
+  }
+  return { primary, display: primary.toUpperCase() };
+}
+
+export const SHUANGPIN_DRILLS: readonly ShuangpinDrillItem[] = [
+  {
+    id: "shuangpin",
+    phrase: "双拼输入",
+    chars: ["双", "拼", "输", "入"],
+    syllables: ["shuang", "pin", "shu", "ru"],
+  },
+  {
+    id: "handheld",
+    phrase: "掌机游戏",
+    chars: ["掌", "机", "游", "戏"],
+    syllables: ["zhang", "ji", "you", "xi"],
+  },
+  {
+    id: "flowing",
+    phrase: "行云流水",
+    chars: ["行", "云", "流", "水"],
+    syllables: ["xing", "yun", "liu", "shui"],
+  },
+  {
+    id: "beijing",
+    phrase: "北京欢迎",
+    chars: ["北", "京", "欢", "迎"],
+    syllables: ["bei", "jing", "huan", "ying"],
+  },
+  {
+    id: "zero_ang",
+    phrase: "昂首阔步",
+    chars: ["昂", "首", "阔", "步"],
+    syllables: ["ang", "shou", "kuo", "bu"],
+  },
+  {
+    id: "retro_ch",
+    phrase: "超凡脱俗",
+    chars: ["超", "凡", "脱", "俗"],
+    syllables: ["chao", "fan", "tuo", "su"],
+  },
+  {
+    id: "autumn",
+    phrase: "秋风明月",
+    chars: ["秋", "风", "明", "月"],
+    syllables: ["qiu", "feng", "ming", "yue"],
+  },
+  {
+    id: "strategy",
+    phrase: "攻略通关",
+    chars: ["攻", "略", "通", "关"],
+    syllables: ["gong", "lve", "tong", "guan"],
+  },
+];
+
 const FLYPY_ROWS: [ShuangpinKeyCell[], ShuangpinKeyCell[], ShuangpinKeyCell[]] = [
   [
     { key: "Q", finals: ["iu"] },

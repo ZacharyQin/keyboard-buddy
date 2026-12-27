@@ -1237,7 +1237,15 @@ impl CoreDaemon {
                     return json!({"ok": false, "preedit": "", "candidates": [], "error": "Rime probe unavailable"});
                 }
                 let trad = req.get("traditional").and_then(Value::as_bool).unwrap_or(false);
+                let override_schema = req
+                    .get("schema")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 64 && *s != self.active_schema);
                 let lib = self.rime.as_ref().unwrap();
+                if let Some(osc) = override_schema {
+                    lib.select_schema(self.probe_sid, osc);
+                }
                 lib.clear_composition(self.probe_sid);
                 lib.set_simplified(self.probe_sid, !trad);
                 lib.set_input(self.probe_sid, clean_py);
@@ -1260,6 +1268,10 @@ impl CoreDaemon {
                 }
                 lib.clear_composition(self.probe_sid);
                 if trad {
+                    lib.set_simplified(self.probe_sid, true);
+                }
+                if override_schema.is_some() {
+                    lib.select_schema(self.probe_sid, &self.active_schema);
                     lib.set_simplified(self.probe_sid, true);
                 }
                 json!({
@@ -1594,6 +1606,7 @@ impl CoreDaemon {
                         self.emit_ui_actions(&ep, &acts);
                     }
                 }
+                let _ = self.ensure_rime_ready();
                 let _ = self.swipe.sync_mandarin(&self.paths);
                 let _ = self.swipe.sync_bilingual_english(&self.paths);
                 json!({"ok": true})

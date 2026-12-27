@@ -56,7 +56,7 @@ export interface KbRpcService {
   readonly getCustomPhrases: () => Effect.Effect<PhraseItem[], KbRpcError>;
   readonly saveCustomPhrase: (word: string, code: string, weight?: number) => Effect.Effect<PhraseItem[], KbRpcError>;
   readonly removeCustomPhrase: (word: string, code: string) => Effect.Effect<PhraseItem[], KbRpcError>;
-  readonly previewCandidates: (pinyin: string, traditional?: boolean) => Effect.Effect<PreviewResult, KbRpcError>;
+  readonly previewCandidates: (pinyin: string, traditional?: boolean, schemaId?: string) => Effect.Effect<PreviewResult, KbRpcError>;
   readonly getLicenses: () => Effect.Effect<LicenseInfo, KbRpcError>;
   readonly setSwipeConfig: (
     enabled: boolean,

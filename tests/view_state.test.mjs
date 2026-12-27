@@ -294,7 +294,17 @@ test("input engine rename, QAM ordering, repo update wiring, and 5-stage offline
 
 
 test("Standalone Shuangpin settings page covers the 4 mainstream schemes & complete 26-key QWERTY mnemonic diagrams", async () => {
-  const { SHUANGPIN_SCHEMES } = await import("../src/shuangpin.ts");
+  const { SHUANGPIN_SCHEMES, SHUANGPIN_DRILLS, encodeSyllableToShuangpin } = await import("../src/shuangpin.ts");
+  assert.ok(SHUANGPIN_DRILLS.length >= 6);
+  assert.equal(encodeSyllableToShuangpin("shuang", "flypy").primary, "ul");
+  assert.equal(encodeSyllableToShuangpin("shuang", "zrm").primary, "ud");
+  assert.equal(encodeSyllableToShuangpin("ang", "flypy").primary, "ah");
+  assert.equal(encodeSyllableToShuangpin("ang", "ms").primary, "oh");
+  assert.equal(encodeSyllableToShuangpin("jing", "ms").primary, "j;");
+  assert.equal(encodeSyllableToShuangpin("jing", "ms").compactAlt, "jy");
+  const spPageSrc = fs.readFileSync(path.join(rootDir, "src/pages/ShuangpinPage.tsx"), "utf8");
+  assert.match(spPageSrc, /ShuangpinInteractiveStage/);
+  assert.match(spPageSrc, /previewCandidates\(clean,\s*false,\s*spec\.rimeSchemaId\)/);
   assert.deepEqual(
     SHUANGPIN_SCHEMES.map((s) => s.id),
     ["flypy", "zrm", "ms", "sogou"],

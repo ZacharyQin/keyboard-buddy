@@ -34,7 +34,7 @@ export const LiveKbRpcLayer = Layer.succeed(KbRpc, {
   getCustomPhrases: () => wrapRpc("get_custom_phrases", () => backend.getCustomPhrases()),
   saveCustomPhrase: (w, c, wt) => wrapRpc("save_custom_phrase", () => backend.saveCustomPhrase(w, c, wt)),
   removeCustomPhrase: (w, c) => wrapRpc("remove_custom_phrase", () => backend.removeCustomPhrase(w, c)),
-  previewCandidates: (py, trad) => wrapRpc("preview_candidates", () => backend.previewCandidates(py, trad)),
+  previewCandidates: (py, trad, sc) => wrapRpc("preview_candidates", () => backend.previewCandidates(py, trad, sc)),
   getLicenses: () => wrapRpc("get_licenses", () => backend.getLicenses()),
   setSwipeConfig: (en, touch, pads, trail, enLex, traceRec) =>
     wrapRpc("set_swipe_config", () => backend.setSwipeConfig(en, touch, pads, trail, enLex, traceRec)),

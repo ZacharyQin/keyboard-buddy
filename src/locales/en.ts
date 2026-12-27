@@ -547,6 +547,20 @@ export const en = {
   spSwipeFollowDesc: "When off, tap uses Shuangpin while swipe uses Full Pinyin; when on, swipe 4+ keys along Shuangpin positions for 2+ character phrases without extra data",
   spSwipeModeTapSpSwipePy: "Tap Shuangpin · Swipe Full Pinyin",
   spSwipeModeAllSp: "Tap + Swipe Shuangpin",
+  spStageModeDrill: "Guided Drill",
+  spStageModeFree: "Free Typing",
+  spStageNextDrillBtn: "Next Phrase",
+  spStageSolvedFmt: "{count} Solved",
+  spStageDrillDone: "Phrase complete! Press Space or Next Phrase",
+  spStageStepInit: "1",
+  spStageStepFinal: "2",
+  spStageFreePlaceholder: "Tap keys on the 26-key mnemonic map below (or swipe across keys) to test live...",
+  spStageDrillPlaceholder: "Follow the highlighted initial & final keys below (or swipe across keys)...",
+  spStageSpaceCommit: "Space Commit",
+  spStageNextOnSpace: "Space Next",
+  spStageBackspace: "Backspace",
+  spStageClear: "Clear",
+  spStageSwipeTag: "Swipe",
 } as const;
 
 export type MessageKey = keyof typeof en;

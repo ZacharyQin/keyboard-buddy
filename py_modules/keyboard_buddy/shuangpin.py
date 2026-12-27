@@ -413,3 +413,37 @@ def synthesize_fallback_shuangpin_schema(
         flags=re.MULTILINE,
     )
     return text
+
+
+def all_workspace_schema_ids(base_default_schema: str, active_schema_id: str | None = None) -> list[str]:
+    """Ordered deduplicated list of all 5 workspace schemas (active first, then base + 4 Shuangpin schemas)."""
+    base = (base_default_schema or "rime_ice").strip() or "rime_ice"
+    ordered: list[str] = []
+    for candidate in (
+        (active_schema_id or "").strip(),
+        base,
+        *SHUANGPIN_RIME_SCHEMA_IDS.values(),
+    ):
+        if candidate and candidate not in ordered:
+            ordered.append(candidate)
+    return ordered
+
+
+def are_all_shuangpin_schemas_prebuilt(paths: KBPaths, base_default_schema: str) -> bool:
+    """True iff rime-user/build already contains compiled .prism.bin & .schema.yaml for base + all 4 Shuangpin schemas."""
+    build_dir = paths.rime_user_dir / "build"
+    default_yaml = build_dir / "default.yaml"
+    if not default_yaml.is_file():
+        return False
+    try:
+        default_text = default_yaml.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for sid in all_workspace_schema_ids(base_default_schema):
+        if sid not in default_text:
+            return False
+        if not (build_dir / f"{sid}.prism.bin").is_file():
+            return False
+        if not (build_dir / f"{sid}.schema.yaml").is_file():
+            return False
+    return True
