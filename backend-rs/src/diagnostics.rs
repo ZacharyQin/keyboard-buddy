@@ -194,6 +194,7 @@ pub fn build_whitelisted_diagnostic_report(
         .join(".config/systemd/user/ibus-gamescope.service.d/keyboard-buddy.conf")
         .is_file();
     let core_bin = plugin_dir.join("bin/keyboard-buddy-core").is_file()
+        || plugin_dir.join("ibus/keyboard-buddy-core").is_file()
         || paths.data_dir.join("ibus/keyboard-buddy-core").is_file();
     let sock_ready = paths.ibus_socket_file().exists();
     let ibus_addr_ok = resolve_ibus_address(paths).is_some();

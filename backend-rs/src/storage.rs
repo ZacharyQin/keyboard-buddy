@@ -7,6 +7,7 @@ use std::path::Path;
 fn is_active_swipe_cache_name(name: &str) -> bool {
     (name.starts_with("pinyin-ptrie-") && name.ends_with(".bin"))
         || (name.starts_with("rime-embedded-en-") && name.ends_with(".json"))
+        || (name.starts_with("pinyin-swipe-skeletons-") && name.ends_with(".json"))
 }
 
 fn walk_size_and_files(path: &Path) -> (u64, u64) {
