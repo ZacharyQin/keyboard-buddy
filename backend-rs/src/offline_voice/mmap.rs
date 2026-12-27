@@ -31,6 +31,9 @@ impl Mmap {
         if raw == libc::MAP_FAILED || raw.is_null() {
             return Err(format!("libc::mmap failed (len={len})"));
         }
+        unsafe {
+            let _ = libc::madvise(raw, len, libc::MADV_SEQUENTIAL);
+        }
         Ok(Self {
             ptr: raw as *mut u8,
             len,
@@ -50,7 +53,6 @@ impl Drop for Mmap {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.len > 0 {
             unsafe {
-                let _ = libc::madvise(self.ptr as *mut libc::c_void, self.len, libc::MADV_DONTNEED);
                 let _ = libc::munmap(self.ptr as *mut libc::c_void, self.len);
             }
             self.ptr = std::ptr::null_mut();

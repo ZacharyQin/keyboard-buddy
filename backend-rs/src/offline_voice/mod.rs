@@ -263,7 +263,7 @@ pub fn spawn_para_prewarm(
         trim_heap_memory();
         let baseline = current_rss_mb();
         let baseline_anon = current_anon_mb();
-        if let Ok(rec) = ParaRecognizer::load(&bundle_dir, 4) {
+        if let Ok(rec) = ParaRecognizer::load(&bundle_dir, 1) {
             if cancel_flag.load(Ordering::Relaxed) {
                 drop(rec);
                 trim_heap_memory();
@@ -454,7 +454,7 @@ pub fn execute_offline_5stage_pipeline(
             let base_anon = current_anon_mb();
             let c0 = process_cpu_time_ns();
             let t0 = Instant::now();
-            let rec = ParaRecognizer::load(bundle_dir, 4)?;
+            let rec = ParaRecognizer::load(bundle_dir, 1)?;
             (
                 base,
                 base_anon,
@@ -527,7 +527,7 @@ pub fn execute_offline_5stage_pipeline(
         std::thread::sleep(Duration::from_millis(85));
     }
 
-    let pool_threads = ncpus.clamp(1, 4);
+    let pool_threads = 1usize;
     let pool_guard = self::simd::enter_worker_pool(pool_threads);
 
     let rss_s4_0 = current_rss_mb();

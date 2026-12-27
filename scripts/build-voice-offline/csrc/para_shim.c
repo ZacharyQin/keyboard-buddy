@@ -643,7 +643,6 @@ void kb_para_destroy(KbParaHandle *h) {
         if (h->env) ORT_CALL(vt, ORT_SLOT_RELEASE_ENV, ort_release_t)(h->env);
     }
     if (h->ort_mmap && h->ort_mmap_len > 0) {
-        (void)madvise(h->ort_mmap, h->ort_mmap_len, MADV_DONTNEED);
         munmap(h->ort_mmap, h->ort_mmap_len);
     }
     free(h->neg_mean);

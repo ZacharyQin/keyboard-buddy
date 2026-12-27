@@ -1202,8 +1202,9 @@ fn shuangpin_codec_and_ptrie_mode_switch() {
 #[test]
 fn test_offline_voice_simd_and_worker_pool_parity() {
     use crate::offline_voice::simd::{
-        enter_worker_pool, exact_gelu, gelu_inplace, layer_norm_inplace, layer_norm_row_scalar,
-        qgemm_per_row, quantize_one_row, quantize_one_row_scalar, quantize_rows,
+        axpy_f32, enter_worker_pool, exact_gelu, gelu_inplace, layer_norm_inplace,
+        layer_norm_row_scalar, qgemm_per_row, quantize_one_row, quantize_one_row_scalar,
+        quantize_rows, softmax_norm_f32,
     };
 
     // 1. AVX2 vs scalar row quantization across odd & BERT dimensions
@@ -1273,4 +1274,33 @@ fn test_offline_voice_simd_and_worker_pool_parity() {
         .zip(ln_ref.iter())
         .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
     assert!(max_ln_err < 1e-5, "max_ln_err={max_ln_err}");
+
+    // 3. AVX2 softmax_norm_f32 & axpy_f32 parity across odd & 64-dim head lengths
+    for slen in [1usize, 7, 8, 15, 24, 33, 64, 67] {
+        let mut sc_simd: Vec<f32> = (0..slen).map(|i| ((i as f32) * 0.43 - 3.2).sin() * 6.5).collect();
+        let max_s = sc_simd.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sc_ref = sc_simd.clone();
+        let mut s_ref = 0.0f32;
+        for v in &mut sc_ref {
+            *v = (*v - max_s).exp();
+            s_ref += *v;
+        }
+        for v in &mut sc_ref {
+            *v /= s_ref;
+        }
+        softmax_norm_f32(&mut sc_simd, max_s);
+        for (a, b) in sc_simd.iter().zip(sc_ref.iter()) {
+            assert!((a - b).abs() < 1e-6, "softmax mismatch len={slen}: {a} vs {b}");
+        }
+
+        let mut dst_simd: Vec<f32> = (0..slen).map(|i| (i as f32) * 0.125 - 1.0).collect();
+        let mut dst_ref = dst_simd.clone();
+        axpy_f32(&mut dst_simd, 0.375, &sc_ref);
+        for (d, &s) in dst_ref.iter_mut().zip(sc_ref.iter()) {
+            *d += 0.375 * s;
+        }
+        for (a, b) in dst_simd.iter().zip(dst_ref.iter()) {
+            assert!((a - b).abs() < 1e-6, "axpy mismatch len={slen}: {a} vs {b}");
+        }
+    }
 }

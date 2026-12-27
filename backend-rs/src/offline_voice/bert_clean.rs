@@ -5,8 +5,9 @@
 //! - `firered_punc.aicb` (97.6 MiB lazy mmap): 12-layer INT8 BERT (`FireRedPunc`) for unpunctuated text
 
 use super::simd::{
-    dot_f32, dot_i8_1x1, enter_worker_pool, gelu_inplace, layer_norm_inplace as simd_layer_norm_inplace,
-    par_for, qgemm_per_row, quantize_one_row, quantize_rows,
+    QuantAct, axpy_f32, dot_f32, dot_i8_1x1, enter_worker_pool, gelu_inplace,
+    layer_norm_inplace as simd_layer_norm_inplace, par_for, qgemm_per_row, qgemm_per_row_into,
+    quantize_one_row, quantize_rows, quantize_rows_into, softmax_norm_f32,
 };
 use super::mmap::Mmap;
 use std::collections::{HashMap, HashSet};
@@ -59,7 +60,12 @@ pub struct Lexicon {
     off_prefix2: usize,
     off_homo2_groups: usize,
     off_homo2_items: usize,
-    vocab_index: HashMap<String, u16>,
+    vocab_size: usize,
+    off_vocab_offsets: usize,
+    off_vocab_blob: usize,
+    vocab_blob_len: usize,
+    vocab_slots: Vec<u16>,
+    vocab_mask: usize,
     pub cls_id: u16,
     pub sep_id: u16,
     pub mask_id: u16,
@@ -114,20 +120,30 @@ impl Lexicon {
             )
         };
         let v_blob = &mmap[off_vocab_blob..off_vocab_blob + vocab_blob_len];
-        let mut vocab_index = HashMap::with_capacity(vocab_size);
+        if vocab_size >= u16::MAX as usize {
+            return Err("AICL vocab_size exceeds u16::MAX - 1".into());
+        }
+        let cap = (vocab_size.saturating_mul(2)).next_power_of_two().max(64);
+        let vocab_mask = cap - 1;
+        let mut vocab_slots = vec![0u16; cap];
         for i in 0..vocab_size {
             let s = v_offs[i] as usize;
             let e = v_offs[i + 1] as usize;
-            if let Ok(tok) = std::str::from_utf8(&v_blob[s..e]) {
-                vocab_index.insert(tok.to_string(), i as u16);
+            let tok_bytes = &v_blob[s..e];
+            let mut slot = Self::hash_vocab_bytes(tok_bytes) & vocab_mask;
+            while vocab_slots[slot] != 0 {
+                let existing = (vocab_slots[slot] - 1) as usize;
+                let es = v_offs[existing] as usize;
+                let ee = v_offs[existing + 1] as usize;
+                if &v_blob[es..ee] == tok_bytes {
+                    break;
+                }
+                slot = (slot + 1) & vocab_mask;
             }
+            vocab_slots[slot] = (i as u16) + 1;
         }
-        let cls_id = *vocab_index.get("[CLS]").ok_or("missing [CLS]")?;
-        let sep_id = *vocab_index.get("[SEP]").ok_or("missing [SEP]")?;
-        let mask_id = *vocab_index.get("[MASK]").ok_or("missing [MASK]")?;
-        let unk_id = *vocab_index.get("[UNK]").ok_or("missing [UNK]")?;
 
-        Ok(Arc::new(Self {
+        let mut out_lex = Self {
             mmap,
             num_sounds,
             num_words,
@@ -141,25 +157,69 @@ impl Lexicon {
             off_prefix2,
             off_homo2_groups,
             off_homo2_items,
-            vocab_index,
-            cls_id,
-            sep_id,
-            mask_id,
-            unk_id,
-        }))
+            vocab_size,
+            off_vocab_offsets,
+            off_vocab_blob,
+            vocab_blob_len,
+            vocab_slots,
+            vocab_mask,
+            cls_id: 0,
+            sep_id: 0,
+            mask_id: 0,
+            unk_id: 0,
+        };
+        out_lex.cls_id = out_lex.lookup_vocab("[CLS]").ok_or("missing [CLS]")?;
+        out_lex.sep_id = out_lex.lookup_vocab("[SEP]").ok_or("missing [SEP]")?;
+        out_lex.mask_id = out_lex.lookup_vocab("[MASK]").ok_or("missing [MASK]")?;
+        out_lex.unk_id = out_lex.lookup_vocab("[UNK]").ok_or("missing [UNK]")?;
+
+        Ok(Arc::new(out_lex))
+    }
+
+    #[inline]
+    fn hash_vocab_bytes(bytes: &[u8]) -> usize {
+        let mut h = 0xcbf29ce484222325u64;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        (h ^ (h >> 32)) as usize
+    }
+
+    #[inline]
+    fn lookup_vocab(&self, tok_lower: &str) -> Option<u16> {
+        let needle = tok_lower.as_bytes();
+        let v_offs = unsafe {
+            std::slice::from_raw_parts(
+                self.mmap.as_ptr().add(self.off_vocab_offsets) as *const u32,
+                self.vocab_size + 1,
+            )
+        };
+        let v_blob = &self.mmap[self.off_vocab_blob..self.off_vocab_blob + self.vocab_blob_len];
+        let mut slot = Self::hash_vocab_bytes(needle) & self.vocab_mask;
+        loop {
+            let entry = self.vocab_slots[slot];
+            if entry == 0 {
+                return None;
+            }
+            let id = (entry - 1) as usize;
+            let s = v_offs[id] as usize;
+            let e = v_offs[id + 1] as usize;
+            if &v_blob[s..e] == needle {
+                return Some(id as u16);
+            }
+            slot = (slot + 1) & self.vocab_mask;
+        }
     }
 
     #[inline]
     pub fn token_id(&self, tok_lower: &str) -> u16 {
-        self.vocab_index
-            .get(tok_lower)
-            .copied()
-            .unwrap_or(self.unk_id)
+        self.lookup_vocab(tok_lower).unwrap_or(self.unk_id)
     }
 
     #[inline]
     pub fn contains_vocab(&self, tok_lower: &str) -> bool {
-        self.vocab_index.contains_key(tok_lower)
+        self.lookup_vocab(tok_lower).is_some()
     }
 
     #[inline]
@@ -501,7 +561,7 @@ impl BertModel {
     }
 
     #[inline]
-    fn linear(&self, act_q: &super::simd::QuantAct, ql: &QLinOff) -> Vec<f32> {
+    fn linear(&self, act_q: &QuantAct, ql: &QLinOff) -> Vec<f32> {
         qgemm_per_row(
             act_q,
             self.i8s(ql.w_off, ql.rows * ql.cols),
@@ -509,6 +569,18 @@ impl BertModel {
             self.f32s(ql.s_off, ql.rows),
             Some(self.f32s(ql.b_off, ql.rows)),
         )
+    }
+
+    #[inline]
+    fn linear_into(&self, act_q: &QuantAct, ql: &QLinOff, out: &mut Vec<f32>) {
+        qgemm_per_row_into(
+            act_q,
+            self.i8s(ql.w_off, ql.rows * ql.cols),
+            ql.rows,
+            self.f32s(ql.s_off, ql.rows),
+            Some(self.f32s(ql.b_off, ql.rows)),
+            out,
+        );
     }
 
     fn encode(&self, ids: &[u16]) -> Vec<f32> {
@@ -571,11 +643,19 @@ impl BertModel {
         }
 
         let mut attn = vec![0.0f32; total_rows * BERT_D];
+        let mut x_q = QuantAct::with_shape(total_rows, BERT_D);
+        let mut ff_q = QuantAct::with_shape(total_rows, BERT_FF);
+        let mut q = vec![0.0f32; total_rows * BERT_D];
+        let mut k = vec![0.0f32; total_rows * BERT_D];
+        let mut v = vec![0.0f32; total_rows * BERT_D];
+        let mut attn_proj = vec![0.0f32; total_rows * BERT_D];
+        let mut ff = vec![0.0f32; total_rows * BERT_FF];
+        let mut ff_out = vec![0.0f32; total_rows * BERT_D];
         for lyr in &self.layers {
-            let x_q = quantize_rows(&hidden, BERT_D);
-            let q = self.linear(&x_q, &lyr.wq);
-            let k = self.linear(&x_q, &lyr.wk);
-            let v = self.linear(&x_q, &lyr.wv);
+            quantize_rows_into(&hidden, BERT_D, &mut x_q);
+            self.linear_into(&x_q, &lyr.wq, &mut q);
+            self.linear_into(&x_q, &lyr.wk, &mut k);
+            self.linear_into(&x_q, &lyr.wv, &mut v);
 
             attn.fill(0.0);
             let compute_row = |scores: &mut Vec<f32>, (row_idx, dst_row): (usize, &mut [f32])| {
@@ -593,19 +673,11 @@ impl BertModel {
                             max_s = sc;
                         }
                     }
-                    let mut sum_exp = 0.0f32;
-                    for sc in sc_slice.iter_mut() {
-                        *sc = (*sc - max_s).exp();
-                        sum_exp += *sc;
-                    }
-                    let inv = 1.0 / sum_exp;
+                    softmax_norm_f32(sc_slice, max_s);
                     let out_h = &mut dst_row[ho..ho + BERT_HD];
-                    for (tj, &e) in sc_slice.iter().enumerate() {
-                        let a = e * inv;
+                    for (tj, &a) in sc_slice.iter().enumerate() {
                         let vh = &v[(w_start + tj) * BERT_D + ho..(w_start + tj) * BERT_D + ho + BERT_HD];
-                        for d in 0..BERT_HD {
-                            out_h[d] += a * vh[d];
-                        }
+                        axpy_f32(out_h, a, vh);
                     }
                 }
             };
@@ -637,22 +709,21 @@ impl BertModel {
                 }
             }
 
-            let attn_proj = self.linear(&quantize_rows(&attn, BERT_D), &lyr.wo);
-            for (d, &s) in hidden.iter_mut().zip(attn_proj.iter()) {
-                *d += s;
-            }
+            quantize_rows_into(&attn, BERT_D, &mut x_q);
+            self.linear_into(&x_q, &lyr.wo, &mut attn_proj);
+            axpy_f32(&mut hidden, 1.0, &attn_proj);
             layer_norm_inplace(
                 &mut hidden,
                 self.f32s(lyr.attn_ln_w, BERT_D),
                 self.f32s(lyr.attn_ln_b, BERT_D),
             );
 
-            let mut ff = self.linear(&quantize_rows(&hidden, BERT_D), &lyr.ff1);
+            quantize_rows_into(&hidden, BERT_D, &mut x_q);
+            self.linear_into(&x_q, &lyr.ff1, &mut ff);
             gelu_inplace(&mut ff);
-            let ff_out = self.linear(&quantize_rows(&ff, BERT_FF), &lyr.ff2);
-            for (d, &s) in hidden.iter_mut().zip(ff_out.iter()) {
-                *d += s;
-            }
+            quantize_rows_into(&ff, BERT_FF, &mut ff_q);
+            self.linear_into(&ff_q, &lyr.ff2, &mut ff_out);
+            axpy_f32(&mut hidden, 1.0, &ff_out);
             layer_norm_inplace(
                 &mut hidden,
                 self.f32s(lyr.out_ln_w, BERT_D),
@@ -909,26 +980,89 @@ impl SpeechCleaner {
         Some(loaded)
     }
 
-    fn build_window(&self, ids: &[u16], mask_tok_indices: &[usize], half_win: usize) -> (Vec<u16>, Vec<usize>) {
-        let max_inner = (2 * half_win + 1).min(ids.len());
-        let center = mask_tok_indices[0];
-        let start = center
-            .saturating_sub(half_win)
-            .min(ids.len().saturating_sub(max_inner));
-        let end = (start + max_inner).min(ids.len());
-        let mut win = Vec::with_capacity(end - start + 2);
-        win.push(self.lex.cls_id);
-        win.extend_from_slice(&ids[start..end]);
-        win.push(self.lex.sep_id);
-        let mut rels = Vec::with_capacity(mask_tok_indices.len());
-        for &ti in mask_tok_indices {
-            let rp = ti - start + 1;
-            if rp >= 1 && rp < win.len() - 1 {
-                win[rp] = self.lex.mask_id;
-            }
-            rels.push(rp);
+    /// Packs non-interfering mask queries (separated by >= 7 unmasked tokens within a <= 49-token span)
+    /// into shared BERT windows so a 20..45-token sentence does not re-encode duplicate context 8x.
+    fn score_packed_mask_items(
+        &self,
+        mlm: &BertModel,
+        ids: &[u16],
+        items: &[(Vec<usize>, Vec<Vec<u16>>)],
+    ) -> Vec<Vec<Vec<f32>>> {
+        if items.is_empty() {
+            return Vec::new();
         }
-        (win, rels)
+        struct PackGroup {
+            first_tok: usize,
+            last_tok: usize,
+            members: Vec<(usize, usize)>, // (orig_item_idx, mask_count)
+            mask_toks: Vec<usize>,
+            cand_lists: Vec<Vec<u16>>,
+        }
+        const MIN_UNMASKED_GAP: usize = 4;
+        const MAX_SPAN_DIST: usize = 22;
+        const CONTEXT_PAD: usize = 9;
+
+        let mut groups: Vec<PackGroup> = Vec::new();
+        for (item_idx, (toks, cands)) in items.iter().enumerate() {
+            let f_tok = toks[0];
+            let l_tok = *toks.last().unwrap();
+            let mut placed = false;
+            for g in &mut groups {
+                if f_tok >= g.last_tok + MIN_UNMASKED_GAP + 1
+                    && l_tok.saturating_sub(g.first_tok) <= MAX_SPAN_DIST
+                {
+                    g.last_tok = l_tok;
+                    g.members.push((item_idx, toks.len()));
+                    g.mask_toks.extend_from_slice(toks);
+                    g.cand_lists.extend(cands.iter().cloned());
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                groups.push(PackGroup {
+                    first_tok: f_tok,
+                    last_tok: l_tok,
+                    members: vec![(item_idx, toks.len())],
+                    mask_toks: toks.clone(),
+                    cand_lists: cands.clone(),
+                });
+            }
+        }
+
+        let mut batch_jobs: Vec<(Vec<u16>, Vec<usize>, Vec<Vec<u16>>)> =
+            Vec::with_capacity(groups.len());
+        for g in &groups {
+            let span_lo = g.first_tok.saturating_sub(CONTEXT_PAD);
+            let span_hi = (g.last_tok + CONTEXT_PAD + 1).min(ids.len());
+            let want_len = (span_hi - span_lo).max((2 * CONTEXT_PAD + 1).min(ids.len()));
+            let start = span_lo.min(ids.len().saturating_sub(want_len));
+            let end = (start + want_len).min(ids.len());
+            let mut win = Vec::with_capacity(end - start + 2);
+            win.push(self.lex.cls_id);
+            win.extend_from_slice(&ids[start..end]);
+            win.push(self.lex.sep_id);
+            let mut rels = Vec::with_capacity(g.mask_toks.len());
+            for &ti in &g.mask_toks {
+                let rp = ti - start + 1;
+                if rp >= 1 && rp < win.len() - 1 {
+                    win[rp] = self.lex.mask_id;
+                }
+                rels.push(rp);
+            }
+            batch_jobs.push((win, rels, g.cand_lists.clone()));
+        }
+
+        let group_scores = mlm.score_masked_batch(&batch_jobs);
+        let mut out: Vec<Vec<Vec<f32>>> = vec![Vec::new(); items.len()];
+        for (g, g_sc) in groups.into_iter().zip(group_scores.into_iter()) {
+            let mut cursor = 0usize;
+            for (orig_idx, m_cnt) in g.members {
+                out[orig_idx] = g_sc[cursor..cursor + m_cnt].to_vec();
+                cursor += m_cnt;
+            }
+        }
+        out
     }
 
     fn repair(&self, text: &str) -> String {
@@ -969,7 +1103,7 @@ impl SpeechCleaner {
         if !pending.is_empty() {
             let mut proposals: Vec<(f32, usize, usize, Vec<(f32, char)>)> = Vec::new();
             let mut p1_meta: Vec<(usize, bool, Vec<(u16, char)>)> = Vec::with_capacity(pending.len());
-            let mut p1_jobs: Vec<(Vec<u16>, Vec<usize>, Vec<Vec<u16>>)> = Vec::with_capacity(pending.len());
+            let mut p1_items: Vec<(Vec<usize>, Vec<Vec<u16>>)> = Vec::with_capacity(pending.len());
             for &(ti, is_adj) in &pending {
                 let old_ch = tokens[ti].single_char.unwrap();
                 let mut cand_buf = Vec::new();
@@ -982,12 +1116,11 @@ impl SpeechCleaner {
                 for &(vid, _) in &cand_buf {
                     query_vids.push(vid);
                 }
-                let (win, rels) = self.build_window(&ids, &[ti], 15);
-                p1_jobs.push((win, rels, vec![query_vids]));
+                p1_items.push((vec![ti], vec![query_vids]));
                 p1_meta.push((ti, is_adj, cand_buf));
             }
             let Some(mlm_arc) = self.mlm.lock().ok().and_then(|g| g.clone()) else { return text.to_string(); };
-            let p1_scores = mlm_arc.score_masked_batch(&p1_jobs);
+            let p1_scores = self.score_packed_mask_items(&mlm_arc, &ids, &p1_items);
             for ((ti, is_adj, cand_buf), scores_vec) in p1_meta.into_iter().zip(p1_scores.into_iter()) {
                 let thresh = if is_adj { 2.6f32 } else { 3.8f32 };
                 let scores = &scores_vec[0];
@@ -1065,17 +1198,16 @@ impl SpeechCleaner {
             p += matched_len.max(1);
         }
 
-        let p2_jobs: Vec<(Vec<u16>, Vec<usize>, Vec<Vec<u16>>)> = span_jobs
+        let p2_items: Vec<(Vec<usize>, Vec<Vec<u16>>)> = span_jobs
             .iter()
             .map(|&(_, _, _, alts, t0, t1)| {
                 let v0_list: Vec<u16> = alts.iter().map(|a| a[2]).collect();
                 let v1_list: Vec<u16> = alts.iter().map(|a| a[3]).collect();
-                let (win, rels) = self.build_window(&ids, &[t0, t1], 15);
-                (win, rels, vec![v0_list, v1_list])
+                (vec![t0, t1], vec![v0_list, v1_list])
             })
             .collect();
         let Some(mlm_arc2) = self.mlm.lock().ok().and_then(|g| g.clone()) else { return chars.into_iter().collect(); };
-        let p2_scores = mlm_arc2.score_masked_batch(&p2_jobs);
+        let p2_scores = self.score_packed_mask_items(&mlm_arc2, &ids, &p2_items);
 
         for ((pos, c0_old, c1_old, alts, _, _), sc) in span_jobs.into_iter().zip(p2_scores.into_iter()) {
             let (s0, s1) = (&sc[0], &sc[1]);
@@ -1269,7 +1401,7 @@ impl SpeechCleaner {
     }
 
     pub fn repair_stage4(&self, text: &str) -> String {
-        let _pool = enter_worker_pool(4);
+        let _pool = enter_worker_pool(1);
         self.repair(text)
     }
 
@@ -1277,7 +1409,7 @@ impl SpeechCleaner {
         if !restore_punc {
             return strip_copular_echo(repaired).trim().to_string();
         }
-        let _pool = enter_worker_pool(4);
+        let _pool = enter_worker_pool(1);
         let seeded = self.restore_punc_if_missing(repaired);
         let puncted = punctuate_rules(&seeded);
         strip_copular_echo(&puncted)

@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
@@ -25,6 +25,8 @@ struct PoolControl {
 
 struct InnerPool {
     n_helpers: usize,
+    atomic_gen: AtomicUsize,
+    atomic_shutdown: AtomicBool,
     next_idx: AtomicUsize,
     done_helpers: AtomicUsize,
     ctrl: Mutex<PoolControl>,
@@ -34,25 +36,24 @@ struct InnerPool {
 
 impl InnerPool {
     fn helper_loop(&self) {
+        // Yield scheduling priority to foreground 3D games on Steam Deck
+        unsafe {
+            let _ = libc::nice(10);
+        }
         let mut seen_gen = 0usize;
         loop {
             let mut spin = 0u32;
-            let (cur_gen, count, fn_ptr, ctx) = loop {
-                if spin < 512 {
-                    spin += 1;
-                    std::hint::spin_loop();
-                    if let Ok(g) = self.ctrl.try_lock() {
-                        if g.shutdown {
-                            return;
-                        }
-                        if g.generation != seen_gen {
-                            let snap = (g.generation, g.count, g.fn_ptr, g.ctx);
-                            drop(g);
-                            break snap;
-                        }
-                    }
-                    continue;
+            while spin < 16 {
+                if self.atomic_shutdown.load(Ordering::Acquire) {
+                    return;
                 }
+                if self.atomic_gen.load(Ordering::Acquire) != seen_gen {
+                    break;
+                }
+                spin += 1;
+                std::hint::spin_loop();
+            }
+            let (cur_gen, count, fn_ptr, ctx) = {
                 let mut g = match self.ctrl.lock() {
                     Ok(guard) => guard,
                     Err(p) => p.into_inner(),
@@ -66,9 +67,7 @@ impl InnerPool {
                 if g.shutdown {
                     return;
                 }
-                let snap = (g.generation, g.count, g.fn_ptr, g.ctx);
-                drop(g);
-                break snap;
+                (g.generation, g.count, g.fn_ptr, g.ctx)
             };
 
             seen_gen = cur_gen;
@@ -113,6 +112,7 @@ impl Drop for PoolScopeGuard {
                 };
                 g.shutdown = true;
                 g.fn_ptr = None;
+                inner.atomic_shutdown.store(true, Ordering::Release);
                 inner.wake_cv.notify_all();
             }
             for h in handles {
@@ -132,6 +132,8 @@ pub fn enter_worker_pool(total_threads: usize) -> PoolScopeGuard {
     }
     let inner = Arc::new(InnerPool {
         n_helpers,
+        atomic_gen: AtomicUsize::new(0),
+        atomic_shutdown: AtomicBool::new(false),
         next_idx: AtomicUsize::new(0),
         done_helpers: AtomicUsize::new(0),
         ctrl: Mutex::new(PoolControl {
@@ -158,6 +160,7 @@ pub fn enter_worker_pool(total_threads: usize) -> PoolScopeGuard {
     if handles.len() != n_helpers {
         if let Ok(mut g) = inner.ctrl.lock() {
             g.shutdown = true;
+            inner.atomic_shutdown.store(true, Ordering::Release);
             inner.wake_cv.notify_all();
         }
         for h in handles {
@@ -205,7 +208,9 @@ where
         g.count = count;
         g.fn_ptr = Some(trampoline::<F>);
         g.ctx = (&f as *const F) as usize;
-        g.generation = g.generation.wrapping_add(1);
+        let next_gen = g.generation.wrapping_add(1);
+        g.generation = next_gen;
+        pool.atomic_gen.store(next_gen, Ordering::Release);
         pool.wake_cv.notify_all();
     }
 
@@ -223,7 +228,7 @@ where
 
     let mut spin = 0u32;
     while pool.done_helpers.load(Ordering::Acquire) < pool.n_helpers {
-        if spin < 512 {
+        if spin < 16 {
             spin += 1;
             std::hint::spin_loop();
         } else {
@@ -270,13 +275,28 @@ pub struct QuantAct {
     pub cols: usize,
 }
 
-pub fn quantize_rows(x: &[f32], cols: usize) -> QuantAct {
+impl QuantAct {
+    pub fn with_shape(rows: usize, cols: usize) -> Self {
+        Self {
+            data: vec![0i8; rows * cols],
+            row_scales: vec![0.0f32; rows],
+            cols,
+        }
+    }
+}
+
+pub fn quantize_rows_into(x: &[f32], cols: usize, out: &mut QuantAct) {
     let rows = x.len() / cols;
-    let mut data = vec![0i8; rows * cols];
-    let mut row_scales = vec![0.0f32; rows];
+    out.cols = cols;
+    if out.data.len() != rows * cols {
+        out.data.resize(rows * cols, 0);
+    }
+    if out.row_scales.len() != rows {
+        out.row_scales.resize(rows, 0.0);
+    }
     if rows >= 16 {
-        let d_ptr = SendMutBytePtr(data.as_mut_ptr() as *mut u8);
-        let s_ptr = SendMutBytePtr(row_scales.as_mut_ptr() as *mut u8);
+        let d_ptr = SendMutBytePtr(out.data.as_mut_ptr() as *mut u8);
+        let s_ptr = SendMutBytePtr(out.row_scales.as_mut_ptr() as *mut u8);
         const CHUNK: usize = 8;
         let n_chunks = rows.div_ceil(CHUNK);
         par_for(n_chunks, |ci| {
@@ -297,16 +317,18 @@ pub fn quantize_rows(x: &[f32], cols: usize) -> QuantAct {
         for r in 0..rows {
             quantize_one_row(
                 &x[r * cols..(r + 1) * cols],
-                &mut data[r * cols..(r + 1) * cols],
-                &mut row_scales[r],
+                &mut out.data[r * cols..(r + 1) * cols],
+                &mut out.row_scales[r],
             );
         }
     }
-    QuantAct {
-        data,
-        row_scales,
-        cols,
-    }
+}
+
+pub fn quantize_rows(x: &[f32], cols: usize) -> QuantAct {
+    let rows = x.len() / cols;
+    let mut out = QuantAct::with_shape(rows, cols);
+    quantize_rows_into(x, cols, &mut out);
+    out
 }
 
 #[inline]
@@ -474,6 +496,47 @@ fn has_simd_f32() -> bool {
     *FLAG.get_or_init(|| {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
     })
+}
+
+/// Computes `dst[i] += scale * src[i]` using AVX2 FMA when available.
+#[inline]
+pub fn axpy_f32(dst: &mut [f32], scale: f32, src: &[f32]) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_simd_f32() {
+            unsafe {
+                x86_impl::axpy_f32_avx2(dst, scale, src);
+            }
+            return;
+        }
+    }
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += scale * s;
+    }
+}
+
+/// Computes `scores[i] = exp(scores[i] - max_s)` and normalizes `scores` in-place so `sum == 1.0`.
+#[inline]
+pub fn softmax_norm_f32(scores: &mut [f32], max_s: f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_simd_f32() {
+            unsafe {
+                x86_impl::softmax_norm_avx2(scores, max_s);
+            }
+            return;
+        }
+    }
+    let mut sum = 0.0f32;
+    for sc in scores.iter_mut() {
+        *sc = (*sc - max_s).exp();
+        sum += *sc;
+    }
+    let inv = 1.0 / sum;
+    for sc in scores.iter_mut() {
+        *sc *= inv;
+    }
 }
 
 #[inline]
@@ -719,6 +782,94 @@ mod x86_impl {
         let sums = _mm_add_ps(s128, shuf);
         let shuf2 = _mm_movehl_ps(shuf, sums);
         _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn axpy_f32_avx2(dst: &mut [f32], scale: f32, src: &[f32]) {
+        let n = dst.len();
+        let dp = dst.as_mut_ptr();
+        let sp = src.as_ptr();
+        let sv = _mm256_set1_ps(scale);
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let d0 = _mm256_loadu_ps(dp.add(i));
+            let d1 = _mm256_loadu_ps(dp.add(i + 8));
+            _mm256_storeu_ps(dp.add(i), _mm256_fmadd_ps(sv, _mm256_loadu_ps(sp.add(i)), d0));
+            _mm256_storeu_ps(dp.add(i + 8), _mm256_fmadd_ps(sv, _mm256_loadu_ps(sp.add(i + 8)), d1));
+            i += 16;
+        }
+        while i + 8 <= n {
+            let d0 = _mm256_loadu_ps(dp.add(i));
+            _mm256_storeu_ps(dp.add(i), _mm256_fmadd_ps(sv, _mm256_loadu_ps(sp.add(i)), d0));
+            i += 8;
+        }
+        while i < n {
+            *dp.add(i) += scale * (*sp.add(i));
+            i += 1;
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn softmax_norm_avx2(scores: &mut [f32], max_s: f32) {
+        let n = scores.len();
+        let p = scores.as_mut_ptr();
+        let max_v = _mm256_set1_ps(max_s);
+        let exp_lo = _mm256_set1_ps(-87.33654475f32);
+        let half = _mm256_set1_ps(0.5f32);
+        let one = _mm256_set1_ps(1.0f32);
+        let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+        let ln2_hi = _mm256_set1_ps(0.693359375f32);
+        let ln2_lo = _mm256_set1_ps(-2.12194440e-4f32);
+        let ep0 = _mm256_set1_ps(1.9875691500e-4f32);
+        let ep1 = _mm256_set1_ps(1.3981999507e-3f32);
+        let ep2 = _mm256_set1_ps(8.3334519073e-3f32);
+        let ep3 = _mm256_set1_ps(4.1665795894e-2f32);
+        let ep4 = _mm256_set1_ps(1.6666665459e-1f32);
+        let ep5 = _mm256_set1_ps(5.0000001201e-1f32);
+        let bias127 = _mm256_set1_epi32(0x7f);
+
+        let mut vsum = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let u = _mm256_max_ps(_mm256_sub_ps(_mm256_loadu_ps(p.add(i)), max_v), exp_lo);
+            let fx = _mm256_floor_ps(_mm256_fmadd_ps(u, log2e, half));
+            let r = _mm256_fnmadd_ps(fx, ln2_lo, _mm256_fnmadd_ps(fx, ln2_hi, u));
+            let r2 = _mm256_mul_ps(r, r);
+            let mut ep = _mm256_fmadd_ps(ep0, r, ep1);
+            ep = _mm256_fmadd_ps(ep, r, ep2);
+            ep = _mm256_fmadd_ps(ep, r, ep3);
+            ep = _mm256_fmadd_ps(ep, r, ep4);
+            ep = _mm256_fmadd_ps(ep, r, ep5);
+            let y_exp = _mm256_add_ps(_mm256_fmadd_ps(ep, r2, r), one);
+            let pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(
+                _mm256_add_epi32(_mm256_cvtps_epi32(fx), bias127),
+                23,
+            ));
+            let e = _mm256_mul_ps(y_exp, pow2n);
+            _mm256_storeu_ps(p.add(i), e);
+            vsum = _mm256_add_ps(vsum, e);
+            i += 8;
+        }
+        let mut sum = hsum256_ps(vsum);
+        while i < n {
+            let e = (*p.add(i) - max_s).exp();
+            *p.add(i) = e;
+            sum += e;
+            i += 1;
+        }
+        let inv = 1.0 / sum;
+        let inv_v = _mm256_set1_ps(inv);
+        let mut j = 0usize;
+        while j + 8 <= n {
+            _mm256_storeu_ps(p.add(j), _mm256_mul_ps(_mm256_loadu_ps(p.add(j)), inv_v));
+            j += 8;
+        }
+        while j < n {
+            *p.add(j) *= inv;
+            j += 1;
+        }
     }
 
     #[inline]
@@ -1068,7 +1219,9 @@ unsafe impl Send for SendMutPtr {}
 unsafe impl Sync for SendMutPtr {}
 
 pub fn qgemm(x: &QuantAct, w: &[i8], out_n: usize, w_scale: f32, bias: Option<&[f32]>) -> Vec<f32> {
-    qgemm_inner(x, w, out_n, ScaleKind::Scalar(w_scale), bias)
+    let mut out = vec![0.0f32; x.row_scales.len() * out_n];
+    qgemm_inner_into(x, w, out_n, ScaleKind::Scalar(w_scale), bias, &mut out);
+    out
 }
 
 pub fn qgemm_per_row(
@@ -1078,7 +1231,24 @@ pub fn qgemm_per_row(
     row_scales: &[f32],
     bias: Option<&[f32]>,
 ) -> Vec<f32> {
-    qgemm_inner(x, w, out_n, ScaleKind::PerRow(row_scales), bias)
+    let mut out = vec![0.0f32; x.row_scales.len() * out_n];
+    qgemm_inner_into(x, w, out_n, ScaleKind::PerRow(row_scales), bias, &mut out);
+    out
+}
+
+pub fn qgemm_per_row_into(
+    x: &QuantAct,
+    w: &[i8],
+    out_n: usize,
+    row_scales: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut Vec<f32>,
+) {
+    let need = x.row_scales.len() * out_n;
+    if out.len() != need {
+        out.resize(need, 0.0);
+    }
+    qgemm_inner_into(x, w, out_n, ScaleKind::PerRow(row_scales), bias, out);
 }
 
 #[derive(Clone, Copy)]
@@ -1097,19 +1267,20 @@ impl<'a> ScaleKind<'a> {
     }
 }
 
-fn qgemm_inner(
+fn qgemm_inner_into(
     x: &QuantAct,
     w: &[i8],
     out_n: usize,
     w_scale: ScaleKind<'_>,
     bias: Option<&[f32]>,
-) -> Vec<f32> {
+    out: &mut [f32],
+) {
     let k = x.cols;
     let rows_t = x.row_scales.len();
     debug_assert_eq!(w.len(), out_n * k);
-    let mut out = vec![0.0f32; rows_t * out_n];
+    debug_assert_eq!(out.len(), rows_t * out_n);
     if rows_t == 0 || out_n == 0 {
-        return out;
+        return;
     }
     let simd = has_simd_i8();
     let base_ptr = SendMutPtr(out.as_mut_ptr());
@@ -1167,5 +1338,4 @@ fn qgemm_inner(
             run_job(j);
         }
     }
-    out
 }
