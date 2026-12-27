@@ -2,7 +2,6 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/kb_swipe_ctc.c");
     println!("cargo:rerun-if-changed=csrc/kb_ptrie.c");
     println!("cargo:rerun-if-changed=csrc/para_shim.c");
-    println!("cargo:rerun-if-changed=csrc/c-api.h");
     cc::Build::new()
         .file("csrc/kb_swipe_ctc.c")
         .file("csrc/kb_ptrie.c")

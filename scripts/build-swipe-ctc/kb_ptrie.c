@@ -1,4 +1,13 @@
 /*
+ * Copyright (c) 2026, ZacharyQin
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted under the terms of the BSD 3-Clause License;
+ * see the LICENSE file in the repository root for full terms.
+ */
+
+/*
  * Keyboard Buddy — Syllable-Factorized Full-Dictionary Mandarin Phrase Trie & CTC Beam Decoder
  *
  * Indexes 100% of 2..6-syllable phrases across active Rime dictionaries (base, ext, others,

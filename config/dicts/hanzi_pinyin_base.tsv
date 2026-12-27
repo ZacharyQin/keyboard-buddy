@@ -1,5 +1,9 @@
-# Primary Mandarin syllable readings for Table of General Standard Chinese Characters (8105 chars)
-# Derived from Chinese Wiktionary (CC-BY-SA-4.0)
+# Primary Mandarin syllable readings for Table of General Standard Chinese Characters (8,105 chars)
+# Source: Chinese Wiktionary (https://zh.wiktionary.org/ | https://dumps.wikimedia.org/zhwiktionary/)
+# License: CC-BY-SA-4.0 (https://creativecommons.org/licenses/by-sa/4.0/; full text in licenses/CC-BY-SA-4.0.txt)
+# Modifications: Filtered to the 8,105 General Standard Chinese Characters, extracted primary single-syllable
+#   Mandarin Pinyin readings with tone marks stripped and ü normalized to v, grouped as syllable<TAB>characters.
+# Scope: CC-BY-SA-4.0 applies solely to this standalone TSV data file; Keyboard Buddy plugin code is BSD-3-Clause.
 a	吖啊锕阿
 ai	叆哀哎唉嗌嗳埃嫒挨暧毐爱瑷癌皑矮砹碍艾蔼锿隘霭
 an	俺唵垵埯安岸庵按揞暗案桉氨犴盦胺谙铵鞍鹌黯

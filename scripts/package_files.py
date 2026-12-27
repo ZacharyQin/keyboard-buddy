@@ -18,6 +18,9 @@ import zipfile
 
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 ZIP_TIME = (2020, 1, 1, 0, 0, 0)
+API_PREFIX = "third-party/decky-api/"
+DECKY_API_VERSION = "1.1.3"
+CODE_EXTENSIONS = {".ts", ".tsx", ".js", ".mjs", ".cjs", ".json", ".css"}
 RUNTIME_FILES = (
     "plugin.json",
     "package.json",
@@ -53,6 +56,9 @@ def read_rules(root: Path) -> tuple[list[str], list[str]]:
 
 def matches_rule(name: str, rule: str) -> bool:
     normalized = name.replace("\\", "/").strip("/")
+    if not normalized:
+        return False
+    parts = normalized.split("/")
     candidates = [rule]
     if rule.startswith("**/"):
         candidates.append(rule[3:])
@@ -61,11 +67,23 @@ def matches_rule(name: str, rule: str) -> bool:
             return True
         if cand.endswith("/**"):
             stem = cand[:-3].rstrip("/")
-            if normalized == stem or normalized.startswith(stem + "/") or f"/{stem}/" in f"/{normalized}/":
-                return True
+            if "/" not in stem:
+                if any(fnmatch.fnmatchcase(part, stem) for part in parts):
+                    return True
+            else:
+                if fnmatch.fnmatchcase(normalized, stem) or fnmatch.fnmatchcase(normalized, stem + "/*"):
+                    return True
+                stem_parts = stem.split("/")
+                if len(parts) >= len(stem_parts):
+                    for idx in range(len(parts) - len(stem_parts) + 1):
+                        if all(
+                            fnmatch.fnmatchcase(parts[idx + off], stem_parts[off])
+                            for off in range(len(stem_parts))
+                        ):
+                            return True
         if cand.endswith("/"):
             stem = cand.rstrip("/")
-            if normalized == stem or normalized.startswith(stem + "/"):
+            if fnmatch.fnmatchcase(normalized, stem) or fnmatch.fnmatchcase(normalized, stem + "/*"):
                 return True
     return False
 
@@ -130,7 +148,67 @@ def tree_files(root: Path, directory: str, rules: list[str]) -> list[Path]:
 
 
 def source_files(root: Path, global_rules: list[str]) -> list[Path]:
-    return _walk_non_excluded(root, root, global_rules + ["dist/**", "bin/**"])
+    return _walk_non_excluded(root, root, global_rules + ["dist/**", "bin/**", "third-party/**"])
+
+
+def resolve_decky_api_dir(root: Path, explicit_api: Path | None = None) -> Path:
+    candidates: list[Path] = []
+    if explicit_api is not None:
+        candidates.append(explicit_api)
+    candidates.append(root / "node_modules" / "@decky" / "api")
+    candidates.append(root / "third-party" / "decky-api")
+    for cand in candidates:
+        if cand.exists():
+            api = cand.resolve()
+            pkg_file = api / "package.json"
+            if pkg_file.is_file():
+                pkg = json.loads(pkg_file.read_text(encoding="utf-8"))
+                if pkg.get("name") != "@decky/api" or pkg.get("version") != DECKY_API_VERSION:
+                    raise ValueError(
+                        f"Expected @decky/api@{DECKY_API_VERSION}, got {pkg.get('name')}@{pkg.get('version')}"
+                    )
+                if not str(pkg.get("license") or "").startswith("LGPL"):
+                    raise ValueError(f"Unexpected @decky/api license: {pkg.get('license')!r}")
+                return api
+    raise FileNotFoundError(
+        "Missing @decky/api@1.1.3 LGPL-2.1 source directory (checked node_modules/@decky/api and third-party/decky-api)"
+    )
+
+
+def api_source_entries(root: Path, api_dir: Path, global_rules: list[str]) -> list[tuple[str, Path]]:
+    api = api_dir.resolve()
+    candidates: list[Path] = [api / name for name in ("package.json", "LICENSE", "README.md")]
+    for sub in ("src", "dist"):
+        sub_dir = api / sub
+        if sub_dir.is_dir():
+            for p in sorted(sub_dir.rglob("*")):
+                if p.is_file() and p.suffix in CODE_EXTENSIONS:
+                    candidates.append(p)
+    entries: list[tuple[str, Path]] = []
+    for path in sorted(set(candidates)):
+        if path.is_symlink() or not path.resolve().is_relative_to(api) or not path.is_file():
+            raise ValueError(f"Invalid Decky API source input: {path}")
+        rel = path.relative_to(api).as_posix()
+        arc_name = API_PREFIX + rel
+        if excluded(arc_name, global_rules):
+            continue
+        entries.append((arc_name, path))
+
+    tsconfig_src = (
+        api / "tsconfig.json"
+        if (api / "tsconfig.json").is_file() and not (api / "tsconfig.json").is_symlink()
+        else required(root, "licenses/decky-api-tsconfig.json", global_rules)
+    )
+    entries.append((API_PREFIX + "tsconfig.json", tsconfig_src))
+
+    names = {arc_name for arc_name, _ in entries}
+    required_api = {
+        API_PREFIX + name
+        for name in ("package.json", "LICENSE", "README.md", "tsconfig.json", "src/index.ts", "dist/index.js")
+    }
+    if not required_api.issubset(names):
+        raise ValueError(f"Missing required @decky/api LGPL rebuild inputs: {sorted(required_api - names)}")
+    return entries
 
 
 def validate_metadata(root: Path) -> tuple[str, dict]:
@@ -153,12 +231,11 @@ def archive_member_name(path: Path, root: Path, runtime: bool) -> str:
     return f"keyboard-buddy/{relative}" if runtime else relative
 
 
-def zip_bytes(paths: list[Path], root: Path, runtime: bool) -> bytes:
+def zip_entries_bytes(entries: list[tuple[str, Path]], executable_names: frozenset[str] = frozenset()) -> bytes:
     content = io.BytesIO()
     with zipfile.ZipFile(content, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         members: set[str] = set()
-        for path in sorted(paths, key=lambda item: archive_member_name(item, root, runtime)):
-            name = archive_member_name(path, root, runtime)
+        for name, path in sorted(entries, key=lambda item: item[0]):
             if name in members or ".." in PurePosixPath(name).parts or PurePosixPath(name).is_absolute():
                 raise ValueError(f"unsafe or duplicate archive member: {name}")
             members.add(name)
@@ -166,11 +243,24 @@ def zip_bytes(paths: list[Path], root: Path, runtime: bool) -> bytes:
             info = zipfile.ZipInfo(name, ZIP_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.create_system = 3
-            rel_posix = path.relative_to(root).as_posix()
-            mode_bits = 0o100755 if (runtime and rel_posix in EXECUTABLE_RUNTIME_MEMBERS) else 0o100644
+            mode_bits = 0o100755 if name in executable_names else 0o100644
             info.external_attr = mode_bits << 16
             archive.writestr(info, payload)
     return content.getvalue()
+
+
+def zip_bytes(paths: list[Path], root: Path, runtime: bool) -> bytes:
+    entries = [(archive_member_name(path, root, runtime), path) for path in paths]
+    exec_names = frozenset(f"keyboard-buddy/{m}" for m in EXECUTABLE_RUNTIME_MEMBERS) if runtime else frozenset()
+    return zip_entries_bytes(entries, exec_names)
+
+
+def build_source_zip_bytes(root: Path, explicit_api: Path | None = None) -> bytes:
+    global_rules, _runtime_rules = read_rules(root)
+    own_entries = [(p.relative_to(root).as_posix(), p) for p in source_files(root, global_rules)]
+    api_dir = resolve_decky_api_dir(root, explicit_api)
+    api_entries = api_source_entries(root, api_dir, global_rules)
+    return zip_entries_bytes(own_entries + api_entries)
 
 
 def validate_runtime_payload(paths: list[Path], root: Path) -> None:
@@ -221,7 +311,7 @@ def package(root: Path, output: Path | None = None, ref: str = "") -> tuple[Path
         raise ValueError(f"runtime archive contains non-whitelisted input: {unexpected}")
     validate_runtime_payload(paths, root)
     runtime_bytes = zip_bytes(paths, root, runtime=True)
-    source_bytes = zip_bytes(source_files(root, global_rules), root, runtime=False)
+    source_bytes = build_source_zip_bytes(root)
     out = output or root / "dist" / f"keyboard-buddy-{version}.zip"
     source = out.parent / f"keyboard-buddy-{version}-sources.zip"
     if out.resolve() == source.resolve():

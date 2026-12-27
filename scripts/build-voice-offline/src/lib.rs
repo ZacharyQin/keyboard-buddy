@@ -63,7 +63,11 @@ impl KbOfflineVoice {
         let ort_so = bundle_dir.join("libonnxruntime.so");
         let sherpa_so = bundle_dir.join("libsherpa-onnx-c-api.so");
 
-        let para_model = if bundle_dir.join("paraformer/model.int8.onnx").is_file() {
+        let para_model = if bundle_dir.join("paraformer/model.int8.ort").is_file() {
+            bundle_dir.join("paraformer/model.int8.ort")
+        } else if bundle_dir.join("model.int8.ort").is_file() {
+            bundle_dir.join("model.int8.ort")
+        } else if bundle_dir.join("paraformer/model.int8.onnx").is_file() {
             bundle_dir.join("paraformer/model.int8.onnx")
         } else {
             bundle_dir.join("model.int8.onnx")
@@ -74,7 +78,7 @@ impl KbOfflineVoice {
             bundle_dir.join("tokens.txt")
         };
 
-        for req in [&vad_path, &lex_path, &mlm_path, &ort_so, &sherpa_so, &para_model, &para_tokens] {
+        for req in [&vad_path, &lex_path, &mlm_path, &ort_so, &para_model, &para_tokens] {
             if !req.is_file() {
                 return Err(format!("Missing offline voice asset: {}", req.display()));
             }
@@ -85,7 +89,11 @@ impl KbOfflineVoice {
         let cleaner = SpeechCleaner::load(&lex_path, &mlm_path, punc_opt, threads)?;
 
         let c_ort = cstring_path(&ort_so)?;
-        let c_sherpa = cstring_path(&sherpa_so)?;
+        let c_sherpa = if sherpa_so.is_file() {
+            cstring_path(&sherpa_so)?
+        } else {
+            CString::new("").unwrap()
+        };
         let c_model = cstring_path(&para_model)?;
         let c_tokens = cstring_path(&para_tokens)?;
 
@@ -355,26 +363,185 @@ pub extern "C" fn kb_offline_voice_self_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    fn unique_tmp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
-    fn verify_pipeline_cleaning() {
-        let bdir = Path::new("/tmp/kb-voice-offline-bundle");
-        if !bdir.is_dir() {
-            return;
+    fn load_v2_ort_layout_reaches_exact_stage_header_parsers_without_sherpa_or_onnx() {
+        let tmp = unique_tmp_dir("kb-voice-v2-stage-parse");
+        std::fs::create_dir_all(tmp.join("paraformer")).unwrap();
+        for rel in [
+            "firered_stream_vad.aicv",
+            "lexicon.aicl",
+            "bert_mlm.aicb",
+            "libonnxruntime.so",
+            "paraformer/model.int8.ort",
+            "paraformer/tokens.txt",
+        ] {
+            std::fs::write(tmp.join(rel), b"stub").unwrap();
         }
-        let eng = KbOfflineVoice::load(bdir, 2).expect("load bundle");
-        let probes = [
-            "在 s i m d a c k 上测试离线语音撰写的推里延迟怎么打开 w i f",
-            "我们需要先步数一下这个 r a s t 插件并检查内寸占用",
-            "请把这个 a p i 密钥填到配制文件里测试 i p v 六连接",
-            "按住空格键移动光彪或者长按说话键开始收音",
+        // 1. Neither libsherpa-onnx-c-api.so nor any .onnx exists; load() must pass file-presence
+        //    checks and fail specifically at Stage-1 FireRedVadModel::load ("Invalid AICV header").
+        let err1 = KbOfflineVoice::load(&tmp, 1)
+            .err()
+            .expect("corrupted AICV stub must fail at AICV header validation");
+        assert_eq!(
+            err1, "Invalid AICV header",
+            "Expected exact Stage-1 AICV header parse error, got: {err1}"
+        );
+
+        // 2. Removing paraformer/model.int8.ort when no .onnx exists must specifically report model.int8.onnx fallback missing,
+        //    whereas restoring paraformer/model.int8.ort immediately satisfies the model presence check.
+        std::fs::remove_file(tmp.join("paraformer/model.int8.ort")).unwrap();
+        let err_missing_ort = KbOfflineVoice::load(&tmp, 1)
+            .err()
+            .expect("removing .ort with no .onnx must fail presence check");
+        assert!(
+            err_missing_ort.starts_with("Missing offline voice asset:") && err_missing_ort.ends_with("model.int8.onnx"),
+            "Unexpected missing-model error: {err_missing_ort}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn resolve_real_v2_archive() -> Option<PathBuf> {
+        for env_key in ["KB_VOICE_V2_ARCHIVE", "KB_VOICE_ARTIFACTS_DIR", "KB_CDN_ARTIFACTS_DIR"] {
+            if let Ok(val) = std::env::var(env_key) {
+                let p = PathBuf::from(val.trim());
+                if p.is_file() {
+                    return Some(p);
+                }
+                let cand = p.join("voice-zh-offline-linux-x86_64-v2.tar.zst");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        for fixed in [
+            "/tmp/keyboard-buddy-cdn-artifacts/voice-zh-offline-linux-x86_64-v2.tar.zst",
+            "/tmp/kb-voice-offline-out/voice-zh-offline-linux-x86_64-v2.tar.zst",
+        ] {
+            let p = PathBuf::from(fixed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn assert_no_onnx_files(dir: &Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                assert_no_onnx_files(&path);
+            } else if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+                assert_ne!(
+                    ext.to_ascii_lowercase(),
+                    "onnx",
+                    "v2 offline bundle must not contain legacy .onnx file: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn verify_real_v2_archive_loads_without_sherpa_or_onnx_and_executes_pipeline() {
+        let strict = std::env::var("KB_REQUIRE_RELEASE_ARCHIVES").ok().as_deref() == Some("1");
+        if let Ok(bdir_str) = std::env::var("KB_VOICE_BUNDLE_DIR") {
+            let bdir = PathBuf::from(bdir_str);
+            if bdir.is_dir() {
+                run_real_v2_assertions(&bdir);
+                return;
+            }
+        }
+        let Some(arc) = resolve_real_v2_archive() else {
+            assert!(
+                !strict,
+                "KB_REQUIRE_RELEASE_ARCHIVES=1 requires voice-zh-offline-linux-x86_64-v2.tar.zst for KbOfflineVoice::load verification"
+            );
+            return;
+        };
+
+        let unpack_dir = unique_tmp_dir("kb-voice-v2-real-unpack");
+        let tar_tmp = unpack_dir.with_extension("tar");
+        let st_zstd = Command::new("zstd")
+            .args(["-dc", &arc.to_string_lossy(), "-o", &tar_tmp.to_string_lossy()])
+            .status()
+            .expect("invoke zstd");
+        assert!(st_zstd.success(), "zstd decompression failed for {}", arc.display());
+        let st_tar = Command::new("tar")
+            .args(["-C", &unpack_dir.to_string_lossy(), "-xf", &tar_tmp.to_string_lossy()])
+            .status()
+            .expect("invoke tar");
+        let _ = std::fs::remove_file(&tar_tmp);
+        assert!(st_tar.success(), "tar extraction failed for {}", arc.display());
+
+        run_real_v2_assertions(&unpack_dir);
+        let _ = std::fs::remove_dir_all(&unpack_dir);
+    }
+
+    fn run_real_v2_assertions(bdir: &Path) {
+        assert!(
+            bdir.join("paraformer/model.int8.ort").is_file(),
+            "Real v2 archive must contain paraformer/model.int8.ort"
+        );
+        assert!(
+            !bdir.join("libsherpa-onnx-c-api.so").exists(),
+            "Real v2 archive must NOT contain legacy libsherpa-onnx-c-api.so"
+        );
+        assert_no_onnx_files(bdir);
+
+        let eng = KbOfflineVoice::load(bdir, 2)
+            .expect("KbOfflineVoice::load must succeed on real Sherpa-free .ort v2 archive");
+        let self_test = eng.self_test_json();
+        assert!(
+            self_test.contains(r#""ok":true"#) && self_test.contains("Steam Deck") && self_test.contains("WiFi"),
+            "Unexpected self_test_json output: {self_test}"
+        );
+
+        let expected = [
+            (
+                "我们需要先步数一下这个 r a s t 插件并检查内寸占用",
+                "我们需要先部署一下这个Rust插件，并检查内存占用。",
+                "我们需要先部署一下这个Rust插件并检查内存占用",
+            ),
+            (
+                "请把这个 a p i 密钥填到配制文件里测试 i p v 六连接",
+                "请把这个API密钥填到配制文件里，测试IPv6连接。",
+                "请把这个API密钥填到配制文件里测试IPv6连接",
+            ),
+            (
+                "按住空格键移动光彪或者长按说话键开始收音",
+                "按住空格键，移动光标，或者长按说话键开始收音。",
+                "按住空格键移动光标或者长按说话键开始收音",
+            ),
+            (
+                "少先队员因该为老人让坐",
+                "少先队员应该为老人让座。",
+                "少先队员应该为老人让座",
+            ),
         ];
-        for p in probes {
-            let en = restore_paraformer_english(p);
+        for (raw, exp_punc, exp_no_punc) in expected {
+            let en = restore_paraformer_english(raw);
             let out = eng.cleaner.clean(&en);
             let out_no_punc = eng.cleaner.clean_with_options(&en, false);
-            println!("PROBE: {p}\n   -> {out}\n   -> (skip_punc) {out_no_punc}");
-            assert!(!out_no_punc.ends_with('。') && !out_no_punc.ends_with('？') && !out_no_punc.contains('，'));
+            assert_eq!(out, exp_punc, "Mismatch with punctuation on {raw}");
+            assert_eq!(out_no_punc, exp_no_punc, "Mismatch without punctuation on {raw}");
         }
     }
 }

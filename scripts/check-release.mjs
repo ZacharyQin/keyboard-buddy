@@ -80,6 +80,7 @@ try {
   if (!Array.isArray(recommended.repositories) || recommended.repositories.length === 0) fail("recommended-repos.json has no repositories");
   for (const item of recommended.repositories) {
     if (!item.id || !item.repository || !item.url || !item.kind) fail("recommended-repos.json contains an incomplete repository");
+    if (typeof item.license !== "string" || !item.license.trim()) fail(`recommended-repos.json entry ${item.id || "<unknown>"} is missing non-empty license`);
   }
 } catch (error) { fail(`Invalid recommended-repos.json: ${error.message}`); }
 

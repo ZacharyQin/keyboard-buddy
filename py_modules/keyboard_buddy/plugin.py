@@ -140,6 +140,8 @@ class Plugin:
         return await rpc_lexicon.preview_candidates(self._host, pinyin, traditional, schema_id)
     async def get_licenses(self) -> dict[str, Any]:
         return await rpc_lexicon.get_licenses(self._host)
+    async def get_license_document(self, doc_id: str, offset: int = 0, limit: int = 32768) -> dict[str, Any]:
+        return await rpc_lexicon.get_license_document(self._host, doc_id, offset, limit)
 
     # --- Domain 2: Swipe & Opt-in Bundles ---
     async def set_bundle_enabled(self, bundle_id: str, enabled: bool = True) -> dict[str, Any]:

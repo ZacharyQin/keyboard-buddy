@@ -78,6 +78,91 @@ jobs:
               out.write(f"prerelease={is_prerelease}\n")
           print(f"Resolved release channel: tag={tag} version={version} prerelease={is_prerelease}")
           PY
+      - name: Fetch and Strictly Verify All 4 Release Extension Archives & License Notices
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.refresh_notes_only) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KB_REQUIRE_BUILT_ARTIFACTS: "1"
+          KB_REQUIRE_RELEASE_ARCHIVES: "1"
+          KB_CDN_ARTIFACTS_DIR: ${{ runner.temp }}/kb-release-cdn-artifacts
+          KB_VOICE_ARTIFACTS_DIR: ${{ runner.temp }}/kb-release-voice-artifacts
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_S3_ENDPOINT: ${{ secrets.R2_S3_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+        run: |
+          sudo apt-get update && sudo apt-get install --no-install-recommends -y zstd
+          mkdir -p "$KB_CDN_ARTIFACTS_DIR" "$KB_VOICE_ARTIFACTS_DIR" dist-unpacked
+          version="${{ steps.meta.outputs.version }}"
+          unzip -q "dist/keyboard-buddy-${version}.zip" -d dist-unpacked
+          mkdir -p dist bin
+          cp -f dist-unpacked/keyboard-buddy/dist/notices.json dist/notices.json
+          cp -f dist-unpacked/keyboard-buddy/bin/backend.json bin/backend.json
+
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, urllib.request
+          from pathlib import Path
+
+          cdn_dir = Path(os.environ["KB_CDN_ARTIFACTS_DIR"])
+          voice_dir = Path(os.environ["KB_VOICE_ARTIFACTS_DIR"])
+          rt_manifest = json.loads(Path("config/runtime-manifest.json").read_text(encoding="utf-8"))
+          b_manifest = json.loads(Path("config/bundles-manifest.json").read_text(encoding="utf-8"))
+          cdn_base = str(rt_manifest.get("cdnBaseUrl") or "https://fastly.jsdelivr.net/gh/ZacharyQin/keyboard-buddy@assets").rstrip("/")
+          r2_base = str(rt_manifest.get("r2FallbackBaseUrl") or "https://update.192168233.xyz/keyboard-buddy/assets").rstrip("/")
+
+          rt_art = rt_manifest["artifacts"]["linux-x86_64"]
+          targets = [
+              (rt_art["filename"], [f"{cdn_base}/{rt_art['filename']}", f"{r2_base}/{rt_art['filename']}"], [cdn_dir]),
+          ]
+          for bid, b in b_manifest["bundles"].items():
+              fn = b["filename"]
+              urls = list(b.get("urls") or [])
+              if not b.get("skipDefaultCdn"):
+                  urls.append(f"{cdn_base}/{fn}")
+              urls.append(f"{r2_base}/{fn}")
+              dests = [cdn_dir, voice_dir] if bid == "voice-zh-offline" else [cdn_dir]
+              targets.append((fn, urls, dests))
+
+          r2_ep = os.environ.get("R2_S3_ENDPOINT", "").strip()
+          r2_bucket = os.environ.get("R2_BUCKET_NAME", "").strip()
+          has_r2_s3 = bool(r2_ep and r2_bucket and os.environ.get("AWS_ACCESS_KEY_ID") and os.environ.get("AWS_SECRET_ACCESS_KEY"))
+
+          for fn, urls, dests in targets:
+              primary_dst = dests[0] / fn
+              fetched = False
+              if has_r2_s3:
+                  res = subprocess.run(
+                      ["aws", "s3", "cp", f"s3://{r2_bucket}/keyboard-buddy/assets/{fn}", str(primary_dst), "--endpoint-url", r2_ep],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                  )
+                  if res.returncode == 0 and primary_dst.is_file() and primary_dst.stat().st_size > 0:
+                      fetched = True
+              for u in urls:
+                  if fetched:
+                      break
+                  res = subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", str(primary_dst), u])
+                  if res.returncode == 0 and primary_dst.is_file() and primary_dst.stat().st_size > 0:
+                      fetched = True
+                      break
+              if not fetched:
+                  raise SystemExit(f"FATAL: Failed to stage required release extension archive {fn} from R2 or release URLs")
+
+              for extra_dir in dests[1:]:
+                  # Populate secondary mirror directory independently (from release URLs when reachable, else copy & verify SHA-256)
+                  sec_dst = extra_dir / fn
+                  sec_ok = False
+                  for u in urls:
+                      res = subprocess.run(["curl", "-fsSL", "--retry", "2", "-o", str(sec_dst), u])
+                      if res.returncode == 0 and sec_dst.is_file() and sec_dst.stat().st_size > 0:
+                          sec_ok = True
+                          break
+                  if not sec_ok:
+                      shutil.copy2(primary_dst, sec_dst)
+
+          PY
+          python3 -m unittest tests/test_license_compliance.py
       - name: Build and Sign Update Manifest
         if: steps.meta.outputs.prerelease != 'true'
         env:

@@ -1,4 +1,13 @@
 /*
+ * Copyright (c) 2026, ZacharyQin
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted under the terms of the BSD 3-Clause License;
+ * see the LICENSE file in the repository root for full terms.
+ */
+
+/*
  * Keyboard Buddy — Zero-Dependency AVX2/FMA Neural CTC Swipe Encoder & Prefix-Trie Beam Decoder
  *
  * License: BSD-3-Clause (matches Keyboard Buddy project license)

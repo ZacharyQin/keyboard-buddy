@@ -615,14 +615,17 @@ test("Voice Studio page enforces WYSIWYG live stage, tabbed dockbar, focus-drive
   }
 });
 
-test("Voice Studio Service dock supports dual-scheme Local 5-Stage Offline Workflow and Online ASR Service under < 500 MB Apache-2.0/MIT compliance", () => {
+test("Voice Studio Service dock supports dual-scheme Local 5-Stage Offline Workflow and Online ASR Service under < 500 MB model-level license compliance", () => {
   const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const voicePageSrc = fs.readFileSync(path.join(rootDir, "src/pages/VoicePage.tsx"), "utf8");
   const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, "config/bundles-manifest.json"), "utf8"));
 
   const offlineMeta = manifest.bundles["voice-zh-offline"];
   assert.ok(offlineMeta, "bundles-manifest.json must register voice-zh-offline");
-  assert.equal(offlineMeta.license, "Apache-2.0 AND MIT");
+  assert.equal(
+    offlineMeta.license,
+    "LicenseRef-FunASR-Model-1.1 AND Apache-2.0 AND MIT AND BSD-3-Clause"
+  );
   assert.ok(offlineMeta.size > 100_000_000 && offlineMeta.size < 500_000_000, `archive size < 500MB: ${offlineMeta.size}`);
   assert.ok(offlineMeta.unpackedSize > 200_000_000 && offlineMeta.unpackedSize < 500_000_000, `unpacked size < 500MB: ${offlineMeta.unpackedSize}`);
   assert.match(offlineMeta.sha256, /^[0-9a-f]{64}$/);

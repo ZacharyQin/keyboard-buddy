@@ -68,4 +68,4 @@ pnpm test:sources
 
 <h2 id="license">开源许可</h2>
 
-[BSD 3-Clause](./LICENSE)（Copyright © 2026 ZacharyQin）。独立社区开源插件，与 Valve、SteamOS 或 Decky Loader 官方无关；插件内 **设置 → 开源许可** 提供完整离线第三方许可证全文与对应版本的重建源码归档链接（`raw/sources/keyboard-buddy-<version>-sources.zip`）。
+插件代码采用 [BSD 3-Clause](./LICENSE)（Copyright © 2026 ZacharyQin）；内置独立单字拼音基表 `config/dicts/hanzi_pinyin_base.tsv` 源自中文维基词典，仅该独立 TSV 数据文件适用 [CC-BY-SA-4.0](./licenses/CC-BY-SA-4.0.txt)；第三方依赖与按需扩展包（含 `@decky/api` LGPL-2.1、`libdbus` AFL-2.1 及离线语音包内 FunASR `MODEL_LICENSE` v1.1 等）均各自适用其上游许可证。独立社区开源插件，与 Valve、SteamOS 或 Decky Loader 官方无关；插件内 **设置 → 开源许可** 提供分页离线第三方许可证全文阅读器与对应版本的完整重建源码归档（`raw/sources/keyboard-buddy-<version>-sources.zip`，内附 `third-party/decky-api/` 可重链接源码）。

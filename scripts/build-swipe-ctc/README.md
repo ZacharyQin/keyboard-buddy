@@ -2,7 +2,7 @@
 
 Builds the opt-in Scheme D zero-dependency Linux `x86_64` shared library
 (`libkb_swipe_ctc.so`) and deterministic bundle archive
-(`swipe-ctc-encoder-linux-x86_64-v1.tar.gz`).
+(`swipe-ctc-encoder-linux-x86_64-v1.tar.zst`).
 
 ## Training Data & License
 

@@ -1,6 +1,6 @@
 //! Native zero-RssAnon speech cleanup engine:
 //! - `lexicon.aicl` (14.4 MiB mmap): MIT jieba + Steam/Tech lexicon words, pypinyin graph, prefix2, homophone_2
-//! - `bert_mlm.aicb` (113.8 MiB mmap): 12-layer INT8 BERT (`aic-bert-2026`) with sparse-MASK scoring
+//! - `bert_mlm.aicb` (113.8 MiB mmap): 12-layer INT8 MacBERT4CSC (`shibing624/macbert4csc-base-chinese`) with sparse-MASK scoring
 //! - `firered_punc.aicb` (97.6 MiB lazy mmap): 12-layer INT8 BERT (`FireRedPunc`) for unpunctuated text
 
 use crate::simd::{

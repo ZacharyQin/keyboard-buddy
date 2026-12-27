@@ -28,6 +28,9 @@ export interface RepoItem {
   installed: boolean;
   active: boolean;
   installedAt: number | null;
+  installedAtNs?: number | null;
+  installSeq?: number | null;
+  contentSha256?: string | null;
   versionRef: string | null;
 }
 
@@ -371,13 +374,60 @@ export interface PreviewResult {
   candidates: string[];
 }
 
+export interface LicenseSubDocumentItem {
+  docId: string;
+  title: string;
+  totalChars: number;
+}
+
 export interface PluginNoticeItem {
   id: string;
+  docId: string;
+  name: string;
+  version: string;
+  group?: string;
+  host?: boolean;
+  license: string;
+  source: string;
+  attribution?: string;
+  excerpt?: string;
+  totalChars: number;
+  documents?: LicenseSubDocumentItem[];
+}
+
+export interface OptionalAssetLicenseItem {
+  id: string;
+  kind: string;
   name: string;
   version: string;
   license: string;
   source: string;
-  text: string;
+  installed: boolean;
+}
+
+export interface RepositoryLicenseDocItem {
+  docId: string;
+  name: string;
+  excerpt: string;
+  totalChars: number;
+}
+
+export interface RepositoryLicenseItem {
+  id: string;
+  name: string;
+  kind?: string;
+  license: string;
+  url: string;
+  installed?: boolean;
+  documents?: RepositoryLicenseDocItem[];
+}
+
+export interface RuntimeLicenseFileItem {
+  docId?: string;
+  name: string;
+  assetId?: string;
+  excerpt: string;
+  totalChars?: number;
 }
 
 export interface SourceArchiveInfo {
@@ -387,9 +437,21 @@ export interface SourceArchiveInfo {
 
 export interface LicenseInfo {
   pluginNotices?: PluginNoticeItem[];
+  optionalAssets?: OptionalAssetLicenseItem[];
   sourceArchive?: SourceArchiveInfo;
-  repositories: Array<{ id: string; name: string; license: string; url: string }>;
-  runtimeFiles: Array<{ name: string; excerpt: string }>;
+  repositories: RepositoryLicenseItem[];
+  runtimeFiles: RuntimeLicenseFileItem[];
+}
+
+export interface LicenseDocumentPage {
+  docId: string;
+  title: string;
+  content: string;
+  offset: number;
+  limit: number;
+  nextOffset: number;
+  totalChars: number;
+  hasMore: boolean;
 }
 
 export interface UpdateManifestInfo {

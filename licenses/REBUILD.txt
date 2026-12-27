@@ -1,17 +1,68 @@
-Keyboard Buddy matching-source archive
-======================================
+Keyboard Buddy — matching source and LGPL-2.1 rebuild materials
+===============================================================
 
-The `keyboard-buddy-<version>-sources.zip` archive is a reproducible source
-snapshot for the same release. Build with Node.js 22+, pnpm 9+, Python 3.12+
-and the pinned lockfile.
+Download keyboard-buddy-VERSION-sources.zip from the repository sources branch:
+https://github.com/ZacharyQin/keyboard-buddy/raw/sources/keyboard-buddy-VERSION-sources.zip
+The offline license screen in Keyboard Buddy identifies the exact versioned
+source archive filename and download URL for the installed release.
 
-    pnpm install --frozen-lockfile
-    pnpm check:release
-    pnpm build
-    pnpm test
-    pnpm package
-    pnpm test:sources
+Extract keyboard-buddy-VERSION-sources.zip into a clean directory. It contains
+the matching application source tree (TypeScript/React frontend, Python Decky
+host facade, and Rust/C11 native daemon source), build configuration, and locked
+dependency manifests (pnpm-lock.yaml and backend-rs/Cargo.lock), together with
+the exact bundled @decky/api 1.1.3 package source, compiled distribution, and
+TypeScript compiler configuration under third-party/decky-api/.
+@decky/api is used under LGPL-2.1 and is not relicensed under Keyboard Buddy's
+BSD-3-Clause project license.
 
-The runtime archive deliberately excludes tests, authoring scripts, source
-TypeScript, CI files and Rust/native inputs. It contains only the Decky plugin,
-Python support modules, IBus assets, configuration, notices and licenses.
+Toolchain prerequisites (Linux x86_64 build host):
+  - Node.js 22+
+  - pnpm 9+
+  - Python 3.12+
+  - Rust 1.89.0 (including the standard library copyright component
+    share/doc/rust/COPYRIGHT-library.html; override path via KB_RUSTC if needed)
+  - ziglang==0.14.1 (listed in requirements-build.txt; override via KB_ZIG)
+
+Rebuild the unmodified application:
+  python3 -m venv .venv-build
+  . .venv-build/bin/activate
+  python -m pip install -r requirements-build.txt
+  pnpm install --frozen-lockfile
+  pnpm build
+  pnpm package
+  python3 scripts/test-sources.py
+
+Runtime archive contents and native linkage:
+  - pnpm build invokes scripts/backend_build.py and rollup -c.
+  - scripts/backend_build.py compiles the locked Cargo graph with Rust 1.89.0
+    and Zig 0.14.1 targeting x86_64-linux-gnu.2.31 (GLIBC <= 2.31 ABI ceiling),
+    producing the stripped native executable bin/keyboard-buddy-core, build
+    metadata bin/backend.json, and crate/stdlib notices bin/rust-notices.json.
+  - The installable runtime ZIP (keyboard-buddy-VERSION.zip) includes
+    bin/keyboard-buddy-core, bin/backend.json, dist/index.js, dist/notices.json,
+    Python RPC modules, IBus launcher metadata, config tables, and licenses/.
+    It excludes all .so shared libraries, Rust source files, and test fixtures.
+  - Bundled libdbus (linked statically into bin/keyboard-buddy-core via the
+    vendored feature of libdbus-sys 0.2.7) is dual-licensed upstream under
+    AFL-2.1 OR GPL-2.0-or-later; Keyboard Buddy selects AFL-2.1. Unmodified
+    libdbus source is archived in the locked crate tarball obtainable from:
+    https://crates.io/api/v1/crates/libdbus-sys/0.2.7/download
+    Both vendor/dbus/COPYING and all retained C source copyright headers from
+    vendor/dbus/dbus/*.{c,h} are embedded in dist/notices.json for offline reading.
+
+Modify and relink @decky/api (LGPL-2.1):
+  1. Edit third-party/decky-api/src/ in the extracted source archive. Retain
+     its LGPL-2.1 notices and document your modifications.
+  2. From the extracted repository root, compile the modified library, relink
+     it into the workspace, and rebuild both release archives:
+       pnpm install --frozen-lockfile
+       pnpm exec tsc --project third-party/decky-api/tsconfig.json
+       pnpm link ./third-party/decky-api
+       pnpm build
+       pnpm package
+       python3 scripts/test-sources.py
+  3. Distribute both generated archives together:
+     dist/keyboard-buddy-VERSION.zip and dist/keyboard-buddy-VERSION-sources.zip.
+
+@decky/api 1.1.3 upstream source commit:
+https://github.com/SteamDeckHomebrew/loader-api/tree/d1b7f16070777a0ada939cbacd3606eeba0574f5
