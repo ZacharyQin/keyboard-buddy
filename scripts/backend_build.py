@@ -175,7 +175,7 @@ def standard_notice(env: dict[str, str], rustc_ver: str) -> dict[str, object]:
         "version": rustc_ver,
         "group": "bundled",
         "host": False,
-        "license": "Apache-2.0 OR MIT; Unicode-3.0; BSD-2-Clause",
+        "license": "(Apache-2.0 OR MIT) AND Unicode-3.0 AND BSD-2-Clause",
         "source": f"https://github.com/rust-lang/rust/tree/{rustc_ver}/library",
         "attribution": "The Rust Project Contributors",
         "documents": [{"title": "COPYRIGHT-library", "text": doc_text}],

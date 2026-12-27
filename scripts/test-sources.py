@@ -103,21 +103,39 @@ def verify_lgpl_decky_api_relink(source_zip: Path, version: str) -> None:
         if marker not in rebuilt_api_js:
             raise SystemExit("tsc did not emit modified third-party/decky-api/dist/index.js")
 
+        # H-A02 verification: Create a real Linux Python venv `.venv-build` (with symlinks such as
+        # bin/python3 and lib64 -> lib plus a simulated ziglang binary) exactly as instructed in
+        # licenses/REBUILD.txt, then verify Rollup (`license-sources.py`) and `package-plugin.py`
+        # neither fail on `.venv-build` symlinks nor leak `.venv-build` into either output ZIP.
+        venv_build = checkout / ".venv-build"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv_build)], check=True)
+        zig_sim_dir = venv_build / "lib" / "ziglang"
+        zig_sim_dir.mkdir(parents=True, exist_ok=True)
+        (zig_sim_dir / "zig").write_bytes(b"\x7fELF\x02simulated-zig")
+        if not (venv_build / "lib64").exists():
+            os.symlink("lib", venv_build / "lib64")
+
         subprocess.run([str(rollup_bin), "-c"], cwd=checkout, env=env, check=True)
         subprocess.run([sys.executable, str(checkout / "scripts/package-plugin.py")], cwd=checkout, env=env, check=True)
 
         relinked_runtime = checkout / "dist" / f"keyboard-buddy-{version}.zip"
         relinked_sources = checkout / "dist" / f"keyboard-buddy-{version}-sources.zip"
         with zipfile.ZipFile(relinked_runtime) as rzf:
+            rt_names = rzf.namelist()
             bundled_js = rzf.read("keyboard-buddy/dist/index.js").decode("utf-8")
             if marker not in bundled_js:
                 raise SystemExit("Relinked runtime bundle dist/index.js did not incorporate modified third-party/decky-api")
-            if any(n.startswith("keyboard-buddy/third-party/") for n in rzf.namelist()):
+            if any(n.startswith("keyboard-buddy/third-party/") for n in rt_names):
                 raise SystemExit("Relinked runtime ZIP leaked third-party/ sources")
+            if any(".venv" in n or "ziglang" in n for n in rt_names):
+                raise SystemExit("Relinked runtime ZIP leaked .venv-build contents")
         with zipfile.ZipFile(relinked_sources) as szf:
+            src_names = szf.namelist()
             repacked_ts = szf.read("third-party/decky-api/src/index.ts").decode("utf-8")
             if marker not in repacked_ts:
                 raise SystemExit("Repackaged -sources.zip did not retain modified third-party/decky-api/src/index.ts")
+            if any(".venv" in n or "ziglang" in n for n in src_names):
+                raise SystemExit(f"Repackaged -sources.zip leaked .venv-build contents: {[n for n in src_names if '.venv' in n]}")
 
 
 def main() -> None:

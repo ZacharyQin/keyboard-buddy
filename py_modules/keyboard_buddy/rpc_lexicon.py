@@ -510,9 +510,10 @@ async def preview_candidates(
 
 
 async def get_licenses(host: HostContext) -> dict[str, Any]:
+    import asyncio
     from .licenses_catalog import build_licenses_catalog
 
-    return build_licenses_catalog(host.plugin_dir, host.paths())
+    return await asyncio.to_thread(build_licenses_catalog, host.plugin_dir, host.paths())
 
 
 async def get_license_document(
@@ -521,9 +522,17 @@ async def get_license_document(
     offset: int = 0,
     limit: int = 32768,
 ) -> dict[str, Any]:
+    import asyncio
     from .licenses_catalog import read_whitelisted_license_document
 
-    return read_whitelisted_license_document(host.plugin_dir, host.paths(), doc_id, offset, limit)
+    return await asyncio.to_thread(
+        read_whitelisted_license_document,
+        host.plugin_dir,
+        host.paths(),
+        doc_id,
+        offset,
+        limit,
+    )
 
 
 async def set_shuangpin_config(host: HostContext, patch: dict[str, Any]) -> None:

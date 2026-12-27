@@ -1,17 +1,28 @@
-"""Offline license catalog and strictly whitelisted paginated document reader.
+"""Offline license catalog and strictly descriptor-bound paginated document reader.
 
-Never constructs paths from raw `doc_id` inputs; every readable `doc_id` is
-registered in an enumerated whitelist backed by verified in-tree non-symlink
-files or built `dist/notices.json` entries.
+Security & Performance Guarantees:
+- Never opens paths resolved prior to security checks: every directory hop from
+  the trusted root (`plugin_dir` or `paths.data_dir`) uses `openat(2)` with
+  `O_DIRECTORY | O_NOFOLLOW`, and leaf files are opened with `O_RDONLY | O_NOFOLLOW`
+  followed by `fstat(fd)` (`S_ISREG` + byte ceiling check), eliminating TOCTOU
+  and intermediate parent-directory symlink escapes (e.g. `runtime` -> symlink).
+- Separates catalog metadata generation from single-document page slicing,
+  caching decoded text by verified `(st_dev, st_ino, st_mtime_ns, st_size)` after
+  `O_NOFOLLOW` verification so flipping pages across a 2.2 MB file never re-reads
+  unrelated catalog files or re-parses `dist/notices.json`.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
+import os
 from pathlib import Path
 import re
+import stat
+import threading
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from typing import Any, Callable
+    from typing import Any
     from .paths import KBPaths
 
 from .version import __version__ as PLUGIN_VERSION
@@ -20,160 +31,409 @@ DEFAULT_PAGE_LIMIT = 32768
 MAX_PAGE_LIMIT = 131072
 EXCERPT_LIMIT = 240
 MAX_DOC_BYTES = 16 * 1024 * 1024
+DEFAULT_RUNTIME_LICENSE = (
+    "BSD-3-Clause AND LGPL-3.0-only AND Apache-2.0 AND MIT AND BSL-1.0 AND (BSD-2-Clause OR LGPL-2.1-or-later)"
+)
 _REPO_DOC_NAME_RE = re.compile(r"^(?:licen[cs]e|copying|notices?|credits?)(?:[._-]|$)", re.I)
+_REPO_NESTED_ALLOWLIST = ("others/docs/Credits.md", "docs/Credits.md", "others/Credits.md")
 _REPO_CODE_SUFFIXES = {".lua", ".py", ".js", ".ts", ".so", ".bin", ".ocd2"}
+_BUNDLE_TOP_DOCS = ("THIRD_PARTY_NOTICES.txt", "PROVENANCE.json")
+_BUNDLE_LIC_SUFFIXES = {".txt", ".md", ".json"}
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+_CACHE_LOCK = threading.Lock()
+_MAX_CACHED_FILES = 24
+_MAX_CACHED_CHARS = 12 * 1024 * 1024
+_FILE_TEXT_CACHE: "OrderedDict[tuple[int, int, int, int], str]" = OrderedDict()
+_FILE_CACHE_CHARS = 0
+_NOTICES_CACHE_KEY: tuple[int, int, int, int] | None = None
+_NOTICES_CACHE_VALUE: tuple[list[dict[str, Any]], dict[str, str], dict[str, tuple[str, str]]] | None = None
 
 
-def _is_safe_file_inside(path: Path, base_resolved: Path, max_bytes: int = MAX_DOC_BYTES) -> bool:
-    if path.is_symlink() or not path.is_file():
-        return False
+class UnsafeLicensePathError(ValueError):
+    """Raised when a license directory or file violates O_NOFOLLOW / regular-file / size bounds."""
+
+
+def _validate_rel_parts(rel_parts: tuple[str, ...]) -> None:
+    if not rel_parts:
+        raise UnsafeLicensePathError("Empty relative license path")
+    for part in rel_parts:
+        if (
+            not isinstance(part, str)
+            or not part
+            or part in (".", "..")
+            or "/" in part
+            or "\\" in part
+            or "\x00" in part
+        ):
+            raise UnsafeLicensePathError(f"Invalid path segment: {part!r}")
+
+
+def _open_verified_base_dir_fd(base_dir: Path) -> int:
     try:
-        resolved = path.resolve()
-        if resolved == base_resolved or base_resolved not in resolved.parents:
-            return False
-        sz = resolved.stat().st_size
-        return 0 <= sz <= max_bytes
-    except OSError:
-        return False
-
-
-def _read_utf8_file(path: Path) -> str:
-    return path.read_text(encoding="utf-8", errors="replace")
-
-
-def _extract_dict_yaml_header_notice(yaml_path: Path) -> str:
-    lines: list[str] = []
+        st = os.lstat(base_dir)
+    except OSError as exc:
+        raise UnsafeLicensePathError(f"Base directory unavailable: {base_dir}") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise UnsafeLicensePathError(f"Base path is not a real directory (symlink or file rejected): {base_dir}")
     try:
-        with yaml_path.open("r", encoding="utf-8", errors="replace") as fh:
-            for _ in range(80):
-                raw = fh.readline()
-                if not raw:
-                    break
-                s = raw.strip()
-                if s.startswith("#"):
-                    lines.append(s)
+        fd = os.open(base_dir, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    except OSError as exc:
+        raise UnsafeLicensePathError(f"Cannot open base directory safely: {base_dir}") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISDIR(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+            os.close(fd)
+            raise UnsafeLicensePathError(f"Base directory race detected: {base_dir}")
+    except OSError as exc:
+        os.close(fd)
+        raise UnsafeLicensePathError(f"Cannot stat base directory fd: {base_dir}") from exc
+    return fd
+
+
+def _open_verified_dir_fd(base_dir: Path, dir_parts: tuple[str, ...]) -> int:
+    cur_fd = _open_verified_base_dir_fd(base_dir)
+    try:
+        if dir_parts:
+            _validate_rel_parts(dir_parts)
+        for part in dir_parts:
+            try:
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
+                    dir_fd=cur_fd,
+                )
+            except OSError as exc:
+                raise UnsafeLicensePathError(f"Unsafe or missing intermediate directory {part!r}") from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _open_verified_regular_fd(
+    base_dir: Path,
+    rel_parts: tuple[str, ...],
+    max_bytes: int = MAX_DOC_BYTES,
+) -> tuple[int, os.stat_result]:
+    _validate_rel_parts(rel_parts)
+    dir_fd = _open_verified_dir_fd(base_dir, rel_parts[:-1])
+    leaf = rel_parts[-1]
+    try:
+        try:
+            file_fd = os.open(leaf, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=dir_fd)
+        except OSError as exc:
+            raise UnsafeLicensePathError(f"Unsafe or missing license file {leaf!r}") from exc
+    finally:
+        os.close(dir_fd)
+
+    try:
+        st = os.fstat(file_fd)
+    except OSError as exc:
+        os.close(file_fd)
+        raise UnsafeLicensePathError(f"Failed fstat on {leaf!r}") from exc
+
+    if not stat.S_ISREG(st.st_mode):
+        os.close(file_fd)
+        raise UnsafeLicensePathError(f"Non-regular file rejected: {leaf!r}")
+    if st.st_size < 0 or st.st_size > max_bytes:
+        os.close(file_fd)
+        raise UnsafeLicensePathError(f"License file {leaf!r} exceeds size ceiling ({st.st_size} > {max_bytes})")
+    return file_fd, st
+
+
+def _list_regular_filenames_in_dir(base_dir: Path, dir_parts: tuple[str, ...]) -> list[str]:
+    try:
+        dir_fd = _open_verified_dir_fd(base_dir, dir_parts)
+    except UnsafeLicensePathError:
+        return []
+    names: list[str] = []
+    try:
+        for name in os.listdir(dir_fd):
+            if name in (".", ".."):
+                continue
+            try:
+                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and 0 <= st.st_size <= MAX_DOC_BYTES:
+                names.append(name)
+    finally:
+        os.close(dir_fd)
+    return sorted(names, key=lambda s: s.lower())
+
+
+def _walk_regular_relpaths_in_dir(
+    base_dir: Path,
+    dir_parts: tuple[str, ...],
+    max_depth: int = 4,
+) -> list[tuple[str, ...]]:
+    results: list[tuple[str, ...]] = []
+
+    def _recurse(prefix: tuple[str, ...], depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            dir_fd = _open_verified_dir_fd(base_dir, dir_parts + prefix)
+        except UnsafeLicensePathError:
+            return
+        entries: list[tuple[str, int]] = []
+        try:
+            for name in os.listdir(dir_fd):
+                if name in (".", ".."):
                     continue
-                if s == "---":
-                    break
-                if s:
-                    break
-    except OSError:
-        return ""
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) and 0 <= st.st_size <= MAX_DOC_BYTES:
+                    entries.append((name, 0))
+                elif stat.S_ISDIR(st.st_mode):
+                    entries.append((name, 1))
+        finally:
+            os.close(dir_fd)
+
+        for name, is_dir in sorted(entries, key=lambda item: item[0].lower()):
+            if is_dir:
+                _recurse(prefix + (name,), depth + 1)
+            else:
+                results.append(prefix + (name,))
+
+    _recurse((), 0)
+    return results
+
+
+def _read_verified_utf8_cached(
+    base_dir: Path,
+    rel_parts: tuple[str, ...],
+    max_bytes: int = MAX_DOC_BYTES,
+) -> str:
+    global _FILE_CACHE_CHARS
+    file_fd, st = _open_verified_regular_fd(base_dir, rel_parts, max_bytes=max_bytes)
+    ident = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+    with _CACHE_LOCK:
+        cached = _FILE_TEXT_CACHE.get(ident)
+        if cached is not None:
+            _FILE_TEXT_CACHE.move_to_end(ident)
+            os.close(file_fd)
+            return cached
+
+    with os.fdopen(file_fd, "rb") as stream:
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise UnsafeLicensePathError(f"License file grew past size ceiling ({len(raw)} > {max_bytes})")
+    text = raw.decode("utf-8", errors="replace")
+
+    if len(text) <= _MAX_CACHED_CHARS:
+        with _CACHE_LOCK:
+            old = _FILE_TEXT_CACHE.pop(ident, None)
+            if old is not None:
+                _FILE_CACHE_CHARS -= len(old)
+            while _FILE_TEXT_CACHE and (
+                len(_FILE_TEXT_CACHE) >= _MAX_CACHED_FILES
+                or _FILE_CACHE_CHARS + len(text) > _MAX_CACHED_CHARS
+            ):
+                _k, evicted = _FILE_TEXT_CACHE.popitem(last=False)
+                _FILE_CACHE_CHARS -= len(evicted)
+            _FILE_TEXT_CACHE[ident] = text
+            _FILE_CACHE_CHARS += len(text)
+    return text
+
+
+def _extract_dict_yaml_header_from_text(text: str) -> str:
+    lines: list[str] = []
+    for idx, raw in enumerate(text.splitlines()):
+        if idx >= 80:
+            break
+        s = raw.strip()
+        if s.startswith("#"):
+            lines.append(s)
+            continue
+        if s == "---" or s:
+            break
     if not any(re.search(r"source:|license:|copyright|spdx", ln, re.I) for ln in lines):
         return ""
     return "\n".join(lines).strip()
 
 
-def _build_catalog_and_registry(
+def _load_parsed_notices_cached(
     plugin_dir: Path,
-    paths: KBPaths,
-) -> tuple[dict[str, Any], dict[str, tuple[str, Callable[[], str]]]]:
+) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, tuple[str, str]]]:
+    global _NOTICES_CACHE_KEY, _NOTICES_CACHE_VALUE
+    default_archive = {
+        "name": f"keyboard-buddy-{PLUGIN_VERSION}-sources.zip",
+        "url": f"https://github.com/ZacharyQin/keyboard-buddy/raw/sources/keyboard-buddy-{PLUGIN_VERSION}-sources.zip",
+    }
+    try:
+        file_fd, st = _open_verified_regular_fd(plugin_dir, ("dist", "notices.json"))
+    except UnsafeLicensePathError:
+        file_fd = -1
+        st = None
+
+    if file_fd >= 0 and st is not None:
+        ident = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        with _CACHE_LOCK:
+            if _NOTICES_CACHE_KEY == ident and _NOTICES_CACHE_VALUE is not None:
+                os.close(file_fd)
+                return _NOTICES_CACHE_VALUE
+        try:
+            with os.fdopen(file_fd, "rb") as stream:
+                raw_bytes = stream.read(MAX_DOC_BYTES + 1)
+            if len(raw_bytes) <= MAX_DOC_BYTES:
+                raw_notices = json.loads(raw_bytes.decode("utf-8"))
+                source_archive = dict(default_archive)
+                sa = raw_notices.get("sourceArchive")
+                if isinstance(sa, dict) and sa.get("name") and sa.get("url"):
+                    source_archive = {"name": str(sa["name"]), "url": str(sa["url"])}
+                plugin_notices: list[dict[str, Any]] = []
+                doc_map: dict[str, tuple[str, str]] = {}
+                for entry in raw_notices.get("entries", []):
+                    entry_id = str(entry.get("id") or entry.get("name") or "").strip()
+                    if not entry_id:
+                        continue
+                    entry_name = str(entry.get("name") or entry_id)
+                    entry_lic = str(entry.get("license") or "")
+                    raw_docs = entry.get("documents") or []
+                    sub_docs: list[dict[str, Any]] = []
+                    combined_parts: list[str] = []
+                    for idx, d in enumerate(raw_docs):
+                        if not isinstance(d, dict):
+                            continue
+                        d_title = str(d.get("title") or f"DOCUMENT-{idx + 1}")
+                        d_text = str(d.get("text") or "").strip()
+                        if not d_text:
+                            continue
+                        sub_id = f"notice:{entry_id}:{idx}"
+                        doc_map[sub_id] = (f"{entry_name} — {d_title}", d_text)
+                        sub_docs.append(
+                            {
+                                "docId": sub_id,
+                                "title": d_title,
+                                "totalChars": len(d_text),
+                            }
+                        )
+                        combined_parts.append(f"[{d_title}]\n{d_text}")
+                    combined = "\n\n".join(combined_parts)
+                    main_doc_id = f"notice:{entry_id}"
+                    doc_map[main_doc_id] = (f"{entry_name} ({entry_lic})", combined)
+                    plugin_notices.append(
+                        {
+                            "id": entry_id,
+                            "docId": main_doc_id,
+                            "name": entry_name,
+                            "version": str(entry.get("version") or ""),
+                            "group": str(entry.get("group") or "bundled"),
+                            "host": bool(entry.get("host", False)),
+                            "license": entry_lic,
+                            "source": str(entry.get("source") or ""),
+                            "attribution": str(entry.get("attribution") or ""),
+                            "excerpt": combined[:EXCERPT_LIMIT],
+                            "totalChars": len(combined),
+                            "documents": sub_docs,
+                        }
+                    )
+                if plugin_notices:
+                    result = (plugin_notices, source_archive, doc_map)
+                    with _CACHE_LOCK:
+                        _NOTICES_CACHE_KEY = ident
+                        _NOTICES_CACHE_VALUE = result
+                    return result
+        except Exception:
+            pass
+
+    # Fallback when dist/notices.json has not been built yet
+    plugin_notices = []
+    doc_map = {}
+    try:
+        lic_text = _read_verified_utf8_cached(plugin_dir, ("LICENSE",)).strip()
+        doc_id = "notice:project"
+        doc_map[doc_id] = ("Keyboard Buddy (BSD-3-Clause)", lic_text)
+        plugin_notices.append(
+            {
+                "id": "project",
+                "docId": doc_id,
+                "name": "Keyboard Buddy",
+                "version": PLUGIN_VERSION,
+                "group": "project",
+                "host": False,
+                "license": "BSD-3-Clause",
+                "source": "https://github.com/ZacharyQin/keyboard-buddy",
+                "attribution": "Copyright (c) 2026, ZacharyQin",
+                "excerpt": lic_text[:EXCERPT_LIMIT],
+                "totalChars": len(lic_text),
+                "documents": [{"docId": doc_id, "title": "LICENSE", "totalChars": len(lic_text)}],
+            }
+        )
+    except UnsafeLicensePathError:
+        pass
+    return plugin_notices, default_archive, doc_map
+
+
+def _is_runtime_installed_safely(paths: KBPaths) -> bool:
+    try:
+        lib_fd = _open_verified_dir_fd(paths.data_dir, ("runtime", "lib"))
+    except UnsafeLicensePathError:
+        return False
+    try:
+        try:
+            st = os.stat("librime.so", dir_fd=lib_fd, follow_symlinks=True)
+            return stat.S_ISREG(st.st_mode)
+        except OSError:
+            return False
+    finally:
+        os.close(lib_fd)
+
+
+def _resolve_runtime_version_display(paths: KBPaths, rt_art: dict[str, Any], rt_installed: bool) -> str:
+    expected_ver = str(rt_art.get("version") or "librime-1.19.0-r1")
+    expected_librime = str(rt_art.get("librimeVersion") or "1.19.0")
+    expected_commit = str((rt_art.get("sourceCommits") or {}).get("rime/librime") or "")
+    if not rt_installed:
+        return expected_ver
+    try:
+        info_raw = _read_verified_utf8_cached(paths.data_dir, ("runtime", "runtime-info.json"), max_bytes=262144)
+        rt_info = json.loads(info_raw)
+        inst_ver = str(rt_info.get("librimeVersion") or "").strip()
+        inst_commit = str((rt_info.get("sourceCommits") or {}).get("rime/librime") or "").strip()
+        if not inst_ver:
+            return f"installed:unknown (expected:{expected_ver})"
+        if inst_ver != expected_librime:
+            return f"installed:librime-{inst_ver} (expected:{expected_ver})"
+        if expected_commit and inst_commit and inst_commit != expected_commit:
+            return f"installed:librime-{inst_ver}@{inst_commit[:8]} (expected:{expected_ver})"
+        return expected_ver
+    except Exception:
+        return f"installed:custom (expected:{expected_ver})"
+
+
+def build_licenses_catalog(plugin_dir: Path, paths: KBPaths) -> dict[str, Any]:
     from .bundles import get_bundle_statuses, load_bundles_manifest
     from .repos import load_recommended_repos
     from .runtime import load_runtime_manifest
 
-    registry: dict[str, tuple[str, Callable[[], str]]] = {}
+    plugin_notices, source_archive, _notice_map = _load_parsed_notices_cached(plugin_dir)
 
-    # 1. Plugin, Frontend, Host, Built-in Data & Native Rust Notices (dist/notices.json)
-    plugin_notices: list[dict[str, Any]] = []
-    source_archive: dict[str, str] = {
-        "name": f"keyboard-buddy-{PLUGIN_VERSION}-sources.zip",
-        "url": f"https://github.com/ZacharyQin/keyboard-buddy/raw/sources/keyboard-buddy-{PLUGIN_VERSION}-sources.zip",
-    }
-    notices_path = plugin_dir / "dist" / "notices.json"
-    if notices_path.is_file() and not notices_path.is_symlink():
-        try:
-            raw_notices = json.loads(notices_path.read_text(encoding="utf-8"))
-            sa = raw_notices.get("sourceArchive")
-            if isinstance(sa, dict) and sa.get("name") and sa.get("url"):
-                source_archive = {"name": str(sa["name"]), "url": str(sa["url"])}
-            for entry in raw_notices.get("entries", []):
-                entry_id = str(entry.get("id") or entry.get("name") or "").strip()
-                if not entry_id:
-                    continue
-                entry_name = str(entry.get("name") or entry_id)
-                entry_lic = str(entry.get("license") or "")
-                raw_docs = entry.get("documents") or []
-                sub_docs: list[dict[str, Any]] = []
-                combined_parts: list[str] = []
-                for idx, d in enumerate(raw_docs):
-                    if not isinstance(d, dict):
-                        continue
-                    d_title = str(d.get("title") or f"DOCUMENT-{idx + 1}")
-                    d_text = str(d.get("text") or "").strip()
-                    if not d_text:
-                        continue
-                    sub_id = f"notice:{entry_id}:{idx}"
-                    registry[sub_id] = (f"{entry_name} — {d_title}", (lambda t=d_text: t))
-                    sub_docs.append(
-                        {
-                            "docId": sub_id,
-                            "title": d_title,
-                            "totalChars": len(d_text),
-                        }
-                    )
-                    combined_parts.append(f"[{d_title}]\n{d_text}")
-                combined = "\n\n".join(combined_parts)
-                main_doc_id = f"notice:{entry_id}"
-                registry[main_doc_id] = (f"{entry_name} ({entry_lic})", (lambda t=combined: t))
-                plugin_notices.append(
-                    {
-                        "id": entry_id,
-                        "docId": main_doc_id,
-                        "name": entry_name,
-                        "version": str(entry.get("version") or ""),
-                        "group": str(entry.get("group") or "bundled"),
-                        "host": bool(entry.get("host", False)),
-                        "license": entry_lic,
-                        "source": str(entry.get("source") or ""),
-                        "attribution": str(entry.get("attribution") or ""),
-                        "excerpt": combined[:EXCERPT_LIMIT],
-                        "totalChars": len(combined),
-                        "documents": sub_docs,
-                    }
-                )
-        except Exception:
-            plugin_notices = []
-
-    if not plugin_notices:
-        lic = plugin_dir / "LICENSE"
-        if lic.is_file() and not lic.is_symlink():
-            lic_text = _read_utf8_file(lic).strip()
-            doc_id = "notice:project"
-            registry[doc_id] = ("Keyboard Buddy (BSD-3-Clause)", (lambda t=lic_text: t))
-            plugin_notices.append(
-                {
-                    "id": "project",
-                    "docId": doc_id,
-                    "name": "Keyboard Buddy",
-                    "version": PLUGIN_VERSION,
-                    "group": "project",
-                    "host": False,
-                    "license": "BSD-3-Clause",
-                    "source": "https://github.com/ZacharyQin/keyboard-buddy",
-                    "attribution": "Copyright (c) 2026, ZacharyQin",
-                    "excerpt": lic_text[:EXCERPT_LIMIT],
-                    "totalChars": len(lic_text),
-                    "documents": [{"docId": doc_id, "title": "LICENSE", "totalChars": len(lic_text)}],
-                }
-            )
-
-    # 2. Static & Installed Metadata for On-Demand Runtime and Optional Bundles
     optional_assets: list[dict[str, Any]] = []
     try:
         rt_manifest = load_runtime_manifest(plugin_dir)
         rt_art = (rt_manifest.get("artifacts") or {}).get("linux-x86_64") or {}
     except Exception:
         rt_art = {}
-    rt_installed = bool(paths.librime_so.is_file())
+    rt_installed = _is_runtime_installed_safely(paths)
     optional_assets.append(
         {
             "id": "librime-runtime",
             "kind": "native-runtime",
-            "name": "librime Native Runtime (librime + lua + octagram + opencc + boost)",
-            "version": str(rt_art.get("version") or "librime-1.19.0-r1"),
-            "license": "BSD-3-Clause AND LGPL-3.0-only AND Apache-2.0 AND MIT AND BSL-1.0",
-            "source": "https://github.com/rime/librime",
+            "name": "librime Native Runtime (librime + lua + octagram + opencc + marisa + boost)",
+            "version": _resolve_runtime_version_display(paths, rt_art, rt_installed),
+            "license": str(rt_art.get("license") or DEFAULT_RUNTIME_LICENSE),
+            "source": str(rt_art.get("source") or "https://github.com/rime/librime"),
             "installed": rt_installed,
         }
     )
@@ -181,7 +441,7 @@ def _build_catalog_and_registry(
     bundle_manifest_ids: list[str] = []
     try:
         b_statuses = {b["id"]: b for b in get_bundle_statuses(plugin_dir, paths)}
-        b_raw = (load_bundles_manifest(plugin_dir).get("bundles") or {})
+        b_raw = load_bundles_manifest(plugin_dir).get("bundles") or {}
         for bid, bentry in b_raw.items():
             if not isinstance(bentry, dict):
                 continue
@@ -201,71 +461,74 @@ def _build_catalog_and_registry(
     except Exception:
         pass
 
-    # 3. Repositories Catalog + Installed repos/<id>/LICENSE & Credits.md Documents
+    # Repositories Catalog + Installed repos/<id>/LICENSE & Credits.md Documents
     repos = load_recommended_repos(plugin_dir)
     repo_items: list[dict[str, Any]] = []
-    repos_root_ok = paths.repos_dir.is_dir() and not paths.repos_dir.is_symlink()
-    repos_root_resolved = paths.repos_dir.resolve() if repos_root_ok else None
-
     for r in repos:
         rid = str(r["id"])
         r_docs: list[dict[str, Any]] = []
         r_installed = False
-        if repos_root_resolved is not None:
-            rdir = paths.repos_dir / rid
-            if rdir.is_dir() and not rdir.is_symlink():
-                rdir_res = rdir.resolve()
-                if rdir_res.parent == repos_root_resolved:
-                    r_installed = True
-                    cand_rel_paths: list[str] = []
-                    for child in sorted(rdir_res.iterdir(), key=lambda p: p.name.lower()):
-                        if (
-                            child.is_file()
-                            and not child.is_symlink()
-                            and child.suffix.lower() not in _REPO_CODE_SUFFIXES
-                            and _REPO_DOC_NAME_RE.match(child.name)
-                        ):
-                            cand_rel_paths.append(child.name)
-                    for nested_rel in ("others/docs/Credits.md", "docs/Credits.md", "others/Credits.md"):
-                        if nested_rel not in cand_rel_paths and (rdir_res / nested_rel).is_file():
-                            cand_rel_paths.append(nested_rel)
+        try:
+            dir_fd = _open_verified_dir_fd(paths.data_dir, ("repos", rid))
+            os.close(dir_fd)
+            r_installed = True
+        except UnsafeLicensePathError:
+            r_installed = False
 
-                    for rel_posix in cand_rel_paths:
-                        fp = rdir_res / rel_posix
-                        if not _is_safe_file_inside(fp, rdir_res):
-                            continue
-                        text = _read_utf8_file(fp)
-                        doc_id = f"repo:{rid}:{rel_posix}"
-                        registry[doc_id] = (f"{r['name']} — {rel_posix}", (lambda p=fp: _read_utf8_file(p)))
+        if r_installed:
+            cand_rel_tuples: list[tuple[str, ...]] = []
+            for fname in _list_regular_filenames_in_dir(paths.data_dir, ("repos", rid)):
+                suffix = Path(fname).suffix.lower()
+                if suffix not in _REPO_CODE_SUFFIXES and _REPO_DOC_NAME_RE.match(fname):
+                    cand_rel_tuples.append((fname,))
+            for nested_posix in _REPO_NESTED_ALLOWLIST:
+                n_parts = tuple(nested_posix.split("/"))
+                if n_parts not in cand_rel_tuples:
+                    try:
+                        fd, _st = _open_verified_regular_fd(paths.data_dir, ("repos", rid) + n_parts)
+                        os.close(fd)
+                        cand_rel_tuples.append(n_parts)
+                    except UnsafeLicensePathError:
+                        pass
+
+            for rel_parts in cand_rel_tuples:
+                try:
+                    text = _read_verified_utf8_cached(paths.data_dir, ("repos", rid) + rel_parts)
+                except UnsafeLicensePathError:
+                    continue
+                rel_posix = "/".join(rel_parts)
+                r_docs.append(
+                    {
+                        "docId": f"repo:{rid}:{rel_posix}",
+                        "name": rel_posix,
+                        "excerpt": text[:EXCERPT_LIMIT],
+                        "totalChars": len(text),
+                    }
+                )
+
+            if not r_docs:
+                for fname in _list_regular_filenames_in_dir(paths.data_dir, ("repos", rid)):
+                    if not fname.endswith(".dict.yaml"):
+                        continue
+                    try:
+                        yml_text = _read_verified_utf8_cached(
+                            paths.data_dir,
+                            ("repos", rid, fname),
+                            max_bytes=MAX_DOC_BYTES,
+                        )
+                    except UnsafeLicensePathError:
+                        continue
+                    hdr = _extract_dict_yaml_header_from_text(yml_text)
+                    if hdr:
                         r_docs.append(
                             {
-                                "docId": doc_id,
-                                "name": rel_posix,
-                                "excerpt": text[:EXCERPT_LIMIT],
-                                "totalChars": len(text),
+                                "docId": f"repo:{rid}:{fname}:header",
+                                "name": f"{fname} (header)",
+                                "excerpt": hdr[:EXCERPT_LIMIT],
+                                "totalChars": len(hdr),
                             }
                         )
-
-                    if not r_docs:
-                        for yml in sorted(rdir_res.glob("*.dict.yaml")):
-                            if not _is_safe_file_inside(yml, rdir_res):
-                                continue
-                            hdr = _extract_dict_yaml_header_notice(yml)
-                            if hdr:
-                                doc_id = f"repo:{rid}:{yml.name}:header"
-                                registry[doc_id] = (
-                                    f"{r['name']} — {yml.name}",
-                                    (lambda p=yml: _extract_dict_yaml_header_notice(p)),
-                                )
-                                r_docs.append(
-                                    {
-                                        "docId": doc_id,
-                                        "name": f"{yml.name} (header)",
-                                        "excerpt": hdr[:EXCERPT_LIMIT],
-                                        "totalChars": len(hdr),
-                                    }
-                                )
-                                break
+                        break
 
         repo_items.append(
             {
@@ -279,89 +542,136 @@ def _build_catalog_and_registry(
             }
         )
 
-    # 4. Installed Runtime LICENSES/ & Installed Optional Bundle License Files
+    # Installed Runtime LICENSES/ & Installed Optional Bundle License Files
     runtime_files: list[dict[str, Any]] = []
-    if paths.licenses_dir.is_dir() and not paths.licenses_dir.is_symlink():
-        lic_base = paths.licenses_dir.resolve()
-        for fp in sorted(paths.licenses_dir.iterdir(), key=lambda p: p.name.lower()):
-            if not _is_safe_file_inside(fp, lic_base):
+    for fname in _list_regular_filenames_in_dir(paths.data_dir, ("runtime", "LICENSES")):
+        try:
+            text = _read_verified_utf8_cached(paths.data_dir, ("runtime", "LICENSES", fname))
+        except UnsafeLicensePathError:
+            continue
+        runtime_files.append(
+            {
+                "docId": f"runtime:{fname}",
+                "name": fname,
+                "assetId": "librime-runtime",
+                "excerpt": text[:EXCERPT_LIMIT],
+                "totalChars": len(text),
+            }
+        )
+
+    for bid in sorted(bundle_manifest_ids):
+        for top_name in _BUNDLE_TOP_DOCS:
+            try:
+                text = _read_verified_utf8_cached(paths.data_dir, ("bundles", bid, top_name))
+            except UnsafeLicensePathError:
                 continue
-            text = _read_utf8_file(fp)
-            doc_id = f"runtime:{fp.name}"
-            registry[doc_id] = (f"librime-runtime/{fp.name}", (lambda p=fp: _read_utf8_file(p)))
             runtime_files.append(
                 {
-                    "docId": doc_id,
-                    "name": fp.name,
-                    "assetId": "librime-runtime",
+                    "docId": f"bundle:{bid}:{top_name}",
+                    "name": f"{bid}/{top_name}",
+                    "assetId": bid,
+                    "excerpt": text[:EXCERPT_LIMIT],
+                    "totalChars": len(text),
+                }
+            )
+        for rel_parts in _walk_regular_relpaths_in_dir(paths.data_dir, ("bundles", bid, "licenses")):
+            if Path(rel_parts[-1]).suffix.lower() not in _BUNDLE_LIC_SUFFIXES:
+                continue
+            try:
+                text = _read_verified_utf8_cached(paths.data_dir, ("bundles", bid, "licenses") + rel_parts)
+            except UnsafeLicensePathError:
+                continue
+            rel_lic = "/".join(rel_parts)
+            runtime_files.append(
+                {
+                    "docId": f"bundle:{bid}:licenses/{rel_lic}",
+                    "name": f"{bid}/{rel_lic}",
+                    "assetId": bid,
                     "excerpt": text[:EXCERPT_LIMIT],
                     "totalChars": len(text),
                 }
             )
 
-    if paths.bundles_dir.is_dir() and not paths.bundles_dir.is_symlink():
-        bundles_base = paths.bundles_dir.resolve()
-        for bid in sorted(bundle_manifest_ids):
-            bdir = paths.bundles_dir / bid
-            if not bdir.is_dir() or bdir.is_symlink():
-                continue
-            bdir_res = bdir.resolve()
-            if bdir_res.parent != bundles_base:
-                continue
-            top_notice = bdir_res / "THIRD_PARTY_NOTICES.txt"
-            if _is_safe_file_inside(top_notice, bdir_res):
-                text = _read_utf8_file(top_notice)
-                doc_id = f"bundle:{bid}:THIRD_PARTY_NOTICES.txt"
-                registry[doc_id] = (
-                    f"{bid}/THIRD_PARTY_NOTICES.txt",
-                    (lambda p=top_notice: _read_utf8_file(p)),
-                )
-                runtime_files.append(
-                    {
-                        "docId": doc_id,
-                        "name": f"{bid}/THIRD_PARTY_NOTICES.txt",
-                        "assetId": bid,
-                        "excerpt": text[:EXCERPT_LIMIT],
-                        "totalChars": len(text),
-                    }
-                )
-            blic_dir = bdir_res / "licenses"
-            if blic_dir.is_dir() and not blic_dir.is_symlink():
-                blic_res = blic_dir.resolve()
-                if blic_res.parent == bdir_res:
-                    for fp in sorted(blic_res.rglob("*"), key=lambda p: p.as_posix().lower()):
-                        if fp.suffix.lower() not in {".txt", ".md"} or not _is_safe_file_inside(fp, blic_res):
-                            continue
-                        rel_lic = fp.relative_to(blic_res).as_posix()
-                        text = _read_utf8_file(fp)
-                        doc_id = f"bundle:{bid}:licenses/{rel_lic}"
-                        registry[doc_id] = (
-                            f"{bid}/licenses/{rel_lic}",
-                            (lambda p=fp: _read_utf8_file(p)),
-                        )
-                        runtime_files.append(
-                            {
-                                "docId": doc_id,
-                                "name": f"{bid}/{rel_lic}",
-                                "assetId": bid,
-                                "excerpt": text[:EXCERPT_LIMIT],
-                                "totalChars": len(text),
-                            }
-                        )
-
-    catalog = {
+    return {
         "pluginNotices": plugin_notices,
         "optionalAssets": optional_assets,
         "sourceArchive": source_archive,
         "repositories": repo_items,
         "runtimeFiles": runtime_files,
     }
-    return catalog, registry
 
 
-def build_licenses_catalog(plugin_dir: Path, paths: KBPaths) -> dict[str, Any]:
-    catalog, _registry = _build_catalog_and_registry(plugin_dir, paths)
-    return catalog
+def _resolve_single_document(plugin_dir: Path, paths: KBPaths, clean_id: str) -> tuple[str, str]:
+    from .bundles import load_bundles_manifest
+    from .repos import load_recommended_repos
+
+    if clean_id.startswith("notice:"):
+        _notices, _archive, notice_map = _load_parsed_notices_cached(plugin_dir)
+        hit = notice_map.get(clean_id)
+        if hit is None:
+            raise ValueError(f"Unknown plugin license document id: {clean_id!r}")
+        return hit
+
+    if clean_id.startswith("runtime:"):
+        fname = clean_id[len("runtime:") :]
+        _validate_rel_parts((fname,))
+        text = _read_verified_utf8_cached(paths.data_dir, ("runtime", "LICENSES", fname))
+        return f"librime-runtime/{fname}", text
+
+    if clean_id.startswith("bundle:"):
+        rest = clean_id[len("bundle:") :]
+        if ":" not in rest:
+            raise ValueError(f"Invalid bundle document id: {clean_id!r}")
+        bid, rel_doc = rest.split(":", 1)
+        b_raw = load_bundles_manifest(plugin_dir).get("bundles") or {}
+        if bid not in b_raw:
+            raise ValueError(f"Unknown bundle id in doc_id: {bid!r}")
+        if rel_doc in _BUNDLE_TOP_DOCS:
+            text = _read_verified_utf8_cached(paths.data_dir, ("bundles", bid, rel_doc))
+            return f"{bid}/{rel_doc}", text
+        if rel_doc.startswith("licenses/"):
+            sub_rel = rel_doc[len("licenses/") :]
+            sub_parts = tuple(sub_rel.split("/"))
+            _validate_rel_parts(sub_parts)
+            if len(sub_parts) > 5 or Path(sub_parts[-1]).suffix.lower() not in _BUNDLE_LIC_SUFFIXES:
+                raise ValueError(f"Disallowed bundle license file: {clean_id!r}")
+            text = _read_verified_utf8_cached(paths.data_dir, ("bundles", bid, "licenses") + sub_parts)
+            return f"{bid}/licenses/{sub_rel}", text
+        raise ValueError(f"Unauthorized bundle document path: {clean_id!r}")
+
+    if clean_id.startswith("repo:"):
+        rest = clean_id[len("repo:") :]
+        if ":" not in rest:
+            raise ValueError(f"Invalid repository document id: {clean_id!r}")
+        rid, rel_doc = rest.split(":", 1)
+        repos_by_id = {str(r["id"]): r for r in load_recommended_repos(plugin_dir)}
+        repo_meta = repos_by_id.get(rid)
+        if repo_meta is None:
+            raise ValueError(f"Unknown repository id in doc_id: {rid!r}")
+
+        if rel_doc.endswith(":header"):
+            yml_name = rel_doc[: -len(":header")]
+            _validate_rel_parts((yml_name,))
+            if not yml_name.endswith(".dict.yaml"):
+                raise ValueError(f"Disallowed dictionary header target: {clean_id!r}")
+            yml_text = _read_verified_utf8_cached(paths.data_dir, ("repos", rid, yml_name))
+            hdr = _extract_dict_yaml_header_from_text(yml_text)
+            if not hdr:
+                raise ValueError(f"No attribution header found in {yml_name!r}")
+            return f"{repo_meta['name']} — {yml_name}", hdr
+
+        if rel_doc in _REPO_NESTED_ALLOWLIST:
+            rel_parts = tuple(rel_doc.split("/"))
+        else:
+            _validate_rel_parts((rel_doc,))
+            if Path(rel_doc).suffix.lower() in _REPO_CODE_SUFFIXES or not _REPO_DOC_NAME_RE.match(rel_doc):
+                raise ValueError(f"Unauthorized repository document name: {clean_id!r}")
+            rel_parts = (rel_doc,)
+
+        text = _read_verified_utf8_cached(paths.data_dir, ("repos", rid) + rel_parts)
+        return f"{repo_meta['name']} — {rel_doc}", text
+
+    raise ValueError(f"Unknown or unauthorized license document id: {clean_id!r}")
 
 
 def read_whitelisted_license_document(
@@ -389,13 +699,7 @@ def read_whitelisted_license_document(
         raise ValueError(f"limit must be a positive integer, got {limit!r}")
     eff_limit = min(int(limit), MAX_PAGE_LIMIT)
 
-    _catalog, registry = _build_catalog_and_registry(plugin_dir, paths)
-    entry = registry.get(clean_id)
-    if entry is None:
-        raise ValueError(f"Unknown or unauthorized license document id: {clean_id!r}")
-
-    title, loader = entry
-    full_text = loader()
+    title, full_text = _resolve_single_document(plugin_dir, paths, clean_id)
     total_chars = len(full_text)
     chunk = full_text[offset : offset + eff_limit] if offset < total_chars else ""
     next_offset = min(total_chars, offset + len(chunk))

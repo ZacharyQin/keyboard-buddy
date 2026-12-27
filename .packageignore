@@ -6,7 +6,9 @@
 **/.mypy_cache/**
 **/.ruff_cache/**
 **/.venv/**
+**/.venv-build/**
 **/.venv-test/**
+**/.venv*/**
 **/.DS_Store
 **/*.py[cod]
 **/*.log

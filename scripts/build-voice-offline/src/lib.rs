@@ -78,7 +78,7 @@ impl KbOfflineVoice {
             bundle_dir.join("tokens.txt")
         };
 
-        for req in [&vad_path, &lex_path, &mlm_path, &ort_so, &sherpa_so, &para_model, &para_tokens] {
+        for req in [&vad_path, &lex_path, &mlm_path, &ort_so, &para_model, &para_tokens] {
             if !req.is_file() {
                 return Err(format!("Missing offline voice asset: {}", req.display()));
             }
@@ -89,7 +89,11 @@ impl KbOfflineVoice {
         let cleaner = SpeechCleaner::load(&lex_path, &mlm_path, punc_opt, threads)?;
 
         let c_ort = cstring_path(&ort_so)?;
-        let c_sherpa = cstring_path(&sherpa_so)?;
+        let c_sherpa = if sherpa_so.is_file() {
+            cstring_path(&sherpa_so)?
+        } else {
+            CString::new("").unwrap()
+        };
         let c_model = cstring_path(&para_model)?;
         let c_tokens = cstring_path(&para_tokens)?;
 
@@ -359,6 +363,32 @@ pub extern "C" fn kb_offline_voice_self_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_does_not_require_legacy_sherpa_so_for_v2_ort_layout() {
+        let tmp = std::env::temp_dir().join(format!("kb-voice-v2-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("paraformer")).unwrap();
+        for rel in [
+            "firered_stream_vad.aicv",
+            "lexicon.aicl",
+            "bert_mlm.aicb",
+            "libonnxruntime.so",
+            "paraformer/model.int8.ort",
+            "paraformer/tokens.txt",
+        ] {
+            std::fs::write(tmp.join(rel), b"stub").unwrap();
+        }
+        // Notice libsherpa-onnx-c-api.so is intentionally absent!
+        // KbOfflineVoice::load must pass the file-presence gate and proceed to AICV header validation,
+        // never failing with "Missing offline voice asset: .../libsherpa-onnx-c-api.so".
+        let err = KbOfflineVoice::load(&tmp, 1).err().expect("stub files should fail header parse");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            !err.contains("libsherpa-onnx-c-api.so"),
+            "v2 .ort loader must not require legacy libsherpa-onnx-c-api.so, got: {err}"
+        );
+    }
 
     #[test]
     fn verify_pipeline_cleaning() {

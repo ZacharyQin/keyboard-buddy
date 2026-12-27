@@ -56,6 +56,9 @@ def read_rules(root: Path) -> tuple[list[str], list[str]]:
 
 def matches_rule(name: str, rule: str) -> bool:
     normalized = name.replace("\\", "/").strip("/")
+    if not normalized:
+        return False
+    parts = normalized.split("/")
     candidates = [rule]
     if rule.startswith("**/"):
         candidates.append(rule[3:])
@@ -64,11 +67,23 @@ def matches_rule(name: str, rule: str) -> bool:
             return True
         if cand.endswith("/**"):
             stem = cand[:-3].rstrip("/")
-            if normalized == stem or normalized.startswith(stem + "/") or f"/{stem}/" in f"/{normalized}/":
-                return True
+            if "/" not in stem:
+                if any(fnmatch.fnmatchcase(part, stem) for part in parts):
+                    return True
+            else:
+                if fnmatch.fnmatchcase(normalized, stem) or fnmatch.fnmatchcase(normalized, stem + "/*"):
+                    return True
+                stem_parts = stem.split("/")
+                if len(parts) >= len(stem_parts):
+                    for idx in range(len(parts) - len(stem_parts) + 1):
+                        if all(
+                            fnmatch.fnmatchcase(parts[idx + off], stem_parts[off])
+                            for off in range(len(stem_parts))
+                        ):
+                            return True
         if cand.endswith("/"):
             stem = cand.rstrip("/")
-            if normalized == stem or normalized.startswith(stem + "/"):
+            if fnmatch.fnmatchcase(normalized, stem) or fnmatch.fnmatchcase(normalized, stem + "/*"):
                 return True
     return False
 

@@ -7,6 +7,7 @@ ARG LIBRIME_LUA_COMMIT=6e3b5e22b4629d5df0a1b2707c631e8c760f9b88
 ARG LIBRIME_OCTAGRAM_COMMIT=57d18b9f58e5284bd891d559f6bdd16cf60341e9
 ARG RIME_PRELUDE_COMMIT=f84155789a78912f7b7dada7549618a7146345b7
 ARG RIME_ESSAY_COMMIT=231c194e114d0cdd33cb8efb436d31faac55b8bc
+ENV LIBRIME_TAG=${LIBRIME_TAG} LIBRIME_COMMIT=${LIBRIME_COMMIT}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
@@ -34,6 +35,8 @@ WORKDIR /work
 
 RUN git clone https://github.com/rime/librime.git /work/librime \
     && git -C /work/librime checkout "${LIBRIME_COMMIT}" \
+    && TAG_COMMIT="$(git -C /work/librime rev-list -n 1 "refs/tags/${LIBRIME_TAG}")" \
+    && test "${TAG_COMMIT}" = "${LIBRIME_COMMIT}" \
     && git clone https://github.com/hchunhui/librime-lua.git /work/librime/plugins/lua \
     && git -C /work/librime/plugins/lua checkout "${LIBRIME_LUA_COMMIT}" \
     && git clone https://github.com/lotem/librime-octagram.git /work/librime/plugins/octagram \
@@ -157,7 +160,8 @@ def git_head(repo_dir):
     return subprocess.check_output(["git", "-C", repo_dir, "rev-parse", "HEAD"], text=True).strip()
 
 meta = {
-    "librimeVersion": "1.19.0",
+    "librimeVersion": os.environ["LIBRIME_TAG"],
+    "license": "BSD-3-Clause AND LGPL-3.0-only AND Apache-2.0 AND MIT AND BSL-1.0 AND (BSD-2-Clause OR LGPL-2.1-or-later)",
     "arch": "linux-x86_64",
     "glibcBaseline": "2.39",
     "mergedPlugins": ["lua", "octagram"],

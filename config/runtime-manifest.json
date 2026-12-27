@@ -12,7 +12,16 @@
         "lua",
         "octagram"
       ],
-      "glibcBaseline": "2.39"
+      "glibcBaseline": "2.39",
+      "license": "BSD-3-Clause AND LGPL-3.0-only AND Apache-2.0 AND MIT AND BSL-1.0 AND (BSD-2-Clause OR LGPL-2.1-or-later)",
+      "source": "https://github.com/rime/librime/tree/1.19.0",
+      "sourceCommits": {
+        "rime/librime": "aca772d993f3cf6a5f51e1db03e33cfa1b58cd93",
+        "hchunhui/librime-lua": "6e3b5e22b4629d5df0a1b2707c631e8c760f9b88",
+        "lotem/librime-octagram": "57d18b9f58e5284bd891d559f6bdd16cf60341e9",
+        "rime/rime-prelude": "f84155789a78912f7b7dada7549618a7146345b7",
+        "rime/rime-essay": "231c194e114d0cdd33cb8efb436d31faac55b8bc"
+      }
     }
   },
   "r2FallbackBaseUrl": "https://update.192168233.xyz/keyboard-buddy/assets"

@@ -156,9 +156,18 @@ def download_repo(
             final_yaml = stage_dir / f"{final_stem}.dict.yaml"
             raw_tmp = stage_dir / "_raw_addon.dict.yaml"
 
+            actual_source_url = ""
             if local_archive and local_archive.is_file():
-                normalize_addon_dict_yaml(local_archive, final_yaml, final_stem, source_url=str(meta.get("url") or "").strip(), license_id=str(meta.get("license") or "").strip())
+                normalize_addon_dict_yaml(
+                    local_archive,
+                    final_yaml,
+                    final_stem,
+                    source_url=f"local:{local_archive.name}",
+                    license_id=str(meta.get("license") or "").strip(),
+                    prefer_existing_attribution=True,
+                )
                 version_ref = "local"
+                actual_source_url = f"local:{local_archive.name}"
             elif str(meta.get("generator") or "").strip() == "steam-local-library":
                 version_ref = build_steam_local_library_addon(
                     plugin_dir,
@@ -184,6 +193,7 @@ def download_repo(
                             on_progress=on_progress,
                         )
                         version_ref = "local-sim-cdn"
+                        actual_source_url = str(direct_asset_url or fallback_asset_url or meta.get("url") or "").strip()
                         downloaded_addon = True
                         break
                 # Third-party license compliance: NEVER fetch dict-addon from our own public CDN/R2.
@@ -193,6 +203,7 @@ def download_repo(
                         try:
                             _download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size)
                             version_ref = "latest"
+                            actual_source_url = direct_asset_url
                             downloaded_addon = True
                             break
                         except Exception:
@@ -203,7 +214,7 @@ def download_repo(
                         api_url = f"https://api.github.com/repos/{slug}/releases/latest"
                         req = urllib.request.Request(api_url, headers={"User-Agent": "KeyboardBuddy/0.1"})
                         rel = json.loads(urllib.request.urlopen(req, timeout=20, context=create_ssl_context()).read().decode("utf-8"))
-                        version_ref = str(rel.get("tag_name") or "latest")
+                        api_tag = str(rel.get("tag_name") or "latest")
                         assets = rel.get("assets") or []
                         dict_asset = next(
                             (
@@ -216,10 +227,12 @@ def download_repo(
                         )
                         if not dict_asset:
                             raise RuntimeError(f"No matching .dict.yaml asset ({asset_prefix or '*'}) in {slug} latest release")
-                        dl_url = dict_asset["browser_download_url"]
+                        dl_url = str(dict_asset["browser_download_url"]).strip()
                         for cand_url in apply_github_mirror_prefix(dl_url, mirror_prefix):
                             try:
                                 _download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size)
+                                version_ref = api_tag
+                                actual_source_url = dl_url
                                 downloaded_addon = True
                                 api_err = None
                                 break
@@ -234,6 +247,7 @@ def download_repo(
                             try:
                                 _download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size)
                                 version_ref = "0.3.1"
+                                actual_source_url = fallback_asset_url
                                 downloaded_addon = True
                                 break
                             except Exception as exc:
@@ -243,7 +257,14 @@ def download_repo(
                     if not downloaded_addon:
                         raise RuntimeError(f"无法下载扩展词库 {slug}: {api_err}")
 
-                parsed_ver, _kept = normalize_addon_dict_yaml(raw_tmp, final_yaml, final_stem, source_url=str(meta.get("directAssetUrl") or meta.get("fallbackAssetUrl") or meta.get("url") or "").strip(), license_id=str(meta.get("license") or "").strip())
+                parsed_ver, _kept = normalize_addon_dict_yaml(
+                    raw_tmp,
+                    final_yaml,
+                    final_stem,
+                    source_url=actual_source_url or str(meta.get("url") or "").strip(),
+                    license_id=str(meta.get("license") or "").strip(),
+                    prefer_existing_attribution=(version_ref == "local-sim-cdn"),
+                )
                 raw_tmp.unlink(missing_ok=True)
                 if version_ref == "latest" and parsed_ver and parsed_ver != "1.0":
                     version_ref = parsed_ver

@@ -31,6 +31,29 @@ interface ReaderViewState {
   hasMore: boolean;
 }
 
+export function computeInstalledAssetsSignature(state?: PluginState | null): string {
+  const rtPart = state?.runtime?.installed
+    ? `rt:1:${state.runtime.version || ""}:${state.runtime.installedSha256 || ""}`
+    : "rt:0";
+  const bundlePart = (state?.bundles || [])
+    .map((b) =>
+      b.installed
+        ? `${b.id}:1:${b.version || ""}@${b.installedSha256 || "1"}`
+        : `${b.id}:0`,
+    )
+    .sort()
+    .join(",");
+  const repoPart = (state?.repositories || [])
+    .map((r) =>
+      r.installed
+        ? `${r.id}:1:${r.versionRef || ""}@${r.installedAt ?? ""}`
+        : `${r.id}:0`,
+    )
+    .sort()
+    .join(",");
+  return `${rtPart}|${bundlePart}|${repoPart}`;
+}
+
 export function LicensesPage({
   state,
   runAction,
@@ -53,63 +76,103 @@ export function LicensesPage({
   const [showRescue, setShowRescue] = useState(false);
   const [prefixInput, setPrefixInput] = useState(state?.mirrorPrefix || "");
 
-  const installedAssetsSignature = useMemo(() => {
-    const rtPart = state?.runtime?.installed
-      ? `rt:1:${state.runtime.version || ""}:${state.runtime.installedSha256 || ""}`
-      : "rt:0";
-    const bundlePart = (state?.bundles || [])
-      .map((b) => `${b.id}:${b.installed ? b.installedSha256 || "1" : "0"}`)
-      .sort()
-      .join(",");
-    const repoPart = (state?.repositories || [])
-      .map((r) => `${r.id}:${r.installed ? r.versionRef || r.installedAt || "1" : "0"}`)
-      .sort()
-      .join(",");
-    return `${rtPart}|${bundlePart}|${repoPart}`;
-  }, [state?.runtime, state?.bundles, state?.repositories]);
+  const installedAssetsSignature = useMemo(
+    () => computeInstalledAssetsSignature(state),
+    [state?.runtime, state?.bundles, state?.repositories],
+  );
+
+  const latestAssetsSigRef = useRef(installedAssetsSignature);
+  latestAssetsSigRef.current = installedAssetsSignature;
+
+  const selectedDocIdRef = useRef<string | null>(null);
+  selectedDocIdRef.current = selected?.docId ?? null;
+
+  const catalogReqSeqRef = useRef(0);
+  const docReqSeqRef = useRef(0);
+  const loadedCatalogKeyRef = useRef<string | null>(null);
 
   const prevSignatureRef = useRef(installedAssetsSignature);
   useEffect(() => {
     if (prevSignatureRef.current !== installedAssetsSignature) {
       prevSignatureRef.current = installedAssetsSignature;
+      catalogReqSeqRef.current += 1;
+      docReqSeqRef.current += 1;
+      loadedCatalogKeyRef.current = null;
+      selectedDocIdRef.current = null;
       setInfo(null);
       setLoadError(null);
+      setLoading(false);
+      setSelected(null);
+      setReaderView(null);
+      setDocError(null);
+      setDocLoading(false);
     }
   }, [installedAssetsSignature]);
 
   useEffect(() => {
-    if (!showLicenses || info || loading) return;
-    let cancelled = false;
+    if (!showLicenses) {
+      catalogReqSeqRef.current += 1;
+      setLoading(false);
+      return;
+    }
+    const requestKey = `${installedAssetsSignature}::${reloadNonce}`;
+    if (loadedCatalogKeyRef.current === requestKey) {
+      return;
+    }
+    const reqId = ++catalogReqSeqRef.current;
+    const reqSig = installedAssetsSignature;
     setLoading(true);
     setLoadError(null);
     void getLicenses()
       .then((res) => {
-        if (!cancelled) {
-          setInfo(res);
-          setLoadError(null);
+        if (catalogReqSeqRef.current !== reqId || latestAssetsSigRef.current !== reqSig) {
+          return;
         }
+        loadedCatalogKeyRef.current = requestKey;
+        setInfo(res);
+        setLoadError(null);
+        setLoading(false);
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
-          const msg = err instanceof Error ? err.message : String(err || "RPC error");
-          setLoadError(msg);
+        if (catalogReqSeqRef.current !== reqId || latestAssetsSigRef.current !== reqSig) {
+          return;
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+        const msg = err instanceof Error ? err.message : String(err || "RPC error");
+        setLoadError(msg);
+        setLoading(false);
       });
     return () => {
-      cancelled = true;
+      if (catalogReqSeqRef.current === reqId) {
+        catalogReqSeqRef.current += 1;
+      }
     };
-  }, [showLicenses, info, loading, reloadNonce]);
+  }, [showLicenses, installedAssetsSignature, reloadNonce]);
+
+  const closeDocument = useCallback(() => {
+    docReqSeqRef.current += 1;
+    selectedDocIdRef.current = null;
+    setSelected(null);
+    setReaderView(null);
+    setDocError(null);
+    setDocLoading(false);
+  }, []);
 
   const fetchDocumentSlice = useCallback(
     async (docId: string, offset: number, append: boolean) => {
+      const reqId = ++docReqSeqRef.current;
+      const reqSig = latestAssetsSigRef.current;
       setDocLoading(true);
       setDocError(null);
       setLastRequestedOffset(offset);
       try {
         const page: LicenseDocumentPage = await getLicenseDocument(docId, offset, LICENSE_PAGE_CHARS);
+        if (
+          docReqSeqRef.current !== reqId ||
+          latestAssetsSigRef.current !== reqSig ||
+          selectedDocIdRef.current !== docId
+        ) {
+          return;
+        }
         setReaderView((prev) => {
           if (
             append &&
@@ -138,10 +201,17 @@ export function LicensesPage({
             hasMore: page.hasMore,
           };
         });
+        setDocLoading(false);
       } catch (err: unknown) {
+        if (
+          docReqSeqRef.current !== reqId ||
+          latestAssetsSigRef.current !== reqSig ||
+          selectedDocIdRef.current !== docId
+        ) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err || "RPC error");
         setDocError(msg);
-      } finally {
         setDocLoading(false);
       }
     },
@@ -150,6 +220,7 @@ export function LicensesPage({
 
   const openDocument = useCallback(
     (target: SelectedReaderTarget) => {
+      selectedDocIdRef.current = target.docId;
       setSelected(target);
       setReaderView(null);
       setDocError(null);
@@ -181,14 +252,7 @@ export function LicensesPage({
       <Card
         title={readerView?.title || selected.title}
         right={
-          <ActionButton
-            variant="primary"
-            onClick={() => {
-              setSelected(null);
-              setReaderView(null);
-              setDocError(null);
-            }}
-          >
+          <ActionButton variant="primary" onClick={closeDocument}>
             {t("licensesBackList")}
           </ActionButton>
         }

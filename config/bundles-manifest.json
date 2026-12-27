@@ -13,7 +13,8 @@
       "filename": "swipe-en-lexicon-v1.tar.zst",
       "sha256": "baceb7c8440b58b8d22dce6039597f2d64fd75972135d4cae555067506c19089",
       "size": 78492,
-      "wordCount": 10003
+      "wordCount": 10003,
+      "unpackedSize": 239555
     },
     "swipe-ctc-encoder": {
       "id": "swipe-ctc-encoder",
@@ -26,20 +27,21 @@
       "filename": "swipe-ctc-encoder-linux-x86_64-v1.tar.zst",
       "sha256": "0d2942cc376a61ee5f7ed1c8cc3a7980c4082e3a73cd87063c60bea324d30f75",
       "size": 1735451,
-      "wordCount": 0
+      "wordCount": 0,
+      "unpackedSize": 1946873
     },
     "voice-zh-offline": {
       "id": "voice-zh-offline",
       "kind": "voice-offline-bundle",
       "name": "Local 5-Stage Offline Chinese/English Voice Workflow (Linux x86_64)",
-      "description": "Opt-in zero-Python CPU offline speech workflow: FireRedVAD (Apache-2.0) + FunASR paraformer-zh INT8 (.ort zero-copy mmap, FunASR MODEL_LICENSE v1.1, ONNX Runtime 1.28.2 MIT) + English Spell Restorer + jieba MIT Lexicon & INT8 Chinese MacBERT Homophone Disambiguation (Apache-2.0) + FireRedPunc (Apache-2.0)",
+      "description": "Opt-in zero-Python CPU offline speech workflow: FireRedVAD (Apache-2.0) + ASLP-lab WSChuan-ASR/Paraformer-large-Chuan INT8 (.ort zero-copy mmap, Apache-2.0 fine-tune on Alibaba FunASR paraformer-zh MODEL_LICENSE v1.1, ONNX Runtime 1.28.2 MIT) + English Spell Restorer + jieba v0.42.1 MIT Lexicon & INT8 HFL Chinese-MacBERT Homophone Disambiguation (Apache-2.0 / BSD-3-Clause) + FireRedPunc (Apache-2.0)",
       "license": "LicenseRef-FunASR-Model-1.1 AND Apache-2.0 AND MIT AND BSD-3-Clause",
-      "source": "https://github.com/modelscope/FunASR (paraformer-zh via sherpa-onnx-paraformer-zh-int8-2025-10-07) | https://huggingface.co/FireRedTeam/FireRedVAD | https://huggingface.co/FireRedTeam/FireRedPunc | https://huggingface.co/hfl/chinese-macbert-base | https://github.com/microsoft/onnxruntime/tree/v1.28.2 | https://github.com/fxsjy/jieba",
+      "source": "https://huggingface.co/ASLP-lab/WSChuan-ASR/tree/main/Paraformer-large-Chuan ; https://github.com/modelscope/FunASR ; https://github.com/k2-fsa/sherpa-onnx ; https://huggingface.co/FireRedTeam/FireRedVAD ; https://huggingface.co/hfl/chinese-macbert-base ; https://huggingface.co/FireRedTeam/FireRedPunc ; https://github.com/microsoft/onnxruntime/releases/tag/v1.28.2 ; https://github.com/fxsjy/jieba",
       "version": "voice-zh-offline-v2",
       "filename": "voice-zh-offline-linux-x86_64-v2.tar.zst",
-      "sha256": "32abac8eaddda5ee90d98bd10d5a7c3dc23f1ea13d43e11a4a62e5e6971f8abd",
-      "size": 385005137,
-      "unpackedSize": 488975586,
+      "sha256": "1aef87e7d922e535d2a7aa23bfb208e08e9fc49d6784cbe1a1116412810154e1",
+      "size": 385248706,
+      "unpackedSize": 488996707,
       "wordCount": 295392,
       "skipDefaultCdn": true,
       "urls": [

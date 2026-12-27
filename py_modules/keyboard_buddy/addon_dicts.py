@@ -177,6 +177,7 @@ def normalize_addon_dict_yaml(
     default_weight: int = 60,
     source_url: str = "",
     license_id: str = "",
+    prefer_existing_attribution: bool = False,
 ) -> tuple[str, int]:
     """Sanitize a Rime .dict.yaml file while preserving/writing upstream source & license attribution:
     - Emit/preserve `# Source: <url> | License: <license>` and retained copyright comments above `---`
@@ -207,9 +208,16 @@ def normalize_addon_dict_yaml(
                     parsed_src = m_sl.group(1).strip()
                 if not parsed_lic:
                     parsed_lic = m_sl.group(2).strip()
-            elif re.match(r"^#\s*(?:Copyright|SPDX-License-Identifier|License|Author|Upstream|Source)\b", s, re.I):
-                if s not in retained_comments:
-                    retained_comments.append(s)
+            else:
+                m_src_only = re.match(r"^#\s*(?:Source|Upstream)\s*:\s*(.+)$", s, re.I)
+                m_lic_only = re.match(r"^#\s*(?:SPDX-License-Identifier|License)\s*:\s*(.+)$", s, re.I)
+                if m_src_only and not parsed_src:
+                    parsed_src = m_src_only.group(1).strip()
+                elif m_lic_only and not parsed_lic:
+                    parsed_lic = m_lic_only.group(1).strip()
+                elif re.match(r"^#\s*(?:Copyright|SPDX-License-Identifier|License|Author|Upstream|Source|Original-Source)\b", s, re.I):
+                    if s not in retained_comments:
+                        retained_comments.append(s)
             if not has_frontmatter:
                 body_start = idx + 1
             continue
@@ -227,8 +235,18 @@ def normalize_addon_dict_yaml(
             if m_ver:
                 version = m_ver.group(1).strip()
 
-    eff_src = (source_url or parsed_src).strip()
-    eff_lic = (license_id or parsed_lic).strip()
+    has_valid_parsed_src = bool(parsed_src and parsed_src.lower() not in ("local", "unknown", "unspecified"))
+    has_valid_parsed_lic = bool(parsed_lic and parsed_lic.lower() not in ("unknown", "unspecified"))
+    if prefer_existing_attribution:
+        eff_src = (parsed_src if has_valid_parsed_src else (source_url or parsed_src)).strip()
+        eff_lic = (parsed_lic if has_valid_parsed_lic else (license_id or parsed_lic)).strip()
+    else:
+        eff_src = (source_url or parsed_src).strip()
+        eff_lic = (license_id or parsed_lic).strip()
+        if has_valid_parsed_src and parsed_src != eff_src:
+            orig_line = f"# Original-Source: {parsed_src}"
+            if orig_line not in retained_comments:
+                retained_comments.insert(0, orig_line)
     header_comments: list[str] = []
     if eff_src or eff_lic:
         header_comments.append(f"# Source: {eff_src or 'local'} | License: {eff_lic or 'Unspecified'}")

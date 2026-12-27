@@ -46,6 +46,10 @@ jobs:
       - run: pnpm test
       - run: pnpm build
       - run: pnpm test:e2e
+      - name: Verify built license notices and reader compliance
+        env:
+          KB_REQUIRE_BUILT_ARTIFACTS: "1"
+        run: python3 -m unittest tests/test_license_compliance.py
       - name: Package plugin ZIP
         id: package
         env:
