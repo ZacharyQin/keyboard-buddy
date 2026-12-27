@@ -20,8 +20,13 @@ import {
   probeTrackpadPipelineContract,
   type SafeInterceptorHandle,
 } from "../osk-core/safety-contract.ts";
-import { isShuangpinEffectivelyActive, resolveShuangpinScheme } from "../oskState.ts";
-import type { AppearanceConfig, OskAnchorPreset, PluginState } from "../types.ts";
+import {
+  isShuangpinEffectivelyActive,
+  isShuangpinKeycapHintsEffectivelyActive,
+  resolveShuangpinScheme,
+} from "../oskState.ts";
+import { shouldUseCompactShuangpinHints } from "../shuangpin.ts";
+import type { AppearanceConfig, OskAnchorPreset, PluginState, ShuangpinSchemeId } from "../types.ts";
 import {
   ALL_SIX_LOCATIONS,
   asRec,
@@ -39,6 +44,7 @@ import {
   PAD_BTN_TRIGGER_LEFT,
   PAD_BTN_TRIGGER_RIGHT,
   REPEATABLE_PAD_KEYS,
+  type ShuangpinStampOptions,
   stampKeyButton,
   stampKeyboardStructure,
   toggleAttr,
@@ -118,6 +124,8 @@ export class OskAppearanceController {
   private cfg: AppearanceConfig = { ...DEFAULT_APPEARANCE_CONFIG };
   private stateReady = false;
   private shuangpinSemiActive = false;
+  private shuangpinHintsActive = false;
+  private shuangpinScheme: ShuangpinSchemeId = "flypy";
   private disposed = false;
   private scanTimer: ReturnType<typeof setInterval> | undefined;
   private patchedVkms = new WeakMap<object, PatchedVkmRecord>();
@@ -182,16 +190,23 @@ export class OskAppearanceController {
 
   setState(state?: PluginState): void {
     if (this.disposed) return;
+    const nextScheme = resolveShuangpinScheme(state);
+    const nextHints = Boolean(state && isShuangpinKeycapHintsEffectivelyActive(state));
     const nextSemi = Boolean(
       state &&
         isShuangpinEffectivelyActive(state) &&
-        (resolveShuangpinScheme(state) === "ms" || resolveShuangpinScheme(state) === "sogou"),
+        (nextScheme === "ms" || nextScheme === "sogou"),
     );
-    const semiChanged = nextSemi !== this.shuangpinSemiActive;
+    const spChanged =
+      nextSemi !== this.shuangpinSemiActive ||
+      nextHints !== this.shuangpinHintsActive ||
+      nextScheme !== this.shuangpinScheme;
     this.shuangpinSemiActive = nextSemi;
+    this.shuangpinHintsActive = nextHints;
+    this.shuangpinScheme = nextScheme;
     const next = state?.appearance;
     if (!next) {
-      if (this.stateReady || semiChanged) {
+      if (this.stateReady || spChanged) {
         this.stateReady = false;
         this.reconcileAll();
       }
@@ -1169,12 +1184,21 @@ export class OskAppearanceController {
     }
   }
 
+  private getSpStampOptions(kbRoot: HTMLElement): ShuangpinStampOptions {
+    return {
+      active: kbRoot.getAttribute("data-kb-sp-hints") === "1",
+      scheme: this.shuangpinScheme,
+      compact: kbRoot.getAttribute("data-kb-sp-compact") === "1",
+    };
+  }
+
   private reconcileKeyboardStructureAndHooks(
     kbRoot: HTMLElement,
     panel: HTMLElement,
     inst?: Record<string, any>,
     doc?: Document,
     stampDom = true,
+    installInputHooks = true,
   ): void {
     if (!stampDom) {
       this.panelObservers.get(panel)?.disconnect();
@@ -1182,7 +1206,7 @@ export class OskAppearanceController {
       unstampKeyboardStructure(panel);
       panel.removeAttribute("data-kb-osk-panel");
     } else {
-      stampKeyboardStructure(panel);
+      stampKeyboardStructure(panel, this.getSpStampOptions(kbRoot));
     }
 
     if (stampDom && !this.panelObservers.has(panel) && typeof MutationObserver !== "undefined") {
@@ -1217,7 +1241,7 @@ export class OskAppearanceController {
           } else if (m.type === "attributes") {
             const target = m.target as HTMLElement;
             if (target?.nodeType === 1 && target.hasAttribute("data-key")) {
-              stampKeyButton(target);
+              stampKeyButton(target, -1, this.getSpStampOptions(kbRoot));
             }
           } else if (m.type === "childList") {
             for (let i = 0; i < m.addedNodes.length; i++) {
@@ -1248,7 +1272,7 @@ export class OskAppearanceController {
           }
         }
         if (needFullPanelPass) {
-          stampKeyboardStructure(panel);
+          stampKeyboardStructure(panel, this.getSpStampOptions(kbRoot));
           const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
           if (imeRow) imeRow.scrollLeft = 0;
           const liveKb = this.findKeyboardStateNode(kbRoot);
@@ -1285,7 +1309,7 @@ export class OskAppearanceController {
       toggleAttr(panel, "data-kb-pad-active", anyPadActive);
     }
 
-    if (this.safetyFuse.isTripped() && this.patchedKbNodes.has(kbNode)) {
+    if ((!installInputHooks || this.safetyFuse.isTripped()) && this.patchedKbNodes.has(kbNode)) {
       const rec = this.patchedKbNodes.get(kbNode)!;
       rec.unsubSoftTrigger?.();
       rec.softTriggerArb?.detach();
@@ -1296,6 +1320,7 @@ export class OskAppearanceController {
       this.patchedKbNodes.delete(kbNode);
       return;
     }
+    if (!installInputHooks) return;
 
     if (!this.patchedKbNodes.has(kbNode)) {
       const origHover = typeof kbNode.OnTrackpadHover === "function" ? kbNode.OnTrackpadHover : undefined;
@@ -2701,6 +2726,8 @@ export class OskAppearanceController {
     kbRoot.removeAttribute("data-kb-floating");
     kbRoot.removeAttribute("data-kb-compact");
     kbRoot.removeAttribute("data-kb-sp-semi");
+    kbRoot.removeAttribute("data-kb-sp-hints");
+    kbRoot.removeAttribute("data-kb-sp-compact");
     kbRoot.removeAttribute("data-kb-no-focus");
     kbRoot.removeAttribute("data-kb-custom-colors");
     kbRoot.removeAttribute("data-kb-dragging");
@@ -2803,7 +2830,7 @@ export class OskAppearanceController {
       const compactHere = Boolean(floatingHere && this.cfg.compactLayout);
       const passiveFocusHere = Boolean(floatingHere && this.cfg.passiveTouchFocus);
 
-      this.ensureDocStyle(doc, styleActive);
+      this.ensureDocStyle(doc, styleActive || this.shuangpinHintsActive);
       const wpCssUrl = styleActive ? this.resolveWindowWallpaperUrl(doc, this.cfg.wallpaperId) : this.resolveWindowWallpaperUrl(doc, "");
       const hasWallpaper = wpCssUrl !== "none";
 
@@ -2822,10 +2849,27 @@ export class OskAppearanceController {
           if (r.width > 40 && r.height > 40) anyRealOskShowing = true;
         }
         if (!styleActive) {
-          if (wantInputHooksOnly && panelForCheck) {
-            this.reconcileKeyboardStructureAndHooks(kbRoot, panelForCheck, instance, doc, false);
-          } else {
+          if (!this.shuangpinHintsActive) {
+            kbRoot.removeAttribute("data-kb-sp-hints");
+            kbRoot.removeAttribute("data-kb-sp-compact");
+            if (wantInputHooksOnly && !kbRoot.hasAttribute("data-kb-styled") && panelForCheck) {
+              this.reconcileKeyboardStructureAndHooks(kbRoot, panelForCheck, instance, doc, false);
+            } else {
+              this.cleanupKeyboardDom(instance, doc, kbRoot);
+              if (wantInputHooksOnly && panelForCheck) {
+                this.reconcileKeyboardStructureAndHooks(kbRoot, panelForCheck, instance, doc, false);
+              }
+            }
+            continue;
+          }
+          if (kbRoot.hasAttribute("data-kb-styled")) {
             this.cleanupKeyboardDom(instance, doc, kbRoot);
+          }
+          if (panelForCheck) {
+            kbRoot.setAttribute("data-kb-sp-hints", "1");
+            kbRoot.removeAttribute("data-kb-sp-compact");
+            panelForCheck.setAttribute("data-kb-osk-panel", "1");
+            this.reconcileKeyboardStructureAndHooks(kbRoot, panelForCheck, instance, doc, true, wantInputHooksOnly);
           }
           continue;
         }
@@ -2852,6 +2896,19 @@ export class OskAppearanceController {
 
         const effWidthPct = floatingHere ? this.cfg.widthPct : 100;
         const effKeyH = floatingHere ? this.cfg.keyHeightPx : 44;
+        const spCompactHere = shouldUseCompactShuangpinHints(
+          effWidthPct,
+          compactHere,
+          compactHere && this.shuangpinSemiActive,
+        );
+        if (this.shuangpinHintsActive) {
+          kbRoot.setAttribute("data-kb-sp-hints", "1");
+          if (spCompactHere) kbRoot.setAttribute("data-kb-sp-compact", "1");
+          else kbRoot.removeAttribute("data-kb-sp-compact");
+        } else {
+          kbRoot.removeAttribute("data-kb-sp-hints");
+          kbRoot.removeAttribute("data-kb-sp-compact");
+        }
 
         // Proportional keycap & IME typography scaled smoothly by widthPct & keyHeightPx
         const mainKeyFontPx = Number(
@@ -2859,6 +2916,10 @@ export class OskAppearanceController {
         );
         const numKeyFontPx = Number(Math.max(11.0, mainKeyFontPx - 0.8).toFixed(2));
         const subKeyFontPx = Number(Math.max(7.6, Math.min(10.2, mainKeyFontPx * 0.65)).toFixed(2));
+        const spSubFontPx = Number(
+          Math.max(7.4, Math.min(9.6, 6.2 + effWidthPct * 0.024 + Math.max(0, effKeyH - 30) * 0.07)).toFixed(2),
+        );
+        const spInitFontPx = Number(Math.max(7.0, Math.min(8.8, spSubFontPx - 0.4)).toFixed(2));
         const modKeyFontPx = Number(Math.max(9.8, Math.min(13.0, mainKeyFontPx * 0.84)).toFixed(2));
         const keyIconPx = Number(Math.max(13.0, Math.min(19.0, mainKeyFontPx * 1.15)).toFixed(1));
 
@@ -2898,6 +2959,8 @@ export class OskAppearanceController {
         kbRoot.style.setProperty("--kb-key-font-size", `${mainKeyFontPx}px`);
         kbRoot.style.setProperty("--kb-key-num-font-size", `${numKeyFontPx}px`);
         kbRoot.style.setProperty("--kb-key-sub-font-size", `${subKeyFontPx}px`);
+        kbRoot.style.setProperty("--kb-sp-sub-font-size", `${spSubFontPx}px`);
+        kbRoot.style.setProperty("--kb-sp-init-font-size", `${spInitFontPx}px`);
         kbRoot.style.setProperty("--kb-key-mod-font-size", `${modKeyFontPx}px`);
         kbRoot.style.setProperty("--kb-key-icon-size", `${keyIconPx}px`);
         kbRoot.style.setProperty("--kb-ime-font-size", `${imeFontPx}px`);

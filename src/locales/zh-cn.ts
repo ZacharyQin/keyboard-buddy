@@ -356,6 +356,7 @@ export const zhCn: Record<MessageKey, string> = {
   lockNeedShuangpinOn: "需先开启双拼输入",
   spMasterCardTitle: "双拼模式",
   spMasterToggleTitle: "启用双拼输入",
+  spKeycapHintsTitle: "键帽助记",
   spMasterToggleDesc: "开启后按所选双拼方案击键（直接复用已装词库与附加词典，零额外下载）；关闭即恢复全拼",
   spNeedCoreTitle: "需先初始化 Rime 输入引擎",
   spNeedCoreDesc: "双拼直接复用雾凇、万象或白霜词库，无需单独下载词表；初始化引擎后即可一键开启",

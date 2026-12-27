@@ -254,6 +254,7 @@ def normalize_shuangpin_state(state: dict[str, Any]) -> dict[str, Any]:
     return {
         "enabled": bool(sp.get("enabled", False)),
         "scheme": scheme,
+        "keycapHints": bool(sp.get("keycapHints", True)),
     }
 
 

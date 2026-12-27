@@ -19,6 +19,7 @@ import {
 } from "../components";
 import {
   RimeCoreBootstrapIcon,
+  ShuangpinKeycapHintsIcon,
   ShuangpinKeymapIcon,
 } from "../FeatureIcons";
 import { t } from "../i18n";
@@ -26,6 +27,8 @@ import {
   canConfigureShuangpin,
   isCoreLexiconActive,
   isShuangpinEffectivelyActive,
+  isShuangpinKeycapHintsEffectivelyActive,
+  isShuangpinKeycapHintsEnabled,
   resolveShuangpinScheme,
 } from "../oskState";
 import {
@@ -773,6 +776,8 @@ export function ShuangpinPage({
   const coreActive = isCoreLexiconActive(state);
   const shuangpinPrefOn = Boolean(state?.shuangpin?.enabled);
   const shuangpinEffectiveOn = isShuangpinEffectivelyActive(state);
+  const keycapHintsPrefOn = isShuangpinKeycapHintsEnabled(state);
+  const keycapHintsEffectiveOn = isShuangpinKeycapHintsEffectivelyActive(state);
   const schemeId = resolveShuangpinScheme(state);
   const activeSpec = getShuangpinSchemeSpec(schemeId);
   const taskRunning = state?.task?.status === "running";
@@ -827,20 +832,31 @@ export function ShuangpinPage({
         locked={stageCardLocked}
         lockedReason={t("lockNeedCoreInit")}
       >
-        <ToggleRow
-          icon={<ShuangpinKeymapIcon active={shuangpinEffectiveOn} />}
-          title={t("spMasterToggleTitle")}
-          badge={
-            shuangpinPrefOn && !coreActive ? (
-              <StatusPill ok={false}>{t("qamTagNeedLexicon")}</StatusPill>
-            ) : undefined
-          }
-          checked={shuangpinPrefOn}
-          disabled={!state || !coreReady || taskRunning}
-          onChange={(next) =>
-            void runAction(() => setShuangpinConfig({ enabled: next }))
-          }
-        />
+        <FocusGrid className="kb-sp-toggle-grid">
+          <ToggleRow
+            icon={<ShuangpinKeymapIcon active={shuangpinEffectiveOn} />}
+            title={t("spMasterToggleTitle")}
+            badge={
+              shuangpinPrefOn && !coreActive ? (
+                <StatusPill ok={false}>{t("qamTagNeedLexicon")}</StatusPill>
+              ) : undefined
+            }
+            checked={shuangpinPrefOn}
+            disabled={!state || !coreReady || taskRunning}
+            onChange={(next) =>
+              void runAction(() => setShuangpinConfig({ enabled: next }))
+            }
+          />
+          <ToggleRow
+            icon={<ShuangpinKeycapHintsIcon active={keycapHintsEffectiveOn} />}
+            title={t("spKeycapHintsTitle")}
+            checked={keycapHintsPrefOn}
+            disabled={!state || !coreReady || taskRunning || !shuangpinPrefOn}
+            onChange={(next) =>
+              void runAction(() => setShuangpinConfig({ keycapHints: next }))
+            }
+          />
+        </FocusGrid>
 
         <FocusGrid className="kb-sp-scheme-grid kb-u-mt-8">
           {SHUANGPIN_SCHEMES.map((spec) => (

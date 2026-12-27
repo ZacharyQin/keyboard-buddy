@@ -310,6 +310,8 @@ test("Standalone Shuangpin settings page covers the 4 mainstream schemes & compl
   const schemePos = spPageSrc.indexOf("kb-sp-scheme-grid");
   assert.ok(heroPos > 0 && heroPos < schemePos, "Hero Stage must sit above Scheme selector");
   assert.doesNotMatch(spPageSrc, /spSwipeFollowTitle|swipeFollow/, "SwipeFollow card must be removed");
+  assert.match(spPageSrc, /kb-sp-toggle-grid/, "Master & keycap mnemonic toggles align in 2-col grid above 4-col scheme row");
+  assert.match(spPageSrc, /setShuangpinConfig\(\{\s*keycapHints:\s*next\s*\}\)/);
   assert.doesNotMatch(spPageSrc, /kb-sp-hero-top/, "Hero Stage must not render a redundant title/badge header bar");
   assert.doesNotMatch(spPageSrc, /spBaseLexiconPrefix/, "Hero Stage must not render redundant base lexicon status pills");
   assert.doesNotMatch(spPageSrc, /kb-sp-scheme-desc/, "Scheme selector tiles must stay self-evident without explanatory prose");

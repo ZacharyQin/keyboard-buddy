@@ -262,7 +262,7 @@ function makeMsOrSogouRows(msVariant: boolean): [ShuangpinKeyCell[], ShuangpinKe
       { key: "E", finals: ["e"] },
       { key: "R", finals: ["uan", "er"] },
       { key: "T", finals: ["ue", "üe"] },
-      { key: "Y", finals: ["ü / uai", "ing*"] },
+      { key: "Y", finals: ["ü", "uai"] },
       { key: "U", specialInitial: "sh", finals: ["u"] },
       { key: "I", specialInitial: "ch", finals: ["i"] },
       { key: "O", zeroInitialLead: true, finals: ["o", "uo"] },
@@ -356,4 +356,73 @@ export const SHUANGPIN_SCHEMES: readonly ShuangpinSchemeSpec[] = [
 
 export function getShuangpinSchemeSpec(id: ShuangpinSchemeId | string | undefined): ShuangpinSchemeSpec {
   return SHUANGPIN_SCHEMES.find((s) => s.id === id) || SHUANGPIN_SCHEMES[0];
+}
+
+export interface ShuangpinKeycapHint {
+  /** Optional top-right special initial or zero-initial lead badge (`zh`, `ch`, `sh`, `零`). */
+  init?: string;
+  /** Full final sub-label for normal/wide keyboards (width >= ~48px/key). */
+  subFull: string;
+  /** Abbreviated single-line final sub-label for shrunk compact keyboards (down to 31.9x30px). */
+  subCompact: string;
+}
+
+function abbreviateCompactFinals(fullLabel: string): string {
+  if (fullLabel === "iang/uang") return "i/uang";
+  if (fullLabel === "ong/iong") return "(i)ong";
+  return fullLabel;
+}
+
+const KEYCAP_HINTS_BY_SCHEME: Record<ShuangpinSchemeId, Record<string, ShuangpinKeycapHint>> = (() => {
+  const out = {} as Record<ShuangpinSchemeId, Record<string, ShuangpinKeycapHint>>;
+  for (const spec of SHUANGPIN_SCHEMES) {
+    const map: Record<string, ShuangpinKeycapHint> = {};
+    for (const row of spec.rows) {
+      for (const cell of row) {
+        const k = cell.key.toLowerCase();
+        const subFull = cell.finals.map((f) => f.replace(/\s+/g, "")).join("/");
+        const init = cell.specialInitial || (cell.zeroInitialLead ? "零" : undefined);
+        map[k] = {
+          ...(init ? { init } : {}),
+          subFull,
+          subCompact: abbreviateCompactFinals(subFull),
+        };
+      }
+    }
+    if (spec.usesSemicolonIng) {
+      map[";"] = {
+        subFull: "ing",
+        subCompact: "ing",
+      };
+    }
+    out[spec.id] = map;
+  }
+  return out;
+})();
+
+/**
+ * O(1) lookup for real-OSK & simulated-OSK keycap Shuangpin hints.
+ * Matches lowercase `"a".."z"` (and `";"` on MS/Sogou) so shifted uppercase `"A".."Z"` stays clean.
+ */
+export function lookupShuangpinKeycapHint(
+  schemeId: ShuangpinSchemeId,
+  rawKey: string,
+): ShuangpinKeycapHint | undefined {
+  if (!rawKey) return undefined;
+  return KEYCAP_HINTS_BY_SCHEME[schemeId]?.[rawKey];
+}
+
+/**
+ * Switches to merged rhyme abbreviations (`i/uang`, `(i)ong`) when average letter keycap width
+ * drops below 48 logical px on the 854x534 Steam Deck viewport (e.g. 54% phone-compact or 44% shrunk).
+ */
+export function shouldUseCompactShuangpinHints(
+  effWidthPct: number,
+  compactLayout: boolean,
+  hasSemicolonCol = false,
+): boolean {
+  const approxCols = compactLayout ? (hasSemicolonCol ? 11 : 10.2) : 14.2;
+  const clampedPct = Math.max(30, Math.min(100, effWidthPct || 100));
+  const approxKeyWidthPx = (854 * clampedPct) / 100 / approxCols;
+  return approxKeyWidthPx < 48;
 }

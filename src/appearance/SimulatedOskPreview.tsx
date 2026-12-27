@@ -6,7 +6,12 @@ import { useSimulatorController } from "../effect/react.ts";
 import { getLocale, t } from "../i18n.ts";
 import { KeyboardFeedback, type FeedbackKey } from "../swipe/feedback.ts";
 import { computeCornerResizeStep, computeTrackpadSpanRatio, type OskResizeCorner } from "../osk-core/index.ts";
-import { isShuangpinEffectivelyActive, resolveShuangpinScheme } from "../oskState.ts";
+import {
+  isShuangpinEffectivelyActive,
+  isShuangpinKeycapHintsEffectivelyActive,
+  resolveShuangpinScheme,
+} from "../oskState.ts";
+import { lookupShuangpinKeycapHint, shouldUseCompactShuangpinHints } from "../shuangpin.ts";
 import { isSteamVkmShowing } from "../osk-core/safety-contract.ts";
 import {
   applyClampedDomCursorStep,
@@ -17,6 +22,7 @@ import { VOICE_KEY_HOLD_MS } from "../voice/context-detector.ts";
 import type {
   AppearanceConfig,
   OskAnchorPreset,
+  ShuangpinSchemeId,
   VoiceHoldKeyId,
   VoicePhysicalShortcutId,
 } from "../types.ts";
@@ -158,13 +164,17 @@ export function SimulatedOskPreview({
   // 1:1 authentic bilingual IME simulation state (matches real SteamOS OSK + ibus/engine.py)
   const [simLang, setSimLang] = useState<"zh" | "en">("zh");
   const [simSpSemiActive, setSimSpSemiActive] = useState<boolean>(false);
+  const [simSpHintsActive, setSimSpHintsActive] = useState<boolean>(false);
+  const [simSpScheme, setSimSpScheme] = useState<ShuangpinSchemeId>("flypy");
   useEffect(() => {
     return kbApp.subscribeEffectiveState((st) => {
+      const sc = resolveShuangpinScheme(st);
       const semi = Boolean(
-        isShuangpinEffectivelyActive(st) &&
-          (resolveShuangpinScheme(st) === "ms" || resolveShuangpinScheme(st) === "sogou"),
+        isShuangpinEffectivelyActive(st) && (sc === "ms" || sc === "sogou"),
       );
+      setSimSpScheme(sc);
       setSimSpSemiActive(semi);
+      setSimSpHintsActive(isShuangpinKeycapHintsEffectivelyActive(st));
     });
   }, []);
   const [shifted, setShifted] = useState(false);
@@ -740,6 +750,10 @@ export function SimulatedOskPreview({
   const simKeyFontPx = Math.max(8.2, Number((baseMainFont * unitScale).toFixed(1)));
   const simNumFontPx = Math.max(7.8, Number(((baseMainFont - 0.8) * unitScale).toFixed(1)));
   const simSubFontPx = Math.max(6.2, Number((baseMainFont * 0.64 * unitScale).toFixed(1)));
+  const baseSpSubFont = Math.max(7.4, Math.min(9.6, 6.2 + effWidthPct * 0.024 + Math.max(0, effKeyHeightPx - 30) * 0.07));
+  const simSpSubFontPx = Math.max(5.5, Number((baseSpSubFont * unitScale).toFixed(1)));
+  const simSpInitFontPx = Math.max(5.2, Number(((baseSpSubFont - 0.4) * unitScale).toFixed(1)));
+  const simSpCompact = shouldUseCompactShuangpinHints(effWidthPct, effCompact, effCompact && simSpSemiActive);
   const simModFontPx = Math.max(7.0, Number((baseMainFont * 0.76 * unitScale).toFixed(1)));
   const simIconPx = Math.max(11, Math.round(baseMainFont * 1.14 * unitScale));
 
@@ -1801,6 +1815,8 @@ export function SimulatedOskPreview({
             backdropFilter: "none",
             WebkitBackdropFilter: "none",
             ["--sim-accent" as any]: theme.accentHex,
+            ["--sim-sp-sub-size" as any]: `${simSpSubFontPx}px`,
+            ["--sim-sp-init-size" as any]: `${simSpInitFontPx}px`,
             ["--kb-voice-wave-color" as any]: theme.waveformHex,
             ["--kb-trail-touch" as any]: theme.trailTouchHex,
             ["--kb-trail-left" as any]: theme.trailLeftHex,
@@ -2137,6 +2153,21 @@ export function SimulatedOskPreview({
                         ? k.subLabel
                         : k.label;
                   const displaySub = !shifted && k.subLabel ? k.subLabel : undefined;
+                  const spHint =
+                    simLang === "zh" && !isUpper && simSpHintsActive && !k.meta && rIdx > 0
+                      ? lookupShuangpinKeycapHint(simSpScheme, k.id)
+                      : undefined;
+                  const spInitText = spHint?.init;
+                  const spSubText = spHint ? (simSpCompact ? spHint.subCompact : spHint.subFull) : undefined;
+                  const mainShiftY = spSubText
+                    ? -Math.max(1.5, Number((2.6 * unitScale).toFixed(1)))
+                    : displaySub
+                      ? 1
+                      : 0;
+                  const mainShiftX =
+                    spSubText && spInitText && simSpCompact
+                      ? -Math.max(1.2, Number((2.4 * unitScale).toFixed(1)))
+                      : 0;
 
                   const isVoiceArmedKey = Boolean(configuredHoldSimKey && k.id === configuredHoldSimKey);
                   const isVoiceSpotlightKey = Boolean(spotlightHoldSimKey && k.id === spotlightHoldSimKey);
@@ -2171,6 +2202,8 @@ export function SimulatedOskPreview({
                       )}
                       <div
                         className={`kb-sim-keycap${isVoiceArmedKey ? " is-sim-voice-armed" : ""}${isVoiceSpotlightKey ? " is-sim-voice-spotlight" : ""}${isVoiceHeldKey ? " is-sim-voice-held" : ""}${isSpaceKey ? " is-sim-space-key" : ""}${isSpaceSpotlightKey ? " is-sim-space-spotlight" : ""}`}
+                        data-sim-sp-init={spInitText || undefined}
+                        data-sim-sp-sub={spSubText || undefined}
                         style={{
                           position: "relative",
                           borderRadius: `${simRadius}px`,
@@ -2208,7 +2241,13 @@ export function SimulatedOskPreview({
                         ) : isSpaceKey && (isSpaceSpotlightKey || isSimSpaceScrubbing) ? (
                           <span className="kb-sim-space-guide">{t("voiceStageSpaceGuide")}</span>
                         ) : (
-                          <span style={displaySub ? { transform: "translateY(1px)" } : undefined}>
+                          <span
+                            style={
+                              mainShiftX || mainShiftY
+                                ? { transform: `translate(${mainShiftX}px, ${mainShiftY}px)` }
+                                : undefined
+                            }
+                          >
                             {displayMain}
                           </span>
                         )}

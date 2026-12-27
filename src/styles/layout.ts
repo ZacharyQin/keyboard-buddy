@@ -1165,6 +1165,11 @@ export const kbLayoutUtilityStyles = `
   min-width: 0;
   flex: 1 1 200px;
 }
+.kb-sp-toggle-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
 .kb-sp-scheme-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1566,5 +1571,39 @@ export const kbLayoutUtilityStyles = `
   stroke-width: 3.2px;
   stroke-linecap: round;
   stroke-linejoin: round;
+}
+.kb-fullpage .kb-sim-keycap[data-sim-sp-init]::before {
+  content: attr(data-sim-sp-init);
+  position: absolute;
+  top: 1.5px;
+  right: 2px;
+  font-size: var(--sim-sp-init-size, 6.2px);
+  line-height: 1;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  color: color-mix(in srgb, var(--sim-accent, #62d9f5) 82%, currentColor);
+  opacity: 0.94;
+  pointer-events: none;
+  white-space: nowrap;
+}
+.kb-fullpage .kb-sim-osk[data-sim-stock-hover="1"] [data-sim-pad-hover="1"] .kb-sim-keycap[data-sim-sp-init]::before {
+  color: color-mix(in srgb, currentColor 55%, #38bdf8);
+}
+.kb-fullpage .kb-sim-keycap[data-sim-sp-sub]::after {
+  content: attr(data-sim-sp-sub);
+  position: absolute;
+  left: 1px;
+  right: 1px;
+  bottom: 1.5px;
+  text-align: center;
+  font-size: var(--sim-sp-sub-size, 6.5px);
+  line-height: 1;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: currentColor;
+  opacity: 0.72;
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
 }
 `;

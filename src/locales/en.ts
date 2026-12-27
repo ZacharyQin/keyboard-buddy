@@ -514,6 +514,7 @@ export const en = {
   lockNeedShuangpinOn: "Turn On Shuangpin First",
   spMasterCardTitle: "Shuangpin Mode",
   spMasterToggleTitle: "Enable Shuangpin Input",
+  spKeycapHintsTitle: "Keycap Mnemonics",
   spMasterToggleDesc: "Type with the selected 2-key Shuangpin scheme reusing your active Rime lexicon with zero extra download; turn off to restore Full Pinyin",
   spNeedCoreTitle: "Initialize Rime Input Engine First",
   spNeedCoreDesc: "Shuangpin reuses your active Rime lexicon without extra downloads; initialize the engine to enable",

@@ -1,4 +1,11 @@
-import type { OskAnchorPreset } from "../types.ts";
+import { lookupShuangpinKeycapHint } from "../shuangpin.ts";
+import type { OskAnchorPreset, ShuangpinSchemeId } from "../types.ts";
+
+export interface ShuangpinStampOptions {
+  active: boolean;
+  scheme: ShuangpinSchemeId;
+  compact: boolean;
+}
 
 export const ALL_SIX_LOCATIONS: OskAnchorPreset[] = [
   "center-bottom",
@@ -20,6 +27,8 @@ export const KB_ROOT_VAR_NAMES = [
   "--kb-key-font-size",
   "--kb-key-num-font-size",
   "--kb-key-sub-font-size",
+  "--kb-sp-sub-font-size",
+  "--kb-sp-init-font-size",
   "--kb-key-mod-font-size",
   "--kb-key-icon-size",
   "--kb-ime-font-size",
@@ -142,6 +151,8 @@ export const KB_STAMP_ATTRS = [
   "data-kb-compact-lshift",
   "data-kb-keycap",
   "data-kb-meta-keycap",
+  "data-kb-sp-init",
+  "data-kb-sp-sub",
   "data-kb-key-svg",
   "data-kb-key-img",
   "data-kb-key-label",
@@ -227,7 +238,7 @@ function stampExtendedPopupContainer(extRow: HTMLElement, hostBtn?: HTMLElement)
   }
 }
 
-export function stampKeyButton(btn: HTMLElement, rowIdxHint = -1): boolean {
+export function stampKeyButton(btn: HTMLElement, rowIdxHint = -1, spOpts?: ShuangpinStampOptions): boolean {
   if (btn.hasAttribute("parent-row")) return false;
   const dk = btn.getAttribute("data-key") || "";
   const col = btn.getAttribute("data-key-col") || "";
@@ -290,6 +301,8 @@ export function stampKeyButton(btn: HTMLElement, rowIdxHint = -1): boolean {
   }
 
   if (isArrow) {
+    toggleAttr(face, "data-kb-sp-init", false);
+    toggleAttr(face, "data-kb-sp-sub", false);
     for (const sp of spans) {
       const empty = !sp.textContent && sp.childElementCount === 0;
       toggleAttr(sp, "data-kb-arrow-empty", empty);
@@ -299,6 +312,23 @@ export function stampKeyButton(btn: HTMLElement, rowIdxHint = -1): boolean {
     }
     return Boolean(extRow);
   }
+
+  let isShiftedAlpha = false;
+  if (spans.length === 1 && dk.length === 1 && dk >= "a" && dk <= "z") {
+    const visibleTxt = (spans[0].textContent || "").trim();
+    isShiftedAlpha = visibleTxt.length === 1 && visibleTxt >= "A" && visibleTxt <= "Z";
+  }
+  const spHint =
+    spOpts?.active && !isEmojiTab && !isRow0 && !isMeta && !isShiftedAlpha
+      ? lookupShuangpinKeycapHint(spOpts.scheme, dk)
+      : undefined;
+  toggleAttr(face, "data-kb-sp-init", Boolean(spHint?.init), spHint?.init || "");
+  toggleAttr(
+    face,
+    "data-kb-sp-sub",
+    Boolean(spHint?.subFull),
+    (spOpts?.compact ? spHint?.subCompact : spHint?.subFull) || "",
+  );
 
   if (spans.length >= 2) {
     const first = spans[0];
@@ -393,7 +423,7 @@ export function syncImeChromeOverlay(panel: HTMLElement, hasIme: boolean, auxTex
   }
 }
 
-export function stampKeyboardStructure(panel: HTMLElement): void {
+export function stampKeyboardStructure(panel: HTMLElement, spOpts?: ShuangpinStampOptions): void {
   let hasStandardRows = false;
   let foundIme = false;
   let imeAuxText = "";
@@ -423,7 +453,7 @@ export function stampKeyboardStructure(panel: HTMLElement): void {
       toggleAttr(child, "data-kb-row", true, String(matchedRow));
       let rowHasExt = false;
       for (const btn of Array.from(child.querySelectorAll<HTMLElement>('[role="button"][data-key]'))) {
-        if (stampKeyButton(btn, matchedRow)) rowHasExt = true;
+        if (stampKeyButton(btn, matchedRow, spOpts)) rowHasExt = true;
       }
       toggleAttr(child, "data-kb-row-ext", rowHasExt);
       continue;
@@ -490,7 +520,7 @@ export function stampKeyboardStructure(panel: HTMLElement): void {
       toggleAttr(child, "data-kb-subpanel", true);
       let subHasExt = false;
       for (const btn of Array.from(child.querySelectorAll<HTMLElement>('[role="button"][data-key]'))) {
-        if (stampKeyButton(btn, -1)) subHasExt = true;
+        if (stampKeyButton(btn, -1, spOpts)) subHasExt = true;
       }
       toggleAttr(child, "data-kb-row-ext", subHasExt);
     }

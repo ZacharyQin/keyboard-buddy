@@ -90,6 +90,16 @@ export function isShuangpinEffectivelyActive(state?: PluginState | null): boolea
   return Boolean(isCoreLexiconActive(state) && state?.shuangpin?.enabled);
 }
 
+/** True iff Shuangpin keycap mnemonic hints preference is enabled (defaults to true). */
+export function isShuangpinKeycapHintsEnabled(state?: PluginState | null): boolean {
+  return state?.shuangpin?.keycapHints !== false;
+}
+
+/** True iff real-OSK & preview keycaps should display active Shuangpin initial/final mnemonics. */
+export function isShuangpinKeycapHintsEffectivelyActive(state?: PluginState | null): boolean {
+  return Boolean(isShuangpinEffectivelyActive(state) && isShuangpinKeycapHintsEnabled(state));
+}
+
 /** True iff the standalone English 10k swipe lexicon (`xkb:us::eng`) is installed and enabled. */
 export function isEnglishSwipeLexiconActive(state?: PluginState | null): boolean {
   if (!state) return false;

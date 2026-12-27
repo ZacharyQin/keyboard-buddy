@@ -287,8 +287,16 @@ class FeatureGateStateMachineTests(unittest.TestCase):
                 self.assertEqual(int(st_ms.get("reloadEpoch") or 0), epoch_after_prebuild)
                 self.assertEqual(calls, ["reload_only"])
 
-                # 3. Legacy swipeFollow keys are stripped and swipe stays unified on Full-Pinyin
+                # 3. Legacy swipeFollow keys are stripped, swipe stays unified on Full-Pinyin, and keycapHints toggles without Rime reload
                 self.assertNotIn("swipeFollow", st_ms["shuangpin"])
+                self.assertTrue(st_ms["shuangpin"]["keycapHints"])
+                calls.clear()
+                asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"keycapHints": False}))
+                st_no_hints = load_state(paths)
+                self.assertFalse(st_no_hints["shuangpin"]["keycapHints"])
+                self.assertEqual(calls, [], "Toggling keycapHints alone must skip core reload & Rime deploy")
+                asyncio.run(rpc_lexicon.set_shuangpin_config(DummyHost(), {"keycapHints": True}))
+                self.assertTrue(load_state(paths)["shuangpin"]["keycapHints"])
 
                 # 4. Turning OFF Shuangpin -> restores Full Pinyin (rime_ice) INSTANTLY without redeploy or IBus restart!
                 calls.clear()

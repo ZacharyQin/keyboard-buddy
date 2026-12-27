@@ -613,3 +613,81 @@ test("Dual-regime viewport contract: narrow floating keyboard keeps 0px page lif
   assert.match(ctrlSrc, /vkm\.m_bIsVirtualKeyboardModal\?\.Set\?\.\(false\)/);
   assert.match(ctrlSrc, /wasFloating && qamOpen && host && qamBrowser/);
 });
+
+test("Shuangpin keycap mnemonics stamp 2-tier adaptive initial/final attributes and support pure stock & shifted modes", async () => {
+  const { shouldUseCompactShuangpinHints, lookupShuangpinKeycapHint } = await import("../src/shuangpin.ts");
+
+  // 1. Threshold adapts between wide/stock (>= 48px/key) and shrunk compact (< 48px/key)
+  assert.equal(shouldUseCompactShuangpinHints(100, false, false), false, "100% stock 14-col uses full finals");
+  assert.equal(shouldUseCompactShuangpinHints(65, true, false), false, "65% 10-col uses full finals");
+  assert.equal(shouldUseCompactShuangpinHints(54, true, false), true, "54% phone-compact uses merged finals");
+  assert.equal(shouldUseCompactShuangpinHints(44, true, false), true, "44% extreme shrunk uses merged finals");
+  assert.equal(shouldUseCompactShuangpinHints(44, true, true), true, "44% MS/Sogou 11-col uses merged finals");
+
+  // 2. Every compact final across all 4 schemes fits in <= 7 narrow glyphs
+  for (const scheme of ["flypy", "zrm", "ms", "sogou"]) {
+    for (const code of "abcdefghijklmnopqrstuvwxyz;") {
+      const h = lookupShuangpinKeycapHint(scheme, code);
+      if (!h) continue;
+      assert.ok(h.subCompact.length <= 7, `${scheme}:${code} subCompact "${h.subCompact}" must be <= 7 chars`);
+    }
+  }
+
+  // 3. DOM stamper stamps full vs compact & clears on shifted uppercase or disabled hints
+  const panel = makeMockNode("div", { "data-kb-osk-panel": "1" }, ["Layout_schinese"]);
+  const row1 = makeMockNode("div", { role: "row" }, ["Row_1", "Panel"]);
+  const row2 = makeMockNode("div", { role: "row" }, ["Row_2", "Panel"]);
+  const makeKey = (row, dk, txt = dk) => {
+    const btn = makeMockNode("div", { role: "button", "data-key": dk });
+    const face = makeMockNode("div");
+    const sp = makeMockNode("span");
+    sp.textContent = txt;
+    face.appendChild(sp);
+    btn.appendChild(face);
+    row.appendChild(btn);
+    return { btn, face, sp };
+  };
+  const kU = makeKey(row1, "u");
+  const kO = makeKey(row1, "o");
+  const kS = makeKey(row2, "s");
+  const kL = makeKey(row2, "l");
+  const kSemi = makeKey(row2, ";");
+  panel.appendChild(row1);
+  panel.appendChild(row2);
+
+  // Full flypy (stock 100%)
+  stampKeyboardStructure(panel, { active: true, scheme: "flypy", compact: false });
+  assert.equal(kU.face.getAttribute("data-kb-sp-init"), "sh");
+  assert.equal(kU.face.getAttribute("data-kb-sp-sub"), "u");
+  assert.equal(kO.face.getAttribute("data-kb-sp-init"), null);
+  assert.equal(kS.face.getAttribute("data-kb-sp-sub"), "ong/iong");
+  assert.equal(kL.face.getAttribute("data-kb-sp-sub"), "iang/uang");
+  assert.equal(kSemi.face.getAttribute("data-kb-sp-sub"), null);
+
+  // Compact flypy (44% x 30px shrunk)
+  stampKeyboardStructure(panel, { active: true, scheme: "flypy", compact: true });
+  assert.equal(kS.face.getAttribute("data-kb-sp-sub"), "(i)ong");
+  assert.equal(kL.face.getAttribute("data-kb-sp-sub"), "i/uang");
+
+  // MS scheme stamps zero-initial lead on O and 'ing' on ';'
+  stampKeyboardStructure(panel, { active: true, scheme: "ms", compact: true });
+  assert.equal(kO.face.getAttribute("data-kb-sp-init"), "零");
+  assert.equal(kSemi.face.getAttribute("data-kb-sp-sub"), "ing");
+
+  // Shifted uppercase hides hints cleanly
+  kU.sp.textContent = "U";
+  stampKeyboardStructure(panel, { active: true, scheme: "ms", compact: true });
+  assert.equal(kU.face.getAttribute("data-kb-sp-init"), null);
+  assert.equal(kU.face.getAttribute("data-kb-sp-sub"), null);
+
+  // Turning hints OFF removes all stamped attributes
+  kU.sp.textContent = "u";
+  stampKeyboardStructure(panel, { active: false, scheme: "ms", compact: true });
+  assert.equal(kO.face.getAttribute("data-kb-sp-init"), null);
+  assert.equal(kSemi.face.getAttribute("data-kb-sp-sub"), null);
+
+  // Stylesheet scopes rules strictly to [data-kb-sp-hints="1"] .Layout_schinese via ::before / ::after
+  const css = buildOskStyleSheetText();
+  assert.match(css, /\[data-kb-sp-hints="1"\] \.Layout_schinese \[data-kb-keycap="1"\]\[data-kb-sp-init\]::before/);
+  assert.match(css, /\[data-kb-sp-hints="1"\] \.Layout_schinese \[data-kb-keycap="1"\]\[data-kb-sp-sub\]::after/);
+});
