@@ -1,18 +1,28 @@
-# Testing
+# Testing & Release Verification
 
-Keyboard Buddy uses three test layers.
+Keyboard Buddy enforces five automated verification layers plus deterministic runtime/source archive gates.
 
-## Python unit tests
+## 1. Native Rust & C11 Core Tests (`backend-rs`)
 
 ```sh
-python3 -m unittest discover -s tests -p 'test_*.py' -v
+pnpm test:native
 ```
 
-These cover runtime SHA-256 verification, archive safety, IBus fallback,
-repository assembly, phrases and the plugin facade. Tests that require a local
-librime or Rime archive skip when those optional fixtures are absent.
+Runs `cargo test --manifest-path backend-rs/Cargo.toml --locked`, covering:
+- User-space IBus D-Bus variant marshaling, Unix domain socket IPC, and line-1 `execv` stock-engine fail-safe fallback.
+- `mmap` zero-dirty-RAM `pinyin-ptrie-v5.bin` graph, 4-scheme Shuangpin codec/L-Trie hot-switching, and dual-trackpad kinematic/CTC decoding.
+- 5-stage `.ort` zero-copy `mmap` offline voice pipeline, Stage 3 dynamic English restorer, Stage 4 `VoiceLexiconOverlay` (Pass 0/1/2), and online ASR hotword `prompt` generation.
+- RFC 8032 strict Ed25519 signature verification (`ed25519.rs`), SemVer 2.0.0 anti-downgrade & loopback Decky handoff (`updater.rs`), strict zero-user-input privacy diagnostics & LAN QR share (`diagnostics.rs`), and categorized storage cleanup (`storage.rs`).
 
-## Frontend and release checks
+## 2. Thin Python Host & Lexicon Pipeline Tests
+
+```sh
+pnpm test:python
+```
+
+Covers SHA-256 archive verification, multi-CDN & HuggingFace/Release URL resolution (`cdn_fetch.py`), recursive single-level `librime` `import_tables` flattening, local Steam VDF v42 game library lexicon extraction, Ed25519 `build-release-manifest.py` signing, maintenance RPCs, and the `test_thin_host.py` single-thread (`Threads: 1`) zero-heavy-import startup invariant.
+
+## 3. Frontend, Effect Runtime & Formal Invariant Tests
 
 ```sh
 pnpm typecheck
@@ -20,25 +30,24 @@ pnpm check:release
 pnpm test:frontend
 ```
 
-The frontend command is safe when no `tests/*.test.mjs` files exist. The release
-check validates metadata, manifests, licenses, forbidden integrations and
-locale key/placeholder parity.
+Validates TypeScript strict types, SemVer/manifest/license/CHANGELOG sync, `en.ts` ↔ `zh-cn.ts` key & placeholder parity, hardcoded CJK & `.slice()` i18n guards, `52,162`-byte core stylesheet lock, `plugin.py < 260` line budget across 7 orthogonal `rpc_*` domain modules, exhaustive `2^13` feature-gate truth-table alignment (`tests/*.tla`), and all 6 non-bricking safety gates.
 
-## Packaging and source reproducibility
+## 4. Built-Bundle E2E & Multi-Layer Coverage
 
 ```sh
 pnpm build
+pnpm test:e2e
+pnpm test:coverage
+```
+
+- `pnpm test:e2e` (`scripts/test-e2e.mjs`) executes the compiled production `dist/index.js` bundle against a simulated Decky Loader v2 host, verifying `dist/notices.json`, QAM & Full-Screen Settings component mounting, initial RPC sync, and clean `onDismount()` teardown (`test-results/e2e-bundle-smoke.json`).
+- `pnpm test:coverage` (`scripts/report-coverage.py`) runs Node 22 V8 coverage across `src/` and Python `trace` line coverage across `py_modules/keyboard_buddy/`, writing `test-results/coverage-summary.json`.
+
+## 5. Deterministic Packaging & Matching-Source Reproducibility
+
+```sh
 pnpm package
 pnpm test:sources
 ```
 
-Packaging creates a runtime ZIP and a matching-source ZIP. `test:sources`
-checks complete member manifests, unsafe entries and reproducible content
-hashes. CI runs these layers on Node 22, pnpm and Python 3.12.
-
-## Formal backward-compatibility & host non-bricking verification
-
-`tests/formal/OskSafetyHardened.tla` (checked with TLC / `statechart`) and `tests/safety_compat.test.mjs` (executed automatically during `pnpm test`) enforce:
-
-- Static red-line audit: non-root `flags: []`, zero writes to Steam VDF/bundle files, `os.O_RDONLY`-only `hidraw` access, and zero raw `.Dispatch =` assignments outside `src/swipe/safety-contract.ts`.
-- Exhaustive $2^6 = 64$ partial SteamOS API-breakage state-space verification (`KeyboardAlwaysOperable`), cross-plugin wrapper coexistence (`CrossPluginChainIntact`), single-layer idempotence (`SingleLayerIdempotence`), and runtime fault-fuse auto-recovery (`TriggerNeverStuck`, `CleanStockRestoreWhenClosed`).
+Builds `dist/keyboard-buddy-<version>.zip` (`GLIBC_max <= 2.29`, strict runtime whitelist, zero bundled `.so` libraries) and `dist/keyboard-buddy-<version>-sources.zip`, verifying reproducible SHA-256 digests and clean rebuild completeness.

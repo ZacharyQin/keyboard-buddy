@@ -152,6 +152,47 @@ if (existsSync(en) && existsSync(zh)) {
   for (const key of zhMap.keys()) if (!enMap.has(key)) fail(`zh-cn locale has extra key ${key}`);
 }
 
+
+// Hardcoded CJK & t(...).slice(...) truncation scan across src/
+const cjkAllowList = new Set([
+  "src/locales/en.ts",
+  "src/locales/zh-cn.ts",
+  "src/LocaleSwitcher.tsx",
+  "src/shuangpin.ts",
+  "src/voice/context-detector.ts",
+  "src/appearance/SimulatedOskPreview.tsx",
+  "src/oskState.ts",
+  "src/pages/SwipePage.tsx",
+]);
+for (const file of filesUnder(join(root, "src")).filter((f) => /\.(ts|tsx)$/.test(f)).sort()) {
+  const rel = file.slice(root.length + 1).replace(/\\/g, "/");
+  const raw = readFileSync(file, "utf8");
+  const strippedBlock = raw.replace(/\/\*[\s\S]*?\*\//g, (m) => "\n".repeat((m.match(/\n/g) || []).length));
+  strippedBlock.split("\n").forEach((line, idx) => {
+    const code = line.replace(/\/\/.*$/, "");
+    if (!cjkAllowList.has(rel) && /[\u4e00-\u9fff]/.test(code)) {
+      fail(`Hardcoded CJK in ${rel}:${idx + 1}: ${line.trim().slice(0, 90)}`);
+    }
+    if (/\bt\([^)]*\)\.slice\(/.test(code)) {
+      fail(`Do not truncate localized text with .slice() in ${rel}:${idx + 1}: ${line.trim().slice(0, 90)}`);
+    }
+  });
+}
+
+// Required maintenance & release infrastructure files check
+for (const reqFile of [
+  "scripts/build-release-manifest.py",
+  "scripts/test-e2e.mjs",
+  "scripts/report-coverage.py",
+  ".github/ISSUE_TEMPLATE/bug_report.yml",
+  "backend-rs/src/ed25519.rs",
+  "backend-rs/src/updater.rs",
+  "backend-rs/src/diagnostics.rs",
+  "backend-rs/src/storage.rs",
+]) {
+  nonEmpty(reqFile);
+}
+
 if (errors.length) {
   console.error(`check-release FAILED (${errors.length} issue${errors.length === 1 ? "" : "s"}):`);
   for (const error of errors) console.error(`  - ${error}`);

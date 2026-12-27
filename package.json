@@ -17,7 +17,9 @@
     "test:packaging": "python3 -m unittest discover -s tests -p 'test_packaging.py'",
     "package": "python3 scripts/package-plugin.py",
     "test:sources": "python3 scripts/test-sources.py",
-    "test:native": "node scripts/test.mjs --native"
+    "test:native": "node scripts/test.mjs --native",
+    "test:e2e": "node scripts/test-e2e.mjs",
+    "test:coverage": "python3 scripts/report-coverage.py"
   },
   "dependencies": {
     "@decky/api": "1.1.3",

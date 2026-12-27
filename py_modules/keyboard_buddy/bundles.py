@@ -89,7 +89,6 @@ def _bundle_entry(plugin_dir: Path, bundle_id: str) -> dict[str, Any]:
 
 
 _VOICE_OFFLINE_REQUIRED_FILES = (
-    "libkb_voice_offline.so",
     "libonnxruntime.so",
     "firered_stream_vad.aicv",
     "lexicon.aicl",
@@ -199,9 +198,9 @@ def _validate_archive_contents(staging: Path, bundle_id: str) -> tuple[int, dict
     if safe_id == "voice-zh-offline":
         if not is_voice_offline_bundle_ready(staging):
             raise ValueError("Invalid voice-zh-offline bundle: missing required 5-stage offline voice assets")
-        for so_name in ("libkb_voice_offline.so", "libsherpa-onnx-c-api.so", "libonnxruntime.so"):
+        for so_name in ("libonnxruntime.so", "libkb_voice_offline.so", "libsherpa-onnx-c-api.so"):
             so_fp = staging / so_name
-            if so_name == "libsherpa-onnx-c-api.so" and not so_fp.exists():
+            if so_name != "libonnxruntime.so" and not so_fp.exists():
                 continue
             head = so_fp.read_bytes()[:16]
             if len(head) < 16 or not head.startswith(b"\x7fELF\x02"):
@@ -342,6 +341,8 @@ def download_and_install_bundle(
         user_cdn_base=str(state.get("cdnBaseUrl") or "").strip(),
         manifest_cdn_base=str(manifest.get("cdnBaseUrl") or "").strip(),
         direct_url=str(entry.get("downloadUrl") or "").strip(),
+        direct_urls=entry.get("urls") if isinstance(entry.get("urls"), list) else None,
+        skip_default_cdn=bool(entry.get("skipDefaultCdn", False)),
         mirror_prefix=str(state.get("mirrorPrefix") or "").strip(),
         r2_fallback_base=str(manifest.get("r2FallbackBaseUrl") or "").strip(),
         on_progress=on_progress,

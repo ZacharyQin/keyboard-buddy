@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (2026-12-21)
+## 0.1.0 (2026-12-27)
 
 ### English
 
@@ -14,6 +14,12 @@
 - Added an undocked Floating Keyboard & Original Appearance Engine (`OskAppearanceController` + `AppearancePage`): switches Steam's `VirtualKeyboardManager` into native modal mode (`m_bIsVirtualKeyboardModal`) with an automatic Steam Store & Workshop `BrowserView` Underlay stacking guard (`SetWindowStackingOrder(2)` + `z-index: 7500` + `-valve-app-region: pass-through` + passive non-focusing touch-first `NavTree` / `BrowserView` focus preservation), 6-anchor snap & free touch/mouse drag handle, an iPhone portrait-inspired 10-column compact ergonomic layout (`phone-compact`, `44%–100%` fluid width & `30–54px` tall native Flexbox keycaps without CSS `transform` squashing) alongside pitch- and aspect-normalized swipe trajectory canonicalization (`canonicalize_trace_and_keys`), a bespoke multi-column Appearance Studio dashboard (`KbSliderTile` touch+gamepad gradient tiles & interactive `16:10` mini-screen preview), zero-copy `Blob` custom background wallpapers with dimming scrim & depth blur, frosted glass blur, keycap corner radius/inter-key margin tuning, first-party theme tokens synchronized with swipe trail colors, and a pre-reserved under-key `<canvas>` light-guide slot for future in-keyboard voice dictation waveforms.
 - Added an opt-in English lexicon bundle manager, Decky quick access panel, full-page manager, deterministic packaging and CI gates.
 
+- Added a standalone 4-scheme Shuangpin system (`double_pinyin_flypy`, `double_pinyin`, `double_pinyin_mspy`, `double_pinyin_sogou`) precompiled in a single shared-table Rime workspace for `~35 ms` in-memory `select_schema` hot-switching, compact 26-key `Y -> ing` derivation, adaptive keycap mnemonics coupled to master Shuangpin state, and an interactive 26-key guided drill & swipe stage.
+- Unified 6 Steam Deck enhancement lexicons (`sogou-popular-current`, built-in `deck-tech-gaming`, offline `steam-local-library` VDF v42 extractor, `zhwiki-web-slang`, `mw2fcitx-moegirl`, and `zhwiktionary`) with transitive single-level `import_tables` flattening across Full/Double Pinyin, Swipe P-Trie, Offline Voice Stage 3/4 dynamic overlays, and Online ASR hotword prompts.
+- Added dual-mode Voice Dictation (`VoicePage` + `VoiceController`): an opt-in 5-stage zero-Python CPU offline workflow (`voice-zh-offline-v2`, pre-compiled read-only `.ort` `mmap` Paraformer-zh INT8 + `FireRedVAD` + dynamic English restorer + MIT lexicon & INT8 BERT homophone cleaner + `FireRedPunc` at `~12.4%` CPU and `~23 MB` peak anonymous RAM with deterministic per-stage memory release), OpenAI-compatible & ElevenLabs online ASR, and a Glimm under-key acoustic border waveform.
+- Added LAN Phone QR real-time companion typing & clipboard input (`lan_input.rs` + ISO/IEC 18004 SVG QR generator) and hold-and-slide Spacebar caret scrubbing.
+- Added an in-app RFC 8032 Ed25519-verified multi-CDN plugin OTA self-updater (`updater.rs` + `ed25519.rs` + `build-release-manifest.py` with Decky native loopback installer handoff and SemVer anti-downgrade guard), categorized local storage usage & safe cache cleanup (`storage.rs`), and a strict zero-input-content privacy-whitelisted diagnostic bundle exporter with 10-minute LAN QR phone pickup (`diagnostics.rs`).
+
 ### 中文
 
 - 将 IBus D-Bus 输入法守护进程、`librime` 动态 FFI 与声学分差剪枝重排、`mmap` 零私有脏内存音节词组前缀树（`pinyin-ptrie-v5.bin`）、单遍共享 AVX2 TCN-CTC 帧概率矩阵与单/双触摸板统一原生滑动解码、后台异步轨迹落盘以及 Neptune `0x09` `hidraw` 只读半扣扳机监听统一收拢为单一便携 Rust 原生核心进程（`bin/keyboard-buddy-core`，`GLIBC_2.28` 兼容 ABI）+ 极薄 Decky Python 转发宿主，并在入口内置首行 `execv` 原生引擎防坏机熔断降级守卫。
@@ -25,3 +31,8 @@
 - 新增默认关闭的本地滑行微调样本录制器（`swipe-traces-v1.jsonl`，扩容 256 KiB 长轨迹 IPC 通道并支持未命中负样本落盘、保留双板 B 方案分段 `seg`、原生 `Row_IME` 选词与退格负样本自动回填、密码/隐藏输入框双重自动熔断与 5,000 条上限保护）。
 - 新增原生悬浮键盘与原创外观样式引擎（`OskAppearanceController` + `AppearancePage`）：通过接管 `VirtualKeyboardManager` 原生模态分支（`m_bIsVirtualKeyboardModal`）并联动 Steam 商店与创意工坊 `BrowserView` 下沉透传守卫（`SetWindowStackingOrder(2)` + `z-index: 7500` + `-valve-app-region: pass-through` + passive non-focusing touch-first `NavTree` / `BrowserView` focus preservation），彻底解决纯 CSS 在商店/工坊页面的布局塌缩与硬件图层遮挡问题；支持 6 锚点吸附、顶部胶囊条自由拖拽与 手机竖屏窄版 10 列人体工学精简布局（`phone-compact`，支持 `44%–100%` 原生 Flexbox 流体宽度与 `30–54px` 独立键高无损调节，彻底告别 `transform: scale` 压扁字体）及定制多列 Bento 外观工作台（`16:10` 交互式屏幕缩略预览、形态预设卡片与 `KbSliderTile` 触控/手柄双模渐变调节磁贴，并补充被动触控免抢焦点 `NavTree` 守卫彻底解决商店/工坊焦点劫持与滚动锁死），并在解码与轨迹录制入口内置基于真实键心间距的双轴仿射逆变换（`canonicalize_trace_and_keys`），确保任意缩放、移位或键缝调整下滑词准确率零损失；同时支持用户数据区持久化的自定义背景壁纸（跨窗口内存 `Blob` 零拷贝渲染、压暗遮罩与独立景深模糊）、底板毛玻璃、键帽圆角与键缝调节、与滑词光轨联动的首方原创主题 Token 底座，以及为后续原地语音听写预留的键缝声波 `<canvas>` 导光层。
 - 新增可选英文词库包管理器、Decky 快捷面板、全屏管理页、确定性双包构建与发布门禁。
+- 新增独立四方案双拼系统（小鹤、自然码、微软、搜狗）：同库一次预编译共享主词表实现 `~35 ms` 内存级 `select_schema` 秒切、紧凑 26 键 `Y → ing` 兼容派生、与主开关严格联动的双层键帽声韵助记，以及内置追光跟打与连划试打的 26 键交互舞台。
+- 打通 6 类 Steam Deck 增强词库（搜狗当期流行热词、内置掌机与游戏硬核术语、本机与存储卡 Steam 游戏库二进制 VDF v42 离线提取器、中文网络流行语、萌娘百科、中文维基词典），采用单层拍平 `import_tables` 原地挂载并同步生效于全拼、双拼、滑行词图、离线语音 Stage 3/4 动态覆盖层及在线 ASR 热词提示。
+- 新增双模语音输入与键缝声波导光（`VoicePage` + `VoiceController`）：提供按需选装的五阶段零 Python 本地离线工作流（`voice-zh-offline-v2`，采用预转换只读 `.ort` 零拷贝映射 `Paraformer-zh INT8` + `FireRedVAD` + 动态英文专名还原 + MIT 词表与 INT8 BERT 同音消歧 + `FireRedPunc`，整机 CPU `~12.4%`、峰值匿名内存仅 `~23 MB` 且逐级即时释放）与 OpenAI 兼容 / ElevenLabs 在线转写方案。
+- 新增局域网手机扫码实时协同打字/粘贴输入（`lan_input.rs`）与长按空格全键盘光标搓动控制。
+- 补齐对标 `Power Timeline` 的发版与自维护工程闭环：内置 RFC 8032 Ed25519 离线验签多源 OTA 自更新（`updater.rs` + `ed25519.rs` + Decky 原生安装器本地回环移交与 SemVer 防降级守卫）、分类存储空间统计与安全缓存清理（`storage.rs`），以及严格零输入内容白名单隐私诊断包导出与 10 分钟局域网手机扫码反馈微页（`diagnostics.rs`）。

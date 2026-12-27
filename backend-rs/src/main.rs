@@ -1,11 +1,71 @@
+use keyboard_buddy_core::diagnostics::export_diagnostic_report;
 use keyboard_buddy_core::ibus_dbus::{connect_ibus_channel, resolve_ibus_address};
 use keyboard_buddy_core::paths::{
     KBPaths, MAX_CRASHES, VERSION, check_modes, fallback_to_native_execv, read_recent_crashes,
     record_crash,
 };
 use keyboard_buddy_core::server::CoreDaemon;
+use keyboard_buddy_core::storage::{clear_storage_category, compute_storage_usage};
+use keyboard_buddy_core::updater::{
+    CurlFetcher, RELEASE_PUBLIC_KEY, check_for_updates_with, get_updater_status,
+    install_update_direct_with, stage_verified_update_zip_with,
+};
+use serde_json::{Value, json};
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::Instant;
+
+fn run_maintenance_oneshot(paths: &KBPaths, plugin_dir_opt: Option<PathBuf>) {
+    let plugin_dir = plugin_dir_opt.unwrap_or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().and_then(|b| b.parent()).map(PathBuf::from))
+            .unwrap_or_else(|| paths.home.join("homebrew/plugins/keyboard-buddy"))
+    });
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    let req: Value = serde_json::from_str(input.trim()).unwrap_or_else(|_| json!({}));
+    let action = req.get("action").and_then(Value::as_str).unwrap_or("");
+
+    let resp = match action {
+        "updater_status" => get_updater_status(paths),
+        "updater_check" => {
+            let force = req.get("force").and_then(Value::as_bool).unwrap_or(true);
+            check_for_updates_with(paths, force, &CurlFetcher, &RELEASE_PUBLIC_KEY)
+        }
+        "updater_stage_zip" => match stage_verified_update_zip_with(paths, &CurlFetcher, &RELEASE_PUBLIC_KEY) {
+            Ok(v) => v,
+            Err(e) => json!({"ok": false, "error": e}),
+        },
+        "updater_install_direct" => {
+            match install_update_direct_with(paths, &plugin_dir, &CurlFetcher, &RELEASE_PUBLIC_KEY) {
+                Ok(v) => v,
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "diag_export" => {
+            let fe = req
+                .get("frontendErrors")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            match export_diagnostic_report(paths, &plugin_dir, fe) {
+                Ok(v) => v,
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "storage_usage" => compute_storage_usage(paths),
+        "storage_clear" => {
+            let cat = req.get("category").and_then(Value::as_str).unwrap_or("allSafe");
+            match clear_storage_category(paths, cat) {
+                Ok(v) => v,
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        other => json!({"ok": false, "error": format!("Unknown maintenance action: {other}")}),
+    };
+    println!("{}", serde_json::to_string(&resp).unwrap_or_else(|_| r#"{"ok":false}"#.into()));
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -16,15 +76,24 @@ fn main() {
 
     let mut ibus_mode = false;
     let mut daemon_mode = false;
+    let mut maintenance_mode = false;
     let mut data_dir_override: Option<PathBuf> = None;
+    let mut plugin_dir_override: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--ibus" | "-i" => ibus_mode = true,
             "--daemon" => daemon_mode = true,
+            "--maintenance" => maintenance_mode = true,
             "--data-dir" => {
                 if let Some(val) = args.get(i + 1) {
                     data_dir_override = Some(PathBuf::from(val));
+                    i += 1;
+                }
+            }
+            "--plugin-dir" => {
+                if let Some(val) = args.get(i + 1) {
+                    plugin_dir_override = Some(PathBuf::from(val));
                     i += 1;
                 }
             }
@@ -34,6 +103,11 @@ fn main() {
     }
 
     let paths = KBPaths::resolve(data_dir_override.as_deref());
+
+    if maintenance_mode {
+        run_maintenance_oneshot(&paths, plugin_dir_override);
+        return;
+    }
 
     if ibus_mode {
         // Line-1 Fail-Safe Host Non-Bricking Guard:

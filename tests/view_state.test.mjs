@@ -148,6 +148,7 @@ test("decoupled frontend osk-core/controller & python rpc domain boundaries", ()
     "rpc_cursor.py",
     "rpc_appearance.py",
     "rpc_lan.py",
+    "rpc_maintenance.py",
   ];
   for (const modName of domainModules) {
     const modPath = path.join(rootDir, "py_modules/keyboard_buddy", modName);

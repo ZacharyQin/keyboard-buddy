@@ -1,4 +1,6 @@
+use crate::diagnostics::DiagnosticShareManager;
 use crate::engine_state::{EnglishEngineInstance, PinyinEngineInstance, UiAction};
+use crate::updater::{LoopbackHandoffServer, start_loopback_handoff};
 use crate::lan_input::{LanInputEngine, LanInputWorkerEvent};
 use crate::ibus_dbus::{
     ENGINE_INTROSPECT_XML, FACTORY_INTROSPECT_XML, IBUS_CONFIG_IFACE, IBUS_ENGINE_IFACE,
@@ -47,6 +49,8 @@ pub struct CoreDaemon {
     pub trigger: NeptuneTriggerMonitor,
     pub voice: VoiceEngine,
     pub lan_input: LanInputEngine,
+    pub diag_share: DiagnosticShareManager,
+    updater_handoff: Option<LoopbackHandoffServer>,
     pinyin_engines: Vec<PinyinEngineInstance>,
     english_engines: Vec<EnglishEngineInstance>,
     focused: FocusedKind,
@@ -107,6 +111,8 @@ impl CoreDaemon {
             trigger: NeptuneTriggerMonitor::new(soft_pull),
             voice: VoiceEngine::new(),
             lan_input: LanInputEngine::new(),
+            diag_share: DiagnosticShareManager::new(),
+            updater_handoff: None,
             pinyin_engines: Vec::new(),
             english_engines: Vec::new(),
             focused: FocusedKind::None,
@@ -1594,6 +1600,53 @@ impl CoreDaemon {
             }
 
             "lan_input_status" => self.lan_input.status(),
+
+            "diag_share_start" => {
+                let ttl = req.get("ttlSeconds").and_then(Value::as_u64).unwrap_or(600);
+                let locale = req.get("locale").and_then(Value::as_str).unwrap_or("zh-cn");
+                let local_only = req.get("bindLocalOnly").and_then(Value::as_bool).unwrap_or(false);
+                let plugin_dir = req
+                    .get("pluginDir")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| self.paths.home.join("homebrew/plugins/keyboard-buddy"));
+                let fe = req
+                    .get("frontendErrors")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                self.diag_share.start(&self.paths, &plugin_dir, fe, locale, local_only, ttl)
+            }
+
+            "diag_share_stop" => self.diag_share.stop(),
+
+            "diag_share_status" => self.diag_share.status(),
+
+            "updater_handoff_start" => {
+                let zip_path = req.get("zipPath").and_then(Value::as_str).unwrap_or("");
+                let asset_name = req.get("assetName").and_then(Value::as_str).unwrap_or("");
+                let sha256 = req.get("sha256").and_then(Value::as_str).unwrap_or("");
+                let version = req.get("version").and_then(Value::as_str).unwrap_or("");
+                let size = req.get("size").and_then(Value::as_u64).unwrap_or(0);
+                let source = req.get("source").and_then(Value::as_str).unwrap_or("");
+                match start_loopback_handoff(Path::new(zip_path), asset_name, sha256) {
+                    Ok((url, srv_handle)) => {
+                        self.updater_handoff = Some(srv_handle);
+                        json!({
+                            "ok": true,
+                            "url": url,
+                            "name": "Keyboard Buddy",
+                            "version": version,
+                            "sha256": sha256,
+                            "size": size,
+                            "source": source,
+                            "ttlSeconds": 180,
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
 
             "set_trigger_watch" => {
                 let active = req.get("active").and_then(Value::as_bool).unwrap_or(false);

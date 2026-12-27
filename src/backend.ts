@@ -3,7 +3,13 @@ import type {
   AppearanceConfig,
   CursorConfigPatch,
   LanInputSessionState,
+  DiagnosticExportPayload,
+  DiagnosticShareState,
+  FrontendErrorEntry,
   LicenseInfo,
+  NativeInstallHandoff,
+  StorageUsagePayload,
+  UpdateStatusPayload,
   PhraseItem,
   PluginState,
   PreviewResult,
@@ -102,3 +108,20 @@ export const lanInputStart = callable<
 >("lan_input_start");
 export const lanInputStop = callable<[], LanInputSessionState>("lan_input_stop");
 export const lanInputStatus = callable<[], LanInputSessionState>("lan_input_status");
+
+export const getUpdateStatus = callable<[], UpdateStatusPayload>("get_update_status");
+export const checkForUpdates = callable<[force?: boolean], UpdateStatusPayload>("check_for_updates");
+export const prepareNativeInstall = callable<[], NativeInstallHandoff>("prepare_native_install");
+export const installUpdate = callable<[], UpdateStatusPayload>("install_update");
+export const restartPluginLoader = callable<[], { ok: boolean; restarting?: boolean; error?: string }>("restart_plugin_loader");
+
+export const exportDiagnostics = callable<[frontend_errors?: FrontendErrorEntry[]], DiagnosticExportPayload>("export_diagnostics");
+export const startDiagnosticShare = callable<
+  [frontend_errors?: FrontendErrorEntry[], locale?: string, ttl_seconds?: number, bind_local_only?: boolean],
+  DiagnosticShareState
+>("start_diagnostic_share");
+export const stopDiagnosticShare = callable<[], DiagnosticShareState>("stop_diagnostic_share");
+export const getDiagnosticShareStatus = callable<[], DiagnosticShareState>("get_diagnostic_share_status");
+
+export const getStorageUsage = callable<[], StorageUsagePayload>("get_storage_usage");
+export const clearStorageCategory = callable<[category?: string], StorageUsagePayload>("clear_storage_category");

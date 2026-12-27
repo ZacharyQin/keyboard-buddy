@@ -380,10 +380,115 @@ export interface PluginNoticeItem {
   text: string;
 }
 
+export interface SourceArchiveInfo {
+  name: string;
+  url: string;
+}
+
 export interface LicenseInfo {
   pluginNotices?: PluginNoticeItem[];
+  sourceArchive?: SourceArchiveInfo;
   repositories: Array<{ id: string; name: string; license: string; url: string }>;
   runtimeFiles: Array<{ name: string; excerpt: string }>;
+}
+
+export interface UpdateManifestInfo {
+  version: string;
+  publishedAt: string;
+  assetName: string;
+  sha256: string;
+  size: number;
+  notes: {
+    en: string;
+    "zh-cn": string;
+  };
+}
+
+export interface UpdateStatusPayload {
+  ok: boolean;
+  currentVersion: string;
+  updateAvailable: boolean;
+  restartRequired: boolean;
+  installedVersion: string | null;
+  highestSeenVersion: string;
+  lastCheckedAt: number;
+  lastSource: string | null;
+  lastError: string | null;
+  mirrorPrefix: string;
+  latest: UpdateManifestInfo | null;
+  error?: string;
+}
+
+export interface NativeInstallHandoff {
+  ok: boolean;
+  url: string;
+  name: string;
+  version: string;
+  sha256: string;
+  size: number;
+  source: string;
+  ttlSeconds: number;
+  error?: string;
+}
+
+export interface FrontendErrorEntry {
+  at: number;
+  source: string;
+  message: string;
+}
+
+export interface DiagnosticExportPayload {
+  ok: boolean;
+  fileName?: string;
+  displayPath?: string;
+  sizeBytes?: number;
+  summaryText?: string;
+  feedbackEmail?: string;
+  issueUrl?: string;
+  report?: Record<string, unknown>;
+  error?: string;
+}
+
+export interface DiagnosticShareState {
+  ok: boolean;
+  active: boolean;
+  url: string;
+  port: number;
+  fileName: string;
+  ttlSeconds?: number;
+  remainingSeconds: number;
+  displayPath?: string;
+  summaryText?: string;
+  feedbackEmail?: string;
+  issueUrl?: string;
+  error?: string;
+}
+
+export type StorageCategoryId =
+  | "offlineVoice"
+  | "rimeData"
+  | "swipeAssets"
+  | "runtime"
+  | "downloadCache"
+  | "devTraces";
+
+export interface StorageCategoryEntry {
+  id: StorageCategoryId;
+  bytes: number;
+  files: number;
+  percent: number;
+  cleanable: boolean;
+}
+
+export interface StorageUsagePayload {
+  ok: boolean;
+  totalBytes: number;
+  reclaimableBytes: number;
+  compiledSwipeCacheBytes: number;
+  categories: StorageCategoryEntry[];
+  freedBytes?: number;
+  clearedCategory?: string;
+  error?: string;
 }
 
 export type ManagerPageId = "repos" | "shuangpin" | "swipe" | "voice" | "appearance" | "licenses";

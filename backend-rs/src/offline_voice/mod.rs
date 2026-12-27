@@ -122,14 +122,14 @@ impl ParaRecognizer {
         let threads = num_threads.clamp(1, 4);
         let ort_so = bundle_dir.join("libonnxruntime.so");
         let sherpa_so = bundle_dir.join("libsherpa-onnx-c-api.so");
-        let para_model = if bundle_dir.join("paraformer/model.int8.onnx").is_file() {
-            bundle_dir.join("paraformer/model.int8.onnx")
-        } else if bundle_dir.join("model.int8.onnx").is_file() {
-            bundle_dir.join("model.int8.onnx")
-        } else if bundle_dir.join("paraformer/model.int8.ort").is_file() {
+        let para_model = if bundle_dir.join("paraformer/model.int8.ort").is_file() {
             bundle_dir.join("paraformer/model.int8.ort")
-        } else {
+        } else if bundle_dir.join("model.int8.ort").is_file() {
             bundle_dir.join("model.int8.ort")
+        } else if bundle_dir.join("paraformer/model.int8.onnx").is_file() {
+            bundle_dir.join("paraformer/model.int8.onnx")
+        } else {
+            bundle_dir.join("model.int8.onnx")
         };
         let para_tokens = if bundle_dir.join("paraformer/tokens.txt").is_file() {
             bundle_dir.join("paraformer/tokens.txt")

@@ -1,0 +1,44 @@
+name: Bug & Input Compatibility Report
+description: Report an IBus, OSK layout, Shuangpin, Swipe, or Voice issue using a privacy-safe Keyboard Buddy diagnostic snapshot.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please open **Keyboard Buddy → Licenses & Maintenance → Diagnostics & Feedback** (**开源许可 → 设备诊断与反馈**), click **Export Diagnostics** (or scan the **Phone QR Download** code), and attach the exported `keyboard-buddy-diag-*.json` file below or email it to `eliasjohnston2732@gmail.com` with `[KeyboardBuddy]` in the subject.
+        *(Privacy guarantee: the diagnostic snapshot strictly collects zero keystrokes, zero candidates, zero custom phrases, zero voice audio/transcripts, zero API keys, and zero device serial/IP identifiers.)*
+  - type: input
+    id: device
+    attributes:
+      label: Device & OS Version
+      placeholder: "e.g. Steam Deck OLED / SteamOS 3.6.20 (Client Stable)"
+    validations:
+      required: true
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Affected Input Subsystem
+      options:
+        - "Rime Full Pinyin / Shuangpin (点按全拼 / 双拼)"
+        - "Trackpad / Touchscreen Swipe (双触控板 / 触屏滑行)"
+        - "Offline / Online Voice Dictation (离线 / 在线语音输入)"
+        - "Floating / Compact OSK Appearance (悬浮 / 十列精简键盘外观)"
+        - "LAN Phone QR Input / Spacebar Cursor (手机扫码输入 / 空格移光标)"
+        - "Runtime / Lexicon / Plugin OTA Update (词库 / 离线包 / 插件更新)"
+    validations:
+      required: true
+  - type: textarea
+    id: symptoms
+    attributes:
+      label: What Happened & Steps to Reproduce
+      placeholder: "Describe which game/window had focus, how the virtual keyboard was opened, and what happened..."
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Diagnostic Summary or Attached JSON
+      description: Paste the plain-text summary or drag-and-drop the exported `keyboard-buddy-diag-*.json` file here.
+    validations:
+      required: false

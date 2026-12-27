@@ -187,6 +187,8 @@ def build_asset_candidate_urls(
     user_cdn_base: str = "",
     manifest_cdn_base: str = "",
     direct_url: str = "",
+    direct_urls: list[str] | None = None,
+    skip_default_cdn: bool = False,
     mirror_prefix: str = "",
     r2_fallback_base: str = "",
 ) -> list[tuple[str, str]]:
@@ -196,7 +198,8 @@ def build_asset_candidate_urls(
         return [("custom-url", explicit)]
 
     fname = str(filename or "").lstrip("/")
-    if not fname and not direct_url:
+    url_list = [str(u).strip() for u in (direct_urls or []) if str(u or "").strip()]
+    if not fname and not direct_url and not url_list:
         raise ValueError("Asset filename is empty")
 
     candidates: list[tuple[str, str]] = []
@@ -216,24 +219,26 @@ def build_asset_candidate_urls(
 
     # 2. Optional user-configured GitHub proxy prefix
     prefix = validate_mirror_prefix(mirror_prefix)
-    if prefix and fname:
+    if prefix and fname and not skip_default_cdn:
         _add("mirror-github-releases", f"{prefix}/https://github.com/{GITHUB_REPO_SLUG}/releases/download/{GITHUB_ASSETS_RELEASE_TAG}/{fname}")
         _add("mirror-github-raw", f"{prefix}/https://raw.githubusercontent.com/{GITHUB_REPO_SLUG}/{GITHUB_ASSETS_BRANCH}/{fname}")
 
-    # 3. Direct asset URL if specified in manifest
-    if direct_url:
-        for idx, u in enumerate(apply_github_mirror_prefix(str(direct_url).strip(), prefix)):
-            _add("direct-mirror" if idx == 0 and prefix else "direct-url", u)
+    # 3. Direct asset URL(s) if specified in manifest (e.g. HuggingFace / hf-mirror + GitHub Release)
+    combined_direct = ([str(direct_url).strip()] if str(direct_url or "").strip() else []) + url_list
+    for d_idx, raw_u in enumerate(combined_direct):
+        for m_idx, u in enumerate(apply_github_mirror_prefix(raw_u, prefix)):
+            tag = f"direct-{d_idx}-mirror" if (m_idx == 0 and prefix and u != raw_u) else f"direct-{d_idx}"
+            _add(tag if len(combined_direct) > 1 else ("direct-mirror" if m_idx == 0 and prefix and u != raw_u else "direct-url"), u)
 
     # 4. Manifest custom CDN base (if customized away from standard default list)
     m_cdn = str(manifest_cdn_base or "").strip().rstrip("/")
-    if m_cdn and m_cdn not in default_bases and fname:
+    if m_cdn and m_cdn not in default_bases and fname and not skip_default_cdn:
         _add("manifest-cdn", f"{m_cdn}/{fname}")
 
-    # 5. Built-in multi-CDN chain: skip jsDelivr for unchunked files > 20 MB,
-    # while <= 19 MiB files and chunks hit jsDelivr Fastly/GCore first and Cloudflare R2 strictly last!
+    # 5. Built-in multi-CDN chain: skip when skip_default_cdn is set (e.g. external HuggingFace/Release bundles),
+    # and skip jsDelivr for unchunked files > 20 MB while putting Cloudflare R2 strictly last!
     oversized_for_jsdelivr = expected_size > 20 * 1024 * 1024
-    if fname:
+    if fname and not skip_default_cdn:
         for src_name, base in DEFAULT_CDN_SOURCES:
             if src_name == "cloudflare-r2":
                 continue
@@ -419,6 +424,8 @@ def fetch_verified_asset(
     user_cdn_base: str = "",
     manifest_cdn_base: str = "",
     direct_url: str = "",
+    direct_urls: list[str] | None = None,
+    skip_default_cdn: bool = False,
     mirror_prefix: str = "",
     r2_fallback_base: str = "",
     on_progress: Callable[[int, int], None] | None = None,
@@ -536,6 +543,8 @@ def fetch_verified_asset(
         user_cdn_base=user_cdn_base,
         manifest_cdn_base=manifest_cdn_base,
         direct_url=direct_url,
+        direct_urls=direct_urls,
+        skip_default_cdn=skip_default_cdn,
         mirror_prefix=mirror_prefix,
         r2_fallback_base=r2_fallback_base,
     )

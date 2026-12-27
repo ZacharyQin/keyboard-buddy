@@ -11,3 +11,6 @@ artifacts/
 .DS_Store
 traces/
 scripts/build-voice-offline/target/
+test-results/
+coverage/
+**/target/

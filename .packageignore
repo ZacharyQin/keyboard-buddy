@@ -17,6 +17,7 @@
 **/*~
 **/*.sqlite*
 **/*.zip
+**/target/**
 backend-rs/target/**
 dist-runtime/**
 dist/*.zip

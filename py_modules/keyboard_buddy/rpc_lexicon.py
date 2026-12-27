@@ -458,10 +458,17 @@ async def get_licenses(host: HostContext) -> dict[str, Any]:
                 )
     runtime_files.extend(list_installed_bundle_licenses(paths))
     plugin_notices: list[dict[str, str]] = []
+    source_archive: dict[str, str] = {
+        "name": f"keyboard-buddy-{PLUGIN_VERSION}-sources.zip",
+        "url": f"https://github.com/ZacharyQin/keyboard-buddy/raw/sources/keyboard-buddy-{PLUGIN_VERSION}-sources.zip",
+    }
     notices_path = host.plugin_dir / "dist" / "notices.json"
     if notices_path.is_file():
         try:
             raw_notices = json.loads(notices_path.read_text(encoding="utf-8"))
+            sa = raw_notices.get("sourceArchive")
+            if isinstance(sa, dict) and sa.get("name") and sa.get("url"):
+                source_archive = {"name": str(sa["name"]), "url": str(sa["url"])}
             for entry in raw_notices.get("entries", []):
                 docs = entry.get("documents") or []
                 combined = "\n\n".join(
@@ -496,6 +503,7 @@ async def get_licenses(host: HostContext) -> dict[str, Any]:
             )
     return {
         "pluginNotices": plugin_notices,
+        "sourceArchive": source_archive,
         "repositories": [
             {
                 "id": r["id"],

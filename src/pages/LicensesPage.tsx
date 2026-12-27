@@ -3,6 +3,7 @@ import { getLicenses, setMirrorPrefix } from "../backend";
 import { ActionButton, Card, EmptyState, FocusGrid, TextInputField } from "../components";
 import { t } from "../i18n";
 import type { LicenseInfo, PluginState } from "../types";
+import { DiagnosticsPanel, StorageUsagePanel, UpdatePanel } from "./MaintenancePanels";
 
 export function LicensesPage({
   state,
@@ -45,9 +46,16 @@ export function LicensesPage({
 
   return (
     <>
+      <UpdatePanel />
+      <StorageUsagePanel />
+      <DiagnosticsPanel />
+
       <Card title={t("licensesPlugin")}>
         {info?.pluginNotices?.length ? (
-          <FocusGrid className="kb-studio-grid-2" focusable={Boolean(info.pluginNotices.some((item) => Boolean(item.text)))}>
+          <FocusGrid
+            className="kb-studio-grid-2"
+            focusable={Boolean(info.pluginNotices.some((item) => Boolean(item.text)))}
+          >
             {info.pluginNotices.map((item) => (
               <div className="kb-bento-tile" key={item.id}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -72,6 +80,18 @@ export function LicensesPage({
           </FocusGrid>
         ) : (
           <EmptyState>{t("commonNone")}</EmptyState>
+        )}
+        {info?.sourceArchive && (
+          <div className="kb-bento-tile" style={{ marginTop: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <span className="kb-list-title">{t("licensesSourceArchiveTitle")}</span>
+              <span className="kb-mono-tag">{info.sourceArchive.name}</span>
+            </div>
+            <div className="kb-list-desc">{t("licensesSourceArchiveHint")}</div>
+            <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px", marginTop: 2 }}>
+              {info.sourceArchive.url}
+            </div>
+          </div>
         )}
       </Card>
 

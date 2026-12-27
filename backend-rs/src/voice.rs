@@ -149,8 +149,7 @@ impl Drop for PulseRecorder {
 }
 
 
-const OFFLINE_REQUIRED_FILES: [&str; 6] = [
-    "libkb_voice_offline.so",
+const OFFLINE_REQUIRED_FILES: [&str; 5] = [
     "libonnxruntime.so",
     "firered_stream_vad.aicv",
     "lexicon.aicl",

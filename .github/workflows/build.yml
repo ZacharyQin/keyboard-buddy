@@ -7,11 +7,16 @@ on:
   workflow_call:
     inputs:
       ref:
+        description: Git ref to check out and build
         required: false
         type: string
 
 permissions:
   contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -31,19 +36,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pnpm install --frozen-lockfile
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          components: llvm-tools-preview
+      - run: sudo apt-get update && sudo apt-get install --no-install-recommends -y dbus zstd
+      - run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org
+      - run: python3 -m pip install -r requirements-build.txt
       - run: pnpm check:release
       - run: pnpm test
       - run: pnpm build
-      - name: Package plugin
+      - run: pnpm test:e2e
+      - name: Package plugin ZIP
         id: package
         env:
           BUILD_REF: ${{ inputs.ref || github.ref }}
         run: pnpm package
-      - run: pnpm test:sources
+      - name: Verify matching-source rebuild archive
+        run: pnpm test:sources
       - uses: actions/upload-artifact@v4
         with:
           name: keyboard-buddy
           path: |
-            dist/keyboard-buddy-*.zip
+            ${{ steps.package.outputs.package_path }}
+            ${{ steps.package.outputs.source_path }}
           if-no-files-found: error

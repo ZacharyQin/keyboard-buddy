@@ -1,5 +1,7 @@
 name: Release
 
+run-name: Release ${{ inputs.tag || github.ref_name }}
+
 on:
   push:
     tags: ["v*"]
@@ -9,17 +11,27 @@ on:
         description: Existing version tag to build and release
         required: true
         type: string
+      refresh_notes_only:
+        description: Refresh signed latest.json notes and GitHub Release notes from main CHANGELOG without rebuilding
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: keyboard-buddy-release-publish
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   build:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.refresh_notes_only) }}
     uses: ./.github/workflows/build.yml
     with:
       ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
   release:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && (needs.build.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.refresh_notes_only))
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -27,19 +39,233 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
-      - uses: actions/download-artifact@v4
+          ref: ${{ (github.event_name == 'workflow_dispatch' && inputs.refresh_notes_only) && 'main' || (github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref) }}
+      - if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.refresh_notes_only) }}
+        uses: actions/download-artifact@v4
         with:
           name: keyboard-buddy
           path: dist
+      - name: Download Existing Release ZIP for Notes Refresh
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.refresh_notes_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "keyboard-buddy-${version}.zip" --dir dist --clobber
+      - name: Resolve Release Channel
+        id: meta
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import importlib.util
+          import os
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          if not tag.startswith("v"):
+              raise SystemExit(f"Release tag must start with 'v': {tag!r}")
+          version = tag.removeprefix("v")
+          spec = importlib.util.spec_from_file_location("m", "scripts/build-release-manifest.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          parsed = mod.parse_semver(version)
+          is_prerelease = "true" if parsed[3] == 0 else "false"
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"prerelease={is_prerelease}\n")
+          print(f"Resolved release channel: tag={tag} version={version} prerelease={is_prerelease}")
+          PY
+      - name: Build and Sign Update Manifest
+        if: steps.meta.outputs.prerelease != 'true'
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          python3 scripts/build-release-manifest.py \
+            --version "$version" \
+            --archive "dist/keyboard-buddy-${version}.zip" \
+            --changelog CHANGELOG.md \
+            --out-dir dist
+      - name: Publish Cloudflare R2 CDN Mirror (update.192168233.xyz with anti-downgrade guard)
+        id: r2
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          REFRESH_NOTES_ONLY: ${{ inputs.refresh_notes_only }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_S3_ENDPOINT: ${{ secrets.R2_S3_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+        run: |
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ] || [ -z "$R2_S3_ENDPOINT" ] || [ -z "$R2_BUCKET_NAME" ]; then
+            echo "R2 secrets not configured; skipping Cloudflare R2 publish"
+            echo "uploaded=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version="${RELEASE_TAG#v}"
+          if [ "${REFRESH_NOTES_ONLY:-false}" != "true" ]; then
+            aws s3 cp "dist/keyboard-buddy-${version}.zip" \
+              "s3://${R2_BUCKET_NAME}/keyboard-buddy/keyboard-buddy-${version}.zip" \
+              --endpoint-url "$R2_S3_ENDPOINT" \
+              --content-type "application/zip" \
+              --cache-control "public, max-age=31536000, immutable"
+            aws s3 cp "dist/keyboard-buddy-${version}-sources.zip" \
+              "s3://${R2_BUCKET_NAME}/keyboard-buddy/keyboard-buddy-${version}-sources.zip" \
+              --endpoint-url "$R2_S3_ENDPOINT" \
+              --content-type "application/zip" \
+              --cache-control "public, max-age=31536000, immutable"
+          fi
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            echo "Pre-release tag detected; skipping stable latest.json pointer on R2"
+            echo "uploaded=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tmp_r2="$(mktemp)"
+          skip_r2_latest=0
+          if aws s3 cp "s3://${R2_BUCKET_NAME}/keyboard-buddy/latest.json" "$tmp_r2" --endpoint-url "$R2_S3_ENDPOINT" >/dev/null 2>&1; then
+            existing="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$tmp_r2" 2>/dev/null || true)"
+            if [ -n "$existing" ]; then
+              if ! python3 -c 'import sys,importlib.util; spec=importlib.util.spec_from_file_location("m","scripts/build-release-manifest.py"); mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); sys.exit(0 if mod.parse_semver(sys.argv[1]) >= mod.parse_semver(sys.argv[2]) else 1)' "$version" "$existing"; then
+                echo "Skipping R2 latest.json pointer update: remote already has newer version $existing > $version"
+                skip_r2_latest=1
+              fi
+            fi
+          fi
+          rm -f "$tmp_r2"
+          if [ "$skip_r2_latest" -eq 0 ]; then
+            aws s3 cp "dist/latest.json" \
+              "s3://${R2_BUCKET_NAME}/keyboard-buddy/latest.json" \
+              --endpoint-url "$R2_S3_ENDPOINT" \
+              --content-type "application/json; charset=utf-8" \
+              --cache-control "public, max-age=60"
+            aws s3 cp "dist/latest.json.sig" \
+              "s3://${R2_BUCKET_NAME}/keyboard-buddy/latest.json.sig" \
+              --endpoint-url "$R2_S3_ENDPOINT" \
+              --content-type "text/plain; charset=utf-8" \
+              --cache-control "public, max-age=60"
+          fi
+          echo "uploaded=true" >> "$GITHUB_OUTPUT"
       - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          REFRESH_NOTES_ONLY: ${{ inputs.refresh_notes_only }}
+        run: |
+          tag="$RELEASE_TAG"
+          python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          version = os.environ["RELEASE_TAG"].removeprefix("v")
+          lines = Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          prefix = f"## {version}"
+          start = next((i for i, line in enumerate(lines) if line == prefix or line.startswith(prefix + " ")), None)
+          if start is None:
+              sys.exit(f"CHANGELOG.md has no section for {version}")
+          end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          dl_url = f"https://github.com/{repo}/releases/download/{tag}/keyboard-buddy-{version}.zip"
+          src_url = f"https://github.com/{repo}/raw/sources/keyboard-buddy-{version}-sources.zip"
+          callout = f"> **[⬇ Download Plugin ZIP / 点击下载插件安装包：`keyboard-buddy-{version}.zip`]({dl_url})**\n\n"
+          footer = f"\n---\n<sub>Matching rebuild source archive: [keyboard-buddy-{version}-sources.zip]({src_url})</sub>\n"
+          Path("release-notes.md").write_text(callout + "\n".join(lines[start:end]).strip() + footer, encoding="utf-8")
+          PY
+          version="${tag#v}"
+          if [ "${REFRESH_NOTES_ONLY:-false}" = "true" ]; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+          else
+            release_flags=(--latest)
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              release_flags=(--prerelease --latest=false)
+            fi
+            gh release create "$tag" \
+              "dist/keyboard-buddy-${version}.zip#⬇ keyboard-buddy-${version}.zip (Install / 插件安装包)" \
+              --verify-tag --repo "$GITHUB_REPOSITORY" --title "$tag" --notes-file release-notes.md \
+              "${release_flags[@]}"
+          fi
+      - name: Publish CDN Mirrors (dist & gh-pages with anti-downgrade guard)
+        if: steps.meta.outputs.prerelease != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           version="${RELEASE_TAG#v}"
-          gh release create "$RELEASE_TAG" \
-            "dist/keyboard-buddy-${version}.zip#Keyboard Buddy ${version}" \
-            "dist/keyboard-buddy-${version}-sources.zip#Keyboard Buddy ${version} sources" \
-            --verify-tag --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TAG" \
-            --notes-file <(sed -n "/^## ${version}/,/^## /p" CHANGELOG.md)
+          case "$version" in
+            *-*)
+              echo "Refusing to publish pre-release version $version to stable CDN mirrors" >&2
+              exit 1
+              ;;
+          esac
+          remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          for branch in dist gh-pages; do
+            probe="$(mktemp -d)"
+            skip_push=0
+            if git clone --depth 1 --branch "$branch" "$remote_url" "$probe" >/dev/null 2>&1; then
+              if [ -f "$probe/latest.json" ]; then
+                existing="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$probe/latest.json" 2>/dev/null || true)"
+                if [ -n "$existing" ]; then
+                  if ! python3 -c 'import sys,importlib.util; spec=importlib.util.spec_from_file_location("m","scripts/build-release-manifest.py"); mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); sys.exit(0 if mod.parse_semver(sys.argv[1]) >= mod.parse_semver(sys.argv[2]) else 1)' "$version" "$existing"; then
+                    echo "Skipping $branch update: remote already has newer version $existing > $version"
+                    skip_push=1
+                  fi
+                fi
+              fi
+            fi
+            rm -rf "$probe"
+            if [ "$skip_push" -eq 1 ]; then
+              continue
+            fi
+
+            work="$(mktemp -d)"
+            cp "dist/latest.json" "dist/latest.json.sig" "dist/keyboard-buddy-${version}.zip" "$work/"
+            if [ "$branch" = "gh-pages" ]; then
+              printf '<!doctype html><meta charset="utf-8"><title>Keyboard Buddy Update Mirror</title><p>Keyboard Buddy v%s update mirror.</p>\n' "$version" > "$work/index.html"
+            fi
+            git -C "$work" init -q
+            git -C "$work" config user.name "github-actions[bot]"
+            git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git -C "$work" checkout --orphan "$branch"
+            git -C "$work" add .
+            git -C "$work" commit -q -m "release: publish v${version} mirror assets"
+            git -C "$work" remote add origin "$remote_url"
+            git -C "$work" push --force origin "$branch"
+            rm -rf "$work"
+          done
+      - name: Archive Matching Rebuild Sources (sources branch)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.refresh_notes_only) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          work="$(mktemp -d)"
+          if ! git clone --depth 1 --branch sources "$remote_url" "$work" >/dev/null 2>&1; then
+            rm -rf "$work" && mkdir -p "$work"
+            git -C "$work" init -q
+            git -C "$work" checkout --orphan sources
+          fi
+          cp "dist/keyboard-buddy-${version}-sources.zip" "$work/"
+          git -C "$work" config user.name "github-actions[bot]"
+          git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$work" add "keyboard-buddy-${version}-sources.zip"
+          if ! git -C "$work" diff --cached --quiet; then
+            git -C "$work" commit -q -m "sources: archive keyboard-buddy-${version}-sources.zip"
+            git -C "$work" remote set-url origin "$remote_url" 2>/dev/null || git -C "$work" remote add origin "$remote_url"
+            git -C "$work" push origin sources
+          fi
+          rm -rf "$work"
+      - name: Purge jsDelivr CDN Cache
+        if: steps.meta.outputs.prerelease != 'true'
+        run: |
+          for path in latest.json latest.json.sig; do
+            curl -fsS --max-time 10 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@dist/${path}" || echo "jsDelivr purge skipped for ${path}"
+          done

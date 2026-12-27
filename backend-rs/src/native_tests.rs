@@ -453,22 +453,32 @@ fn test_offline_voice_dual_mode_guard_and_live_bundle_if_present() {
     let st_err = eng.test_offline_workflow(&paths);
     assert_eq!(st_err.get("ok").and_then(|v| v.as_bool()), Some(false));
 
-    // If staged bundle exists in /tmp/kb-voice-offline-bundle, copy/hardlink and verify full 5-stage self-test!
-    let staged = std::path::Path::new("/tmp/kb-voice-offline-bundle");
-    if staged.join("libkb_voice_offline.so").is_file() {
+    // If staged Option A v2 (.ort) or v1 bundle exists, hardlink and verify full 5-stage self-test!
+    let staged_v2 = std::path::Path::new("/tmp/kb-voice-offline-v2-stage");
+    let staged_v1 = std::path::Path::new("/tmp/kb-voice-offline-bundle");
+    let staged_opt = if staged_v2.join("libonnxruntime.so").is_file() {
+        Some(staged_v2)
+    } else if staged_v1.join("libonnxruntime.so").is_file() {
+        Some(staged_v1)
+    } else {
+        None
+    };
+    if let Some(staged) = staged_opt {
         let dst = paths.bundles_dir().join("voice-zh-offline");
         std::fs::create_dir_all(dst.join("paraformer")).unwrap();
         for rel in [
-            "libkb_voice_offline.so",
-            "libsherpa-onnx-c-api.so",
             "libonnxruntime.so",
             "firered_stream_vad.aicv",
             "lexicon.aicl",
             "bert_mlm.aicb",
             "firered_punc.aicb",
+            "paraformer/model.int8.ort",
             "paraformer/model.int8.onnx",
             "paraformer/tokens.txt",
         ] {
+            if !staged.join(rel).is_file() {
+                continue;
+            }
             let s = staged.join(rel);
             let d = dst.join(rel);
             if std::fs::hard_link(&s, &d).is_err() {
