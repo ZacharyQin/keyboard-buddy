@@ -31,6 +31,12 @@ interface ReaderViewState {
   hasMore: boolean;
 }
 
+interface PendingSliceRequest {
+  docId: string;
+  offset: number;
+  append: boolean;
+}
+
 export function computeInstalledAssetsSignature(state?: PluginState | null): string {
   const rtPart = state?.runtime?.installed
     ? `rt:1:${state.runtime.version || ""}:${state.runtime.installedSha256 || ""}`
@@ -46,7 +52,7 @@ export function computeInstalledAssetsSignature(state?: PluginState | null): str
   const repoPart = (state?.repositories || [])
     .map((r) =>
       r.installed
-        ? `${r.id}:1:${r.versionRef || ""}@${r.installedAt ?? ""}`
+        ? `${r.id}:1:${r.versionRef || ""}@${r.installedAtNs ?? r.installedAt ?? ""}#${r.installSeq ?? ""}:${r.contentSha256 || ""}`
         : `${r.id}:0`,
     )
     .sort()
@@ -70,7 +76,7 @@ export function LicensesPage({
   const [readerView, setReaderView] = useState<ReaderViewState | null>(null);
   const [docLoading, setDocLoading] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
-  const [lastRequestedOffset, setLastRequestedOffset] = useState(0);
+  const [lastSliceReq, setLastSliceReq] = useState<PendingSliceRequest | null>(null);
 
   const [showLicenses, setShowLicenses] = useState(false);
   const [showRescue, setShowRescue] = useState(false);
@@ -106,6 +112,7 @@ export function LicensesPage({
       setReaderView(null);
       setDocError(null);
       setDocLoading(false);
+      setLastSliceReq(null);
     }
   }, [installedAssetsSignature]);
 
@@ -155,6 +162,7 @@ export function LicensesPage({
     setReaderView(null);
     setDocError(null);
     setDocLoading(false);
+    setLastSliceReq(null);
   }, []);
 
   const fetchDocumentSlice = useCallback(
@@ -163,7 +171,7 @@ export function LicensesPage({
       const reqSig = latestAssetsSigRef.current;
       setDocLoading(true);
       setDocError(null);
-      setLastRequestedOffset(offset);
+      setLastSliceReq({ docId, offset, append });
       try {
         const page: LicenseDocumentPage = await getLicenseDocument(docId, offset, LICENSE_PAGE_CHARS);
         if (
@@ -173,6 +181,12 @@ export function LicensesPage({
         ) {
           return;
         }
+        if (page.docId !== docId || page.offset !== offset) {
+          setDocError("Mismatched license document page response");
+          setDocLoading(false);
+          return;
+        }
+        setLastSliceReq(null);
         setReaderView((prev) => {
           if (
             append &&
@@ -327,7 +341,12 @@ export function LicensesPage({
             <span>{t("licensesLoadFailedFmt", { error: docError })}</span>
             <ActionButton
               variant="primary"
-              onClick={() => void fetchDocumentSlice(selected.docId, lastRequestedOffset, false)}
+              onClick={() => {
+                const retryDocId = lastSliceReq?.docId || selected.docId;
+                const retryOffset = lastSliceReq?.offset ?? 0;
+                const retryAppend = lastSliceReq?.append ?? false;
+                void fetchDocumentSlice(retryDocId, retryOffset, retryAppend);
+              }}
             >
               {t("licensesRetry")}
             </ActionButton>

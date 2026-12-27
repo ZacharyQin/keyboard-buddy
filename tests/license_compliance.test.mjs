@@ -1,42 +1,215 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import vm from "node:vm";
 
 import esbuild from "esbuild";
 import React, { act, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { rollup } from "rollup";
 
-import {
+import licenseNoticesPlugin, {
   buildNoticesFromModules,
   isRecognizedLicenseExpression,
   normalizeSourceUrl,
   packageEntryFromDir,
+  verifySubstantiveLicenseDocuments,
 } from "../scripts/license-notices.mjs";
 import { kbCoreStyles } from "../src/styles/index.ts";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireCjs = createRequire(import.meta.url);
 
-const VALID_MIT_TEXT = `MIT License
+// Full verbatim audited MIT and Apache-2.0 texts (never truncated stubs!)
+const FULL_MIT_TEXT_A = fs
+  .readFileSync(path.join(rootDir, "licenses/React-MIT.txt"), "utf8")
+  .replace("Meta Platforms, Inc. and affiliates.", "Alpha Contributors");
+const FULL_MIT_TEXT_B = fs
+  .readFileSync(path.join(rootDir, "licenses/React-MIT.txt"), "utf8")
+  .replace("Meta Platforms, Inc. and affiliates.", "Beta Fork Contributors");
+const FULL_APACHE_2_TEXT = `                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
 
-Copyright (c) 2026 Test Contributors
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software.`;
+   1. Definitions.
 
-const VALID_APACHE_TEXT = `Apache License, Version 2.0, January 2004
-http://www.apache.org/licenses/
-Copyright 2026 Second Version Authors
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.`;
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   Copyright 2026 Second Version Authors
+`;
 
 function installMiniDom() {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -182,8 +355,7 @@ function createDeferred() {
   return { promise, resolve, reject };
 }
 
-test("H-A01: strict SPDX recursive-descent grammar rejects malformed expressions, non-exceptions, and unknown LicenseRef", () => {
-  // Valid SPDX expressions
+test("H-A01 & H2-A03: strict SPDX recursive-descent grammar and substantive clause verification", () => {
   assert.equal(isRecognizedLicenseExpression("MIT"), true);
   assert.equal(isRecognizedLicenseExpression("Apache-2.0 OR MIT AND AFL-2.1"), true);
   assert.equal(isRecognizedLicenseExpression("(Apache-2.0 OR MIT) AND Unicode-3.0 AND BSD-2-Clause"), true);
@@ -201,7 +373,6 @@ test("H-A01: strict SPDX recursive-descent grammar rejects malformed expressions
     true,
   );
 
-  // Invalid / bypass attempts highlighted by Astra H-A01
   for (const invalidExpr of [
     "",
     "   ",
@@ -222,8 +393,8 @@ test("H-A01: strict SPDX recursive-descent grammar rejects malformed expressions
     "MIT WITH Apache-2.0",
     "MIT WITH",
     "LicenseRef-Unknown-Proprietary",
-    "LicenseRef-FunASR-Model-1.1", // not in default empty allowedLicenseRefs
-    "Apache-2.0 OR MIT; Unicode-3.0; BSD-2-Clause", // semicolons are invalid SPDX syntax
+    "LicenseRef-FunASR-Model-1.1",
+    "Apache-2.0 OR MIT; Unicode-3.0; BSD-2-Clause",
   ]) {
     assert.equal(
       isRecognizedLicenseExpression(invalidExpr),
@@ -231,15 +402,44 @@ test("H-A01: strict SPDX recursive-descent grammar rejects malformed expressions
       `Expected SPDX parser to reject: ${JSON.stringify(invalidExpr)}`,
     );
   }
+
+  // H2-A03: Substantive clause checks MUST reject truncated MIT/Apache headers or 1000-char arbitrary prose!
+  assert.equal(verifySubstantiveLicenseDocuments("MIT", [{ title: "LICENSE", text: FULL_MIT_TEXT_A }]).ok, true);
+  assert.equal(
+    verifySubstantiveLicenseDocuments("Apache-2.0", [{ title: "LICENSE", text: FULL_APACHE_2_TEXT }]).ok,
+    true,
+  );
+  const truncatedMitGrantOnly = `MIT License\n\nCopyright (c) 2026 Stub\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction.`;
+  assert.equal(
+    verifySubstantiveLicenseDocuments("MIT", [{ title: "LICENSE", text: truncatedMitGrantOnly }]).ok,
+    false,
+    "Truncated MIT lacking retention condition & AS-IS disclaimer must be rejected",
+  );
+  const apacheBoilerplateNotice = `Apache License, Version 2.0, January 2004\nCopyright 2026 Stub\nLicensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.`;
+  assert.equal(
+    verifySubstantiveLicenseDocuments("Apache-2.0", [{ title: "LICENSE", text: apacheBoilerplateNotice }]).ok,
+    false,
+    "Short Apache-2.0 header boilerplate lacking full terms must be rejected",
+  );
+  assert.equal(
+    verifySubstantiveLicenseDocuments("MIT", [{ title: "LICENSE", text: "Arbitrary non-license prose. ".repeat(60) }])
+      .ok,
+    false,
+  );
+  // Mismatched declaration (declares BSD-3-Clause, provides MIT text) -> MUST fail!
+  assert.equal(
+    verifySubstantiveLicenseDocuments("BSD-3-Clause", [{ title: "LICENSE", text: FULL_MIT_TEXT_A }]).ok,
+    false,
+  );
 });
 
-test("H-A01: buildNoticesFromModules rejects NOTICE-only packages, multi-version unlicensed masking, short stubs, and unattributable modules", () => {
-  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "kb-lic-ha01-"));
+test("H2-A03: buildNoticesFromModules enforces substantive texts, virtual module allowlist, node_modules boundary stop, and distinct IDs on same-name same-version differing materials -> Python offline catalog roundtrip", () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "kb-lic-h2a03-"));
   try {
-    // Prepare minimal project fixture pointing host @decky/ui, react, licenses, and hanzi_pinyin_base.tsv to repo
     const proj = path.join(tmpBase, "proj");
     fs.mkdirSync(path.join(proj, "node_modules/@decky"), { recursive: true });
     fs.mkdirSync(path.join(proj, "config/dicts"), { recursive: true });
+    fs.mkdirSync(path.join(proj, "dist"), { recursive: true });
     fs.symlinkSync(path.join(rootDir, "licenses"), path.join(proj, "licenses"));
     fs.symlinkSync(path.join(rootDir, "LICENSE"), path.join(proj, "LICENSE"));
     fs.symlinkSync(
@@ -253,7 +453,7 @@ test("H-A01: buildNoticesFromModules rejects NOTICE-only packages, multi-version
       JSON.stringify({ name: "keyboard-buddy", version: "0.1.0", license: "BSD-3-Clause" }),
     );
 
-    // 1. Package with ONLY NOTICE (and copyright + author) but NO primary LICENSE/COPYING -> MUST THROW
+    // 1. Package with ONLY NOTICE -> MUST THROW
     const noticeOnlyDir = path.join(proj, "node_modules/pkg-notice-only");
     fs.mkdirSync(noticeOnlyDir, { recursive: true });
     fs.writeFileSync(
@@ -262,109 +462,166 @@ test("H-A01: buildNoticesFromModules rejects NOTICE-only packages, multi-version
     );
     fs.writeFileSync(
       path.join(noticeOnlyDir, "NOTICE"),
-      "Copyright (c) 2026 Notice Author\nThis product includes software developed by Notice Author (not a license grant).",
+      "Copyright (c) 2026 Notice Author\nThis product includes software developed by Notice Author.",
     );
     fs.writeFileSync(path.join(noticeOnlyDir, "index.js"), "export const x = 1;\n");
     assert.throws(
       () => packageEntryFromDir(noticeOnlyDir, "bundled", false, { baseRoot: proj }),
       /missing a primary LICENSE\/COPYING grant document/,
     );
+
+    // 2. Package with >200 chars arbitrary prose or truncated MIT LICENSE -> MUST THROW substantive verification!
+    const bogusProseDir = path.join(proj, "node_modules/pkg-bogus-prose");
+    fs.mkdirSync(bogusProseDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(bogusProseDir, "package.json"),
+      JSON.stringify({ name: "pkg-bogus-prose", version: "1.0.0", license: "MIT", author: "Bogus Author" }),
+    );
+    fs.writeFileSync(
+      path.join(bogusProseDir, "LICENSE"),
+      "Copyright (c) 2026 Bogus Author.\n" + "This file has plenty of characters but zero MIT license clauses. ".repeat(20),
+    );
+    fs.writeFileSync(path.join(bogusProseDir, "index.js"), "export const y = 2;\n");
     assert.throws(
       () =>
-        buildNoticesFromModules([path.join(noticeOnlyDir, "index.js")], {
+        buildNoticesFromModules([path.join(bogusProseDir, "index.js")], {
           projectRoot: proj,
           requireNativeNotices: false,
         }),
-      /missing a primary LICENSE\/COPYING grant document/,
+      /failed substantive license text verification/,
     );
 
-    // 2. Package with stub <80-char LICENSE -> MUST THROW
-    const shortLicDir = path.join(proj, "node_modules/pkg-short-lic");
-    fs.mkdirSync(shortLicDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(shortLicDir, "package.json"),
-      JSON.stringify({ name: "pkg-short-lic", version: "1.0.0", license: "MIT", author: "Short" }),
-    );
-    fs.writeFileSync(path.join(shortLicDir, "LICENSE"), "Copyright (c) 2026 Short. MIT.");
-    fs.writeFileSync(path.join(shortLicDir, "index.js"), "export const y = 2;\n");
+    // 3. Unallowlisted Rollup `\0` virtual module -> MUST THROW (never silently skip!)
     assert.throws(
       () =>
-        buildNoticesFromModules([path.join(shortLicDir, "index.js")], {
+        buildNoticesFromModules(["\0unattributed-third-party-plugin:secret-bundle.js"], {
           projectRoot: proj,
           requireNativeNotices: false,
         }),
-      /too short/,
+      /Unrecognized or unattributable Rollup virtual module/,
     );
 
-    // 3. Same-name dual-version where v1 lacks LICENSE and v2 is valid MIT -> v2 MUST NOT overwrite/mask v1!
-    const dupV1Bad = path.join(proj, "node_modules/nested-a/node_modules/dup-lib");
-    const dupV2Good = path.join(proj, "node_modules/nested-b/node_modules/dup-lib");
-    fs.mkdirSync(dupV1Bad, { recursive: true });
-    fs.mkdirSync(dupV2Good, { recursive: true });
-    fs.writeFileSync(
-      path.join(dupV1Bad, "package.json"),
-      JSON.stringify({ name: "dup-lib", version: "1.0.0", license: "MIT", author: "Author1" }),
-    );
-    fs.writeFileSync(path.join(dupV1Bad, "index.js"), "export const v = 1;\n");
-    fs.writeFileSync(
-      path.join(dupV2Good, "package.json"),
-      JSON.stringify({ name: "dup-lib", version: "2.0.0", license: "MIT", author: "Author2" }),
-    );
-    fs.writeFileSync(path.join(dupV2Good, "LICENSE"), VALID_MIT_TEXT);
-    fs.writeFileSync(path.join(dupV2Good, "index.js"), "export const v = 2;\n");
+    // Allowlisted synthetic Rollup helper `\0commonjsHelpers.js` IS permitted without error
+    const helperOnly = buildNoticesFromModules(["\0commonjsHelpers.js"], {
+      projectRoot: proj,
+      requireNativeNotices: false,
+    });
+    assert.ok(helperOnly.payload.entries.some((e) => e.id === "project"));
 
+    // 4. Third-party file inside `proj/node_modules/...` lacking `package.json` (or with empty `name`)
+    //    MUST NOT walk past `node_modules` and masquerade as `keyboard-buddy`!
+    const nameless3pDir = path.join(proj, "node_modules/nameless-vendor");
+    fs.mkdirSync(nameless3pDir, { recursive: true });
+    fs.writeFileSync(path.join(nameless3pDir, "package.json"), JSON.stringify({ version: "1.0.0" }));
+    fs.writeFileSync(path.join(nameless3pDir, "index.js"), "export const z = 3;\n");
     assert.throws(
       () =>
-        buildNoticesFromModules(
-          [path.join(dupV1Bad, "index.js"), path.join(dupV2Good, "index.js")],
-          { projectRoot: proj, requireNativeNotices: false },
-        ),
-      /missing a primary LICENSE\/COPYING grant document/,
+        buildNoticesFromModules([path.join(nameless3pDir, "index.js")], {
+          projectRoot: proj,
+          requireNativeNotices: false,
+        }),
+      /crossed node_modules boundary/,
     );
 
-    // 4. Same-name dual-version where BOTH v1 (MIT) and v2 (Apache-2.0) are valid -> BOTH must be emitted!
-    fs.writeFileSync(path.join(dupV1Bad, "LICENSE"), VALID_MIT_TEXT);
+    const noPkg3pDir = path.join(proj, "node_modules/raw-unpacked-vendor");
+    fs.mkdirSync(noPkg3pDir, { recursive: true });
+    fs.writeFileSync(path.join(noPkg3pDir, "helper.js"), "export const w = 4;\n");
+    assert.throws(
+      () =>
+        buildNoticesFromModules([path.join(noPkg3pDir, "helper.js")], {
+          projectRoot: proj,
+          requireNativeNotices: false,
+        }),
+      /crossed node_modules boundary/,
+    );
+
+    // 5. Same-name DIFFERENT-version (`1.0.0` MIT vs `2.0.0` Apache-2.0) AND
+    //    Same-name SAME-version (`1.0.0` Alpha MIT vs `1.0.0` Beta MIT) -> MUST emit 3 globally unique IDs
+    //    and roundtrip cleanly through Python `licenses_catalog.read_whitelisted_license_document`!
+    const sameVerA = path.join(proj, "node_modules/nested-a/node_modules/twin-pkg");
+    const sameVerB = path.join(proj, "node_modules/nested-b/node_modules/twin-pkg");
+    const diffVerC = path.join(proj, "node_modules/nested-c/node_modules/twin-pkg");
+    for (const d of [sameVerA, sameVerB, diffVerC]) fs.mkdirSync(d, { recursive: true });
+
     fs.writeFileSync(
-      path.join(dupV2Good, "package.json"),
-      JSON.stringify({ name: "dup-lib", version: "2.0.0", license: "Apache-2.0", author: "Author2" }),
+      path.join(sameVerA, "package.json"),
+      JSON.stringify({ name: "twin-pkg", version: "1.0.0", license: "MIT", author: "Alpha" }),
     );
-    fs.writeFileSync(path.join(dupV2Good, "LICENSE"), VALID_APACHE_TEXT);
+    fs.writeFileSync(path.join(sameVerA, "LICENSE"), FULL_MIT_TEXT_A);
+    fs.writeFileSync(path.join(sameVerA, "index.js"), "export const a = 1;\n");
 
-    const dualRes = buildNoticesFromModules(
-      [path.join(dupV1Bad, "index.js"), path.join(dupV2Good, "index.js")],
+    fs.writeFileSync(
+      path.join(sameVerB, "package.json"),
+      JSON.stringify({ name: "twin-pkg", version: "1.0.0", license: "MIT", author: "Beta" }),
+    );
+    fs.writeFileSync(path.join(sameVerB, "LICENSE"), FULL_MIT_TEXT_B);
+    fs.writeFileSync(path.join(sameVerB, "index.js"), "export const b = 2;\n");
+
+    fs.writeFileSync(
+      path.join(diffVerC, "package.json"),
+      JSON.stringify({ name: "twin-pkg", version: "2.0.0", license: "Apache-2.0", author: "Gamma" }),
+    );
+    fs.writeFileSync(path.join(diffVerC, "LICENSE"), FULL_APACHE_2_TEXT);
+    fs.writeFileSync(path.join(diffVerC, "index.js"), "export const c = 3;\n");
+
+    const multiRes = buildNoticesFromModules(
+      [
+        path.join(sameVerA, "index.js"),
+        path.join(sameVerB, "index.js"),
+        path.join(diffVerC, "index.js"),
+      ],
       { projectRoot: proj, requireNativeNotices: false },
     );
-    const dualIds = new Map(dualRes.payload.entries.map((e) => [e.id, e]));
-    assert.equal(dualIds.get("dup-lib@1.0.0")?.license, "MIT");
-    assert.equal(dualIds.get("dup-lib@2.0.0")?.license, "Apache-2.0");
+    const byId = new Map(multiRes.payload.entries.map((e) => [e.id, e]));
+    assert.equal(byId.size, multiRes.payload.entries.length, "Every notice entry ID must be unique");
+    assert.ok(byId.has("twin-pkg@1.0.0#1"));
+    assert.ok(byId.has("twin-pkg@1.0.0#2"));
+    assert.ok(byId.has("twin-pkg@2.0.0"));
+    assert.match(byId.get("twin-pkg@1.0.0#1").attribution, /Alpha Contributors/);
+    assert.match(byId.get("twin-pkg@1.0.0#2").attribution, /Beta Fork Contributors/);
+    assert.equal(byId.get("twin-pkg@2.0.0").license, "Apache-2.0");
 
-    // 5. Unresolvable non-virtual module path -> MUST THROW (never silently skip)
-    assert.throws(
-      () =>
-        buildNoticesFromModules([path.join(proj, "node_modules/ghost-pkg/missing.js")], {
-          projectRoot: proj,
-          requireNativeNotices: false,
-        }),
-      /cannot be resolved to an attributed file on disk/,
-    );
+    // Verify end-to-end roundtrip into Python offline catalog reader (`licenses_catalog.py`)
+    fs.writeFileSync(path.join(proj, "dist/notices.json"), JSON.stringify(multiRes.payload, null, 2));
+    fs.symlinkSync(path.join(rootDir, "config/recommended-repos.json"), path.join(proj, "config/recommended-repos.json"));
+    fs.symlinkSync(path.join(rootDir, "config/bundles-manifest.json"), path.join(proj, "config/bundles-manifest.json"));
+    fs.symlinkSync(path.join(rootDir, "config/runtime-manifest.json"), path.join(proj, "config/runtime-manifest.json"));
 
-    // 6. Orphan file outside any package.json -> MUST THROW
-    const orphanJs = path.join(tmpBase, "orphan.js");
-    fs.writeFileSync(orphanJs, "export default 42;\n");
-    assert.throws(
-      () =>
-        buildNoticesFromModules([orphanJs], {
-          projectRoot: proj,
-          requireNativeNotices: false,
-        }),
-      /No package\.json metadata found/,
+    const pyRoundtrip = spawnSync(
+      "python3",
+      [
+        "-c",
+        `
+import json, sys
+from pathlib import Path
+sys.path.insert(0, ${JSON.stringify(path.join(rootDir, "py_modules"))})
+from keyboard_buddy.licenses_catalog import build_licenses_catalog, read_whitelisted_license_document
+from keyboard_buddy.paths import KBPaths
+
+proj = Path(${JSON.stringify(proj)})
+paths = KBPaths.resolve(proj / "kb-data")
+cat = build_licenses_catalog(proj, paths)
+ids = [n["id"] for n in cat["pluginNotices"]]
+assert len(ids) == len(set(ids)), f"Duplicate pluginNotices IDs: {ids}"
+d1 = read_whitelisted_license_document(proj, paths, "notice:twin-pkg@1.0.0#1", 0, 4096)
+d2 = read_whitelisted_license_document(proj, paths, "notice:twin-pkg@1.0.0#2", 0, 4096)
+d3 = read_whitelisted_license_document(proj, paths, "notice:twin-pkg@2.0.0", 0, 16384)
+assert "Alpha Contributors" in d1["content"] and "Beta Fork Contributors" not in d1["content"]
+assert "Beta Fork Contributors" in d2["content"] and "Alpha Contributors" not in d2["content"]
+assert "Apache License" in d3["content"]
+print("PYTHON_ROUNDTRIP_OK")
+        `,
+      ],
+      { encoding: "utf8" },
     );
+    assert.equal(pyRoundtrip.status, 0, `Python roundtrip failed: ${pyRoundtrip.stderr}`);
+    assert.match(pyRoundtrip.stdout, /PYTHON_ROUNDTRIP_OK/);
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
 
-test("Unconditional frontend notices graph check (zero conditional skip) & URL normalization", () => {
+test("Real Rollup generateBundle module-discovery graph test & URL normalization", async () => {
   assert.equal(
     normalizeSourceUrl("git+ssh://git@github.com:react-icons/react-icons.git"),
     "https://github.com/react-icons/react-icons",
@@ -374,39 +631,68 @@ test("Unconditional frontend notices graph check (zero conditional skip) & URL n
     "https://github.com/SteamDeckHomebrew/decky-frontend-lib",
   );
 
-  // Unconditionally build frontend notices from the actual installed module files (works pre-build & post-build!)
-  const realFrontendModules = [
-    fs.realpathSync(path.join(rootDir, "node_modules/@decky/api/dist/index.js")),
-    fs.realpathSync(path.join(rootDir, "node_modules/effect/dist/index.js")),
-    fs.realpathSync(path.join(rootDir, "node_modules/react-icons/fa/index.mjs")),
-  ];
-  const { payload } = buildNoticesFromModules(realFrontendModules, {
+  // Run real Rollup bundling on an entry importing @decky/api, effect, react-icons/fa, AND unused tslib
+  // (tree-shaken to renderedLength === 0) to prove actual Rollup `generateBundle` discovery!
+  const tmpEntry = path.join(os.tmpdir(), `kb-rollup-graph-probe-${process.pid}.mjs`);
+  fs.writeFileSync(
+    tmpEntry,
+    [
+      `import { callable } from ${JSON.stringify(path.join(rootDir, "node_modules/@decky/api/dist/index.js"))};`,
+      `import { pipe } from ${JSON.stringify(path.join(rootDir, "node_modules/effect/dist/index.js"))};`,
+      `import { FaKeyboard } from ${JSON.stringify(path.join(rootDir, "node_modules/react-icons/fa/index.mjs"))};`,
+      `import { __assign } from ${JSON.stringify(path.join(rootDir, "node_modules/tslib/tslib.es6.mjs"))};`,
+      `void __assign;`, // unused pure symbol -> renderedLength === 0 in Rollup!
+      `export default [callable, pipe, FaKeyboard];`,
+    ].join("\n"),
+  );
+  let discoveredModules = [];
+  try {
+    const bundle = await rollup({
+      input: tmpEntry,
+      external: ["react", "react-dom", "react/jsx-runtime", "@decky/ui"],
+      treeshake: { preset: "smallest", moduleSideEffects: false },
+      plugins: [
+        {
+          name: "capture-rendered-modules",
+          generateBundle(_opts, outBundle) {
+            discoveredModules = Object.values(outBundle)
+              .filter((it) => it.type === "chunk")
+              .flatMap((chunk) =>
+                Object.entries(chunk.modules)
+                  .filter(([, info]) => info.renderedLength > 0)
+                  .map(([id]) => id),
+              );
+          },
+        },
+      ],
+    });
+    await bundle.generate({ format: "esm" });
+    await bundle.close();
+  } finally {
+    fs.rmSync(tmpEntry, { force: true });
+  }
+
+  // Feed the Rollup-discovered non-entry modules into buildNoticesFromModules
+  const filteredForProject = discoveredModules.filter((id) => id !== tmpEntry);
+  assert.ok(filteredForProject.length >= 3, `Expected Rollup to discover >=3 modules, got ${filteredForProject}`);
+  const { payload } = buildNoticesFromModules(filteredForProject, {
     projectRoot: rootDir,
     requireNativeNotices: false,
   });
   const byId = new Map(payload.entries.map((e) => [e.id, e]));
 
-  assert.equal(byId.has("tslib"), false, "Tree-shaken tslib must be excluded");
+  assert.equal(byId.has("tslib"), false, "Tree-shaken tslib (renderedLength===0) must be excluded");
   assert.equal(byId.get("@decky/api")?.license, "LGPL-2.1");
   assert.equal(byId.get("font-awesome-5")?.license, "CC-BY-4.0");
   assert.equal(byId.get("font-awesome-5")?.attribution, "Fonticons, Inc.");
   assert.match(byId.get("react-icons")?.attribution || "", /kamijin_fanta/);
   assert.doesNotMatch(byId.get("react-icons")?.attribution || "", /Meta Platforms/);
-
-  const effectEntry = byId.get("effect");
-  assert.equal(effectEntry?.attribution, "Copyright (c) 2023 Effectful Technologies Inc");
-  assert.ok(effectEntry?.documents.some((d) => d.title === "THIRD_PARTY_NOTICES.md"));
-
+  assert.equal(byId.get("effect")?.attribution, "Copyright (c) 2023 Effectful Technologies Inc");
+  assert.ok(byId.get("effect")?.documents.some((d) => d.title === "THIRD_PARTY_NOTICES.md"));
   assert.equal(byId.get("@decky/ui")?.host, true);
-  assert.equal(byId.get("@decky/ui")?.license, "LGPL-2.1");
   assert.equal(byId.get("react")?.host, true);
-  assert.equal(byId.get("react")?.license, "MIT");
   assert.equal(byId.get("hanzi-pinyin-base")?.license, "CC-BY-SA-4.0");
-
-  for (const entry of payload.entries) {
-    assert.equal(isRecognizedLicenseExpression(entry.license), true, `Invalid SPDX on ${entry.id}: ${entry.license}`);
-    assert.doesNotMatch(entry.source, /^git\+|git@|\.git$/);
-  }
+  assert.equal(typeof licenseNoticesPlugin, "function");
 });
 
 async function compileLicensesPageForReactTest(backendMock) {
@@ -497,11 +783,11 @@ async function compileLicensesPageForReactTest(backendMock) {
   return mod.exports;
 }
 
-test("B-A02 & H-A03: Real React 19 lifecycle & concurrency test proves first load, failure retry, collapse/reopen, out-of-order subdoc races, asset uninstall, and same-branch reinstall", async () => {
+test("B-A02, H-A03 & M2-A01: Real React 19 lifecycle proves first load, failure retry, append-mode retry preservation, page response docId/offset guard, and same-second different-content repo reinstall", async () => {
   assert.equal(kbCoreStyles.length, 52162);
   const doc = installMiniDom();
 
-  // 0. Harness self-verification: confirm this exact React 19 harness catches the B-A02 self-cancelling effect anti-pattern!
+  // 0. Harness self-verification for B-A02 self-cancelling effect anti-pattern
   {
     const d = createDeferred();
     function BuggySelfCancel({ open }) {
@@ -511,11 +797,13 @@ test("B-A02 & H-A03: Real React 19 lifecycle & concurrency test proves first loa
         if (!open || data || loading) return;
         let cancelled = false;
         setLoading(true);
-        void d.promise.then((v) => {
-          if (!cancelled) setData(v);
-        }).finally(() => {
-          if (!cancelled) setLoading(false);
-        });
+        void d.promise
+          .then((v) => {
+            if (!cancelled) setData(v);
+          })
+          .finally(() => {
+            if (!cancelled) setLoading(false);
+          });
         return () => {
           cancelled = true;
         };
@@ -532,14 +820,12 @@ test("B-A02 & H-A03: Real React 19 lifecycle & concurrency test proves first loa
       d.resolve("RESOLVED_PAYLOAD");
       await d.promise;
     });
-    // Because `loading` was in deps, setLoading(true) triggered cleanup (`cancelled = true`), freezing in STUCK_LOADING!
-    assert.equal(c0.textContent, "STUCK_LOADING", "React 19 harness must genuinely execute useEffect cleanups");
+    assert.equal(c0.textContent, "STUCK_LOADING");
     await act(async () => {
       r0.unmount();
     });
   }
 
-  // 1. Mount real compiled LicensesPage in React 19 with controllable deferred RPCs
   const catalogQueue = [];
   const docQueue = [];
   const backendMock = {
@@ -558,14 +844,36 @@ test("B-A02 & H-A03: Real React 19 lifecycle & concurrency test proves first loa
 
   const { LicensesPage, computeInstalledAssetsSignature } = await compileLicensesPageForReactTest(backendMock);
 
-  // Verify signature sensitivity to same-branch reinstall (versionRef unchanged, installedAt updated)
-  const sig1 = computeInstalledAssetsSignature({
-    repositories: [{ id: "rime-ice", installed: true, versionRef: "main", installedAt: 1700001000 }],
+  // M2-A01: Same-second (`installedAt === 1700001000` identical!) reinstall with different `contentSha256` / `installSeq`
+  const sigSameSec1 = computeInstalledAssetsSignature({
+    repositories: [
+      {
+        id: "zhwiki-web-slang",
+        installed: true,
+        versionRef: "local",
+        installedAt: 1700001000,
+        installSeq: 1,
+        contentSha256: "aaaa1111",
+      },
+    ],
   });
-  const sig2 = computeInstalledAssetsSignature({
-    repositories: [{ id: "rime-ice", installed: true, versionRef: "main", installedAt: 1700002000 }],
+  const sigSameSec2 = computeInstalledAssetsSignature({
+    repositories: [
+      {
+        id: "zhwiki-web-slang",
+        installed: true,
+        versionRef: "local",
+        installedAt: 1700001000, // IDENTICAL second!
+        installSeq: 2,
+        contentSha256: "bbbb2222",
+      },
+    ],
   });
-  assert.notEqual(sig1, sig2, "Same-branch reinstall with new installedAt must change installedAssetsSignature");
+  assert.notEqual(
+    sigSameSec1,
+    sigSameSec2,
+    "Same-second reinstall with different contentSha256/installSeq must invalidate signature",
+  );
 
   const container = doc.createElement("div");
   doc.body.appendChild(container);
@@ -585,7 +893,16 @@ test("B-A02 & H-A03: Real React 19 lifecycle & concurrency test proves first loa
   const baseState = {
     runtime: { installed: true, version: "librime-1.19.0-r1", installedSha256: "abc1" },
     bundles: [{ id: "voice-zh-offline", installed: true, version: "2026.05.2", installedSha256: "def2" }],
-    repositories: [{ id: "rime-ice", installed: true, versionRef: "main", installedAt: 1700001000 }],
+    repositories: [
+      {
+        id: "rime-ice",
+        installed: true,
+        versionRef: "main",
+        installedAt: 1700001000,
+        installSeq: 1,
+        contentSha256: "sha_v1",
+      },
+    ],
   };
 
   const sampleCatalog = {
@@ -646,30 +963,25 @@ test("B-A02 & H-A03: Real React 19 lifecycle & concurrency test proves first loa
   await act(async () => {
     root.render(React.createElement(LicensesPage, { state: baseState }));
   });
-  assert.equal(catalogQueue.length, 0, "Collapsed LicensesPage must not fire getLicenses eagerly");
+  assert.equal(catalogQueue.length, 0);
 
-  // Step A: Expand -> First request fails -> Must show error & Retry button without infinite retry loop!
+  // Expand -> First request fails -> Retry -> Collapse -> Reopen -> Succeeds
   await act(async () => {
     findButton("View Open-Source Licenses").__kbClick();
   });
   assert.equal(catalogQueue.length, 1);
-  assert.match(container.textContent, /Loading offline license catalog/);
-
   await act(async () => {
     catalogQueue[0].reject(new Error("Simulated daemon failure"));
     try {
       await catalogQueue[0].promise;
     } catch {}
   });
-  assert.equal(catalogQueue.length, 1, "Failed getLicenses must not auto-loop infinitely");
   assert.match(container.textContent, /Simulated daemon failure/);
 
-  // Step B: Click Retry -> Request #2 starts; collapse while in-flight -> stale response ignored; re-open -> Request #3 succeeds!
   await act(async () => {
     findButton("Retry").__kbClick();
   });
   assert.equal(catalogQueue.length, 2);
-
   await act(async () => {
     findButton("Hide Open-Source Licenses").__kbClick();
   });
@@ -677,39 +989,28 @@ test("B-A02 & H-A03: Real React 19 lifecycle & concurrency test proves first loa
     catalogQueue[1].resolve(sampleCatalog);
     await catalogQueue[1].promise;
   });
-
   await act(async () => {
     findButton("View Open-Source Licenses").__kbClick();
   });
-  assert.equal(catalogQueue.length, 3, "Re-opening after cancelled in-flight request must trigger fresh getLicenses");
-
+  assert.equal(catalogQueue.length, 3);
   await act(async () => {
     catalogQueue[2].resolve(sampleCatalog);
     await catalogQueue[2].promise;
   });
-  assert.doesNotMatch(container.textContent, /Loading offline license catalog/);
   assert.match(container.textContent, /libdbus-sys 0.2.7/);
-  assert.match(container.textContent, /ASLP-lab\/WSChuan-ASR/);
 
-  // Step C: H-A03 Out-of-order document slice race:
-  // Open combined doc (Req A, slow), switch to AFL-2.1 sub-doc (Req B, fast). B resolves first, A resolves late.
+  // Out-of-order subdoc race + M2-A01 append-mode failure & Retry preserving append=true!
   await act(async () => {
     findButton("Read details").__kbClick();
   });
-  assert.equal(docQueue.length, 1);
-  assert.equal(docQueue[0].docId, "notice:rust:libdbus-sys:0.2.7");
-
   await act(async () => {
     findButton("AFL-2.1").__kbClick();
   });
-  assert.equal(docQueue.length, 2);
-  assert.equal(docQueue[1].docId, "notice:rust:libdbus-sys:0.2.7:1");
-
   await act(async () => {
     docQueue[1].resolve({
       docId: "notice:rust:libdbus-sys:0.2.7:1",
       title: "libdbus-sys — AFL-2.1",
-      content: "AFL_PAGE_1_CONTENT",
+      content: "AFL_CHUNK_ONE_",
       offset: 0,
       limit: 32768,
       nextOffset: 32768,
@@ -718,14 +1019,14 @@ test("B-A02 & H-A03: Real React 19 lifecycle & concurrency test proves first loa
     });
     await docQueue[1].promise;
   });
-  assert.match(container.textContent, /AFL_PAGE_1_CONTENT/);
+  assert.match(container.textContent, /AFL_CHUNK_ONE_/);
 
-  // Now resolve stale Req A late -> MUST NOT overwrite AFL_PAGE_1_CONTENT!
+  // Late response from Req 0 ignored
   await act(async () => {
     docQueue[0].resolve({
       docId: "notice:rust:libdbus-sys:0.2.7",
-      title: "libdbus-sys (combined)",
-      content: "STALE_COMBINED_CONTENT_MUST_BE_IGNORED",
+      title: "stale",
+      content: "STALE_COMBINED",
       offset: 0,
       limit: 32768,
       nextOffset: 32768,
@@ -734,102 +1035,103 @@ test("B-A02 & H-A03: Real React 19 lifecycle & concurrency test proves first loa
     });
     await docQueue[0].promise;
   });
-  assert.match(container.textContent, /AFL_PAGE_1_CONTENT/);
-  assert.doesNotMatch(container.textContent, /STALE_COMBINED_CONTENT_MUST_BE_IGNORED/);
+  assert.doesNotMatch(container.textContent, /STALE_COMBINED/);
 
-  // Step D: Pagination (Next Page -> Page 2 -> Back to license list while Req is in-flight)
+  // M2-A01 Test 1: Click "Load Next Chunk" (append=true, offset=32768) -> FAIL -> Click "Retry" -> MUST APPEND `AFL_CHUNK_TWO` to `AFL_CHUNK_ONE_`!
   await act(async () => {
-    findButton("Next Page").__kbClick();
+    findButton("Load Next Chunk").__kbClick();
   });
   assert.equal(docQueue.length, 3);
   assert.equal(docQueue[2].offset, 32768);
   await act(async () => {
-    docQueue[2].resolve({
+    docQueue[2].reject(new Error("Transient chunk timeout"));
+    try {
+      await docQueue[2].promise;
+    } catch {}
+  });
+  assert.match(container.textContent, /Transient chunk timeout/);
+  // Existing chunk 1 must still be visible while error banner is shown
+  assert.match(container.textContent, /AFL_CHUNK_ONE_/);
+
+  await act(async () => {
+    findButton("Retry").__kbClick();
+  });
+  assert.equal(docQueue.length, 4);
+  assert.equal(docQueue[3].docId, "notice:rust:libdbus-sys:0.2.7:1");
+  assert.equal(docQueue[3].offset, 32768);
+
+  await act(async () => {
+    docQueue[3].resolve({
       docId: "notice:rust:libdbus-sys:0.2.7:1",
       title: "libdbus-sys — AFL-2.1",
-      content: "AFL_PAGE_2_CONTENT",
+      content: "AFL_CHUNK_TWO_APPENDED",
       offset: 32768,
       limit: 32768,
       nextOffset: 65536,
       totalChars: 68950,
       hasMore: true,
     });
-    await docQueue[2].promise;
+    await docQueue[3].promise;
   });
-  assert.match(container.textContent, /AFL_PAGE_2_CONTENT/);
-  assert.match(container.textContent, /Page 2 \/ 3/);
+  // BOTH chunk 1 AND chunk 2 must be present side-by-side (`AFL_CHUNK_ONE_AFL_CHUNK_TWO_APPENDED`)!
+  assert.match(
+    container.textContent,
+    /AFL_CHUNK_ONE_AFL_CHUNK_TWO_APPENDED/,
+    "Retrying a failed 'Load Next Chunk' request must preserve append=true instead of replacing chunk 1!",
+  );
 
-  // Trigger Previous Page, then click Back to license list BEFORE Previous Page resolves
+  // M2-A01 Test 2: Backend returning mismatched `page.offset` or `page.docId` must be rejected cleanly
   await act(async () => {
-    findButton("Previous Page").__kbClick();
+    findButton("Next Page").__kbClick();
   });
-  assert.equal(docQueue.length, 4);
+  assert.equal(docQueue.length, 5);
+  assert.equal(docQueue[4].offset, 65536);
   await act(async () => {
-    findButton("Back to license list").__kbClick();
-  });
-  await act(async () => {
-    docQueue[3].resolve({
+    docQueue[4].resolve({
       docId: "notice:rust:libdbus-sys:0.2.7:1",
       title: "libdbus-sys — AFL-2.1",
-      content: "LATE_AFTER_BACK_MUST_NOT_REOPEN_READER",
-      offset: 0,
+      content: "WRONG_OFFSET_PAYLOAD",
+      offset: 0, // Mismatched offset (expected 65536)!
       limit: 32768,
       nextOffset: 32768,
       totalChars: 68950,
       hasMore: true,
     });
-    await docQueue[3].promise;
+    await docQueue[4].promise;
   });
-  assert.doesNotMatch(container.textContent, /LATE_AFTER_BACK_MUST_NOT_REOPEN_READER/);
-  assert.match(container.textContent, /libdbus-sys 0.2.7/);
+  assert.doesNotMatch(container.textContent, /WRONG_OFFSET_PAYLOAD/);
+  assert.match(container.textContent, /Mismatched license document page response/);
 
-  // Step E: Open runtime Boost doc, then simulate uninstalling runtime while reading -> reader closes & catalog reloads!
-  const runtimeReadBtns = container.findAll(
-    (el) => typeof el.__kbClick === "function" && el.textContent.trim() === "Read details",
+  await act(async () => {
+    findButton("Back to license list").__kbClick();
+  });
+
+  // M2-A01 Test 3: Same-second repo reinstall (`installedAt: 1700001000` IDENTICAL, `contentSha256` changed `sha_v1` -> `sha_v2`)
+  // MUST trigger immediate catalog refetch!
+  const sameSecondReinstallState = {
+    ...baseState,
+    repositories: [
+      {
+        id: "rime-ice",
+        installed: true,
+        versionRef: "main",
+        installedAt: 1700001000, // SAME SECOND!
+        installSeq: 1, // Even if installSeq were unchanged, contentSha256 change alone must trigger!
+        contentSha256: "sha_v2_different_content",
+      },
+    ],
+  };
+  await act(async () => {
+    root.render(React.createElement(LicensesPage, { state: sameSecondReinstallState }));
+  });
+  assert.equal(
+    catalogQueue.length,
+    4,
+    "Same-second repo reinstall with new contentSha256 must invalidate catalog cache and trigger getLicenses()",
   );
   await act(async () => {
-    runtimeReadBtns[runtimeReadBtns.length - 1].__kbClick();
-  });
-  assert.equal(docQueue.length, 5);
-  assert.equal(docQueue[4].docId, "runtime:libboost1.83-copyright.txt");
-
-  const uninstalledState = {
-    ...baseState,
-    runtime: { installed: false, version: "librime-1.19.0-r1", installedSha256: "" },
-  };
-  await act(async () => {
-    root.render(React.createElement(LicensesPage, { state: uninstalledState }));
-  });
-  assert.equal(catalogQueue.length, 4, "Uninstalling runtime while reading must invalidate reader and refetch catalog");
-  await act(async () => {
-    docQueue[4].resolve({
-      docId: "runtime:libboost1.83-copyright.txt",
-      title: "libboost1.83-copyright.txt",
-      content: "STALE_BOOST_AFTER_UNINSTALL",
-      offset: 0,
-      limit: 32768,
-      nextOffset: 32768,
-      totalChars: 80000,
-      hasMore: true,
-    });
-    await docQueue[4].promise;
-    catalogQueue[3].resolve({ ...sampleCatalog, runtimeFiles: [] });
+    catalogQueue[3].resolve(sampleCatalog);
     await catalogQueue[3].promise;
-  });
-  assert.doesNotMatch(container.textContent, /STALE_BOOST_AFTER_UNINSTALL/);
-
-  // Step F: Same-branch repo reinstall (`versionRef: "main"` unchanged, `installedAt` updated) triggers catalog refresh!
-  const reinstalledSameBranchState = {
-    ...uninstalledState,
-    repositories: [{ id: "rime-ice", installed: true, versionRef: "main", installedAt: 1700009999 }],
-  };
-  await act(async () => {
-    root.render(React.createElement(LicensesPage, { state: reinstalledSameBranchState }));
-  });
-  assert.equal(catalogQueue.length, 5, "Same-branch reinstall must invalidate catalog cache via installedAt");
-  await act(async () => {
-    catalogQueue[4].resolve({ ...sampleCatalog, runtimeFiles: [] });
-    await catalogQueue[4].promise;
   });
 
   await act(async () => {

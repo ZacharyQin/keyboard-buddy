@@ -15,9 +15,27 @@ const run = (command, args) => {
   if (result.status !== 0) process.exit(result.status ?? 1);
 };
 
+const canCargoOffline = (manifestPath) => {
+  if (env.KB_CARGO_OFFLINE === "1") return true;
+  if (env.KB_CARGO_OFFLINE === "0") return false;
+  if (!existsSync(join(process.env.HOME || "", ".cargo", "registry", "cache"))) return false;
+  const probe = spawnSync(
+    "cargo",
+    ["metadata", "--manifest-path", manifestPath, "--locked", "--offline", "--format-version", "1"],
+    { cwd: root, stdio: "ignore", env },
+  );
+  return probe.status === 0;
+};
+
 const runRust = () => {
-  const offline = existsSync(join(process.env.HOME || "", ".cargo", "registry", "cache")) ? ["--offline"] : [];
-  run("cargo", ["test", "--manifest-path", "backend-rs/Cargo.toml", "--locked", ...offline]);
+  const coreOffline = canCargoOffline("backend-rs/Cargo.toml") ? ["--offline"] : [];
+  run("cargo", ["test", "--manifest-path", "backend-rs/Cargo.toml", "--locked", ...coreOffline]);
+
+  const voiceManifest = "scripts/build-voice-offline/Cargo.toml";
+  if (existsSync(join(root, voiceManifest))) {
+    const voiceOffline = canCargoOffline(voiceManifest) ? ["--offline"] : [];
+    run("cargo", ["test", "--release", "--manifest-path", voiceManifest, "--locked", ...voiceOffline]);
+  }
 };
 
 const frontendFiles = globSync("tests/*.test.mjs", { cwd: root, nodir: true }).sort();

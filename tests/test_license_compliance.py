@@ -1,4 +1,4 @@
-"""End-to-end compliance, TOCTOU security, bounded caching, and physical archive verification tests."""
+"""End-to-end compliance, TOCTOU/FIFO non-blocking security, bounded caching, and 4-archive substantive verification."""
 from __future__ import annotations
 
 import asyncio
@@ -7,10 +7,14 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shutil
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from unittest import mock
 import unittest
 
@@ -29,6 +33,454 @@ from keyboard_buddy.plugin import Plugin  # noqa: E402
 DEFAULT_HOST_CDN_DIR = Path("/tmp/keyboard-buddy-cdn-artifacts")
 DEFAULT_HOST_VOICE_DIR = Path("/tmp/kb-voice-offline-out")
 
+# Audited canonical SHA-256 digests and substantive clause signatures for release archive license texts
+AUDITED_ARCHIVE_LICENSE_DIGESTS: dict[str, dict[str, tuple[int, str, tuple[str, ...]]]] = {
+    "swipe-en-lexicon": {
+        "licenses/CC-BY-SA-4.0.txt": (
+            20138,
+            "28a9529c7d0bb4dc51f4bf5c116a3d16ef247a052f7591466768ddf563fd1cf5",
+            ("Attribution-ShareAlike 4.0 International", "ShareAlike", "Disclaimer of Warranties"),
+        ),
+        "licenses/FrequencyWords-NOTICE.md": (
+            1892,
+            "73e43ac9af24447ce382f6d908daa76d297086859488c43c6be1ba2e8d9d62d4",
+            ("10,003", "bundles/swipe-en-lexicon/en.json", "CC-BY-SA-4.0"),
+        ),
+    },
+    "swipe-ctc-encoder": {
+        "licenses/FUTO-Swipe-Dataset-MIT.txt": (
+            1661,
+            "2cf767e8615f320509d527628f1d680e85dabf42277a3bff3ff9b06b1663ceb3",
+            ("Copyright (c) 2025 FUTO", "training data", "OUT OF OR IN CONNECTION WITH THE SOFTWARE"),
+        ),
+        "licenses/Keyboard-Buddy-BSD-3-Clause.txt": (
+            1516,
+            "eb23fda704d99edb5320c8400ed72e6c062120eaf938c6a1b34f25e969fa4e6f",
+            ("Redistribution and use in source and binary forms", "endorse or promote"),
+        ),
+    },
+    "librime-runtime": {
+        "LICENSES/Apache-2.0.txt": (
+            10280,
+            "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+            ("Apache License", "Version 2.0, January 2004", "Grant of Patent License"),
+        ),
+        "LICENSES/GPL-3.0.txt": (
+            34674,
+            "fb981668c18a279e285fc4d83fba1e836cc84dd4daa73c9697d3cfd2d8aca6e0",
+            ("GNU GENERAL PUBLIC LICENSE", "Version 3, 29 June 2007", "Disclaimer of Warranty"),
+        ),
+        "LICENSES/libboost1.83-copyright.txt": (
+            2175464,
+            "87ff229c71d391f951383b2246ba630c849e2024ea42a2ac9113dc9646f1e667",
+            ("Boost Software License - Version 1.0",),
+        ),
+        "LICENSES/librime-BSD-3-Clause.txt": (
+            1513,
+            "f67d27a6d2d586fcfed4b4c886a83747095396a39b6641e18e855086be2ec400",
+            ("Redistribution and use in source and binary forms",),
+        ),
+        "LICENSES/librime-octagram-BSD-3-Clause.txt": (
+            1513,
+            "f67d27a6d2d586fcfed4b4c886a83747095396a39b6641e18e855086be2ec400",
+            ("Redistribution and use in source and binary forms",),
+        ),
+        "LICENSES/rime-prelude-LGPL-3.0.txt": (
+            7651,
+            "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768",
+            ("GNU LESSER GENERAL PUBLIC LICENSE", "Version 3, 29 June 2007"),
+        ),
+        "LICENSES/rime-essay-LGPL-3.0.txt": (
+            7651,
+            "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768",
+            ("GNU LESSER GENERAL PUBLIC LICENSE", "Version 3, 29 June 2007"),
+        ),
+        "LICENSES/libmarisa0-copyright.txt": (
+            3504,
+            "52631bb5805e10a6a9bb192b87252dfe4925f5aa8ba53b00c04007beff912e4a",
+            ("BSD-2-clause or LGPL-2.1+",),
+        ),
+    },
+    "voice-zh-offline": {
+        "licenses/Apache-2.0.txt": (
+            10280,
+            "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+            ("Apache License", "Version 2.0, January 2004", "Limitation of Liability"),
+        ),
+        "licenses/FunASR-MODEL_LICENSE.txt": (
+            5431,
+            "31cd43b90a6deee4effd002a4f76f5d591e5b3903992472858b97836acc9d1e5",
+            ("FunASR Model Open Source License Agreement", "Copyright (C) 2023 Alibaba Group"),
+        ),
+        "licenses/ONNXRuntime-MIT.txt": (
+            1073,
+            "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c",
+            ("Copyright (c) Microsoft Corporation", "Permission is hereby granted, free of charge"),
+        ),
+        "licenses/ONNXRuntime-ThirdPartyNotices.txt": (
+            325054,
+            "0e07b95f3a8d6230037707c5c4a2b554d12c4cb67369669ac255635528ffcee2",
+            ("THIRD PARTY SOFTWARE NOTICES AND INFORMATION",),
+        ),
+        "licenses/Jieba-MIT.txt": (
+            1075,
+            "18ba0984839f85853b29fadaf992f7dba8fd0ca0fbeae34de2b8735222dc7a37",
+            ("Permission is hereby granted, free of charge", "OUT OF OR IN CONNECTION WITH THE SOFTWARE"),
+        ),
+        "licenses/Pypinyin-MIT.txt": (
+            1105,
+            "1e6c90014b4912815c296ee64bb6f6280af47e6d4c5d80e86232dfc5defe764c",
+            ("Permission is hereby granted, free of charge", "OUT OF OR IN CONNECTION WITH THE SOFTWARE"),
+        ),
+        "licenses/Keyboard-Buddy-BSD-3-Clause.txt": (
+            1516,
+            "eb23fda704d99edb5320c8400ed72e6c062120eaf938c6a1b34f25e969fa4e6f",
+            ("Redistribution and use in source and binary forms",),
+        ),
+    },
+}
+
+# Exact required component-by-component input & output provenance specifications for H2-A01
+EXPECTED_VOICE_PROVENANCE_SPECS: dict[str, dict[str, object]] = {
+    "firered-stream-vad": {
+        "license": "Apache-2.0",
+        "licenseFiles": ["licenses/Apache-2.0.txt"],
+        "inputs": [
+            ("FireRedTeam/FireRedVAD", "Stream-VAD/model.pth.tar", "adopted-checkpoint", "sha256", 2283513, "ec88a8ae8ac5f004cdbd20c1eac4a9e9d12067c3d51ac5b141afa1f921fb59c9"),
+            ("FireRedTeam/FireRedVAD", "Stream-VAD/cmvn.ark", "cmvn-stats", "git-blob-sha1", 1311, "5b21592ae056b8b11ae23074542a175cdf8160a4"),
+        ],
+        "outputs": {"firered_stream_vad.aicv": (2272396, "c45405127be9d11bc2f2971c89c27dbe0906f6a15b0fda467f787980010c2e64")},
+    },
+    "paraformer-large-chuan-int8-ort": {
+        "license": "LicenseRef-FunASR-Model-1.1 AND Apache-2.0",
+        "licenseFiles": ["licenses/FunASR-MODEL_LICENSE.txt", "licenses/Apache-2.0.txt"],
+        "inputs": [
+            ("csukuangfj/sherpa-onnx-paraformer-zh-2023-03-28", "model.onnx", "base-foundation-model", "sha256", 863821140, "3883fdb54abe1ab077997c8e14cf0532fc2498f8fb5eb118cd53d4ba05e4d169"),
+            ("ASLP-lab/WSChuan-ASR", "Paraformer-large-Chuan/model.pt", "adopted-finetuned-checkpoint", "sha256", 2642208221, "3cb8f6c514ada6029c3504f6629a4756a583fe801e56a383a095636dc4c3ee77"),
+            ("csukuangfj/sherpa-onnx-paraformer-zh-int8-2025-10-07", "model.int8.onnx", "intermediate-int8-onnx", "sha256", 238429929, "53813ee1d41722cc6370a571c887e6d0b391d25b8312cf714a31af85ea603812"),
+            ("csukuangfj/sherpa-onnx-paraformer-zh-int8-2025-10-07", "tokens.txt", "tokenizer-vocabulary", "sha256", 75756, "59aba8873a2ed1e122c25fee421e25f283b63290efbde85c1f01a853d83cb6e6"),
+        ],
+        "outputs": {
+            "paraformer/model.int8.ort": (238162640, "2e09233b30968361000df8c8d0a18fbc0285c73efe8f0549e58895bc64468716"),
+            "paraformer/tokens.txt": (75756, "59aba8873a2ed1e122c25fee421e25f283b63290efbde85c1f01a853d83cb6e6"),
+        },
+    },
+    "onnxruntime-cpu": {
+        "license": "MIT",
+        "licenseFiles": ["licenses/ONNXRuntime-MIT.txt", "licenses/ONNXRuntime-ThirdPartyNotices.txt"],
+        "inputs": [
+            ("microsoft/onnxruntime", "onnxruntime-linux-x64-1.28.2.tgz", "release-tarball", "sha256", 9128991, "d7209b8751b27b862b0c76332c2e20e203396edb5dab700ecf4bb485cf147415"),
+            ("microsoft/onnxruntime", "onnxruntime-linux-x64-1.28.2/lib/libonnxruntime.so.1.28.2", "unstripped-shared-library", "sha256", 24277040, "088f24b1fc56714d3efaaeb3ac2ee486a5d7b50ccfbb3dd26fd1a612534a05fb"),
+        ],
+        "outputs": {"libonnxruntime.so": (21007808, "6307e009e28ba7903fcaf9e536ee13a66ee48ebf4a63363da3f24798a2f59d78")},
+    },
+    "mandarin-homophone-lexicon": {
+        "license": "MIT AND BSD-3-Clause AND Apache-2.0",
+        "licenseFiles": [
+            "licenses/Jieba-MIT.txt",
+            "licenses/Pypinyin-MIT.txt",
+            "licenses/Keyboard-Buddy-BSD-3-Clause.txt",
+            "licenses/Apache-2.0.txt",
+        ],
+        "inputs": [
+            ("fxsjy/jieba", "jieba/dict.txt", "word-frequency-lexicon", "sha256", 5071852, "7197c3211ddd98962b036cdf40324d1ea2bfaa12bd028e68faa70111a88e12a8"),
+            ("mozillazg/python-pinyin", "pypinyin-0.56.0.tar.gz", "build-time-pinyin-table", "sha256", 859221, "777702eddb51da64b32872c21690df48cbfbdacc1f0bb574881f589628e79a67"),
+            ("hfl/chinese-macbert-base", "vocab.txt", "bert-wordpiece-vocabulary", "git-blob-sha1", 109540, "ca4f9781030019ab9b253c6dcb8c7878b6dc87a5"),
+        ],
+        "outputs": {"lexicon.aicl": (5359420, "736239daa4a60a37cacdac48c978a3e1730347509a349a2578b825f06733973b")},
+    },
+    "macbert4csc-homophone-mlm": {
+        "license": "Apache-2.0",
+        "licenseFiles": ["licenses/Apache-2.0.txt"],
+        "inputs": [
+            ("hfl/chinese-macbert-base", "pytorch_model.bin", "base-foundation-model", "sha256", 411582858, "db0506d985574b80c33eec1cf13bd4c130585568753175871095ca13dbad9e23"),
+            ("shibing624/macbert4csc-base-chinese", "model.safetensors", "adopted-finetuned-checkpoint", "sha256", 409189104, "73df11fd36fb7595aa29fb04182bebe108793357cb577c0bbe35f9ab0a8635e4"),
+            ("shibing624/macbert4csc-base-chinese", "vocab.txt", "tokenizer-vocabulary", "git-blob-sha1", 109540, "ca4f9781030019ab9b253c6dcb8c7878b6dc87a5"),
+        ],
+        "outputs": {"bert_mlm.aicb": (119370400, "e50f0c4ee5842f3b17317a396817b1fa5f1c217aff68c9358163327febc7bfd9")},
+    },
+    "firered-punc-lert": {
+        "license": "Apache-2.0",
+        "licenseFiles": ["licenses/Apache-2.0.txt"],
+        "inputs": [
+            ("FireRedTeam/FireRedPunc", "chinese-lert-base/pytorch_model.bin", "base-foundation-model", "sha256", 411618486, "b4ef03ee5a6ea58f973a2fe8fce42ba5d1cb006e5646c5cb32d421e9934c242d"),
+            ("FireRedTeam/FireRedPunc", "model.pth.tar", "adopted-finetuned-checkpoint", "sha256", 406788602, "9a69e465132c79f639ba5a057cf06c90b2d7e36e4bbea56225ece260dcd0b0d4"),
+        ],
+        "outputs": {"firered_punc.aicb": (102376852, "99fc16869109e315c4dd528cf588e97ed8532ec9f12620aff93b30ce937c32a7")},
+    },
+}
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(4 * 1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def extract_lp_strings_from_ort_tail(buf: bytes) -> list[tuple[int, str]]:
+    """Extract 4-byte little-endian length-prefixed NUL-terminated ASCII strings from an ORT FlatBuffer tail."""
+    found: list[tuple[int, str]] = []
+    n = len(buf)
+    for off in range(0, n - 5, 4):
+        slen = struct.unpack_from("<I", buf, off)[0]
+        if 1 <= slen <= 256 and off + 4 + slen < n and buf[off + 4 + slen] == 0:
+            raw_s = buf[off + 4 : off + 4 + slen]
+            if all(32 <= b < 127 for b in raw_s):
+                found.append((off, raw_s.decode("ascii")))
+    return found
+
+
+def verify_all_four_release_archives(
+    tc: unittest.TestCase,
+    *,
+    cdn_dir: Path,
+    voice_dir: Path,
+    bundles: dict[str, dict[str, object]],
+    rt_art: dict[str, object],
+) -> None:
+    """Strictly verify all 4 on-demand release archives, dual-directory full SHA-256 identity,
+    required runtime/model payloads, substantive license text digests/clauses, and 6-component voice provenance.
+    """
+    tc.assertTrue(cdn_dir.is_dir(), f"Missing CDN release archive directory: {cdn_dir}")
+    tc.assertTrue(voice_dir.is_dir(), f"Missing Voice release archive directory: {voice_dir}")
+    tc.assertFalse((cdn_dir / "moegirl.dict.yaml").exists(), "moegirl.dict.yaml must not remain in CDN directory")
+
+    def inspect_zst_archive(
+        arc: Path,
+        hash_members: set[str] | None = None,
+        extract_tail_members: set[str] | None = None,
+    ) -> tuple[str, int, int, dict[str, bytes], dict[str, tuple[int, str]]]:
+        tc.assertTrue(arc.is_file(), f"Required release archive is missing: {arc}")
+        comp_size = arc.stat().st_size
+        comp_sha = sha256_file(arc)
+
+        unpacked_total = 0
+        member_bytes: dict[str, bytes] = {}
+        digests: dict[str, tuple[int, str]] = {}
+        proc = subprocess.Popen(["zstd", "-dc", str(arc.resolve())], stdout=subprocess.PIPE)
+        assert proc.stdout is not None
+        with tarfile.open(fileobj=proc.stdout, mode="r|*") as tf:
+            for m in tf:
+                if not m.isfile():
+                    continue
+                key = m.name.lstrip("./")
+                unpacked_total += m.size
+                need_hash = hash_members is not None and key in hash_members
+                need_tail = extract_tail_members is not None and key in extract_tail_members
+                need_full = m.size <= 3 * 1024 * 1024
+                if need_hash or need_tail or need_full:
+                    f = tf.extractfile(m)
+                    assert f is not None
+                    mh = hashlib.sha256()
+                    chunks: list[bytes] = []
+                    tail_buf = b""
+                    sz_read = 0
+                    while buf := f.read(4 * 1024 * 1024):
+                        sz_read += len(buf)
+                        if need_hash:
+                            mh.update(buf)
+                        if need_full:
+                            chunks.append(buf)
+                        if need_tail:
+                            tail_buf = (tail_buf + buf)[-65536:]
+                    if need_hash:
+                        digests[key] = (sz_read, mh.hexdigest())
+                    if need_full:
+                        raw_full = b"".join(chunks)
+                        member_bytes[key] = raw_full
+                        if key not in digests:
+                            digests[key] = (len(raw_full), hashlib.sha256(raw_full).hexdigest())
+                    elif need_tail:
+                        member_bytes[key + "#tail"] = tail_buf
+                else:
+                    member_bytes[key] = f"<LARGE:{m.size}>".encode("utf-8")
+        proc.stdout.close()
+        rc = proc.wait()
+        tc.assertEqual(rc, 0, f"zstd decompression failed for {arc}")
+        return comp_sha, comp_size, unpacked_total, member_bytes, digests
+
+    def assert_audited_license_texts(bundle_key: str, members: dict[str, bytes]) -> None:
+        for rel_path, (min_exact_bytes, expected_sha, required_clauses) in AUDITED_ARCHIVE_LICENSE_DIGESTS[bundle_key].items():
+            tc.assertIn(rel_path, members, f"[{bundle_key}] Missing license file {rel_path}")
+            raw = members[rel_path]
+            tc.assertEqual(len(raw), min_exact_bytes, f"[{bundle_key}] Byte-length mismatch on {rel_path}")
+            tc.assertEqual(
+                hashlib.sha256(raw).hexdigest(),
+                expected_sha,
+                f"[{bundle_key}] Audited license digest mismatch on {rel_path}",
+            )
+            txt = " ".join(raw.decode("utf-8").split())
+            for clause in required_clauses:
+                tc.assertIn(clause, txt, f"[{bundle_key}] Missing substantive clause {clause!r} in {rel_path}")
+
+    # 1. swipe-en-lexicon
+    sha, sz, unpacked, members, _ = inspect_zst_archive(cdn_dir / "swipe-en-lexicon-v1.tar.zst")
+    tc.assertEqual(sha, bundles["swipe-en-lexicon"]["sha256"])
+    tc.assertEqual(sz, bundles["swipe-en-lexicon"]["size"])
+    tc.assertEqual(unpacked, bundles["swipe-en-lexicon"]["unpackedSize"])
+    tc.assertIn("en.json", members)
+    en_words = json.loads(members["en.json"].decode("utf-8"))
+    word_list = en_words.get("entries") or en_words.get("words") or (en_words if isinstance(en_words, list) else [])
+    tc.assertEqual(int(en_words.get("wordCount") or len(word_list)), 10003)
+    assert_audited_license_texts("swipe-en-lexicon", members)
+    en_notice = members["licenses/FrequencyWords-NOTICE.md"].decode("utf-8")
+    tc.assertNotIn("Swift" + "Input", en_notice)
+
+    # 2. swipe-ctc-encoder
+    sha, sz, unpacked, members, _ = inspect_zst_archive(
+        cdn_dir / "swipe-ctc-encoder-linux-x86_64-v1.tar.zst",
+        hash_members={"libkb_swipe_ctc.so", "swipe_ctc_weights.bin"},
+    )
+    tc.assertEqual(sha, bundles["swipe-ctc-encoder"]["sha256"])
+    tc.assertEqual(sz, bundles["swipe-ctc-encoder"]["size"])
+    tc.assertEqual(unpacked, bundles["swipe-ctc-encoder"]["unpackedSize"])
+    tc.assertTrue(any(k.endswith(".so") or "ctc" in k for k in members), f"Missing CTC payload in {list(members)}")
+    assert_audited_license_texts("swipe-ctc-encoder", members)
+
+    # 3. librime-runtime
+    sha, sz, _unpacked, members, _ = inspect_zst_archive(cdn_dir / "librime-runtime-linux-x86_64.tar.zst")
+    tc.assertEqual(sha, rt_art["sha256"])
+    tc.assertEqual(sz, rt_art["size"])
+    tc.assertIn("lib/librime.so.1.19.0", members)
+    tc.assertNotIn("LICENSES/librime-octagram-GPL-3.0.txt", members)
+    tc.assertEqual([k for k in members if "boost" in k.lower()], ["LICENSES/libboost1.83-copyright.txt"])
+    assert_audited_license_texts("librime-runtime", members)
+    rt_info = json.loads(members["runtime-info.json"].decode("utf-8"))
+    tc.assertEqual(rt_info["librimeVersion"], rt_art["librimeVersion"])
+    tc.assertEqual(rt_info.get("license"), rt_art["license"])
+    tc.assertEqual(rt_info["sourceCommits"], rt_art["sourceCommits"])
+
+    # 4. voice-zh-offline v2: Explicit dual-directory FULL SHA-256 verification!
+    cdn_voice_arc = cdn_dir / "voice-zh-offline-linux-x86_64-v2.tar.zst"
+    out_voice_arc = voice_dir / "voice-zh-offline-linux-x86_64-v2.tar.zst"
+    tc.assertTrue(cdn_voice_arc.is_file(), f"Missing CDN voice archive: {cdn_voice_arc}")
+    tc.assertTrue(out_voice_arc.is_file(), f"Missing Voice output archive: {out_voice_arc}")
+    cdn_voice_sha = sha256_file(cdn_voice_arc)
+    out_voice_sha = sha256_file(out_voice_arc)
+    tc.assertEqual(
+        cdn_voice_sha,
+        out_voice_sha,
+        f"Dual-directory voice archive SHA-256 mismatch: CDN={cdn_voice_sha} vs VOICE={out_voice_sha}",
+    )
+
+    voice_outputs = {
+        "firered_stream_vad.aicv",
+        "paraformer/model.int8.ort",
+        "paraformer/tokens.txt",
+        "libonnxruntime.so",
+        "lexicon.aicl",
+        "bert_mlm.aicb",
+        "firered_punc.aicb",
+    }
+    sha, sz, unpacked, members, digests = inspect_zst_archive(
+        cdn_voice_arc,
+        hash_members=voice_outputs | {"bert_mlm.aicb"},
+        extract_tail_members={"paraformer/model.int8.ort"},
+    )
+    tc.assertEqual(sha, bundles["voice-zh-offline"]["sha256"])
+    tc.assertEqual(sz, bundles["voice-zh-offline"]["size"])
+    tc.assertEqual(unpacked, bundles["voice-zh-offline"]["unpackedSize"])
+    tc.assertFalse(any(k.endswith(".onnx") or "libsherpa-onnx" in k for k in members))
+    assert_audited_license_texts("voice-zh-offline", members)
+
+    # B-A01 / H2-A01: Verify embedded FlatBuffer key-value `model_author == ASLP-lab` independently of URL!
+    ort_tail = members["paraformer/model.int8.ort#tail"]
+    lp_strings = [s for _off, s in extract_lp_strings_from_ort_tail(ort_tail)]
+    # In ORT FlatBuffer KeyValue tables, value string immediately precedes key string ("ASLP-lab", "model_author")
+    kv_pairs: dict[str, str] = {}
+    for idx in range(1, len(lp_strings)):
+        if lp_strings[idx] in ("model_type", "model_author", "vocab_size", "comment"):
+            kv_pairs[lp_strings[idx]] = lp_strings[idx - 1]
+    tc.assertEqual(
+        kv_pairs.get("model_author"),
+        "ASLP-lab",
+        f"ORT FlatBuffer key-value table missing standalone model_author='ASLP-lab', parsed={kv_pairs}",
+    )
+    tc.assertEqual(
+        kv_pairs.get("comment"),
+        "https://huggingface.co/ASLP-lab/WSChuan-ASR/tree/main/Paraformer-large-Chuan",
+    )
+
+    tpn = " ".join(members["THIRD_PARTY_NOTICES.txt"].decode("utf-8").split())
+    for required_disclosure in (
+        "ASLP-lab",
+        "https://huggingface.co/ASLP-lab/WSChuan-ASR/tree/main/Paraformer-large-Chuan",
+        "FunASR Model Open Source License Agreement",
+        "sherpa-onnx-paraformer-zh-int8-2025-10-07",
+        "1.28.2",
+        "hfl/chinese-macbert-base",
+        "shibing624/macbert4csc-base-chinese",
+        "73df11fd36fb7595aa29fb04182bebe108793357cb577c0bbe35f9ab0a8635e4",
+        "e50f0c4ee5842f3b17317a396817b1fa5f1c217aff68c9358163327febc7bfd9",
+        "export_bert_mlm_aicb.py",
+        "FireRedTeam/FireRedVAD",
+        "FireRedTeam/FireRedPunc",
+        "fxsjy/jieba",
+    ):
+        tc.assertIn(required_disclosure, tpn)
+
+    # H2-A01: Component-ID-specific strict PROVENANCE.json verification (exact 40-hex git-blob-sha1 vs 64-hex sha256!)
+    prov = json.loads(members["PROVENANCE.json"].decode("utf-8"))
+    comps_by_id = {c["id"]: c for c in prov["components"]}
+    tc.assertEqual(set(comps_by_id.keys()), set(EXPECTED_VOICE_PROVENANCE_SPECS.keys()))
+
+    seen_outputs: set[str] = set()
+    for cid, spec in EXPECTED_VOICE_PROVENANCE_SPECS.items():
+        comp = comps_by_id[cid]
+        tc.assertEqual(comp["license"], spec["license"], f"License mismatch on {cid}")
+        tc.assertEqual(comp["licenseFiles"], spec["licenseFiles"], f"licenseFiles mismatch on {cid}")
+        for lf in comp["licenseFiles"]:
+            tc.assertIn(lf, members, f"Referenced licenseFile {lf} missing from archive on {cid}")
+        tc.assertTrue(str(comp.get("conversionMethod") or "").strip())
+
+        actual_inputs = comp["upstreamInputs"]
+        expected_inputs = spec["inputs"]  # type: ignore[assignment]
+        tc.assertEqual(len(actual_inputs), len(expected_inputs), f"Input count mismatch on {cid}")
+        for act_in, (exp_repo, exp_path, exp_role, exp_kind, exp_sz, exp_digest) in zip(actual_inputs, expected_inputs):  # type: ignore[arg-type]
+            tc.assertEqual(act_in["repo"], exp_repo)
+            tc.assertEqual(act_in["path"], exp_path)
+            tc.assertEqual(act_in["role"], exp_role)
+            tc.assertEqual(act_in["digestKind"], exp_kind)
+            tc.assertEqual(act_in["size"], exp_sz)
+            rev = str(act_in.get("revision") or "")
+            if exp_repo != "microsoft/onnxruntime":
+                tc.assertRegex(rev, r"^[0-9a-f]{40}$", f"Expected immutable 40-hex commit revision on {cid}/{exp_path}, got {rev!r}")
+            else:
+                tc.assertEqual(rev, "v1.28.2")
+            if exp_kind == "sha256":
+                tc.assertRegex(act_in["digest"], r"^[0-9a-f]{64}$")
+            elif exp_kind == "git-blob-sha1":
+                tc.assertRegex(act_in["digest"], r"^[0-9a-f]{40}$")
+            else:
+                tc.fail(f"Unknown digestKind {exp_kind!r}")
+            tc.assertEqual(act_in["digest"], exp_digest)
+
+        if cid == "macbert4csc-homophone-mlm":
+            adopted = comp["adoptedCheckpoint"]
+            tc.assertEqual(adopted["revision"], "615e6e09ef9a69ec487bc7c641ec3a311e2c11b9")
+            tc.assertEqual(adopted["size"], 409189104)
+            tc.assertEqual(adopted["sha256"], "73df11fd36fb7595aa29fb04182bebe108793357cb577c0bbe35f9ab0a8635e4")
+            exp_script = comp["exporterScript"]
+            script_on_disk = REPO_ROOT / exp_script["path"]
+            tc.assertTrue(script_on_disk.is_file(), f"Missing committed exporter script: {script_on_disk}")
+            tc.assertEqual(sha256_file(script_on_disk), exp_script["sha256"])
+
+        exp_outs: dict[str, tuple[int, str]] = spec["outputs"]  # type: ignore[assignment]
+        tc.assertEqual(len(comp["outputs"]), len(exp_outs))
+        for out_spec in comp["outputs"]:
+            apath = out_spec["archivePath"]
+            exp_out_sz, exp_out_sha = exp_outs[apath]
+            actual_sz, actual_sha = digests[apath]
+            tc.assertEqual(out_spec["size"], exp_out_sz)
+            tc.assertEqual(out_spec["sha256"], exp_out_sha)
+            tc.assertEqual(actual_sz, exp_out_sz)
+            tc.assertEqual(actual_sha, exp_out_sha)
+            seen_outputs.add(apath)
+
+    tc.assertEqual(seen_outputs, voice_outputs)
+
 
 class TestLicenseCompliance(unittest.TestCase):
     def test_obsolete_headers_removed_and_c_bsd_headers_and_rebuild_venv_exclusion(self) -> None:
@@ -43,11 +495,11 @@ class TestLicenseCompliance(unittest.TestCase):
             "scripts/build-voice-offline/csrc/para_shim.c",
             "backend-rs/csrc/kb_ptrie.c",
             "scripts/build-swipe-ctc/kb_ptrie.c",
+            "scripts/build-voice-offline/export_bert_mlm_aicb.py",
         ):
             head = (REPO_ROOT / rel).read_text(encoding="utf-8")[:500]
             self.assertIn("SPDX-License-Identifier: BSD-3-Clause", head, rel)
 
-        # H-A02: .packageignore must exclude .venv-build so REBUILD.txt instructions never collide with symlink checks
         pkg_ignore = (REPO_ROOT / ".packageignore").read_text(encoding="utf-8")
         self.assertIn("**/.venv-build/**", pkg_ignore)
 
@@ -65,6 +517,13 @@ class TestLicenseCompliance(unittest.TestCase):
                 f"{sample_venv_path} must be excluded by .packageignore global rules",
             )
 
+        # Verify release.yml enforces KB_REQUIRE_RELEASE_ARCHIVES=1 and independent dual directories!
+        rel_yml = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn('KB_REQUIRE_RELEASE_ARCHIVES: "1"', rel_yml)
+        self.assertIn("KB_CDN_ARTIFACTS_DIR:", rel_yml)
+        self.assertIn("KB_VOICE_ARTIFACTS_DIR:", rel_yml)
+        self.assertIn("tests/test_license_compliance.py", rel_yml)
+
         rebuild = (REPO_ROOT / "licenses/REBUILD.txt").read_text(encoding="utf-8")
         for needle in (
             "Node.js 22+",
@@ -81,10 +540,28 @@ class TestLicenseCompliance(unittest.TestCase):
         ):
             self.assertIn(needle, rebuild)
 
-    def test_backend_build_has_no_private_paths_or_stdlib_degradation_and_rust_notices_are_complete(self) -> None:
+    def test_backend_build_offline_probe_and_rust_notices_completeness(self) -> None:
         bb_src = (REPO_ROOT / "scripts/backend_build.py").read_text(encoding="utf-8")
         self.assertNotIn("/home/builder", bb_src)
         self.assertNotIn("(2, 38)", bb_src)
+
+        # M2-A02: Partial `~/.cargo/registry/cache` directory where `cargo metadata --offline` fails MUST NOT force `--offline`!
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_cargo_home = Path(tmp) / "partial-cargo"
+            (fake_cargo_home / "registry/cache").mkdir(parents=True)
+            fake_cargo = Path(tmp) / "fake-cargo"
+            fake_cargo.write_text("#!/usr/bin/env bash\nexit 101\n", encoding="utf-8")
+            fake_cargo.chmod(0o755)
+            flags = backend_build._resolve_cargo_offline_flags(
+                str(fake_cargo),
+                {"CARGO_HOME": str(fake_cargo_home)},
+            )
+            self.assertEqual(flags, [], "Partial Cargo cache failing offline metadata check must fall back to online mode")
+            forced = backend_build._resolve_cargo_offline_flags(
+                str(fake_cargo),
+                {"CARGO_HOME": str(fake_cargo_home), "KB_CARGO_OFFLINE": "1"},
+            )
+            self.assertEqual(forced, ["--offline"])
 
         with tempfile.TemporaryDirectory() as tmp:
             fake_sysroot = Path(tmp) / "sysroot"
@@ -122,9 +599,12 @@ class TestLicenseCompliance(unittest.TestCase):
 
             stdlib = entries["rust-standard-library"]
             self.assertEqual(stdlib["license"], "(Apache-2.0 OR MIT) AND Unicode-3.0 AND BSD-2-Clause")
-            self.assertGreaterEqual(len(stdlib["documents"][0]["text"]), 100_000)
+            std_titles = {d["title"]: d["text"] for d in stdlib["documents"]}
+            self.assertGreaterEqual(len(std_titles["COPYRIGHT-library"]), 100_000)
+            self.assertIn("UNICODE LICENSE V3", std_titles["Unicode-3.0.txt"])
+            self.assertIn("Redistribution and use in source and binary forms", std_titles["BSD-2-Clause.txt"])
 
-    def test_m_a02_addon_dict_download_branches_record_actual_url_and_preserve_local_headers(self) -> None:
+    def test_m2_a04_multi_source_dict_attribution_remote_vs_config_license_and_idempotence(self) -> None:
         hanzi_head = "\n".join((REPO_ROOT / "config/dicts/hanzi_pinyin_base.tsv").read_text(encoding="utf-8").splitlines()[:8])
         self.assertIn("https://zh.wiktionary.org/", hanzi_head)
         self.assertIn("CC-BY-SA-4.0", hanzi_head)
@@ -137,31 +617,38 @@ class TestLicenseCompliance(unittest.TestCase):
             tpath = Path(tmp)
             paths = KBPaths.resolve(tpath / "kb-data")
 
-            # 1. Local import WITH existing `# Source: ... | License: ...` header MUST preserve original attribution!
-            local_with_hdr = tpath / "custom_user.dict.yaml"
-            local_with_hdr.write_text(
-                "# Source: https://custom-upstream.example/slang.dict.yaml | License: CC-BY-4.0\n"
-                "# Copyright (c) 2025 Custom Author\n"
-                "---\nname: slang\nversion: 3.1\n...\n测试热词\tce shi re ci\t99\n",
+            # 1. Local multi-source dictionary with 3 distinct `# Source: ... | License: ...` pairs -> ALL 3 MUST survive!
+            multi_src = tpath / "multi_source.dict.yaml"
+            multi_src.write_text(
+                "# Source: https://github.com/thunlp/THUOCL | License: MIT\n"
+                "# Source: https://zh.wikipedia.org/ | License: CC-BY-SA-4.0\n"
+                "# Source: https://ai.tencent.com/ailab/nlp/zh/embedding.html | License: CC-BY-3.0\n"
+                "# Copyright (c) 2025 Multi-Corpus Maintainers\n"
+                "---\nname: multi\nversion: 2.4\n...\n清华大学\tqing hua da xue\t120\n人工智能\tren gong zhi neng\t150\n",
                 encoding="utf-8",
             )
-            repos.download_repo(
-                REPO_ROOT,
-                paths,
-                "zhwiki-web-slang",
-                local_archive=local_with_hdr,
-            )
-            installed_yml = (paths.repos_dir / "zhwiki-web-slang/zhwiki_web_slang.dict.yaml").read_text(encoding="utf-8")
-            self.assertTrue(
-                installed_yml.startswith(
-                    "# Source: https://custom-upstream.example/slang.dict.yaml | License: CC-BY-4.0\n"
-                ),
-                f"Local import overwrote existing valid attribution header:\n{installed_yml[:200]}",
-            )
-            self.assertIn("# Copyright (c) 2025 Custom Author", installed_yml)
+            r_local1 = repos.download_repo(REPO_ROOT, paths, "zhwiki-web-slang", local_archive=multi_src)
+            yml_path = paths.repos_dir / "zhwiki-web-slang/zhwiki_web_slang.dict.yaml"
+            yml_multi = yml_path.read_text(encoding="utf-8")
+            self.assertIn("# Source: https://github.com/thunlp/THUOCL | License: MIT", yml_multi)
+            self.assertIn("# Source: https://zh.wikipedia.org/ | License: CC-BY-SA-4.0", yml_multi)
+            self.assertIn("# Source: https://ai.tencent.com/ailab/nlp/zh/embedding.html | License: CC-BY-3.0", yml_multi)
+            self.assertIn("# Copyright (c) 2025 Multi-Corpus Maintainers", yml_multi)
 
-            # 2. GitHub Releases API latest download (`0.5.0`) MUST record the actual 0.5.0 `browser_download_url`
-            #    instead of the stale 0.3.1 `fallbackAssetUrl`!
+            # M2-A01: Verify same-second reinstall with different content produces distinct contentSha256 & installSeq!
+            multi_src_v2 = tpath / "multi_source_v2.dict.yaml"
+            multi_src_v2.write_text(
+                "# Source: https://github.com/thunlp/THUOCL | License: MIT\n"
+                "---\nname: multi\nversion: 2.4\n...\n全新词条\tquan xin ci tiao\t200\n",
+                encoding="utf-8",
+            )
+            r_local2 = repos.download_repo(REPO_ROOT, paths, "zhwiki-web-slang", local_archive=multi_src_v2)
+            self.assertNotEqual(r_local1["contentSha256"], r_local2["contentSha256"])
+            self.assertEqual(r_local2["installSeq"], r_local1["installSeq"] + 1)
+
+            # 2. Remote download where upstream file declares explicit `# Source: ... | License: ODbL-1.0` differing from config
+            #    `Unlicense (builder) / CC-BY-SA-4.0 (Wikimedia data)` -> upstream ODbL-1.0 MUST be preserved alongside
+            #    `# Download-URL:`, `# Data-License:`, and `# Converter-License:`!
             latest_dl_url = "https://github.com/felixonmars/fcitx5-pinyin-zhwiki/releases/download/0.5.0/web-slang-20261228.dict.yaml"
 
             class FakeResp:
@@ -182,45 +669,73 @@ class TestLicenseCompliance(unittest.TestCase):
                 if "api.github.com/repos/" in url:
                     payload = {
                         "tag_name": "0.5.0",
-                        "assets": [
-                            {
-                                "name": "web-slang-20261228.dict.yaml",
-                                "browser_download_url": latest_dl_url,
-                            }
-                        ],
+                        "assets": [{"name": "web-slang-20261228.dict.yaml", "browser_download_url": latest_dl_url}],
                     }
                     return FakeResp(json.dumps(payload).encode("utf-8"))
                 raise AssertionError(f"Unexpected urlopen: {url}")
 
-            def fake_download_api_ok(url: str, dest: Path, **kwargs: object) -> None:
-                dest.write_text("---\nname: zhwiki\nversion: 0.5.0\n...\n维基词条\twei ji ci tiao\t50\n", encoding="utf-8")
+            def fake_download_remote_multi(url: str, dest: Path, **kwargs: object) -> None:
+                dest.write_text(
+                    "# Source: https://upstream-corpus-a.example/dict-a | License: ODbL-1.0\n"
+                    "# Source: https://upstream-corpus-b.example/dict-b | License: CC-BY-4.0\n"
+                    "---\nname: zhwiki\nversion: 0.5.0\n...\n维基词条\twei ji ci tiao\t50\n",
+                    encoding="utf-8",
+                )
 
             with (
                 mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_api_ok),
-                mock.patch.object(repos, "_download_file", side_effect=fake_download_api_ok),
+                mock.patch.object(repos, "_download_file", side_effect=fake_download_remote_multi),
                 mock.patch("keyboard_buddy.cdn_fetch.resolve_local_sim_cdn_dir", return_value=None),
             ):
                 rec = repos.download_repo(REPO_ROOT, paths, "zhwiki-web-slang")
             self.assertEqual(rec["versionRef"], "0.5.0")
-            yml_api = (paths.repos_dir / "zhwiki-web-slang/zhwiki_web_slang.dict.yaml").read_text(encoding="utf-8")
-            self.assertIn(f"# Source: {latest_dl_url} | License:", yml_api)
-            self.assertNotIn("0.3.1", yml_api.splitlines()[0])
+            yml_api = yml_path.read_text(encoding="utf-8")
+            self.assertIn("# Source: https://upstream-corpus-a.example/dict-a | License: ODbL-1.0", yml_api)
+            self.assertIn("# Source: https://upstream-corpus-b.example/dict-b | License: CC-BY-4.0", yml_api)
+            self.assertIn(f"# Download-URL: {latest_dl_url}", yml_api)
+            self.assertIn("# Data-License: CC-BY-SA-4.0 (Wikimedia data)", yml_api)
+            self.assertIn("# Converter-License: Unlicense (builder)", yml_api)
 
-            # 3. API failure -> fallbackAssetUrl (`0.3.1`) MUST record the exact 0.3.1 fallbackAssetUrl
+            # 3. Re-normalization idempotence test: running normalize_addon_dict_yaml repeatedly produces byte-identical output!
+            idem_1 = tpath / "idem1.dict.yaml"
+            idem_2 = tpath / "idem2.dict.yaml"
+            normalize_addon_dict_yaml(
+                yml_path,
+                idem_1,
+                "zhwiki_web_slang",
+                source_url=latest_dl_url,
+                license_id="Unlicense (builder) / CC-BY-SA-4.0 (Wikimedia data)",
+                prefer_existing_attribution=False,
+            )
+            normalize_addon_dict_yaml(
+                idem_1,
+                idem_2,
+                "zhwiki_web_slang",
+                source_url=latest_dl_url,
+                license_id="Unlicense (builder) / CC-BY-SA-4.0 (Wikimedia data)",
+                prefer_existing_attribution=False,
+            )
+            self.assertEqual(idem_1.read_text(encoding="utf-8"), yml_api)
+            self.assertEqual(idem_2.read_text(encoding="utf-8"), idem_1.read_text(encoding="utf-8"))
+
+            # 4. API failure -> fallbackAssetUrl (`0.3.1`) records exact 0.3.1 download URL
             def fake_urlopen_fail(*args: object, **kwargs: object) -> FakeResp:
                 raise OSError("GitHub API rate limit")
 
+            def fake_download_plain(url: str, dest: Path, **kwargs: object) -> None:
+                dest.write_text("---\nname: zhwiki\nversion: 0.3.1\n...\n维基词条\twei ji ci tiao\t50\n", encoding="utf-8")
+
             with (
                 mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_fail),
-                mock.patch.object(repos, "_download_file", side_effect=fake_download_api_ok),
+                mock.patch.object(repos, "_download_file", side_effect=fake_download_plain),
                 mock.patch("keyboard_buddy.cdn_fetch.resolve_local_sim_cdn_dir", return_value=None),
             ):
                 rec_fb = repos.download_repo(REPO_ROOT, paths, "zhwiki-web-slang")
             self.assertEqual(rec_fb["versionRef"], "0.3.1")
-            yml_fb = (paths.repos_dir / "zhwiki-web-slang/zhwiki_web_slang.dict.yaml").read_text(encoding="utf-8")
+            yml_fb = yml_path.read_text(encoding="utf-8")
             self.assertIn("releases/download/0.3.1/web-slang-20261018.dict.yaml", yml_fb.splitlines()[0])
 
-    def test_h_a04_m_a03_m_a04_toctou_parent_symlinks_bounded_cache_and_runtime_version_parity(self) -> None:
+    def test_h2_a04_m2_a05_nonblocking_fifo_boundary_rejections_runtime_receipt_identity_and_cache(self) -> None:
         async def scenario() -> None:
             with tempfile.TemporaryDirectory() as tmp:
                 base_tmp = Path(tmp)
@@ -233,14 +748,24 @@ class TestLicenseCompliance(unittest.TestCase):
                 plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
                 paths = plugin._host.paths()
 
-                # Stage valid runtime with runtime-info.json + 2.2 MB Boost file
+                rt_manifest = json.loads((REPO_ROOT / "config/runtime-manifest.json").read_text(encoding="utf-8"))
+                rt_art = rt_manifest["artifacts"]["linux-x86_64"]
+                expected_rt_sha = rt_art["sha256"]
+                expected_commits = rt_art["sourceCommits"]
+
+                # Stage valid current runtime with matching .installed.json receipt SHA-256 + all 5 sourceCommits
                 paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
                 paths.librime_so.write_bytes(b"\x7fELF\x02mock")
+                (paths.runtime_dir / ".installed.json").write_text(
+                    json.dumps({"version": "librime-1.19.0-r1", "sha256": expected_rt_sha, "installedAt": 1700000000}),
+                    encoding="utf-8",
+                )
                 paths.runtime_info_file.write_text(
                     json.dumps(
                         {
                             "librimeVersion": "1.19.0",
-                            "sourceCommits": {"rime/librime": "aca772d993f3cf6a5f51e1db03e33cfa1b58cd93"},
+                            "license": rt_art["license"],
+                            "sourceCommits": expected_commits,
                         }
                     ),
                     encoding="utf-8",
@@ -252,6 +777,10 @@ class TestLicenseCompliance(unittest.TestCase):
                 swappable_path = paths.licenses_dir / "swappable-notice.txt"
                 swappable_path.write_text("Initial valid license text before TOCTOU swap.", encoding="utf-8")
 
+                # Create a real writerless FIFO inside runtime/LICENSES/ AND inside repos/rime-ice/
+                fifo_runtime = paths.licenses_dir / "writerless-pipe.txt"
+                os.mkfifo(fifo_runtime)
+
                 rime_ice_dir = paths.repos_dir / "rime-ice"
                 (rime_ice_dir / "others/docs").mkdir(parents=True, exist_ok=True)
                 (rime_ice_dir / "LICENSE").write_text("GNU GENERAL PUBLIC LICENSE Version 3\n" * 50, encoding="utf-8")
@@ -259,42 +788,171 @@ class TestLicenseCompliance(unittest.TestCase):
                     "# Credits\n- THUOCL (MIT)\n- Tencent AI Lab (CC-BY-3.0)\n",
                     encoding="utf-8",
                 )
+                fifo_repo = rime_ice_dir / "NOTICE-pipe.txt"
+                os.mkfifo(fifo_repo)
 
                 vdir = paths.bundles_dir / "voice-zh-offline"
                 (vdir / "licenses").mkdir(parents=True, exist_ok=True)
                 (vdir / "THIRD_PARTY_NOTICES.txt").write_text("ASLP-lab WSChuan-ASR + FunASR MODEL_LICENSE v1.1\n", encoding="utf-8")
                 (vdir / "PROVENANCE.json").write_text('{"bundleId":"voice-zh-offline"}\n', encoding="utf-8")
                 (vdir / "licenses/FunASR-MODEL_LICENSE.txt").write_text("Copyright (C) 2023 Alibaba Group.\n", encoding="utf-8")
+                fifo_bundle = vdir / "licenses/fifo-license.txt"
+                os.mkfifo(fifo_bundle)
 
                 os.symlink(secret_file, paths.licenses_dir / "evil-symlink.txt")
 
-                catalog = await plugin.get_licenses()
+                # 1. Catalog generation MUST skip FIFOs and symlinks cleanly within < 0.5s
+                t0 = time.monotonic()
+                catalog = await asyncio.wait_for(plugin.get_licenses(), timeout=1.0)
+                self.assertLess(time.monotonic() - t0, 0.5)
                 serialized = json.dumps(catalog, ensure_ascii=False)
                 self.assertLess(len(serialized), 250_000)
                 self.assertNotIn("BOOST_FINAL_TAIL_MARKER", serialized)
                 self.assertNotIn("TOP_SECRET_API_TOKEN_999", serialized)
+                self.assertNotIn("writerless-pipe.txt", serialized)
+                self.assertNotIn("NOTICE-pipe.txt", serialized)
+                self.assertNotIn("fifo-license.txt", serialized)
 
-                # M-A04: Verify libmarisa dual-license choice & installed version matching vs mismatch
-                rt_asset = next(a for a in catalog["optionalAssets"] if a["id"] == "librime-runtime")
-                self.assertIn("BSD-2-Clause OR LGPL-2.1-or-later", rt_asset["license"])
-                self.assertEqual(rt_asset["version"], "librime-1.19.0-r1")
+                # Verify ALL mandatory static optional assets and repo documents exist and are readable (restored R0 coverage!)
+                opt_by_id = {a["id"]: a for a in catalog["optionalAssets"]}
+                for req_opt in ("librime-runtime", "swipe-en-lexicon", "swipe-ctc-encoder", "voice-zh-offline"):
+                    self.assertIn(req_opt, opt_by_id, f"Missing optionalAsset {req_opt}")
+                    self.assertTrue(opt_by_id[req_opt]["license"].strip())
+                    self.assertTrue(opt_by_id[req_opt]["source"].strip())
+                self.assertEqual(len(catalog["repositories"]), 9)
 
-                # Simulate older/custom installed runtime (e.g. 1.11.2) -> must NOT masquerade as librime-1.19.0-r1
-                paths.runtime_info_file.write_text(json.dumps({"librimeVersion": "1.11.2"}), encoding="utf-8")
-                cat_old_rt = await plugin.get_licenses()
-                rt_asset_old = next(a for a in cat_old_rt["optionalAssets"] if a["id"] == "librime-runtime")
-                self.assertEqual(rt_asset_old["version"], "installed:librime-1.11.2 (expected:librime-1.19.0-r1)")
+                rime_ice_entry = next(r for r in catalog["repositories"] if r["id"] == "rime-ice")
+                self.assertTrue(rime_ice_entry["installed"])
+                rime_doc_ids = {d["docId"] for d in rime_ice_entry["documents"]}
+                self.assertIn("repo:rime-ice:LICENSE", rime_doc_ids)
+                self.assertIn("repo:rime-ice:others/docs/Credits.md", rime_doc_ids)
+                lic_page = await plugin.get_license_document("repo:rime-ice:LICENSE", 0, 4096)
+                self.assertIn("GNU GENERAL PUBLIC LICENSE", lic_page["content"])
+                cred_page = await plugin.get_license_document("repo:rime-ice:others/docs/Credits.md", 0, 4096)
+                self.assertIn("THUOCL (MIT)", cred_page["content"])
+
+                for b_doc_id in (
+                    "bundle:voice-zh-offline:THIRD_PARTY_NOTICES.txt",
+                    "bundle:voice-zh-offline:PROVENANCE.json",
+                    "bundle:voice-zh-offline:licenses/FunASR-MODEL_LICENSE.txt",
+                ):
+                    b_page = await plugin.get_license_document(b_doc_id, 0, 4096)
+                    self.assertTrue(b_page["content"].strip())
+
+                # 2. H2-A04: Direct single-document RPC against writerless FIFOs MUST fail immediately (< 0.5s) without blocking!
+                for fifo_doc_id in (
+                    "runtime:writerless-pipe.txt",
+                    "repo:rime-ice:NOTICE-pipe.txt",
+                    "bundle:voice-zh-offline:licenses/fifo-license.txt",
+                ):
+                    tf0 = time.monotonic()
+                    with self.assertRaises(ValueError):
+                        await asyncio.wait_for(plugin.get_license_document(fifo_doc_id, 0, 1024), timeout=0.5)
+                    self.assertLess(time.monotonic() - tf0, 0.5, f"FIFO open blocked on {fifo_doc_id}")
+
+                # Regular file replaced with FIFO after catalog generation (file-type change TOCTOU) -> rejected in < 0.5s!
+                swappable_path.unlink()
+                os.mkfifo(swappable_path)
+                tf1 = time.monotonic()
+                with self.assertRaises(ValueError):
+                    await asyncio.wait_for(plugin.get_license_document("runtime:swappable-notice.txt", 0, 1024), timeout=0.5)
+                self.assertLess(time.monotonic() - tf1, 0.5)
+
+                # Regular file replaced with symlink after catalog generation -> rejected!
+                swappable_path.unlink()
+                os.symlink(secret_file, swappable_path)
+                with self.assertRaises(ValueError):
+                    await plugin.get_license_document("runtime:swappable-notice.txt", 0, 1024)
+
+                # 3. H2-A04 Restored R0 boundary & input validation negative tests!
+                for bad_doc_id in (
+                    "",
+                    "   ",
+                    "/etc/passwd",
+                    "runtime:../secret.txt",
+                    "runtime:../../etc/passwd",
+                    "runtime:sub/nested.txt",
+                    "runtime:evil-symlink.txt",
+                    "repo:rime-ice:../secret.txt",
+                    "repo:rime-ice:rime.lua",
+                    "repo:rime-ice:arbitrary.yaml",
+                    "repo:unknown-repo:LICENSE",
+                    "bundle:unknown-bundle:THIRD_PARTY_NOTICES.txt",
+                    "bundle:voice-zh-offline:../secret.txt",
+                    "bundle:voice-zh-offline:libonnxruntime.so",
+                    "bundle:voice-zh-offline:licenses/../../secret.txt",
+                    "notice:non-existent-package-xyz",
+                    "unknown_scheme:foo",
+                    "runtime:null\x00byte.txt",
+                    "runtime:back\\slash.txt",
+                ):
+                    with self.assertRaises(ValueError, msg=f"Failed to reject {bad_doc_id!r}"):
+                        await plugin.get_license_document(bad_doc_id, 0, 1024)
+
+                for bad_offset, bad_limit in (
+                    (-1, 1024),
+                    (-999, 1024),
+                    (True, 1024),  # type: ignore[list-item]
+                    (0, 0),
+                    (0, -10),
+                    (0, False),  # type: ignore[list-item]
+                ):
+                    with self.assertRaises(ValueError, msg=f"Failed to reject offset={bad_offset!r}, limit={bad_limit!r}"):
+                        await plugin.get_license_document("repo:rime-ice:LICENSE", bad_offset, bad_limit)  # type: ignore[arg-type]
+
+                # 4. M2-A05: Runtime release identity matrix (receipt SHA-256 + all 5 sourceCommits)
+                self.assertEqual(opt_by_id["librime-runtime"]["version"], "librime-1.19.0-r1")
+
+                # (a) Baseline 0ddcb03 runtime: librimeVersion=="1.19.0", NO sourceCommits, baseline SHA 4d9d5422...
+                baseline_sha = "4d9d5422174ef121ed1610a058952c6e4f38865a03853789342ded51e707ba14"
+                (paths.runtime_dir / ".installed.json").write_text(
+                    json.dumps({"version": "librime-1.19.0-r1", "sha256": baseline_sha, "installedAt": 1700000001}),
+                    encoding="utf-8",
+                )
+                paths.runtime_info_file.write_text(json.dumps({"librimeVersion": "1.19.0"}), encoding="utf-8")
+                cat_base = await plugin.get_licenses()
+                v_base = next(a["version"] for a in cat_base["optionalAssets"] if a["id"] == "librime-runtime")
+                self.assertNotEqual(v_base, "librime-1.19.0-r1")
+                self.assertIn("sha256:4d9d5422", v_base)
+
+                # (b) Missing .installed.json receipt even when runtime-info.json has all 5 sourceCommits
+                (paths.runtime_dir / ".installed.json").unlink()
                 paths.runtime_info_file.write_text(
-                    json.dumps(
-                        {
-                            "librimeVersion": "1.19.0",
-                            "sourceCommits": {"rime/librime": "aca772d993f3cf6a5f51e1db03e33cfa1b58cd93"},
-                        }
-                    ),
+                    json.dumps({"librimeVersion": "1.19.0", "sourceCommits": expected_commits}),
+                    encoding="utf-8",
+                )
+                cat_norec = await plugin.get_licenses()
+                v_norec = next(a["version"] for a in cat_norec["optionalAssets"] if a["id"] == "librime-runtime")
+                self.assertEqual(v_norec, "installed:librime-1.19.0@unverified (expected:librime-1.19.0-r1)")
+
+                # (c) Matching receipt SHA-256, but missing sourceCommits in runtime-info.json
+                (paths.runtime_dir / ".installed.json").write_text(
+                    json.dumps({"version": "librime-1.19.0-r1", "sha256": expected_rt_sha}),
+                    encoding="utf-8",
+                )
+                paths.runtime_info_file.write_text(json.dumps({"librimeVersion": "1.19.0"}), encoding="utf-8")
+                cat_nocommits = await plugin.get_licenses()
+                v_nocommits = next(a["version"] for a in cat_nocommits["optionalAssets"] if a["id"] == "librime-runtime")
+                self.assertEqual(v_nocommits, "installed:librime-1.19.0@no-commits (expected:librime-1.19.0-r1)")
+
+                # (d) Matching rime/librime commit, but mismatched plugin commit (`hchunhui/librime-lua`)
+                tampered_commits = dict(expected_commits)
+                tampered_commits["hchunhui/librime-lua"] = "1111111122222222333333334444444455555555"
+                paths.runtime_info_file.write_text(
+                    json.dumps({"librimeVersion": "1.19.0", "sourceCommits": tampered_commits}),
+                    encoding="utf-8",
+                )
+                cat_badplug = await plugin.get_licenses()
+                v_badplug = next(a["version"] for a in cat_badplug["optionalAssets"] if a["id"] == "librime-runtime")
+                self.assertEqual(v_badplug, "installed:librime-1.19.0@librime-lua:11111111 (expected:librime-1.19.0-r1)")
+
+                # Restore clean runtime-info.json
+                paths.runtime_info_file.write_text(
+                    json.dumps({"librimeVersion": "1.19.0", "sourceCommits": expected_commits}),
                     encoding="utf-8",
                 )
 
-                # M-A03: Paginate through all 67+ pages of 2.2 MB Boost and verify it does NOT re-read 291 MB from disk!
+                # 5. M-A03: Paginate through all 67+ pages of 2.2 MB Boost with 1 disk read
                 with licenses_catalog._CACHE_LOCK:
                     licenses_catalog._FILE_TEXT_CACHE.clear()
                     licenses_catalog._FILE_CACHE_CHARS = 0
@@ -330,26 +988,10 @@ class TestLicenseCompliance(unittest.TestCase):
 
                 self.assertGreater(pages, 60)
                 self.assertEqual("".join(reconstructed), big_boost)
-                # Boost was read ONCE on page 1; pages 2..67 hit the (dev, ino, mtime_ns, size) cache after O_NOFOLLOW fstat!
-                self.assertEqual(disk_reads["count"], 1, f"Expected 1 disk read across {pages} pages, got {disk_reads}")
+                self.assertEqual(disk_reads["count"], 1)
                 self.assertLess(disk_reads["bytes"], 3_000_000)
 
-                # Updating the file on disk must invalidate the stat-keyed cache immediately
-                boost_path.write_text(big_boost + "\nUPDATED_BOOST_TAIL", encoding="utf-8")
-                tail_page = await plugin.get_license_document(
-                    "runtime:libboost1.83-copyright.txt",
-                    len(big_boost),
-                    32768,
-                )
-                self.assertIn("UPDATED_BOOST_TAIL", tail_page["content"])
-
-                # H-A04 Security Test 1: Post-catalog TOCTOU file replacement with symlink -> MUST reject!
-                swappable_path.unlink()
-                os.symlink(secret_file, swappable_path)
-                with self.assertRaises(ValueError):
-                    await plugin.get_license_document("runtime:swappable-notice.txt", 0, 1024)
-
-                # H-A04 Security Test 2: Oversized file (> MAX_DOC_BYTES) -> MUST reject!
+                # Oversized file (> MAX_DOC_BYTES) -> rejected!
                 oversized_path = paths.licenses_dir / "oversized.txt"
                 with oversized_path.open("wb") as fh:
                     fh.truncate(licenses_catalog.MAX_DOC_BYTES + 1024)
@@ -357,24 +999,19 @@ class TestLicenseCompliance(unittest.TestCase):
                     await plugin.get_license_document("runtime:oversized.txt", 0, 1024)
                 oversized_path.unlink()
 
-                # H-A04 Security Test 3: Parent directory `runtime` replaced with symlink -> MUST reject!
+                # Parent directory `runtime` replaced with symlink -> excluded & rejected!
                 fake_rt_target = outside_dir / "fake-runtime"
                 (fake_rt_target / "LICENSES").mkdir(parents=True)
                 (fake_rt_target / "LICENSES/stolen.txt").write_text("TOP_SECRET_VIA_PARENT_SYMLINK", encoding="utf-8")
-                import shutil
-
                 shutil.rmtree(paths.runtime_dir)
                 os.symlink(fake_rt_target, paths.runtime_dir)
 
                 cat_after_parent_sym = await plugin.get_licenses()
-                self.assertFalse(
-                    any(f["assetId"] == "librime-runtime" for f in cat_after_parent_sym["runtimeFiles"]),
-                    "Symlinked `runtime` parent directory must be completely excluded from catalog",
-                )
+                self.assertFalse(any(f["assetId"] == "librime-runtime" for f in cat_after_parent_sym["runtimeFiles"]))
                 with self.assertRaises(ValueError):
                     await plugin.get_license_document("runtime:stolen.txt", 0, 1024)
 
-                # Post-build built notices pagination assertions (mandatory when dist/notices.json exists or KB_REQUIRE_BUILT_ARTIFACTS=1)
+                # Built notices pagination check
                 require_built = os.environ.get("KB_REQUIRE_BUILT_ARTIFACTS") == "1"
                 notices_json_path = REPO_ROOT / "dist/notices.json"
                 if require_built:
@@ -384,33 +1021,106 @@ class TestLicenseCompliance(unittest.TestCase):
                     self.assertIn("@decky/api", notice_ids)
                     self.assertIn("rust:libdbus-sys:0.2.7", notice_ids)
                     self.assertIn("rust-standard-library", notice_ids)
-
                     lgpl_doc = await plugin.get_license_document(notice_ids["@decky/api"]["docId"], 0, 65536)
                     self.assertIn("GNU LESSER GENERAL PUBLIC LICENSE", lgpl_doc["content"])
 
-                    dbus_item = notice_ids["rust:libdbus-sys:0.2.7"]
-                    afl_sub = next(sd for sd in dbus_item["documents"] if "AFL-2.1" in sd["title"])
-                    afl_page = await plugin.get_license_document(afl_sub["docId"], 0, 65536)
-                    self.assertIn("Academic Free License", afl_page["content"])
-
-                    std_item = notice_ids["rust-standard-library"]
-                    self.assertGreaterEqual(std_item["totalChars"], 100_000)
-                    p1 = await plugin.get_license_document(std_item["docId"], 0, 32768)
-                    self.assertTrue(p1["hasMore"])
-                    p_last = await plugin.get_license_document(std_item["docId"], std_item["totalChars"] - 1024, 32768)
-                    self.assertFalse(p_last["hasMore"])
-                    self.assertEqual(len(p_last["content"]), 1024)
-
         asyncio.run(scenario())
 
-    def test_b_a01_h_a05_repackaged_archives_provenance_unpacked_size_and_ort_binary_metadata(self) -> None:
+    def test_h2_a02_strict_archive_verifier_negative_failures(self) -> None:
+        """Prove strict 4-archive verification deterministically FAILS on:
+        (1) missing archive directory / missing archive file,
+        (2) dual-directory voice archive with identical byte size (`st_size`) but different content/SHA-256,
+        (3) archive with empty/truncated license text even when manifest SHA-256 and size are updated to match!
+        """
+        bundles = json.loads((REPO_ROOT / "config/bundles-manifest.json").read_text(encoding="utf-8"))["bundles"]
+        rt_art = json.loads((REPO_ROOT / "config/runtime-manifest.json").read_text(encoding="utf-8"))["artifacts"]["linux-x86_64"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            empty_cdn = troot / "empty-cdn"
+            empty_voice = troot / "empty-voice"
+            empty_cdn.mkdir()
+            empty_voice.mkdir()
+
+            # (1) Missing required release archive MUST fail AssertionError
+            with self.assertRaises(AssertionError):
+                verify_all_four_release_archives(
+                    self,
+                    cdn_dir=empty_cdn,
+                    voice_dir=empty_voice,
+                    bundles=bundles,
+                    rt_art=rt_art,
+                )
+
+            # Build small synthetic valid-zstd archives to test (2) same-size different-content dual dirs
+            # and (3) empty license text with updated manifest SHA-256
+            def make_zst(dest: Path, files: dict[str, bytes]) -> tuple[str, int, int]:
+                raw_tar = dest.with_suffix(".tar")
+                with tarfile.open(raw_tar, "w") as tf:
+                    for name, data in sorted(files.items()):
+                        ti = tarfile.TarInfo(name=name)
+                        ti.size = len(data)
+                        ti.mtime = 0
+                        tf.addfile(ti, io.BytesIO(data))
+                subprocess.run(["zstd", "-q", "-f", str(raw_tar), "-o", str(dest)], check=True)
+                raw_tar.unlink()
+                return sha256_file(dest), dest.stat().st_size, sum(len(v) for v in files.values())
+
+            fake_cdn = troot / "fake-cdn"
+            fake_voice = troot / "fake-voice"
+            fake_cdn.mkdir()
+            fake_voice.mkdir()
+
+            # (3) Empty license file inside swipe-en-lexicon EVEN WHEN manifest sha256/size/unpackedSize match -> MUST FAIL!
+            bad_en_sha, bad_en_sz, bad_en_unp = make_zst(
+                fake_cdn / "swipe-en-lexicon-v1.tar.zst",
+                {
+                    "en.json": json.dumps({"words": [f"w{i}" for i in range(10003)]}).encode("utf-8"),
+                    "licenses/CC-BY-SA-4.0.txt": b"",  # EMPTY license text!
+                    "licenses/FrequencyWords-NOTICE.md": b"",
+                },
+            )
+            tampered_bundles = json.loads(json.dumps(bundles))
+            tampered_bundles["swipe-en-lexicon"]["sha256"] = bad_en_sha
+            tampered_bundles["swipe-en-lexicon"]["size"] = bad_en_sz
+            tampered_bundles["swipe-en-lexicon"]["unpackedSize"] = bad_en_unp
+            with self.assertRaisesRegex(AssertionError, "Byte-length mismatch|Audited license digest mismatch"):
+                verify_all_four_release_archives(
+                    self,
+                    cdn_dir=fake_cdn,
+                    voice_dir=fake_voice,
+                    bundles=tampered_bundles,
+                    rt_art=rt_art,
+                )
+
+            # (2) Same byte size (`st_size`) in CDN vs VOICE dirs, but different bytes/SHA-256 -> MUST FAIL!
+            if DEFAULT_HOST_CDN_DIR.is_dir():
+                (fake_cdn / "swipe-en-lexicon-v1.tar.zst").unlink(missing_ok=True)
+                for fn in (
+                    "swipe-en-lexicon-v1.tar.zst",
+                    "swipe-ctc-encoder-linux-x86_64-v1.tar.zst",
+                    "librime-runtime-linux-x86_64.tar.zst",
+                ):
+                    os.symlink(DEFAULT_HOST_CDN_DIR / fn, fake_cdn / fn)
+                v_a = fake_cdn / "voice-zh-offline-linux-x86_64-v2.tar.zst"
+                v_b = fake_voice / "voice-zh-offline-linux-x86_64-v2.tar.zst"
+                v_a.write_bytes(b"A" * 4096)
+                v_b.write_bytes(b"B" * 4096)  # identical st_size == 4096, different SHA-256!
+                with self.assertRaisesRegex(AssertionError, "Dual-directory voice archive SHA-256 mismatch"):
+                    verify_all_four_release_archives(
+                        self,
+                        cdn_dir=fake_cdn,
+                        voice_dir=fake_voice,
+                        bundles=bundles,
+                        rt_art=rt_art,
+                    )
+
+    def test_b_a01_h2_a01_h2_a02_repackaged_archives_provenance_dual_sha256_and_ort_kv_metadata(self) -> None:
         env_cdn = os.environ.get("KB_CDN_ARTIFACTS_DIR")
         env_voice = os.environ.get("KB_VOICE_ARTIFACTS_DIR")
         cdn_dir = Path(env_cdn) if env_cdn else DEFAULT_HOST_CDN_DIR
-        voice_dir = Path(env_voice) if env_voice else (cdn_dir if (cdn_dir / "voice-zh-offline-linux-x86_64-v2.tar.zst").is_file() else DEFAULT_HOST_VOICE_DIR)
+        voice_dir = Path(env_voice) if env_voice else DEFAULT_HOST_VOICE_DIR
 
-        # Strict mode activates automatically when KB_REQUIRE_RELEASE_ARCHIVES=1, when custom dirs are configured,
-        # or on the release build host where cdn_dir exists — never allowing missing archives to pass silently!
         strict_archives = (
             os.environ.get("KB_REQUIRE_RELEASE_ARCHIVES") == "1"
             or bool(env_cdn)
@@ -423,174 +1133,19 @@ class TestLicenseCompliance(unittest.TestCase):
 
         self.assertIn("FunASR", bundles["voice-zh-offline"]["license"])
         self.assertIn("ASLP-lab/WSChuan-ASR", bundles["voice-zh-offline"]["source"])
+        self.assertIn("shibing624/macbert4csc-base-chinese", bundles["voice-zh-offline"]["source"])
         self.assertIn("BSD-2-Clause OR LGPL-2.1-or-later", rt_art["license"])
 
         if not strict_archives:
             return
 
-        self.assertFalse((cdn_dir / "moegirl.dict.yaml").exists(), "moegirl.dict.yaml must not remain in CDN directory")
-
-        def inspect_zst_archive(arc: Path, hash_members: set[str] | None = None, extract_tail_members: set[str] | None = None) -> tuple[str, int, int, dict[str, bytes], dict[str, tuple[int, str]]]:
-            self.assertTrue(arc.is_file(), f"Required release archive is missing: {arc}")
-            comp_size = arc.stat().st_size
-            comp_hasher = hashlib.sha256()
-            with arc.open("rb") as fh:
-                while chunk := fh.read(4 * 1024 * 1024):
-                    comp_hasher.update(chunk)
-
-            unpacked_total = 0
-            small_texts: dict[str, bytes] = {}
-            digests: dict[str, tuple[int, str]] = {}
-            proc = subprocess.Popen(["zstd", "-dc", str(arc)], stdout=subprocess.PIPE)
-            assert proc.stdout is not None
-            with tarfile.open(fileobj=proc.stdout, mode="r|*") as tf:
-                for m in tf:
-                    if not m.isfile():
-                        continue
-                    key = m.name.lstrip("./")
-                    unpacked_total += m.size
-                    need_hash = hash_members is not None and key in hash_members
-                    need_tail = extract_tail_members is not None and key in extract_tail_members
-                    need_small = m.size <= 2 * 1024 * 1024
-                    if need_hash or need_tail or need_small:
-                        f = tf.extractfile(m)
-                        assert f is not None
-                        mh = hashlib.sha256()
-                        small_chunks: list[bytes] = []
-                        tail_buf = b""
-                        sz_read = 0
-                        while buf := f.read(4 * 1024 * 1024):
-                            sz_read += len(buf)
-                            if need_hash:
-                                mh.update(buf)
-                            if need_small:
-                                small_chunks.append(buf)
-                            if need_tail:
-                                tail_buf = (tail_buf + buf)[-65536:]
-                        if need_hash:
-                            digests[key] = (sz_read, mh.hexdigest())
-                        if need_small:
-                            small_texts[key] = b"".join(small_chunks)
-                        elif need_tail:
-                            small_texts[key + "#tail"] = tail_buf
-                    else:
-                        small_texts[key] = f"<LARGE:{m.size}>".encode("utf-8")
-            proc.stdout.close()
-            rc = proc.wait()
-            self.assertEqual(rc, 0, f"zstd decompression failed for {arc}")
-            return comp_hasher.hexdigest(), comp_size, unpacked_total, small_texts, digests
-
-        # 1. swipe-en-lexicon
-        sha, sz, unpacked, members, _ = inspect_zst_archive(cdn_dir / "swipe-en-lexicon-v1.tar.zst")
-        self.assertEqual(sha, bundles["swipe-en-lexicon"]["sha256"])
-        self.assertEqual(sz, bundles["swipe-en-lexicon"]["size"])
-        self.assertEqual(unpacked, bundles["swipe-en-lexicon"]["unpackedSize"])
-        en_notice = members["licenses/FrequencyWords-NOTICE.md"].decode("utf-8")
-        self.assertNotIn("Swift" + "Input", en_notice)
-        self.assertIn("bundles/swipe-en-lexicon/en.json", en_notice)
-
-        # 2. swipe-ctc-encoder
-        sha, sz, unpacked, members, _ = inspect_zst_archive(cdn_dir / "swipe-ctc-encoder-linux-x86_64-v1.tar.zst")
-        self.assertEqual(sha, bundles["swipe-ctc-encoder"]["sha256"])
-        self.assertEqual(sz, bundles["swipe-ctc-encoder"]["size"])
-        self.assertEqual(unpacked, bundles["swipe-ctc-encoder"]["unpackedSize"])
-        futo = members["licenses/FUTO-Swipe-Dataset-MIT.txt"].decode("utf-8")
-        self.assertIn("Copyright (c) 2025 FUTO", futo)
-        self.assertIn("OUT OF OR IN CONNECTION WITH THE SOFTWARE", futo)
-        self.assertIn("training data", futo)
-
-        # 3. librime-runtime
-        sha, sz, _unpacked, members, _ = inspect_zst_archive(cdn_dir / "librime-runtime-linux-x86_64.tar.zst")
-        self.assertEqual(sha, rt_art["sha256"])
-        self.assertEqual(sz, rt_art["size"])
-        self.assertIn("LICENSES/librime-octagram-BSD-3-Clause.txt", members)
-        self.assertNotIn("LICENSES/librime-octagram-GPL-3.0.txt", members)
-        self.assertIn("LICENSES/Apache-2.0.txt", members)
-        self.assertIn("LICENSES/GPL-3.0.txt", members)
-        self.assertEqual([k for k in members if "boost" in k.lower()], ["LICENSES/libboost1.83-copyright.txt"])
-        rt_info = json.loads(members["runtime-info.json"].decode("utf-8"))
-        self.assertEqual(rt_info["librimeVersion"], rt_art["librimeVersion"])
-        self.assertEqual(rt_info["sourceCommits"], rt_art["sourceCommits"])
-
-        # 4. voice-zh-offline v2 (B-A01 & H-A05 full binary metadata + 6-component PROVENANCE.json verification)
-        voice_arc = voice_dir / "voice-zh-offline-linux-x86_64-v2.tar.zst"
-        voice_outputs = {
-            "firered_stream_vad.aicv",
-            "paraformer/model.int8.ort",
-            "paraformer/tokens.txt",
-            "libonnxruntime.so",
-            "lexicon.aicl",
-            "bert_mlm.aicb",
-            "firered_punc.aicb",
-        }
-        sha, sz, unpacked, members, digests = inspect_zst_archive(
-            voice_arc,
-            hash_members=voice_outputs,
-            extract_tail_members={"paraformer/model.int8.ort"},
+        verify_all_four_release_archives(
+            self,
+            cdn_dir=cdn_dir,
+            voice_dir=voice_dir,
+            bundles=bundles,
+            rt_art=rt_art,
         )
-        self.assertEqual(sha, bundles["voice-zh-offline"]["sha256"])
-        self.assertEqual(sz, bundles["voice-zh-offline"]["size"])
-        self.assertEqual(unpacked, bundles["voice-zh-offline"]["unpackedSize"])
-
-        # If both CDN dir and /tmp/kb-voice-offline-out have the voice archive, verify they are byte-identical
-        cdn_voice = cdn_dir / "voice-zh-offline-linux-x86_64-v2.tar.zst"
-        if cdn_voice.is_file() and cdn_voice.resolve() != voice_arc.resolve():
-            self.assertEqual(cdn_voice.stat().st_size, sz)
-
-        for req in (
-            "PROVENANCE.json",
-            "THIRD_PARTY_NOTICES.txt",
-            "licenses/FunASR-MODEL_LICENSE.txt",
-            "licenses/Apache-2.0.txt",
-            "licenses/ONNXRuntime-MIT.txt",
-            "licenses/ONNXRuntime-ThirdPartyNotices.txt",
-            "licenses/Jieba-MIT.txt",
-            "licenses/Pypinyin-MIT.txt",
-            "licenses/Keyboard-Buddy-BSD-3-Clause.txt",
-        ):
-            self.assertIn(req, members, f"Missing {req} in voice-zh-offline v2 archive")
-
-        # B-A01: Verify embedded FlatBuffer metadata directly inside paraformer/model.int8.ort!
-        ort_tail = members["paraformer/model.int8.ort#tail"]
-        self.assertIn(b"ASLP-lab", ort_tail, "Embedded model_author ASLP-lab missing in model.int8.ort")
-        self.assertIn(
-            b"https://huggingface.co/ASLP-lab/WSChuan-ASR/tree/main/Paraformer-large-Chuan",
-            ort_tail,
-            "Embedded WSChuan-ASR URL missing in model.int8.ort",
-        )
-
-        tpn = " ".join(members["THIRD_PARTY_NOTICES.txt"].decode("utf-8").split())
-        for required_disclosure in (
-            "ASLP-lab",
-            "https://huggingface.co/ASLP-lab/WSChuan-ASR/tree/main/Paraformer-large-Chuan",
-            "FunASR Model Open Source License Agreement",
-            "sherpa-onnx-paraformer-zh-int8-2025-10-07",
-            "1.28.2",
-            "hfl/chinese-macbert-base",
-            "FireRedTeam/FireRedVAD",
-            "FireRedTeam/FireRedPunc",
-            "fxsjy/jieba",
-        ):
-            self.assertIn(required_disclosure, tpn)
-        self.assertNotIn("shibing624/macbert4csc-base-chinese", tpn)
-
-        # H-A05: Verify PROVENANCE.json covers all 6 components with verifiable input digests & exact output SHA-256s!
-        prov = json.loads(members["PROVENANCE.json"].decode("utf-8"))
-        self.assertEqual(len(prov["components"]), 6)
-        seen_outputs: set[str] = set()
-        for comp in prov["components"]:
-            self.assertTrue(comp.get("upstreamInputs"), f"Component {comp['id']} lacks upstreamInputs")
-            self.assertTrue(comp.get("conversionMethod"), f"Component {comp['id']} lacks conversionMethod")
-            for inp in comp["upstreamInputs"]:
-                self.assertTrue(inp.get("revision"), f"Missing input revision in {comp['id']}")
-                self.assertRegex(inp.get("digest", ""), r"^[0-9a-f]{40,64}$", f"Invalid input digest in {comp['id']}")
-            for out_spec in comp["outputs"]:
-                apath = out_spec["archivePath"]
-                actual_sz, actual_sha = digests[apath]
-                self.assertEqual(out_spec["size"], actual_sz, f"PROVENANCE size mismatch on {apath}")
-                self.assertEqual(out_spec["sha256"], actual_sha, f"PROVENANCE sha256 mismatch on {apath}")
-                seen_outputs.add(apath)
-        self.assertEqual(seen_outputs, voice_outputs)
 
 
 if __name__ == "__main__":

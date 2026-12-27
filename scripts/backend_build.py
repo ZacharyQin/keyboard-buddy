@@ -169,6 +169,15 @@ def standard_notice(env: dict[str, str], rustc_ver: str) -> dict[str, object]:
         raise ValueError(
             f"Rust standard library copyright text is unexpectedly truncated ({len(doc_text)} chars < {MIN_STDLIB_COPYRIGHT_CHARS})"
         )
+    docs: list[dict[str, str]] = [{"title": "COPYRIGHT-library", "text": doc_text}]
+    for extra_lic in ("Unicode-3.0.txt", "BSD-2-Clause.txt"):
+        extra_path = sysroot / "share/doc/rust/licenses" / extra_lic
+        if not extra_path.is_file():
+            raise RuntimeError(f"Missing Rust standard library companion license text at {extra_path}")
+        extra_txt = extra_path.read_text(encoding="utf-8").strip()
+        if len(extra_txt) < 800:
+            raise ValueError(f"Truncated Rust standard library companion license text: {extra_path}")
+        docs.append({"title": extra_lic, "text": extra_txt})
     return {
         "id": "rust-standard-library",
         "name": "Rust standard library",
@@ -178,7 +187,7 @@ def standard_notice(env: dict[str, str], rustc_ver: str) -> dict[str, object]:
         "license": "(Apache-2.0 OR MIT) AND Unicode-3.0 AND BSD-2-Clause",
         "source": f"https://github.com/rust-lang/rust/tree/{rustc_ver}/library",
         "attribution": "The Rust Project Contributors",
-        "documents": [{"title": "COPYRIGHT-library", "text": doc_text}],
+        "documents": docs,
     }
 
 
@@ -196,9 +205,38 @@ def extract_copyright_lines(documents: list[dict[str, str]]) -> str:
     return "\n".join(dict.fromkeys(found))
 
 
+def _resolve_cargo_offline_flags(cargo_cmd: str, env: dict[str, str]) -> list[str]:
+    mode = str(env.get("KB_CARGO_OFFLINE") or "").strip().lower()
+    if mode in ("1", "true", "yes"):
+        return ["--offline"]
+    if mode in ("0", "false", "no"):
+        return []
+    cargo_home = Path(env.get("CARGO_HOME") or (Path.home() / ".cargo"))
+    if not (cargo_home / "registry/cache").is_dir():
+        return []
+    probe = subprocess.run(
+        [
+            cargo_cmd,
+            "metadata",
+            "--manifest-path",
+            str(CRATE / "Cargo.toml"),
+            "--locked",
+            "--offline",
+            "--format-version",
+            "1",
+            "--filter-platform",
+            TARGET,
+        ],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return ["--offline"] if probe.returncode == 0 else []
+
+
 def crate_notices(env: dict[str, str], rustc_ver: str) -> list[dict[str, object]]:
     cargo_cmd = env.get("CARGO", "cargo")
-    offline_flags = ["--offline"] if (Path.home() / ".cargo/registry/cache").is_dir() else []
+    offline_flags = _resolve_cargo_offline_flags(cargo_cmd, env)
     metadata = json.loads(
         subprocess.check_output(
             [
@@ -351,7 +389,7 @@ def build() -> None:
 
     env, rustc_ver, target_dir = environment()
     cargo_cmd = env.get("CARGO", "cargo")
-    offline_flags = ["--offline"] if (Path.home() / ".cargo/registry/cache").is_dir() else []
+    offline_flags = _resolve_cargo_offline_flags(cargo_cmd, env)
 
     source_before = fingerprint()
     subprocess.run(

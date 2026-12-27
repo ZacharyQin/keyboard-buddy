@@ -3,7 +3,7 @@
 Security & Performance Guarantees:
 - Never opens paths resolved prior to security checks: every directory hop from
   the trusted root (`plugin_dir` or `paths.data_dir`) uses `openat(2)` with
-  `O_DIRECTORY | O_NOFOLLOW`, and leaf files are opened with `O_RDONLY | O_NOFOLLOW`
+  `O_DIRECTORY | O_NOFOLLOW`, and leaf files are opened with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`
   followed by `fstat(fd)` (`S_ISREG` + byte ceiling check), eliminating TOCTOU
   and intermediate parent-directory symlink escapes (e.g. `runtime` -> symlink).
 - Separates catalog metadata generation from single-document page slicing,
@@ -43,6 +43,7 @@ _BUNDLE_LIC_SUFFIXES = {".txt", ".md", ".json"}
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 _CACHE_LOCK = threading.Lock()
 _MAX_CACHED_FILES = 24
@@ -126,7 +127,13 @@ def _open_verified_regular_fd(
     leaf = rel_parts[-1]
     try:
         try:
-            file_fd = os.open(leaf, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=dir_fd)
+            # Open with O_NONBLOCK so a writerless FIFO or special device node NEVER blocks
+            # an RPC worker thread inside openat(2) before fstat(2) can verify S_ISREG!
+            file_fd = os.open(
+                leaf,
+                os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK,
+                dir_fd=dir_fd,
+            )
         except OSError as exc:
             raise UnsafeLicensePathError(f"Unsafe or missing license file {leaf!r}") from exc
     finally:
@@ -144,6 +151,11 @@ def _open_verified_regular_fd(
     if st.st_size < 0 or st.st_size > max_bytes:
         os.close(file_fd)
         raise UnsafeLicensePathError(f"License file {leaf!r} exceeds size ceiling ({st.st_size} > {max_bytes})")
+    if _O_NONBLOCK and hasattr(os, "set_blocking"):
+        try:
+            os.set_blocking(file_fd, True)
+        except OSError:
+            pass
     return file_fd, st
 
 
@@ -293,10 +305,14 @@ def _load_parsed_notices_cached(
                     source_archive = {"name": str(sa["name"]), "url": str(sa["url"])}
                 plugin_notices: list[dict[str, Any]] = []
                 doc_map: dict[str, tuple[str, str]] = {}
+                seen_entry_ids: dict[str, int] = {}
                 for entry in raw_notices.get("entries", []):
-                    entry_id = str(entry.get("id") or entry.get("name") or "").strip()
-                    if not entry_id:
+                    base_id = str(entry.get("id") or entry.get("name") or "").strip()
+                    if not base_id:
                         continue
+                    dup_idx = seen_entry_ids.get(base_id, 0) + 1
+                    seen_entry_ids[base_id] = dup_idx
+                    entry_id = base_id if dup_idx == 1 else f"{base_id}#{dup_idx}"
                     entry_name = str(entry.get("name") or entry_id)
                     entry_lic = str(entry.get("license") or "")
                     raw_docs = entry.get("documents") or []
@@ -393,23 +409,55 @@ def _is_runtime_installed_safely(paths: KBPaths) -> bool:
 def _resolve_runtime_version_display(paths: KBPaths, rt_art: dict[str, Any], rt_installed: bool) -> str:
     expected_ver = str(rt_art.get("version") or "librime-1.19.0-r1")
     expected_librime = str(rt_art.get("librimeVersion") or "1.19.0")
-    expected_commit = str((rt_art.get("sourceCommits") or {}).get("rime/librime") or "")
+    expected_sha = str(rt_art.get("sha256") or "").strip().lower()
+    expected_commits = rt_art.get("sourceCommits") if isinstance(rt_art.get("sourceCommits"), dict) else {}
     if not rt_installed:
         return expected_ver
+
+    receipt_sha = ""
+    try:
+        rec_raw = _read_verified_utf8_cached(paths.data_dir, ("runtime", ".installed.json"), max_bytes=65536)
+        rec = json.loads(rec_raw)
+        if isinstance(rec, dict):
+            receipt_sha = str(rec.get("sha256") or "").strip().lower()
+    except Exception:
+        receipt_sha = ""
+
+    rt_info: dict[str, Any] = {}
     try:
         info_raw = _read_verified_utf8_cached(paths.data_dir, ("runtime", "runtime-info.json"), max_bytes=262144)
-        rt_info = json.loads(info_raw)
-        inst_ver = str(rt_info.get("librimeVersion") or "").strip()
-        inst_commit = str((rt_info.get("sourceCommits") or {}).get("rime/librime") or "").strip()
-        if not inst_ver:
-            return f"installed:unknown (expected:{expected_ver})"
-        if inst_ver != expected_librime:
-            return f"installed:librime-{inst_ver} (expected:{expected_ver})"
-        if expected_commit and inst_commit and inst_commit != expected_commit:
-            return f"installed:librime-{inst_ver}@{inst_commit[:8]} (expected:{expected_ver})"
-        return expected_ver
+        parsed_info = json.loads(info_raw)
+        if isinstance(parsed_info, dict):
+            rt_info = parsed_info
     except Exception:
         return f"installed:custom (expected:{expected_ver})"
+
+    inst_ver = str(rt_info.get("librimeVersion") or "").strip()
+    if not inst_ver:
+        return f"installed:unknown (expected:{expected_ver})"
+    if inst_ver != expected_librime:
+        return f"installed:librime-{inst_ver} (expected:{expected_ver})"
+
+    # 1. Verify installation receipt SHA-256 first (distinguishes baseline 0ddcb03 4d9d5422... and repackaged archives)
+    if not receipt_sha:
+        return f"installed:librime-{inst_ver}@unverified (expected:{expected_ver})"
+    if expected_sha and receipt_sha != expected_sha:
+        return f"installed:librime-{inst_ver}@sha256:{receipt_sha[:8]} (expected:{expected_ver})"
+
+    # 2. Verify ALL expected sourceCommits (rime/librime + lua + octagram + rime-prelude + rime-essay)
+    inst_commits = rt_info.get("sourceCommits") if isinstance(rt_info.get("sourceCommits"), dict) else {}
+    if expected_commits:
+        if not inst_commits:
+            return f"installed:librime-{inst_ver}@no-commits (expected:{expected_ver})"
+        for repo_key, exp_c in expected_commits.items():
+            exp_c_str = str(exp_c or "").strip().lower()
+            act_c_str = str(inst_commits.get(repo_key) or "").strip().lower()
+            if not act_c_str:
+                return f"installed:librime-{inst_ver}@missing-{repo_key.split('/')[-1]} (expected:{expected_ver})"
+            if exp_c_str and act_c_str != exp_c_str:
+                return f"installed:librime-{inst_ver}@{repo_key.split('/')[-1]}:{act_c_str[:8]} (expected:{expected_ver})"
+
+    return expected_ver
 
 
 def build_licenses_catalog(plugin_dir: Path, paths: KBPaths) -> dict[str, Any]:

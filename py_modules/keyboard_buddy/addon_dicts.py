@@ -169,6 +169,31 @@ def _has_cjk(text: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" for ch in text)
 
 
+def _split_builder_and_data_license(license_id: str) -> tuple[str, str]:
+    """Split recommended-repos catalog composite license strings such as
+    `Unlicense (builder) / CC-BY-SA-4.0 (Wikimedia data)` or `MIT (converter) / Upstream Sogou SCEL`
+    into `(builder_license, data_license)`. Returns `("", license_id)` when undivided.
+    """
+    raw = str(license_id or "").strip()
+    if "/" not in raw:
+        return "", raw
+    parts = [p.strip() for p in raw.split("/") if p.strip()]
+    if len(parts) == 2 and any(
+        tok in parts[0].lower() for tok in ("builder", "converter", "generator", "tool")
+    ):
+        return parts[0], parts[1]
+    return "", raw
+
+
+def _is_valid_attr_token(val: str, *, is_source: bool = False) -> bool:
+    v = val.strip().lower()
+    if not v or v in ("unknown", "unspecified", "none"):
+        return False
+    if is_source and (v == "local" or v.startswith("local:")):
+        return False
+    return True
+
+
 def normalize_addon_dict_yaml(
     raw_path: Path,
     dest_path: Path,
@@ -179,12 +204,12 @@ def normalize_addon_dict_yaml(
     license_id: str = "",
     prefer_existing_attribution: bool = False,
 ) -> tuple[str, int]:
-    """Sanitize a Rime .dict.yaml file while preserving/writing upstream source & license attribution:
-    - Emit/preserve `# Source: <url> | License: <license>` and retained copyright comments above `---`
-    - Force `name: <dict_name>` matching `<dict_name>.dict.yaml`
-    - Force `use_preset_vocabulary: false` so librime never requires luna_pinyin/essay.txt
-    - Normalize uppercase letters and `ü -> v` in pinyin codes
-    - Filter out non-CJK affix/punctuation noise (e.g. `--eh`) and invalid code tokens
+    """Sanitize a Rime .dict.yaml file while preserving every distinct upstream source & license pair:
+    - Preserve ALL distinct `# Source: <url> | License: <license>` pairs in multi-source dictionaries
+    - Separate `# Download-URL`, `# Data-License`, and `# Converter-License` cleanly without overwriting
+      explicit upstream file license declarations
+    - Force `name: <dict_name>` matching `<dict_name>.dict.yaml` and `use_preset_vocabulary: false`
+    - Idempotent under repeated re-normalization
     """
     version = ""
     in_header = False
@@ -192,9 +217,13 @@ def normalize_addon_dict_yaml(
     raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
     raw_lines = raw_text.splitlines()
 
+    parsed_pairs: list[tuple[str, str]] = []
+    standalone_sources: list[str] = []
+    standalone_licenses: list[str] = []
+    existing_download_url = ""
+    existing_data_lic = ""
+    existing_conv_lic = ""
     retained_comments: list[str] = []
-    parsed_src = ""
-    parsed_lic = ""
 
     has_frontmatter = any(ln.strip() == "..." for ln in raw_lines[:120])
     body_start = 0
@@ -204,18 +233,37 @@ def normalize_addon_dict_yaml(
         if s.startswith("#"):
             m_sl = re.match(r"^#\s*Source:\s*(.+?)\s*\|\s*License:\s*(.+)$", s, re.I)
             if m_sl:
-                if not parsed_src:
-                    parsed_src = m_sl.group(1).strip()
-                if not parsed_lic:
-                    parsed_lic = m_sl.group(2).strip()
+                pair = (m_sl.group(1).strip(), m_sl.group(2).strip())
+                if pair not in parsed_pairs:
+                    parsed_pairs.append(pair)
             else:
-                m_src_only = re.match(r"^#\s*(?:Source|Upstream)\s*:\s*(.+)$", s, re.I)
+                m_dl = re.match(r"^#\s*Download-URL\s*:\s*(.+)$", s, re.I)
+                m_dlic = re.match(r"^#\s*Data-License\s*:\s*(.+)$", s, re.I)
+                m_clic = re.match(r"^#\s*Converter-License\s*:\s*(.+)$", s, re.I)
+                m_src_only = re.match(r"^#\s*(?:Source|Upstream|Original-Source)\s*:\s*(.+)$", s, re.I)
                 m_lic_only = re.match(r"^#\s*(?:SPDX-License-Identifier|License)\s*:\s*(.+)$", s, re.I)
-                if m_src_only and not parsed_src:
-                    parsed_src = m_src_only.group(1).strip()
-                elif m_lic_only and not parsed_lic:
-                    parsed_lic = m_lic_only.group(1).strip()
-                elif re.match(r"^#\s*(?:Copyright|SPDX-License-Identifier|License|Author|Upstream|Source|Original-Source)\b", s, re.I):
+                if m_dl:
+                    if not existing_download_url:
+                        existing_download_url = m_dl.group(1).strip()
+                elif m_dlic:
+                    if not existing_data_lic:
+                        existing_data_lic = m_dlic.group(1).strip()
+                elif m_clic:
+                    if not existing_conv_lic:
+                        existing_conv_lic = m_clic.group(1).strip()
+                elif m_src_only:
+                    sv = m_src_only.group(1).strip()
+                    if sv and sv not in standalone_sources:
+                        standalone_sources.append(sv)
+                elif m_lic_only:
+                    lv = m_lic_only.group(1).strip()
+                    if lv and lv not in standalone_licenses:
+                        standalone_licenses.append(lv)
+                elif re.match(
+                    r"^#\s*(?:Copyright|Author|Maintainer|Attribution|Notice)\b",
+                    s,
+                    re.I,
+                ):
                     if s not in retained_comments:
                         retained_comments.append(s)
             if not has_frontmatter:
@@ -235,21 +283,82 @@ def normalize_addon_dict_yaml(
             if m_ver:
                 version = m_ver.group(1).strip()
 
-    has_valid_parsed_src = bool(parsed_src and parsed_src.lower() not in ("local", "unknown", "unspecified"))
-    has_valid_parsed_lic = bool(parsed_lic and parsed_lic.lower() not in ("unknown", "unspecified"))
-    if prefer_existing_attribution:
-        eff_src = (parsed_src if has_valid_parsed_src else (source_url or parsed_src)).strip()
-        eff_lic = (parsed_lic if has_valid_parsed_lic else (license_id or parsed_lic)).strip()
+    # Pair standalone `# Source:` and `# License:` lines if no combined `# Source: ... | License: ...` pairs existed
+    if not parsed_pairs and (standalone_sources or standalone_licenses):
+        if len(standalone_sources) == len(standalone_licenses):
+            for sv, lv in zip(standalone_sources, standalone_licenses):
+                if (sv, lv) not in parsed_pairs:
+                    parsed_pairs.append((sv, lv))
+        elif len(standalone_licenses) == 1 and standalone_sources:
+            for sv in standalone_sources:
+                if (sv, standalone_licenses[0]) not in parsed_pairs:
+                    parsed_pairs.append((sv, standalone_licenses[0]))
+        elif len(standalone_sources) == 1 and standalone_licenses:
+            comb_lic = " ; ".join(standalone_licenses)
+            parsed_pairs.append((standalone_sources[0], comb_lic))
+        else:
+            for sv in standalone_sources:
+                parsed_pairs.append((sv, ""))
+            for lv in standalone_licenses:
+                parsed_pairs.append(("", lv))
     else:
-        eff_src = (source_url or parsed_src).strip()
-        eff_lic = (license_id or parsed_lic).strip()
-        if has_valid_parsed_src and parsed_src != eff_src:
-            orig_line = f"# Original-Source: {parsed_src}"
-            if orig_line not in retained_comments:
-                retained_comments.insert(0, orig_line)
+        paired_srcs = {p[0] for p in parsed_pairs}
+        paired_lics = {p[1] for p in parsed_pairs}
+        for sv in standalone_sources:
+            if sv not in paired_srcs:
+                orig_ln = f"# Original-Source: {sv}"
+                if orig_ln not in retained_comments:
+                    retained_comments.append(orig_ln)
+        for lv in standalone_licenses:
+            if lv not in paired_lics:
+                lic_ln = f"# License: {lv}"
+                if lic_ln not in retained_comments:
+                    retained_comments.append(lic_ln)
+
+    builder_lic, catalog_data_lic = _split_builder_and_data_license(license_id)
+    fallback_lic = (license_id or catalog_data_lic or "Unspecified").strip()
+    clean_source_url = source_url.strip()
+
+    valid_existing_pairs: list[tuple[str, str]] = []
+    for sv, lv in parsed_pairs:
+        has_s = _is_valid_attr_token(sv, is_source=True)
+        has_l = _is_valid_attr_token(lv, is_source=False)
+        if has_s or has_l:
+            eff_s = sv if has_s else (clean_source_url or sv or "local")
+            eff_l = lv if has_l else fallback_lic
+            if (eff_s, eff_l) not in valid_existing_pairs:
+                valid_existing_pairs.append((eff_s, eff_l))
+
     header_comments: list[str] = []
-    if eff_src or eff_lic:
-        header_comments.append(f"# Source: {eff_src or 'local'} | License: {eff_lic or 'Unspecified'}")
+    if valid_existing_pairs:
+        # Preserve EVERY distinct upstream (Source, License) pair verbatim!
+        for sv, lv in valid_existing_pairs:
+            line = f"# Source: {sv} | License: {lv}"
+            if line not in header_comments:
+                header_comments.append(line)
+        # On remote/network downloads (or re-normalizations), record actual Download-URL separately
+        # when it differs from the upstream Source entries, without overwriting the upstream License!
+        dl_target = clean_source_url if (not prefer_existing_attribution and _is_valid_attr_token(clean_source_url, is_source=True)) else existing_download_url
+        if dl_target and dl_target not in {sv for sv, _ in valid_existing_pairs}:
+            header_comments.append(f"# Download-URL: {dl_target}")
+    else:
+        eff_src = clean_source_url or "local"
+        header_comments.append(f"# Source: {eff_src} | License: {fallback_lic}")
+        if not prefer_existing_attribution and _is_valid_attr_token(clean_source_url, is_source=True):
+            header_comments.append(f"# Download-URL: {clean_source_url}")
+
+    # Record distinct Data-License and Converter-License lines so data vs tooling licenses stay explicit
+    eff_data_lic = catalog_data_lic if (catalog_data_lic and not prefer_existing_attribution) else (existing_data_lic or catalog_data_lic)
+    eff_conv_lic = builder_lic if (builder_lic and not prefer_existing_attribution) else (existing_conv_lic or builder_lic)
+    if eff_data_lic and (eff_conv_lic or existing_data_lic):
+        d_line = f"# Data-License: {eff_data_lic}"
+        if d_line not in header_comments:
+            header_comments.append(d_line)
+    if eff_conv_lic:
+        c_line = f"# Converter-License: {eff_conv_lic}"
+        if c_line not in header_comments:
+            header_comments.append(c_line)
+
     for c in retained_comments:
         if c not in header_comments:
             header_comments.append(c)

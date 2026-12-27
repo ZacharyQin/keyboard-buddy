@@ -28,6 +28,9 @@ export interface RepoItem {
   installed: boolean;
   active: boolean;
   installedAt: number | null;
+  installedAtNs?: number | null;
+  installSeq?: number | null;
+  contentSha256?: string | null;
   versionRef: string | null;
 }
 

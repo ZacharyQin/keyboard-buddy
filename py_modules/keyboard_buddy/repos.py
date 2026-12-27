@@ -60,6 +60,9 @@ def list_catalog_with_status(plugin_dir: Path, paths: KBPaths) -> list[dict[str,
                 "installed": is_inst,
                 "active": bool(is_inst and is_active),
                 "installedAt": inst.get("installedAt") if inst else None,
+                "installedAtNs": inst.get("installedAtNs") if inst else None,
+                "installSeq": inst.get("installSeq") if inst else None,
+                "contentSha256": inst.get("contentSha256") if inst else None,
                 "versionRef": inst.get("versionRef") if inst else None,
             }
         )
@@ -89,6 +92,24 @@ def _download_file(
             if on_progress:
                 eff_total = max(total, done) if total > 0 else 0
                 on_progress(done, eff_total)
+
+
+def _compute_repo_dir_sha256(repo_dir: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    if not repo_dir.is_dir():
+        return ""
+    for p in sorted(repo_dir.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        rel = p.relative_to(repo_dir).as_posix()
+        h.update(rel.encode("utf-8") + b"\x00")
+        with p.open("rb") as fh:
+            while chunk := fh.read(262144):
+                h.update(chunk)
+        h.update(b"\x00")
+    return h.hexdigest()
 
 
 def download_repo(
@@ -348,8 +369,14 @@ def download_repo(
         raise
 
     installed = load_installed_repos(paths)
+    prev_entry = installed.get(repo_id) if isinstance(installed.get(repo_id), dict) else {}
+    prev_seq = int(prev_entry.get("installSeq") or 0)
+    now_ns = time.time_ns()
     installed[repo_id] = {
-        "installedAt": int(time.time()),
+        "installedAt": int(now_ns // 1_000_000_000),
+        "installedAtNs": now_ns,
+        "installSeq": prev_seq + 1,
+        "contentSha256": _compute_repo_dir_sha256(target_dir),
         "versionRef": version_ref,
         "kind": meta["kind"],
     }

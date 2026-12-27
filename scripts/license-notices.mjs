@@ -51,10 +51,232 @@ const RECOGNIZED_SPDX_EXCEPTIONS = new Set([
   "Swift-exception",
 ]);
 
+/**
+ * Audited substantive clause signatures for SPDX license identifiers.
+ * Every declared simple license (or at least one branch of an OR expression, and ALL branches
+ * of an AND expression) must be backed by a primary license document containing the real
+ * grant, notice-retention condition, and warranty/liability disclaimer of that license family!
+ * Arbitrary 80-char prose, truncated grant-only stubs, or mismatched license texts are rejected.
+ */
+const SPDX_SUBSTANTIVE_CLAUSE_RULES = {
+  "0BSD": {
+    minChars: 240,
+    patterns: [
+      /permission to use, copy, modify, and\/or distribute this software/i,
+      /the software is provided "as is"/i,
+    ],
+  },
+  "AFL-2.1": {
+    minChars: 4000,
+    patterns: [
+      /academic free license/i,
+      /v\.?\s*2\.1/i,
+      /grant of copyright license/i,
+      /disclaimer of warranty/i,
+    ],
+  },
+  "Apache-2.0": {
+    minChars: 8000,
+    patterns: [
+      /apache license/i,
+      /version 2\.0,\s*january 2004/i,
+      /grant of copyright license/i,
+      /grant of patent license/i,
+      /redistribution/i,
+      /disclaimer of warranty/i,
+      /limitation of liability/i,
+    ],
+  },
+  "BSD-2-Clause": {
+    minChars: 900,
+    patterns: [
+      /redistribution and use in source and binary forms/i,
+      /redistributions of source code must retain the above copyright notice/i,
+      /redistributions in binary form must reproduce the above copyright notice/i,
+      /this software is provided by/i,
+      /in no event shall/i,
+    ],
+  },
+  "BSD-3-Clause": {
+    minChars: 1100,
+    patterns: [
+      /redistribution and use in source and binary forms/i,
+      /redistributions of source code must retain the above copyright notice/i,
+      /redistributions in binary form must reproduce the above copyright notice/i,
+      /neither the name of[\s\S]{1,200}endorse or promote/i,
+      /in no event shall/i,
+    ],
+  },
+  "BSL-1.0": {
+    minChars: 900,
+    patterns: [
+      /boost software license\s*-\s*version 1\.0/i,
+      /permission is hereby granted, free of charge/i,
+      /the software is provided "as is", without warranty of any kind/i,
+    ],
+  },
+  "CC-BY-3.0": {
+    minChars: 8000,
+    patterns: [/creative commons/i, /attribution 3\.0/i, /license grant/i],
+  },
+  "CC-BY-4.0": {
+    minChars: 10000,
+    patterns: [
+      /creative commons/i,
+      /attribution 4\.0 international/i,
+      /section 2\s*[–-]+\s*scope/i,
+      /section 3\s*[–-]+\s*license conditions/i,
+      /section 5\s*[–-]+\s*disclaimer of warranties and limitation of liability/i,
+    ],
+  },
+  "CC-BY-SA-4.0": {
+    minChars: 10000,
+    patterns: [
+      /creative commons/i,
+      /attribution-sharealike 4\.0 international/i,
+      /sharealike/i,
+      /disclaimer of warranties and limitation of liability/i,
+    ],
+  },
+  "CC0-1.0": {
+    minChars: 4000,
+    patterns: [/cc0 1\.0 universal/i, /public domain/i, /waiver/i],
+  },
+  "GPL-2.0-only": {
+    minChars: 12000,
+    patterns: [/gnu general public license/i, /version 2,\s*june 1991/i, /no warranty/i],
+  },
+  "GPL-2.0-or-later": {
+    minChars: 12000,
+    patterns: [/gnu general public license/i, /version 2,\s*june 1991/i, /no warranty/i],
+  },
+  "GPL-3.0": {
+    minChars: 25000,
+    patterns: [/gnu general public license/i, /version 3,\s*29 june 2007/i, /disclaimer of warranty/i, /limitation of liability/i],
+  },
+  "GPL-3.0-only": {
+    minChars: 25000,
+    patterns: [/gnu general public license/i, /version 3,\s*29 june 2007/i, /disclaimer of warranty/i, /limitation of liability/i],
+  },
+  "GPL-3.0-or-later": {
+    minChars: 25000,
+    patterns: [/gnu general public license/i, /version 3,\s*29 june 2007/i, /disclaimer of warranty/i, /limitation of liability/i],
+  },
+  ISC: {
+    minChars: 550,
+    patterns: [
+      /permission to use, copy, modify, and(?:\/or)? distribute this software for any purpose/i,
+      /the above copyright notice and this permission notice appear in all copies/i,
+      /the software is provided "as is"/i,
+    ],
+  },
+  "LGPL-2.1": {
+    minChars: 20000,
+    patterns: [
+      /gnu lesser general public license/i,
+      /version 2\.1,\s*february 1999/i,
+      /terms and conditions for copying, distribution and modification/i,
+      /no warranty/i,
+    ],
+  },
+  "LGPL-2.1-only": {
+    minChars: 20000,
+    patterns: [
+      /gnu lesser general public license/i,
+      /version 2\.1,\s*february 1999/i,
+      /terms and conditions for copying, distribution and modification/i,
+      /no warranty/i,
+    ],
+  },
+  "LGPL-2.1-or-later": {
+    minChars: 20000,
+    patterns: [
+      /gnu lesser general public license/i,
+      /version 2\.1,\s*february 1999/i,
+      /terms and conditions for copying, distribution and modification/i,
+      /no warranty/i,
+    ],
+  },
+  "LGPL-3.0": {
+    minChars: 5000,
+    patterns: [/gnu (?:lesser )?general public license/i, /version 3/i],
+  },
+  "LGPL-3.0-only": {
+    minChars: 5000,
+    patterns: [/gnu (?:lesser )?general public license/i, /version 3/i],
+  },
+  "LGPL-3.0-or-later": {
+    minChars: 5000,
+    patterns: [/gnu (?:lesser )?general public license/i, /version 3/i],
+  },
+  MIT: {
+    minChars: 850,
+    patterns: [
+      /permission is hereby granted, free of charge/i,
+      /to deal in the software without restriction/i,
+      /above copyright notice and this permission notice shall be included in all copies or substantial portions of the software/i,
+      /the software is provided "as is", without warranty of any kind/i,
+      /out of or in connection with the software/i,
+    ],
+  },
+  "MPL-2.0": {
+    minChars: 12000,
+    patterns: [/mozilla public license/i, /version 2\.0/i, /disclaimer of warranty/i],
+  },
+  "Unicode-3.0": {
+    minChars: 1200,
+    patterns: [/unicode,\s*inc\./i, /permission is hereby granted, free of charge/i, /data files and software are provided "as is"/i],
+  },
+  "Unicode-DFS-2016": {
+    minChars: 1200,
+    patterns: [/unicode,\s*inc\./i, /permission is hereby granted, free of charge/i, /data files and software are provided "as is"/i],
+  },
+  Unlicense: {
+    minChars: 900,
+    patterns: [
+      /this is free and unencumbered software released into the public domain/i,
+      /the software is provided "as is", without warranty of any kind/i,
+    ],
+  },
+  Zlib: {
+    minChars: 650,
+    patterns: [
+      /this software is provided 'as-is', without any express or implied warranty/i,
+      /this notice may not be removed or altered from any source distribution/i,
+    ],
+  },
+};
+
+/**
+ * Explicit allowlist of Rollup compiler/plugin synthetic helper virtual modules (`\0...`)
+ * that contain only Rollup's own CommonJS/TypeScript/externalGlobals interop shims and zero
+ * unattributed third-party library payload. Any `\0` virtual module NOT matching this allowlist
+ * (and not wrapping an existing absolute file path on disk) triggers a hard build error!
+ */
+const ALLOWED_ROLLUP_SYNTHETIC_HELPER_IDS = new Set([
+  "\0commonjsHelpers.js",
+  "\0tslib.js",
+  "\0rollupPluginBabelHelpers.js",
+  "\0plugin-vue:export-helper",
+]);
+const ALLOWED_ROLLUP_SYNTHETIC_HELPER_PREFIXES = [
+  "\0commonjs-dynamic-modules",
+  "\0rollup-plugin-external-globals:",
+];
+const ROLLUP_VIRTUAL_PATH_WRAPPERS = [
+  { prefix: "\0", suffix: "?commonjs-es-import" },
+  { prefix: "\0", suffix: "?commonjs-exports" },
+  { prefix: "\0", suffix: "?commonjs-module" },
+  { prefix: "\0", suffix: "?commonjs-proxy" },
+  { prefix: "\0", suffix: "?commonjs-Require" },
+  { prefix: "\0", suffix: "?commonjs-unknow" },
+  { prefix: "\0", suffix: "?commonjs-wrapped" },
+  { prefix: "\0commonjs-external:", suffix: "" },
+];
+
 const LICENSE_FILE_RE = /^(?:licen[cs]e|copying|notices?|(?:third[_-]party[_-])?notices?)(?:[._-]|$)/i;
 const PRIMARY_LICENSE_FILE_RE = /^(?:licen[cs]e|copying)(?:[._-]|$)/i;
 const CODE_FILE_RE = /\.(?:[cm]?[jt]sx?|d\.ts|map|json)$/i;
-const MIN_PRIMARY_LICENSE_CHARS = 80;
 const COPYRIGHT_LINE_RE =
   /^\s*(?:(?:\*|\/\/|#)\s*)?Copyright\s+(?:(?:\([cC]\)|©)\s*(?:\d{4}\b[^\n]*|[A-Z][\w .,&'<>@-]+)|\d{4}\b[^\n]*)/;
 
@@ -87,21 +309,16 @@ function tokenizeSpdx(expr) {
   return tokens;
 }
 
-/**
- * Strict recursive-descent SPDX license expression validator (SPDX Spec Annex D).
- * Rejects trailing/missing operators (`MIT OR`, `MIT Apache-2.0`), unmatched parens (`(MIT`),
- * non-exception WITH targets (`MIT WITH MIT`), and unapproved `LicenseRef-*` tokens.
- */
-export function isRecognizedLicenseExpression(expr, { allowedLicenseRefs = [] } = {}) {
-  if (typeof expr !== "string") return false;
+export function parseSpdxExpressionAst(expr, { allowedLicenseRefs = [] } = {}) {
+  if (typeof expr !== "string") return null;
   const trimmed = expr.trim();
-  if (!trimmed) return false;
+  if (!trimmed) return null;
   if (/^(?:UNLICENSED|UNKNOWN|NONE|CUSTOM|PROPRIETARY|SEE\s+LICENSE\b)/i.test(trimmed)) {
-    return false;
+    return null;
   }
 
   const tokens = tokenizeSpdx(trimmed);
-  if (!tokens || tokens.length === 0) return false;
+  if (!tokens || tokens.length === 0) return null;
   const allowedRefs = new Set(allowedLicenseRefs);
   let pos = 0;
 
@@ -114,48 +331,121 @@ export function isRecognizedLicenseExpression(expr, { allowedLicenseRefs = [] } 
   };
 
   function parseOr() {
-    if (!parseAnd()) return false;
+    let left = parseAnd();
+    if (!left) return null;
     while (pos < tokens.length && tokens[pos].type === "WORD" && tokens[pos].value === "OR") {
       pos += 1;
-      if (!parseAnd()) return false;
+      const right = parseAnd();
+      if (!right) return null;
+      left = { op: "OR", left, right };
     }
-    return true;
+    return left;
   }
 
   function parseAnd() {
-    if (!parseTerm()) return false;
+    let left = parseTerm();
+    if (!left) return null;
     while (pos < tokens.length && tokens[pos].type === "WORD" && tokens[pos].value === "AND") {
       pos += 1;
-      if (!parseTerm()) return false;
+      const right = parseTerm();
+      if (!right) return null;
+      left = { op: "AND", left, right };
     }
-    return true;
+    return left;
   }
 
   function parseTerm() {
-    if (pos >= tokens.length) return false;
+    if (pos >= tokens.length) return null;
     const tok = tokens[pos];
     if (tok.type === "LPAREN") {
       pos += 1;
-      if (!parseOr()) return false;
-      if (pos >= tokens.length || tokens[pos].type !== "RPAREN") return false;
+      const inner = parseOr();
+      if (!inner) return null;
+      if (pos >= tokens.length || tokens[pos].type !== "RPAREN") return null;
       pos += 1;
-      return true;
+      return inner;
     }
     if (tok.type !== "WORD" || !isSimpleId(tok.value)) {
-      return false;
+      return null;
     }
     pos += 1;
+    let exception = null;
     if (pos < tokens.length && tokens[pos].type === "WORD" && tokens[pos].value === "WITH") {
       pos += 1;
-      if (pos >= tokens.length || tokens[pos].type !== "WORD") return false;
+      if (pos >= tokens.length || tokens[pos].type !== "WORD") return null;
       const exc = tokens[pos].value;
-      if (!RECOGNIZED_SPDX_EXCEPTIONS.has(exc)) return false;
+      if (!RECOGNIZED_SPDX_EXCEPTIONS.has(exc)) return null;
+      exception = exc;
       pos += 1;
     }
-    return true;
+    return { op: "ID", id: tok.value, exception };
   }
 
-  return parseOr() && pos === tokens.length;
+  const ast = parseOr();
+  if (!ast || pos !== tokens.length) return null;
+  return ast;
+}
+
+export function isRecognizedLicenseExpression(expr, { allowedLicenseRefs = [] } = {}) {
+  return parseSpdxExpressionAst(expr, { allowedLicenseRefs }) !== null;
+}
+
+function docMatchesSubstantiveSpdxId(rawSpdxId, text, customRefRules = {}) {
+  const normalizedText = String(text || "").replace(/\s+/g, " ").trim();
+  const baseId = rawSpdxId.endsWith("+") ? rawSpdxId.slice(0, -1) : rawSpdxId;
+  const rule = customRefRules[rawSpdxId] || customRefRules[baseId] || SPDX_SUBSTANTIVE_CLAUSE_RULES[baseId];
+  if (!rule) {
+    return false;
+  }
+  if (normalizedText.length < rule.minChars) {
+    return false;
+  }
+  return rule.patterns.every((re) => re.test(normalizedText));
+}
+
+export function verifySubstantiveLicenseDocuments(
+  expr,
+  docs,
+  { allowedLicenseRefs = [], customRefRules = {}, allowCombinedCorpus = false } = {},
+) {
+  const ast = parseSpdxExpressionAst(expr, { allowedLicenseRefs });
+  if (!ast) {
+    return { ok: false, reason: `Invalid SPDX expression: ${JSON.stringify(expr)}` };
+  }
+  const texts = docs.map((d) => String(d?.text || ""));
+  if (allowCombinedCorpus && texts.length > 0) {
+    texts.push(texts.join("\n\n"));
+  }
+
+  function evalNode(node) {
+    if (node.op === "ID") {
+      const matched = texts.some((txt) => docMatchesSubstantiveSpdxId(node.id, txt, customRefRules));
+      return matched
+        ? { ok: true }
+        : {
+            ok: false,
+            reason: `License documents lack complete substantive grant/condition/disclaimer clauses for declared SPDX license "${node.id}"`,
+          };
+    }
+    if (node.op === "OR") {
+      const l = evalNode(node.left);
+      if (l.ok) return l;
+      const r = evalNode(node.right);
+      if (r.ok) return r;
+      return {
+        ok: false,
+        reason: `${l.reason}; and ${r.reason}`,
+      };
+    }
+    if (node.op === "AND") {
+      const l = evalNode(node.left);
+      if (!l.ok) return l;
+      return evalNode(node.right);
+    }
+    return { ok: false, reason: "Unknown SPDX AST node" };
+  }
+
+  return evalNode(ast);
 }
 
 export function normalizeSourceUrl(rawUrl, fallbackPkgName = "") {
@@ -194,19 +484,33 @@ function extractCopyrightAttribution(docs) {
 }
 
 function packageRoot(file) {
+  const normalizedFile = file.replace(/\\/g, "/");
+  const insideNodeModules = normalizedFile.includes("/node_modules/");
   let directory = dirname(file);
   while (directory !== dirname(directory)) {
+    const baseName = directory.replace(/\\/g, "/").split("/").pop();
+    if (insideNodeModules && baseName === "node_modules") {
+      throw new Error(
+        `Bundled third-party module inside node_modules lacks valid package.json metadata (crossed node_modules boundary): ${file}`,
+      );
+    }
     const pkgPath = join(directory, "package.json");
     if (existsSync(pkgPath)) {
       const pkg = JSON.parse(read(pkgPath));
-      if (pkg.name) return directory;
+      const pkgName = typeof pkg.name === "string" ? pkg.name.trim() : "";
+      if (pkgName) return directory;
     }
     directory = dirname(directory);
   }
   throw new Error(`No package.json metadata found for bundled module: ${file}`);
 }
 
-export function packageEntryFromDir(directory, group, host = false, { baseRoot = root, allowedLicenseRefs = [] } = {}) {
+export function packageEntryFromDir(
+  directory,
+  group,
+  host = false,
+  { baseRoot = root, allowedLicenseRefs = [], customRefRules = {} } = {},
+) {
   const pkgPath = join(directory, "package.json");
   if (!existsSync(pkgPath)) {
     throw new Error(`Missing package.json in ${directory}`);
@@ -250,9 +554,13 @@ export function packageEntryFromDir(directory, group, host = false, { baseRoot =
     primaryDocs = documents.filter((d) => PRIMARY_LICENSE_FILE_RE.test(d.title));
   }
 
-  if (!primaryDocs.some((d) => d.text.length >= MIN_PRIMARY_LICENSE_CHARS)) {
+  const substantiveCheck = verifySubstantiveLicenseDocuments(pkg.license, primaryDocs, {
+    allowedLicenseRefs,
+    customRefRules,
+  });
+  if (!substantiveCheck.ok) {
     throw new Error(
-      `Bundled third-party package "${pkgName}" primary LICENSE/COPYING text is too short (< ${MIN_PRIMARY_LICENSE_CHARS} chars) to contain a valid license grant`,
+      `Bundled third-party package "${pkgName}" failed substantive license text verification: ${substantiveCheck.reason}`,
     );
   }
 
@@ -299,11 +607,34 @@ Scope Declaration / 适用范围声明:
 
 function resolveModuleCandidatePath(rawId) {
   if (rawId.startsWith("\0")) {
-    const stripped = rawId.slice(1).split("?")[0];
-    if (isAbsolute(stripped) && existsSync(stripped)) {
-      return stripped;
+    if (ALLOWED_ROLLUP_SYNTHETIC_HELPER_IDS.has(rawId)) {
+      return null;
     }
-    return null;
+    if (ALLOWED_ROLLUP_SYNTHETIC_HELPER_PREFIXES.some((pfx) => rawId.startsWith(pfx))) {
+      return null;
+    }
+    for (const { prefix, suffix } of ROLLUP_VIRTUAL_PATH_WRAPPERS) {
+      if (rawId.startsWith(prefix) && (!suffix || rawId.endsWith(suffix))) {
+        const inner = rawId.slice(prefix.length, suffix ? rawId.length - suffix.length : undefined).split("?")[0];
+        if (prefix === "\0commonjs-external:") {
+          if (
+            inner === "react" ||
+            inner === "react-dom" ||
+            inner === "react/jsx-runtime" ||
+            inner === "@decky/ui" ||
+            inner === "@decky/manifest"
+          ) {
+            return null;
+          }
+        }
+        if (isAbsolute(inner) && existsSync(inner)) {
+          return inner;
+        }
+      }
+    }
+    throw new Error(
+      `Unrecognized or unattributable Rollup virtual module (not in audited synthetic helper allowlist): ${JSON.stringify(rawId)}`,
+    );
   }
   const cleanId = rawId.split("?")[0];
   if (!isAbsolute(cleanId) || !existsSync(cleanId)) {
@@ -325,7 +656,7 @@ function entryContentFingerprint(entry) {
 
 export function buildNoticesFromModules(
   moduleIds,
-  { projectRoot = root, requireNativeNotices = true, allowedLicenseRefs = [] } = {},
+  { projectRoot = root, requireNativeNotices = true, allowedLicenseRefs = [], customRefRules = {} } = {},
 ) {
   const realProjectRoot = realpathSync(projectRoot);
   const own = metadata(realProjectRoot);
@@ -333,25 +664,41 @@ export function buildNoticesFromModules(
     throw new Error(`Project package.json has invalid SPDX license: ${JSON.stringify(own.license)}`);
   }
 
-  // Map realpath(packageDirectory) -> { directory, name } so multi-version packages NEVER overwrite each other.
   const discoveredDirs = new Map();
   const normalizedModules = moduleIds.map((id) => String(id));
 
   for (const id of normalizedModules) {
     const resolvedFile = resolveModuleCandidatePath(id);
     if (!resolvedFile) continue;
-    const pkgDir = realpathSync(packageRoot(resolvedFile));
+    // IMPORTANT: Run packageRoot BEFORE realpathSync on the leaf file when inside node_modules
+    // so symlinked node_modules test fixtures STILL stop at their node_modules boundary!
+    const candidateForPkg = resolvedFile.replace(/\\/g, "/").includes("/node_modules/")
+      ? resolvedFile
+      : realpathSync(resolvedFile);
+    const pkgDir = realpathSync(packageRoot(candidateForPkg));
     const pkgMeta = metadata(pkgDir);
     const name = String(pkgMeta.name || "").trim();
     if (!name) {
       throw new Error(`Bundled module package.json has empty name: ${pkgDir}`);
     }
     if (pkgDir === realProjectRoot && name === own.name) {
+      if (resolvedFile.replace(/\\/g, "/").includes("/node_modules/")) {
+        throw new Error(`Third-party module inside node_modules erroneously resolved to project root: ${resolvedFile}`);
+      }
       continue;
     }
     if (!discoveredDirs.has(pkgDir)) {
       discoveredDirs.set(pkgDir, { directory: pkgDir, name });
     }
+  }
+
+  const projectDocs = [document("LICENSE", read(join(realProjectRoot, "LICENSE"))), retained("REBUILD.txt", realProjectRoot)];
+  const ownSubstantive = verifySubstantiveLicenseDocuments(own.license, projectDocs, {
+    allowedLicenseRefs,
+    customRefRules,
+  });
+  if (!ownSubstantive.ok) {
+    throw new Error(`Project LICENSE failed substantive verification: ${ownSubstantive.reason}`);
   }
 
   const entries = [
@@ -364,11 +711,10 @@ export function buildNoticesFromModules(
       license: own.license,
       source: "https://github.com/ZacharyQin/keyboard-buddy",
       attribution: "Copyright (c) 2026, ZacharyQin",
-      documents: [document("LICENSE", read(join(realProjectRoot, "LICENSE"))), retained("REBUILD.txt", realProjectRoot)],
+      documents: projectDocs,
     },
   ];
 
-  // Validate EVERY discovered package directory individually before merging identical copies.
   const byNameGroups = new Map();
   const roots = new Map();
 
@@ -381,6 +727,7 @@ export function buildNoticesFromModules(
     const entry = packageEntryFromDir(directory, group, false, {
       baseRoot: realProjectRoot,
       allowedLicenseRefs,
+      customRefRules,
     });
     if (name === "@decky/api") {
       if (entry.version !== "1.1.3") {
@@ -417,10 +764,24 @@ export function buildNoticesFromModules(
       roots.set(name, deduped[0].directory);
       entries.push(deduped[0].entry);
     } else {
+      const verCounts = new Map();
+      for (const { entry } of deduped) {
+        const vt = entry.version || "unversioned";
+        verCounts.set(vt, (verCounts.get(vt) || 0) + 1);
+      }
+      const verOrdinals = new Map();
       for (let i = 0; i < deduped.length; i += 1) {
         const { directory, entry } = deduped[i];
-        const verTag = entry.version || `variant-${i + 1}`;
-        const uniqueId = `${name}@${verTag}`;
+        const verTag = entry.version || "unversioned";
+        const totalForVer = verCounts.get(verTag) || 1;
+        let uniqueId;
+        if (totalForVer === 1 && entry.version) {
+          uniqueId = `${name}@${verTag}`;
+        } else {
+          const ord = (verOrdinals.get(verTag) || 0) + 1;
+          verOrdinals.set(verTag, ord);
+          uniqueId = entry.version ? `${name}@${verTag}#${ord}` : `${name}@variant-${i + 1}`;
+        }
         roots.set(uniqueId, directory);
         entries.push({
           ...entry,
@@ -430,7 +791,6 @@ export function buildNoticesFromModules(
     }
   }
 
-  // Check all bundled react-icons/<set>/ subpackages so every icon family is attributed
   const iconSets = new Set();
   for (const id of normalizedModules) {
     const posix = id.replace(/\\/g, "/");
@@ -457,7 +817,6 @@ export function buildNoticesFromModules(
     }
   }
 
-  // Explicitly inject host-provided runtime dependencies (React & @decky/ui)
   const deckyUiDir = resolve(realProjectRoot, "node_modules/@decky/ui");
   if (!existsSync(join(deckyUiDir, "package.json"))) {
     throw new Error("Host dependency @decky/ui metadata is missing from node_modules/@decky/ui");
@@ -466,6 +825,7 @@ export function buildNoticesFromModules(
     packageEntryFromDir(deckyUiDir, "host", true, {
       baseRoot: realProjectRoot,
       allowedLicenseRefs,
+      customRefRules,
     }),
   );
 
@@ -483,7 +843,6 @@ export function buildNoticesFromModules(
     documents: [retained("React-MIT.txt", realProjectRoot)],
   });
 
-  // Built-in standalone CC-BY-SA-4.0 TSV data asset
   if (!existsSync(join(realProjectRoot, "config/dicts/hanzi_pinyin_base.tsv"))) {
     throw new Error("Missing built-in config/dicts/hanzi_pinyin_base.tsv");
   }
@@ -502,7 +861,6 @@ export function buildNoticesFromModules(
     ],
   });
 
-  // Native Rust/C11 core notices
   const rustNoticesPath = join(realProjectRoot, "bin", "rust-notices.json");
   if (!existsSync(rustNoticesPath)) {
     if (requireNativeNotices) {
@@ -522,8 +880,24 @@ export function buildNoticesFromModules(
       if (!Array.isArray(nativeEntry.documents) || nativeEntry.documents.length === 0) {
         throw new Error(`Native crate "${nativeEntry.id}" has no license documents`);
       }
+      const nativeCheck = verifySubstantiveLicenseDocuments(nativeEntry.license, nativeEntry.documents, {
+        allowedLicenseRefs,
+        customRefRules,
+        allowCombinedCorpus: true,
+      });
+      if (!nativeCheck.ok) {
+        throw new Error(`Native crate "${nativeEntry.id}" failed substantive license verification: ${nativeCheck.reason}`);
+      }
     }
     entries.push(...native.entries);
+  }
+
+  const seenFinalIds = new Set();
+  for (const entry of entries) {
+    if (!entry.id || seenFinalIds.has(entry.id)) {
+      throw new Error(`Duplicate or empty notice entry ID detected in notices.json: ${JSON.stringify(entry.id)}`);
+    }
+    seenFinalIds.add(entry.id);
   }
 
   const sourceName = `keyboard-buddy-${own.version}-sources.zip`;
