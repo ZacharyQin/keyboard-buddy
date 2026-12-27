@@ -227,6 +227,8 @@ class HostContext:
                     except Exception:
                         pass
                 if was_subscribed and not self.stopping:
+                    await self.emit_soft_trigger("left", False)
+                    await self.emit_soft_trigger("right", False)
                     await self.emit_voice_state(
                         {"event": "voice_state", "phase": "idle", "sessionId": 0}
                     )

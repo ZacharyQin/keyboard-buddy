@@ -772,6 +772,10 @@ export function createKeyboardBuddyApp(
       scheduleTriggerWatchSync(true);
     }
     if (!hasAny) {
+      if (hadAny) {
+        dispatchSoftTrigger("left", false);
+        dispatchSoftTrigger("right", false);
+      }
       releaseTriggerEventScopeIfIdle();
     }
   };
