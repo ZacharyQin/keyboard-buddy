@@ -1,4 +1,4 @@
-import { kbApp } from "../effect/live.ts";
+import type { KeyboardBuddyApp } from "../effect/runtime.ts";
 import { closeScopeSync, makeCloseableScope, registerScopeFinalizer } from "../effect/services.ts";
 import { isCoreLexiconActive, isEnglishSwipeLexiconActive, isSwipeEffectivelyActive } from "../oskState.ts";
 import type { PluginState } from "../types";
@@ -6,6 +6,7 @@ import { cleanupSharedSwipeFeedback, KeyboardFeedback, type FeedbackKey } from "
 import {
   extractSwipeGeometry,
   isCompactSymbolPanelOpen,
+  subscribeCompactSymbolPanelState,
   isPinyinKeyboardLayout,
   isSensitiveInputContext,
   refreshSwipeGeometryIfMoved,
@@ -42,12 +43,18 @@ export function notifySwipeStateChanged(state?: PluginState): void {
  * - Delegates 2-cursor decoding & native LookupTable candidate rendering to Python + IBus
  */
 export class InputCoordinator {
+  private readonly app?: KeyboardBuddyApp;
   private state?: PluginState;
   private watcher?: NativeWatcher;
+  private unsubSymState?: () => void;
   private knownBindings = new Map<number, KeyboardBinding>();
   private bindings = new Map<number, BindingEntry>();
   private generation = 0;
   private disposed = false;
+
+  constructor(app?: KeyboardBuddyApp) {
+    this.app = app;
+  }
 
   setState(state?: PluginState): void {
     if (this.disposed) return;
@@ -62,6 +69,23 @@ export class InputCoordinator {
   }
 
   private startWatcher(): void {
+    if (!this.unsubSymState) {
+      this.unsubSymState = subscribeCompactSymbolPanelState((kbRoot, panel, isOpen) => {
+        if (!isOpen) return;
+        this.generation++;
+        for (const entry of this.bindings.values()) {
+          if (
+            entry.binding.root === kbRoot ||
+            entry.binding.keyboard?.m_keyboardDiv === panel ||
+            entry.binding.root === panel
+          ) {
+            entry.touch?.cancelActive("symbol panel open");
+            entry.pads?.cancelActive("symbol panel open");
+          }
+        }
+        cleanupSharedSwipeFeedback();
+      });
+    }
     this.watcher = watchKeyboards(
       binding => this.attach(binding),
       binding => this.detach(binding.id),
@@ -209,6 +233,8 @@ export class InputCoordinator {
 
   private teardown(): void {
     this.generation++;
+    this.unsubSymState?.();
+    this.unsubSymState = undefined;
     this.watcher?.stop();
     this.watcher = undefined;
     for (const entry of this.bindings.values()) this.disposeEntry(entry);
@@ -233,10 +259,19 @@ export class InputCoordinator {
   async complete(entry: BindingEntry, trace: InputTrace): Promise<void> {
     const state = this.state;
     const generation = this.generation;
-    if (!state?.swipe?.enabled || trace.status !== "completed" || this.bindings.get(entry.binding.id) !== entry) return;
+    const isSymOpenNow = () =>
+      isCompactSymbolPanelOpen(entry.binding.root, entry.binding.keyboard?.m_keyboardDiv);
+    if (
+      !state?.swipe?.enabled ||
+      trace.status !== "completed" ||
+      this.bindings.get(entry.binding.id) !== entry ||
+      isSymOpenNow()
+    ) {
+      return;
+    }
     try {
       const language = await this.detectLanguage(entry.binding);
-      if (generation !== this.generation || !language) return;
+      if (generation !== this.generation || !language || isSymOpenNow()) return;
       entry.cachedLanguage = language;
       if (language === "pinyin" && !state.enabled) return;
       if (language === "en" && (!state.swipe.enLexiconInstalled || !state.swipe.enLexiconEnabled)) return;
@@ -251,8 +286,15 @@ export class InputCoordinator {
         },
       };
       this.syncEntryGeometry(entry);
-      const result = await kbApp.runRpc((rpc) => rpc.swipeDecodeTrace(language, compactTrace, entry.geometry.keys));
-      if (generation !== this.generation || !this.state?.swipe?.enabled || !result.ok) return;
+      if (!this.app) return;
+      const result = await this.app.runRpc((rpc) => rpc.swipeDecodeTrace(language, compactTrace, entry.geometry.keys));
+      if (generation !== this.generation || isSymOpenNow()) {
+        if (result?.ok && !result.committed) {
+          void this.app.runRpc((rpc) => rpc.ibusClearComposition()).catch(() => {});
+        }
+        return;
+      }
+      if (!this.state?.swipe?.enabled || !result.ok) return;
 
       // Fallback only when IBus xkb:us::eng engine has not attached yet
       if (language === "en" && !result.committed && result.word) {

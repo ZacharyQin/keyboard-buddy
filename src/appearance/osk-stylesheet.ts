@@ -282,7 +282,7 @@ body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
   max-height: none !important;
   margin: 0 !important;
   padding: 4px 30px 6px 4px !important;
-  z-index: 4 !important;
+  z-index: 7 !important;
   flex-wrap: wrap !important;
   align-content: flex-start !important;
   overflow-x: hidden !important;
@@ -362,7 +362,7 @@ body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
   top: var(--kb-panel-pad, 5px);
   height: 0;
   pointer-events: none;
-  z-index: 6;
+  z-index: 8;
   display: none;
 }
 [data-kb-styled="1"] [data-kb-osk-panel="1"][data-kb-has-ime="1"] .kb-osk-ime-chrome {
@@ -506,6 +506,9 @@ body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
   pointer-events: auto !important;
   user-select: none !important;
   touch-action: none !important;
+}
+[data-kb-compact="1"] [data-kb-osk-panel="1"][data-kb-sym-open="1"][data-kb-ime-expanded="1"] > .kb-osk-sym-panel {
+  pointer-events: none !important;
 }
 [data-kb-compact="1"] .kb-osk-sym-row {
   display: flex !important;

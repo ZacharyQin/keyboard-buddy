@@ -395,7 +395,9 @@ async def ibus_commit_text(host: HostContext, text: str) -> dict[str, Any]:
         host.paths().ibus_socket_file,
         {"action": "commit_text", "text": text},
     )
-    output = {"ok": bool(result.get("ok", False))}
+    ok = bool(result.get("ok", False))
+    delivery = "committed" if ok else str(result.get("delivery") or "not_executed")
+    output: dict[str, Any] = {"ok": ok, "delivery": delivery}
     if result.get("error"):
         output["error"] = str(result["error"])
     return output
@@ -406,7 +408,9 @@ async def ibus_clear_composition(host: HostContext) -> dict[str, Any]:
         host.paths().ibus_socket_file,
         {"action": "clear_composition"},
     )
-    output = {"ok": bool(result.get("ok", False))}
+    ok = bool(result.get("ok", False))
+    delivery = "committed" if ok else str(result.get("delivery") or "not_executed")
+    output: dict[str, Any] = {"ok": ok, "delivery": delivery}
     if result.get("error"):
         output["error"] = str(result["error"])
     return output

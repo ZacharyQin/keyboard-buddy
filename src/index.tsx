@@ -36,7 +36,7 @@ function FullPageRoute() {
 export default definePlugin(() => {
   const pluginScope = makeCloseableScope();
 
-  const inputCoordinator = new InputCoordinator();
+  const inputCoordinator = new InputCoordinator(kbApp);
   registerInputCoordinator(inputCoordinator);
   registerScopeFinalizer(pluginScope, () => {
     registerInputCoordinator(undefined);

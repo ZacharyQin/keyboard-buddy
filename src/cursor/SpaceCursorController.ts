@@ -8,6 +8,7 @@ import {
   DEFAULT_RPAD_TOUCH,
   discoverDocuments,
   isCompactSymbolPanelOpen,
+  subscribeCompactSymbolPanelState,
   isEditableTextTarget,
   normalizePadButtonArgs,
   purgeLongPressSlots,
@@ -243,6 +244,32 @@ export class SpaceCursorController {
       if (t !== undefined) clearTimeout(t);
     };
 
+    const abortActiveSpaceScrub = () => {
+      const hadTouch = touchSpaceId !== undefined || touchSpace.isActive();
+      const hadPad = padSpaceHand !== undefined || padSpace.isActive();
+      clearTimer(touchSpaceTimer);
+      touchSpaceTimer = undefined;
+      touchSpaceId = undefined;
+      if (hadTouch) touchSpace.end();
+
+      clearTimer(padSpaceTimer);
+      padSpaceTimer = undefined;
+      padSpaceHand = undefined;
+      padSpaceEl = undefined;
+      if (hadPad) padSpace.end();
+
+      if (hadTouch || hadPad || panel.hasAttribute("data-kb-cursor-scrub")) {
+        panel.removeAttribute("data-kb-cursor-scrub");
+        releaseScrubFocusShield();
+      }
+    };
+
+    const unsubSymState = subscribeCompactSymbolPanelState((kbRoot, symPanel, isOpen) => {
+      if (isOpen && (kbRoot === binding.root || symPanel === panel || symPanel === binding.root)) {
+        abortActiveSpaceScrub();
+      }
+    });
+
     const onTouchStart = (ev: TouchEvent) => {
       if (this.disposed || !this.enabled || ev.changedTouches.length !== 1 || isCompactSymbolPanelOpen(binding.root, panel)) return;
       const touch = ev.changedTouches[0];
@@ -266,6 +293,10 @@ export class SpaceCursorController {
 
     const onTouchMove = (ev: TouchEvent) => {
       if (touchSpaceId === undefined) return;
+      if (isCompactSymbolPanelOpen(binding.root, panel)) {
+        abortActiveSpaceScrub();
+        return;
+      }
       for (let i = 0; i < ev.changedTouches.length; i++) {
         const t = ev.changedTouches[i];
         if (t.identifier !== touchSpaceId) continue;
@@ -360,6 +391,10 @@ export class SpaceCursorController {
             if (!hand) return;
             lastPadAnalog[hand] = { x: rx, y: ry };
             if (padSpaceHand === hand && padSpace.isActive()) {
+              if (isCompactSymbolPanelOpen(binding.root, panel)) {
+                abortActiveSpaceScrub();
+                return;
+              }
               const panelWidth = Math.max(320, panel.getBoundingClientRect().width || 640);
               const res = padSpace.move(rx * panelWidth * 0.5, ry * 120, performance.now());
               if (res.newlyLatched) {
@@ -401,6 +436,7 @@ export class SpaceCursorController {
     }
 
     const cleanup = () => {
+      unsubSymState();
       clearTimer(touchSpaceTimer);
       clearTimer(padSpaceTimer);
       panel.removeAttribute("data-kb-cursor-scrub");

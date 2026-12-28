@@ -251,3 +251,34 @@ export function isCompactSymbolPanelOpen(rootOrPanel: unknown, secondaryPanel?: 
   }
   return false;
 }
+
+export type CompactSymbolPanelStateListener = (
+  kbRoot: HTMLElement,
+  panel: HTMLElement,
+  isOpen: boolean,
+) => void;
+
+const compactSymStateListeners = new Set<CompactSymbolPanelStateListener>();
+
+export function subscribeCompactSymbolPanelState(
+  listener: CompactSymbolPanelStateListener,
+): () => void {
+  compactSymStateListeners.add(listener);
+  return () => {
+    compactSymStateListeners.delete(listener);
+  };
+}
+
+export function notifyCompactSymbolPanelState(
+  kbRoot: HTMLElement,
+  panel: HTMLElement,
+  isOpen: boolean,
+): void {
+  for (const fn of Array.from(compactSymStateListeners)) {
+    try {
+      fn(kbRoot, panel, isOpen);
+    } catch {
+      /* isolate subscriber */
+    }
+  }
+}

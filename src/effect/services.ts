@@ -84,8 +84,13 @@ export interface KbRpcService {
     schemaId?: string,
   ) => Effect.Effect<SwipeDecodeResult, KbRpcError>;
   readonly swipeInjectPinyin: (pinyin: string) => Effect.Effect<SwipeInjectResult, KbRpcError>;
-  readonly ibusCommitText: (text: string) => Effect.Effect<{ ok: boolean; error?: string }, KbRpcError>;
-  readonly ibusClearComposition: () => Effect.Effect<{ ok: boolean; error?: string }, KbRpcError>;
+  readonly ibusCommitText: (
+    text: string,
+  ) => Effect.Effect<{ ok: boolean; delivery?: "committed" | "not_executed" | "unknown_after_send"; error?: string }, KbRpcError>;
+  readonly ibusClearComposition: () => Effect.Effect<
+    { ok: boolean; delivery?: "committed" | "not_executed" | "unknown_after_send"; error?: string },
+    KbRpcError
+  >;
   readonly setAppearanceConfig: (patch: Partial<AppearanceConfig>) => Effect.Effect<PluginState, KbRpcError>;
   readonly importKeyboardWallpaper: (sourcePath: string) => Effect.Effect<PluginState, KbRpcError>;
   readonly removeKeyboardWallpaper: (wallpaperId: string) => Effect.Effect<PluginState, KbRpcError>;

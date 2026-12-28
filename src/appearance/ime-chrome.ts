@@ -1,6 +1,26 @@
 import type { AppearanceConfig } from "../types.ts";
 import { nowMs, stampKeyboardStructure, toggleAttr } from "./dom-stamper.ts";
 
+export function collapseOskImeExpanded(panel: HTMLElement | undefined): void {
+  if (!panel) return;
+  toggleAttr(panel, "data-kb-ime-expanded", false);
+  const btn =
+    typeof panel.querySelector === "function"
+      ? panel.querySelector<HTMLElement>(".kb-osk-ime-expand-btn")
+      : null;
+  if (btn) {
+    toggleAttr(btn, "data-kb-expanded", false);
+  }
+  const imeRow =
+    typeof panel.querySelector === "function"
+      ? panel.querySelector<HTMLElement>(".Row_IME")
+      : null;
+  if (imeRow) {
+    imeRow.scrollLeft = 0;
+    imeRow.scrollTop = 0;
+  }
+}
+
 export function measureOskImeExtraHeight(panel: HTMLElement, cfg: AppearanceConfig): number {
     const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
     if (!imeRow) return 0;
@@ -128,8 +148,7 @@ export function mountOskImeChrome(doc: Document, panel: HTMLElement, imeCleanups
         const cell = target?.closest?.('[data-kb-ime-cell="1"]');
         if (cell && panel.contains(cell)) {
           queueMicrotask(() => {
-            toggleAttr(panel, "data-kb-ime-expanded", false);
-            toggleAttr(btn, "data-kb-expanded", false);
+            collapseOskImeExpanded(panel);
           });
         }
       }
@@ -140,8 +159,7 @@ export function mountOskImeChrome(doc: Document, panel: HTMLElement, imeCleanups
         const cell = target?.closest?.('[data-kb-ime-cell="1"]');
         if (cell && panel.contains(cell)) {
           queueMicrotask(() => {
-            toggleAttr(panel, "data-kb-ime-expanded", false);
-            toggleAttr(btn, "data-kb-expanded", false);
+            collapseOskImeExpanded(panel);
           });
         }
       }

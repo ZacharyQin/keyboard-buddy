@@ -7,6 +7,12 @@ export function bindAppearanceRuntimeApp(app: KeyboardBuddyApp | undefined): voi
   activeAppearanceApp = app;
 }
 
+export function unbindAppearanceRuntimeApp(expected?: KeyboardBuddyApp): void {
+  if (!expected || activeAppearanceApp === expected) {
+    activeAppearanceApp = undefined;
+  }
+}
+
 export function getAppearanceRuntimeApp(): KeyboardBuddyApp | undefined {
   return activeAppearanceApp;
 }
@@ -23,8 +29,12 @@ export function syncSoftTriggerThreshold(thresholdPct: number): void {
   activeAppearanceApp?.syncSoftTriggerThreshold(thresholdPct);
 }
 
-export function teardownSoftTriggerBridge(): void {
-  if (activeAppearanceApp) {
-    void activeAppearanceApp.teardownSoftTrigger();
+export function teardownSoftTriggerBridge(clearBinding = false): void {
+  const app = activeAppearanceApp;
+  if (clearBinding) {
+    activeAppearanceApp = undefined;
+  }
+  if (app) {
+    void app.teardownSoftTrigger();
   }
 }

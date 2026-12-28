@@ -663,7 +663,7 @@ export function SimulatedOskPreview({
 
   const theme = useMemo(() => resolveOskTheme(effCfg), [effCfg]);
   const effFloating = Boolean(cfg.enabled && effCfg.floating);
-  const effCompact = Boolean(cfg.enabled && effCfg.compactLayout && (effFloating || !pureStock));
+  const effCompact = Boolean(effFloating && effCfg.compactLayout);
   useEffect(() => {
     if (!effCompact && simSymPage !== null) {
       setSimSymPage(null);
@@ -1150,22 +1150,65 @@ export function SimulatedOskPreview({
   const handleSingleKeyTap = (k: string) => {
     if (!k) return;
     if (k === "CompactSym123") {
-      simAsync.cancelTapPinyin();
-      const pending = stagedWord || (simLang === "zh" && tapPinyin ? simCands[0] || tapPinyin : "");
-      if (pending) {
-        setTypedText((prev) => appendCommittedWord(prev, pending));
+      if (swipeSessionRef.current) {
+        swipeSessionRef.current.feedback?.finish("canceled");
+        swipeSessionRef.current = null;
       }
-      clearActiveIme();
-      setShifted(false);
+      setImeExpanded(false);
+      if (shifted) setShifted(false);
       setSimSymPage("123");
       return;
     }
     if (k === "CompactSymMore") {
+      setImeExpanded(false);
       setSimSymPage("sym2");
       return;
     }
     if (k === "CompactSymABC") {
+      setImeExpanded(false);
       setSimSymPage(null);
+      return;
+    }
+    // 1:1 parity with Real OSK Compact Symbol Panel: browsing ?123 <-> #+= <-> ABC is non-destructive,
+    // while actual input actions on the symbol panel deterministically clear uncommitted preedit first!
+    if (simSymPage !== null) {
+      if (k === "Close") {
+        setImeExpanded(false);
+        setSimSymPage(null);
+        return;
+      }
+      if (k === "Paste" || k === "Tab" || k === "Sym") {
+        return;
+      }
+      if (stagedWord || tapPinyin || simPreedit || simCands.length > 0) {
+        simAsync.cancelTapPinyin();
+        clearActiveIme();
+      } else if (imeExpanded) {
+        setImeExpanded(false);
+      }
+      if (k === "Backspace") {
+        setTypedText((prev) => Array.from(prev).slice(0, -1).join(""));
+        return;
+      }
+      if (k === " ") {
+        setTypedText((prev) => `${prev} `.slice(-36));
+        return;
+      }
+      if (k === "Enter") {
+        return;
+      }
+      if (k === "Left" || k === "Right") {
+        const inputEl = hudInputWrapRef.current?.querySelector<HTMLInputElement>("input");
+        if (inputEl) {
+          applyClampedDomCursorStep(inputEl, k === "Left" ? -1 : 1, false);
+        }
+        return;
+      }
+      const keyDef = rows.flat().find((item) => item.id === k);
+      const outGlyph = keyDef?.symValue ?? keyDef?.label ?? k;
+      if (outGlyph.length >= 1) {
+        setTypedText((prev) => (prev + outGlyph).slice(-36));
+      }
       return;
     }
     if (k === "Globe") {

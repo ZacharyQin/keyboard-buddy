@@ -388,6 +388,9 @@ export function stampKeyButton(btn: HTMLElement, rowIdxHint = -1, spOpts?: Shuan
 
 export function stampImeRow(imeRow: HTMLElement): { auxText: string; candCount: number } {
   toggleAttr(imeRow, "data-kb-ime-row", true);
+  if (String(imeRow.className || "").includes("Unavailable")) {
+    return { auxText: "", candCount: 0 };
+  }
   let auxText = "";
   let candCount = 0;
   const kids = Array.from(imeRow.children) as HTMLElement[];

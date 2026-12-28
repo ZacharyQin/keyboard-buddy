@@ -13,6 +13,17 @@ const NON_TEXT_INPUT_TYPES = new Set([
   "submit",
 ]);
 
+export function isReadOnlyTextTarget(el: unknown): boolean {
+  const rec = asRecord(el);
+  if (!rec) return false;
+  if (rec.readOnly === true) return true;
+  if (typeof rec.hasAttribute === "function" && rec.hasAttribute("readonly")) {
+    const v = String(rec.getAttribute?.("readonly") ?? "").trim().toLowerCase();
+    return v !== "false";
+  }
+  return false;
+}
+
 export function isEditableTextTarget(el: unknown): boolean {
   const rec = asRecord(el);
   if (!rec) return false;
@@ -31,6 +42,12 @@ export function isEditableTextTarget(el: unknown): boolean {
     return attr !== "false";
   }
   return false;
+}
+
+export function isWritableEditableTextTarget(el: unknown): boolean {
+  if (!isEditableTextTarget(el) || isReadOnlyTextTarget(el)) return false;
+  const rec = asRecord(el);
+  return rec?.isConnected !== false;
 }
 
 function unwrapDeepActiveElement(doc: Document | undefined | null): Element | undefined {
@@ -244,7 +261,7 @@ export function applyDomDeltaEdit(
   backspaces: number,
   insertText: string,
 ): "handled" | "unhandled" {
-  if (!isEditableTextTarget(el)) return "unhandled";
+  if (!isWritableEditableTextTarget(el)) return "unhandled";
   const rec = asRecord(el)!;
   const tag = String(rec.nodeName ?? rec.tagName ?? "").toUpperCase();
   const bs = Math.max(0, Math.trunc(backspaces));
@@ -278,17 +295,25 @@ export function applyDomDeltaEdit(
     return "handled";
   }
 
-  // ContentEditable fallback via ownerDocument.execCommand
+  // ContentEditable fallback via ownerDocument.execCommand (honoring real boolean return value)
   try {
     const doc = asRecord(rec.ownerDocument);
     if (doc && typeof doc.execCommand === "function") {
+      if (bs === 0 && insertText.length === 0) return "unhandled";
+      let anySucceeded = false;
       for (let i = 0; i < bs; i++) {
-        doc.execCommand("delete", false);
+        if (doc.execCommand("delete", false) !== true) {
+          return anySucceeded ? "handled" : "unhandled";
+        }
+        anySucceeded = true;
       }
       if (insertText.length > 0) {
-        doc.execCommand("insertText", false, insertText);
+        if (doc.execCommand("insertText", false, insertText) !== true) {
+          return "unhandled";
+        }
+        anySucceeded = true;
       }
-      return "handled";
+      return anySucceeded ? "handled" : "unhandled";
     }
   } catch {
     /* unhandled */
@@ -297,7 +322,7 @@ export function applyDomDeltaEdit(
 }
 
 export function applyDomForwardDelete(el: unknown, count = 1): "handled" | "unhandled" {
-  if (!isEditableTextTarget(el)) return "unhandled";
+  if (!isWritableEditableTextTarget(el)) return "unhandled";
   const rec = asRecord(el)!;
   const tag = String(rec.nodeName ?? rec.tagName ?? "").toUpperCase();
   const n = Math.max(1, Math.min(32, Math.trunc(count)));
@@ -332,10 +357,14 @@ export function applyDomForwardDelete(el: unknown, count = 1): "handled" | "unha
   try {
     const doc = asRecord(rec.ownerDocument);
     if (doc && typeof doc.execCommand === "function") {
+      let anySucceeded = false;
       for (let i = 0; i < n; i++) {
-        doc.execCommand("forwardDelete", false);
+        if (doc.execCommand("forwardDelete", false) !== true) {
+          return anySucceeded ? "handled" : "unhandled";
+        }
+        anySucceeded = true;
       }
-      return "handled";
+      return anySucceeded ? "handled" : "unhandled";
     }
   } catch {
     /* ignore */

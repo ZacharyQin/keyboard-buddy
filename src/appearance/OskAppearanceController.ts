@@ -63,6 +63,7 @@ import {
   subscribeSoftTrigger,
   syncSoftTriggerThreshold,
   teardownSoftTriggerBridge,
+  unbindAppearanceRuntimeApp,
 } from "./softTriggerBridge.ts";
 import {
   computeFloatingPlacement,
@@ -945,14 +946,16 @@ export class OskAppearanceController {
       // Prevent dedicated OSK shortcut buttons (X=Backspace, Y=Space, L1/R1=IME page when candidates exist)
       // from leaking into the background Steam Search / Library NavTree while the floating keyboard is visible!
       const onDocVgpCapture = (ev: Event) => {
+        const symCtrl = this.symPanels.get(panel);
+        if (symCtrl?.handleDocVgpEvent(ev)) {
+          return;
+        }
         if (!isKeyboardCurrentlyShowing()) return;
         const target = ev.target as Node | null;
         if (target && panel.contains(target)) return;
         const detail = asRec((ev as CustomEvent).detail);
         const b = Number(detail?.button);
-        const symOpenHere = Boolean(this.symPanels.get(panel)?.isOpen());
         if (
-          symOpenHere ||
           b === PAD_BTN_SECONDARY ||
           b === PAD_BTN_OPTIONS ||
           ((b === PAD_BTN_BUMPER_LEFT || b === PAD_BTN_BUMPER_RIGHT) && hasActiveImeCandidates())
@@ -1004,7 +1007,11 @@ export class OskAppearanceController {
           //    - L1/R1 (5/6): Candidate Page Up / Down when .Row_IME has candidates!
           if (!curNav?.BIsEnabled?.()) {
             const symCtrl = this.symPanels.get(panel);
-            if (symCtrl && isKeyboardCurrentlyShowing() && symCtrl.handleGamepadButton(btn, isDown, isRepeat)) {
+            if (
+              symCtrl &&
+              (isKeyboardCurrentlyShowing() || !isDown) &&
+              symCtrl.handleGamepadButton(btn, isDown, isRepeat)
+            ) {
               return;
             }
             if (btn === PAD_BTN_SECONDARY) {
@@ -1872,10 +1879,31 @@ export class OskAppearanceController {
             doc,
             vkm: liveVkm,
             kbNode: liveKb,
-            clearComposition: () => (this.app ?? getAppearanceRuntimeApp())?.runRpc((rpc) => rpc.ibusClearComposition()),
-            commitViaIbus: (text: string) => {
+            clearComposition: async () => {
               const liveApp = this.app ?? getAppearanceRuntimeApp();
-              return liveApp ? liveApp.runRpc((rpc) => rpc.ibusCommitText(text)) : { ok: false };
+              if (!liveApp) return { ok: false, delivery: "not_executed" as const };
+              try {
+                return await liveApp.runRpc((rpc) => rpc.ibusClearComposition());
+              } catch (err) {
+                return {
+                  ok: false,
+                  delivery: "unknown_after_send" as const,
+                  error: err instanceof Error ? err.message : String(err),
+                };
+              }
+            },
+            commitViaIbus: async (text: string) => {
+              const liveApp = this.app ?? getAppearanceRuntimeApp();
+              if (!liveApp) return { ok: false, delivery: "not_executed" as const };
+              try {
+                return await liveApp.runRpc((rpc) => rpc.ibusCommitText(text));
+              } catch (err) {
+                return {
+                  ok: false,
+                  delivery: "unknown_after_send" as const,
+                  error: err instanceof Error ? err.message : String(err),
+                };
+              }
             },
             getSteamInput: () =>
               win?.SteamClient?.Input ??
@@ -2908,7 +2936,7 @@ export class OskAppearanceController {
       const isDesktopOverlay = Boolean(instance?.IsDesktopOverlayWindow?.());
       const styleActive = Boolean(this.stateReady && this.cfg.enabled && !pureStock);
       const floatingHere = Boolean(styleActive && this.cfg.floating && !isStandalone && !isDesktopOverlay);
-      const compactHere = Boolean(styleActive && this.cfg.compactLayout && !isStandalone && !isDesktopOverlay);
+      const compactHere = Boolean(floatingHere && this.cfg.compactLayout);
       const passiveFocusHere = Boolean(floatingHere && this.cfg.passiveTouchFocus);
 
       this.ensureDocStyle(doc, styleActive || this.shuangpinHintsActive);
@@ -3155,7 +3183,8 @@ export class OskAppearanceController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    teardownSoftTriggerBridge();
+    teardownSoftTriggerBridge(false);
+    unbindAppearanceRuntimeApp(this.app);
     if (this.scanTimer !== undefined) clearInterval(this.scanTimer);
     if (this.saveTimer !== undefined) clearTimeout(this.saveTimer);
 
