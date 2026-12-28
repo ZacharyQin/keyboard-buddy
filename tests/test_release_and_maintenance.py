@@ -1069,17 +1069,17 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         self.assertEqual(mock_ipc.await_count, 0, "Must NOT start loopback server when host lacks native installer")
 
                     # 2) H-06: Unified pre-download & pre-extraction peak disk budget for voice-zh-offline
-                    #    (size = 385,382,813 B, unpackedSize = 488,626,535 B, margin = 33,554,432 B)
+                    #    (size = 402,622,227 B, unpackedSize = 488,999,740 B, margin = 33,554,432 B)
                     voice_manifest = load_bundles_manifest(REPO_ROOT)["bundles"]["voice-zh-offline"]
                     arch_sz = int(voice_manifest["size"])
                     unpacked_sz = int(voice_manifest["unpackedSize"])
                     self.assertEqual(
                         compute_install_space_needed(arch_sz, unpacked_sz, archive_already_on_disk=False),
-                        907_563_780,
+                        925_176_399,
                     )
                     self.assertEqual(
                         compute_install_space_needed(arch_sz, unpacked_sz, archive_already_on_disk=True),
-                        522_180_967,
+                        522_554_172,
                     )
 
                     # 2a) At 800 MiB free (even with a corrupt unverified file in cache_dir!),

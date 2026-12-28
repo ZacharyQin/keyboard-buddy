@@ -121,7 +121,9 @@ export function LicensesPage({
   const liftRescueAboveKeyboard = (behavior: ScrollBehavior = "smooth") => {
     const box = rescueBoxRef.current;
     const scroller = (box?.closest(".kb-content") ??
-      document.querySelector(".kb-fullpage .kb-content")) as HTMLElement | null;
+      (typeof document !== "undefined" && typeof document.querySelector === "function"
+        ? document.querySelector(".kb-fullpage .kb-content")
+        : null)) as HTMLElement | null;
     if (!box || !scroller) return;
     const boxRect = box.getBoundingClientRect();
     const scrollerRect = scroller.getBoundingClientRect();
@@ -162,7 +164,9 @@ export function LicensesPage({
   useEffect(() => {
     const box = rescueBoxRef.current;
     const scroller = (box?.closest(".kb-content") ??
-      (typeof document !== "undefined" ? document.querySelector(".kb-fullpage .kb-content") : null)) as HTMLElement | null;
+      (typeof document !== "undefined" && typeof document.querySelector === "function"
+        ? document.querySelector(".kb-fullpage .kb-content")
+        : null)) as HTMLElement | null;
     if (!showRescue) {
       clearLiftTimers();
       scroller?.classList.remove("kb-rescue-kb-lift");
