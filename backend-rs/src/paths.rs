@@ -230,6 +230,33 @@ pub fn load_state(paths: &KBPaths) -> Map<String, Value> {
     base
 }
 
+pub fn with_state_flock<T, F: FnOnce() -> Result<T, String>>(paths: &KBPaths, f: F) -> Result<T, String> {
+    use std::os::unix::io::AsRawFd;
+    fs::create_dir_all(&paths.data_dir).map_err(|e| format!("Failed creating data_dir: {e}"))?;
+    let lock_path = paths.data_dir.join(".state.lock");
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err("Refusing to open symlinked .state.lock".to_string());
+    }
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("Failed opening .state.lock: {e}"))?;
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err("Failed acquiring flock on .state.lock".to_string());
+    }
+    let out = f();
+    unsafe {
+        let _ = libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+    }
+    out
+}
+
+
 fn random_tmp_suffix() -> String {
     let mut bytes = [0u8; 16];
     if let Ok(mut f) = fs::File::open("/dev/urandom")
@@ -542,6 +569,15 @@ pub fn atomic_write_bytes(path: &Path, payload: &[u8], mode: u32) -> std::io::Re
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "Refusing to write into symlinked parent directory",
+        ));
+    }
+    if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing atomic_write_bytes onto symlinked target file",
         ));
     }
     fs::create_dir_all(parent)?;

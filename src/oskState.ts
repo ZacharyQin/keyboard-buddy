@@ -143,7 +143,7 @@ export function resolveVoiceMode(state?: PluginState | null): VoiceModeId {
   const offlineInstalled = Boolean(voice?.offlineInstalled ?? offlineBundle?.installed);
   if (voice?.mode === "online") return "online";
   if (voice?.mode === "local") return "local";
-  return offlineInstalled || !voice?.hasApiKey ? "local" : "online";
+  return offlineInstalled || !isOnlineVoiceConfigured(state) ? "local" : "online";
 }
 
 /** True iff online ASR has either an API key or a non-default custom/self-hosted endpoint URL. */
@@ -198,25 +198,101 @@ export type UninstallableAssetId =
   | "rime-core"
   | "rime-runtime-only";
 
+export type AssetCascadeMessageKey =
+  | "storageAssetVoiceCascadePause"
+  | "storageAssetVoiceCascadeOnlineReady"
+  | "storageAssetVoiceCascadeKeepOnline"
+  | "storageAssetCtcCascadeFallback"
+  | "storageAssetEnSwipeCascadeDisableAll"
+  | "storageAssetEnSwipeCascadeKeepZh"
+  | "storageAssetRimeCoreCascadeBase"
+  | "storageAssetRimeCoreCascadeCtcOff"
+  | "storageAssetRimeCoreCascadeSwipeOff"
+  | "storageAssetRimeCoreCascadeKeepEnSwipe"
+  | "storageAssetRimeCoreCascadeEnSwipeReady"
+  | "storageAssetRimeCoreRemoveIbusFullFallback"
+  | "storageAssetRimeCoreRemoveIbusKeepEn"
+  | "storageAssetRimeRuntimeOnlyCascadeBase"
+  | "storageRepoPrimaryCascadeBase";
+
 export interface AssetUninstallPlan {
   readonly assetId: UninstallableAssetId;
   readonly installed: boolean;
-  readonly cascadeKeys: readonly (
-    | "storageAssetVoiceCascadePause"
-    | "storageAssetVoiceCascadeOnlineReady"
-    | "storageAssetVoiceCascadeKeepOnline"
-    | "storageAssetCtcCascadeFallback"
-    | "storageAssetEnSwipeCascadeDisableAll"
-    | "storageAssetEnSwipeCascadeKeepZh"
-    | "storageAssetRimeCoreCascadeBase"
-    | "storageAssetRimeCoreCascadeCtcOff"
-    | "storageAssetRimeCoreCascadeSwipeOff"
-    | "storageAssetRimeCoreCascadeKeepEnSwipe"
-    | "storageAssetRimeRuntimeOnlyCascadeBase"
-  )[];
+  readonly hasResidue: boolean;
+  readonly effectivelyActive: boolean;
+  readonly displayBytes: number;
+  readonly cascadeKeys: readonly AssetCascadeMessageKey[];
 }
 
-/** Computes whether an uninstallable heavy asset is installed and the exact localized cascade keys shown in confirmDestructive. */
+const UNPACKED_FALLBACK_BYTES: Record<string, number> = {
+  "voice-zh-offline": 488626535,
+  "swipe-ctc-encoder": 4210688,
+  "swipe-en-lexicon": 244736,
+};
+
+function resolveBundleDisplayBytes(
+  bundle: { diskBytes?: number; unpackedSize?: number } | undefined,
+  installed: boolean,
+  hasResidue: boolean,
+  fallbackId: string,
+): number {
+  if (typeof bundle?.diskBytes === "number" && bundle.diskBytes > 0) {
+    return bundle.diskBytes;
+  }
+  // Empty incomplete residue directory (0 bytes on disk) MUST report 0, never full unpacked bundle size!
+  if (hasResidue && !installed) {
+    return 0;
+  }
+  if (installed) {
+    if (typeof bundle?.unpackedSize === "number" && bundle.unpackedSize > 0) {
+      return bundle.unpackedSize;
+    }
+    return UNPACKED_FALLBACK_BYTES[fallbackId] || 0;
+  }
+  return 0;
+}
+
+function buildRimeSharedTailKeys(state: PluginState | null | undefined): {
+  ctcPrefOn: boolean;
+  swipeTailKey: AssetCascadeMessageKey;
+  ibusLineKey: AssetCascadeMessageKey;
+} {
+  const ctcBundle = (state?.bundles || []).find((b) => b.id === "swipe-ctc-encoder");
+  const ctcPrefOn = Boolean(
+    (ctcBundle?.installed ?? state?.swipe?.ctcEncoderInstalled) &&
+      (ctcBundle?.enabled ?? state?.swipe?.ctcEncoderEnabled),
+  );
+  const enLexActive = isEnglishSwipeLexiconActive(state);
+  const swipePrefOn = Boolean(state?.swipe?.enabled);
+  const enSwipeRunning = enLexActive && swipePrefOn;
+
+  const swipeTailKey: AssetCascadeMessageKey = !enLexActive
+    ? "storageAssetRimeCoreCascadeSwipeOff"
+    : enSwipeRunning
+      ? "storageAssetRimeCoreCascadeKeepEnSwipe"
+      : "storageAssetRimeCoreCascadeEnSwipeReady";
+
+  const ibusLineKey: AssetCascadeMessageKey = enSwipeRunning
+    ? "storageAssetRimeCoreRemoveIbusKeepEn"
+    : "storageAssetRimeCoreRemoveIbusFullFallback";
+
+  return { ctcPrefOn, swipeTailKey, ibusLineKey };
+}
+
+/** Dedicated cascade plan when uninstalling the currently selected primary Rime schema repository. */
+export function computePrimaryRepoUninstallCascadeKeys(
+  state: PluginState | null | undefined,
+): readonly AssetCascadeMessageKey[] {
+  const { ctcPrefOn, swipeTailKey, ibusLineKey } = buildRimeSharedTailKeys(state);
+  return [
+    "storageRepoPrimaryCascadeBase",
+    ...(ctcPrefOn ? (["storageAssetRimeCoreCascadeCtcOff"] as const) : []),
+    swipeTailKey,
+    ibusLineKey,
+  ];
+}
+
+/** Computes install/residue state, accurate local disk size, active highlight, and localized cascade keys for confirmDestructive. */
 export function computeAssetUninstallPlan(
   state: PluginState | null | undefined,
   assetId: UninstallableAssetId,
@@ -228,67 +304,93 @@ export function computeAssetUninstallPlan(
 
   if (assetId === "voice-zh-offline") {
     const installed = Boolean(state?.voice?.offlineInstalled ?? voiceBundle?.installed);
+    const hasResidue = Boolean(!installed && voiceBundle?.hasResidue);
     const mode = resolveVoiceMode(state);
     const onlineReady = isOnlineVoiceConfigured(state);
-    const key =
+    const effectivelyActive = Boolean(mode === "local" && isVoiceEffectivelyActive(state));
+    const displayBytes = resolveBundleDisplayBytes(voiceBundle, installed, hasResidue, "voice-zh-offline");
+    const key: AssetCascadeMessageKey =
       mode === "local"
         ? onlineReady
           ? "storageAssetVoiceCascadeOnlineReady"
           : "storageAssetVoiceCascadePause"
         : "storageAssetVoiceCascadeKeepOnline";
-    return { assetId, installed, cascadeKeys: [key] };
+    return { assetId, installed, hasResidue, effectivelyActive, displayBytes, cascadeKeys: [key] };
   }
 
   if (assetId === "swipe-ctc-encoder") {
     const installed = Boolean(ctcBundle?.installed ?? state?.swipe?.ctcEncoderInstalled);
+    const hasResidue = Boolean(!installed && ctcBundle?.hasResidue);
+    const effectivelyActive = isSwipeCtcEffectivelyActive(state);
+    const displayBytes = resolveBundleDisplayBytes(ctcBundle, installed, hasResidue, "swipe-ctc-encoder");
     return {
       assetId,
       installed,
+      hasResidue,
+      effectivelyActive,
+      displayBytes,
       cascadeKeys: ["storageAssetCtcCascadeFallback"],
     };
   }
 
   if (assetId === "swipe-en-lexicon") {
     const installed = Boolean(enBundle?.installed ?? state?.swipe?.enLexiconInstalled);
+    const hasResidue = Boolean(!installed && enBundle?.hasResidue);
+    const effectivelyActive = isEnglishSwipeLexiconActive(state);
     const rimeActive = isCoreLexiconActive(state);
+    const displayBytes = resolveBundleDisplayBytes(enBundle, installed, hasResidue, "swipe-en-lexicon");
     return {
       assetId,
       installed,
+      hasResidue,
+      effectivelyActive,
+      displayBytes,
       cascadeKeys: [
         rimeActive ? "storageAssetEnSwipeCascadeKeepZh" : "storageAssetEnSwipeCascadeDisableAll",
       ],
     };
   }
 
-  const ctcPrefOn = Boolean(
-    (ctcBundle?.installed ?? state?.swipe?.ctcEncoderInstalled) &&
-      (ctcBundle?.enabled ?? state?.swipe?.ctcEncoderEnabled),
-  );
+  const { ctcPrefOn, swipeTailKey, ibusLineKey } = buildRimeSharedTailKeys(state);
 
   if (assetId === "rime-runtime-only") {
     const installed = Boolean(state?.runtime?.installed);
-    const enActive = isEnglishSwipeLexiconActive(state);
+    const hasResidue = Boolean(!installed && state?.runtime?.hasResidue);
+    const displayBytes = state?.runtime?.diskBytes || 0;
     return {
       assetId,
       installed,
+      hasResidue,
+      effectivelyActive: isCoreLexiconActive(state),
+      displayBytes,
       cascadeKeys: [
         "storageAssetRimeRuntimeOnlyCascadeBase",
         ...(ctcPrefOn ? (["storageAssetRimeCoreCascadeCtcOff"] as const) : []),
-        enActive ? "storageAssetRimeCoreCascadeKeepEnSwipe" : "storageAssetRimeCoreCascadeSwipeOff",
+        swipeTailKey,
+        ibusLineKey,
       ],
     };
   }
 
-  const anyRepoInstalled = Boolean(state?.repositories?.some((r) => r.installed));
+  const repos = state?.repositories || [];
+  const anyRepoInstalled = repos.some((r) => r.installed);
+  const anyRepoResidue = repos.some((r) => r.hasResidue);
   const installed = Boolean(state?.runtime?.installed || anyRepoInstalled || state?.deployed);
-  const enActive = isEnglishSwipeLexiconActive(state);
+  const hasResidue = Boolean(!installed && (state?.runtime?.hasResidue || anyRepoResidue));
+  const repoBytes = repos.reduce((acc, r) => acc + (r.diskBytes || 0), 0);
+  const displayBytes = (state?.runtime?.diskBytes || 0) + repoBytes;
+
   return {
     assetId: "rime-core",
     installed,
+    hasResidue,
+    effectivelyActive: isCoreLexiconActive(state),
+    displayBytes,
     cascadeKeys: [
       "storageAssetRimeCoreCascadeBase",
       ...(ctcPrefOn ? (["storageAssetRimeCoreCascadeCtcOff"] as const) : []),
-      enActive ? "storageAssetRimeCoreCascadeKeepEnSwipe" : "storageAssetRimeCoreCascadeSwipeOff",
+      swipeTailKey,
+      ibusLineKey,
     ],
   };
 }

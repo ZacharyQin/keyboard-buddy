@@ -27,7 +27,7 @@ import {
   importKeyboardWallpaper,
   removeKeyboardWallpaper,
 } from "../backend.ts";
-import { ActionButton, FocusGrid, KbSliderTile, LockableFocusable, LockedSection, SegmentedSwitch } from "../components";
+import { ActionButton, confirmDestructive, FocusGrid, KbSliderTile, LockableFocusable, LockedSection, SegmentedSwitch } from "../components";
 import { t } from "../i18n";
 import { formatBytes, resolveAppearanceLocks } from "../oskState";
 import type {
@@ -564,7 +564,16 @@ export function AppearancePage({
                       const isCurrent = wp.id === draftCfg.wallpaperId;
                       const toggleWp = () => patchLive({ wallpaperId: isCurrent ? "" : wp.id }, true);
                       const deleteWp = () =>
-                        void runAction(() => removeKeyboardWallpaper(wp.id));
+                        confirmDestructive({
+                          title: t("storageWallpaperRemoveTitle"),
+                          description: t("storageWallpaperRemoveDescFmt", { name: wp.name }),
+                          cascadeItems: [
+                            t(isCurrent ? "storageWallpaperCascadeActive" : "storageWallpaperCascadeInactive"),
+                          ],
+                          okText: t("commonDelete"),
+                          cancelText: t("commonCancel"),
+                          onConfirm: () => void runAction(() => removeKeyboardWallpaper(wp.id)),
+                        });
                       return (
                         <div key={wp.id} className={`kb-wp-pill${isCurrent ? " active" : ""}`}>
                           {locks.masterLocked ? (

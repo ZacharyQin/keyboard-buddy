@@ -492,10 +492,20 @@ export function KbConfirmDialog({
 }: ConfirmDestructiveOptions & {
   closeModal?: () => void;
 }) {
-  const dismiss = () => closeModal?.();
-  const accept = () => {
-    onConfirm();
+  const closedRef = useRef(false);
+  const dismiss = () => {
+    if (closedRef.current) return;
+    closedRef.current = true;
     closeModal?.();
+  };
+  const accept = () => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    try {
+      onConfirm();
+    } finally {
+      closeModal?.();
+    }
   };
   const validCascades = (cascadeItems || []).filter((item) => Boolean(item && item.trim()));
   return (
@@ -510,20 +520,22 @@ export function KbConfirmDialog({
       <div className="kb-modal-card" role="alertdialog" aria-label={title}>
         <span className="kb-modal-badge">{t("appName")}</span>
         <div className="kb-modal-title">{title}</div>
-        <div className="kb-modal-desc">{description}</div>
-        {validCascades.length > 0 && (
-          <div className="kb-modal-cascade-box">
-            <div className="kb-modal-cascade-head">{t("confirmCascadeHeader")}</div>
-            <ul className="kb-modal-cascade-list">
-              {validCascades.map((line) => (
-                <li className="kb-modal-cascade-item" key={line}>
-                  <span className="kb-modal-cascade-dot" aria-hidden="true" />
-                  <span>{line}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
+        <div className="kb-modal-scroll-body">
+          <div className="kb-modal-desc">{description}</div>
+          {validCascades.length > 0 && (
+            <div className="kb-modal-cascade-box">
+              <div className="kb-modal-cascade-head">{t("confirmCascadeHeader")}</div>
+              <ul className="kb-modal-cascade-list">
+                {validCascades.map((line) => (
+                  <li className="kb-modal-cascade-item" key={line}>
+                    <span className="kb-modal-cascade-dot" aria-hidden="true" />
+                    <span>{line}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
         <Focusable
           className="kb-modal-actions"
           flow-children="row"

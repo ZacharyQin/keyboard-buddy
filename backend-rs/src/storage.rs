@@ -541,7 +541,7 @@ pub fn clear_storage_category(paths: &KBPaths, category: &str) -> Result<Value, 
     let freed = match category {
         "downloadCache" => clear_named_subdir_anchored(paths, "cache", is_active_swipe_cache_name)?,
         "devTraces" => clear_named_subdir_anchored(paths, "traces", |_| false)?,
-        "swipeCache" => clear_named_subdir_anchored(paths, "cache", |n| !is_active_swipe_cache_name(n))?,
+        "swipeCache" | "swipeAssets" | "compiledCaches" => clear_named_subdir_anchored(paths, "cache", |n| !is_active_swipe_cache_name(n))?,
         "allSafe" => {
             let a = clear_named_subdir_anchored(paths, "cache", is_active_swipe_cache_name)?;
             let b = clear_named_subdir_anchored(paths, "traces", |_| false)?;
@@ -697,6 +697,44 @@ mod tests {
         assert!(fs::symlink_metadata(paths.cache_dir().join("swap-to-small.bin")).is_err());
         assert_eq!(fs::read(&sentinel_a).unwrap(), b"NEVER-DELETE-ME-A");
         assert_eq!(fs::read(&sentinel_b).unwrap(), b"NEVER-DELETE-ME-B");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clear_storage_category_rejects_symlinked_cache_and_traces_roots_without_touching_external_victim() {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!("kb-storage-symlink-test-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&tmp);
+        let data_dir = tmp.join("data");
+        let outside_cache = tmp.join("outside-cache");
+        let outside_traces = tmp.join("outside-traces");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&outside_cache).unwrap();
+        fs::create_dir_all(&outside_traces).unwrap();
+        fs::write(outside_cache.join("precious-archive.tar.gz"), b"keep-cache").unwrap();
+        fs::write(outside_traces.join("precious-trace.jsonl"), b"keep-trace").unwrap();
+
+        symlink(&outside_cache, data_dir.join("cache")).unwrap();
+        symlink(&outside_traces, data_dir.join("traces")).unwrap();
+
+        let paths = KBPaths::resolve(Some(&data_dir));
+        let usage = compute_storage_usage(&paths);
+        assert_eq!(usage["reclaimableBytes"].as_u64().unwrap(), 0);
+
+        assert!(clear_storage_category(&paths, "downloadCache").is_err());
+        assert!(clear_storage_category(&paths, "devTraces").is_err());
+        assert!(clear_storage_category(&paths, "allSafe").is_err());
+        assert!(outside_cache.join("precious-archive.tar.gz").is_file());
+        assert!(outside_traces.join("precious-trace.jsonl").is_file());
+
+        // Dangling symlink inside real traces/ dir is unlinked cleanly without error
+        fs::remove_file(data_dir.join("traces")).unwrap();
+        fs::create_dir_all(data_dir.join("traces")).unwrap();
+        symlink(tmp.join("non-existent-target"), data_dir.join("traces/dangling.wav")).unwrap();
+        let res = clear_storage_category(&paths, "devTraces").unwrap();
+        assert_eq!(res["ok"].as_bool(), Some(true));
+        assert!(fs::symlink_metadata(data_dir.join("traces/dangling.wav")).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

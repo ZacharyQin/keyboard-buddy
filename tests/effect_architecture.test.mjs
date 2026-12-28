@@ -433,3 +433,348 @@ test("Zero background RPC polling in OskAppearanceController & 3-strike RPC circ
     await app.dispose();
   }
 });
+
+
+test("Stale background get_state poll never overwrites newer uninstall mutation and failed runAction preserves error banner", async () => {
+  const slowPollGate = Effect.runSync(Deferred.make());
+  let pollCallIdx = 0;
+
+  const { layer } = makeTestLayer({
+    getState: () =>
+      Effect.suspend(() => {
+        pollCallIdx += 1;
+        if (pollCallIdx === 1) {
+          return Effect.succeed(makeMockPluginState({ enabled: true }));
+        }
+        if (pollCallIdx === 2) {
+          // Slow background poll captured BEFORE uninstall committed: resolves stale enabled=true AFTER uninstall!
+          return Deferred.await(slowPollGate).pipe(
+            Effect.as(makeMockPluginState({ enabled: true })),
+          );
+        }
+        return Effect.succeed(makeMockPluginState({ enabled: false, activeRepoId: null, deployed: false }));
+      }),
+  });
+
+  const app = createKeyboardBuddyApp(layer, {
+    pollMs: 5000,
+    appearanceDebounceMs: 30,
+    triggerThresholdDebounceMs: 20,
+    triggerHeartbeatMs: 5000,
+  });
+
+  try {
+    // 1. Initial state: enabled === true
+    await app.refreshNow();
+    assert.equal(app.getEffectiveState()?.enabled, true);
+
+    // 2. Start slow background refresh (pollCallIdx = 2, stuck on slowPollGate)
+    const stalePollPromise = app.refreshNow();
+    await sleep(10);
+
+    // 3. Uninstall action completes and commits authoritative enabled=false state
+    await app.runAction(async () =>
+      makeMockPluginState({ enabled: false, activeRepoId: null, deployed: false }),
+    );
+    assert.equal(app.getEffectiveState()?.enabled, false);
+
+    // 4. Release stale poll -> mutationEpoch guard MUST drop the stale enabled=true snapshot!
+    Effect.runSync(Deferred.succeed(slowPollGate, undefined));
+    await stalePollPromise;
+    assert.equal(
+      app.getEffectiveState()?.enabled,
+      false,
+      "Stale in-flight get_state poll must never overwrite a newer committed uninstall state",
+    );
+
+    // 5. Failed runAction must preserve its error message even after post-error state refresh succeeds
+    const res = await app.runAction(async () => {
+      throw new Error("Rime redeploy failed: disk full");
+    });
+    assert.equal(res, undefined);
+    assert.match(
+      app.getStore().error,
+      /Rime redeploy failed: disk full/,
+      "Post-error refreshNow(true) must NOT wipe out the action error banner",
+    );
+  } finally {
+    await app.dispose();
+  }
+});
+
+
+test("Late pre-mutation get_state failure drops cleanly without tripping circuit breaker, and out-of-order setAppearanceConfig merges only appearance fields", async () => {
+  const lateErrorGate = Effect.runSync(Deferred.make());
+  const appearanceFlushGate = Effect.runSync(Deferred.make());
+  let pollIdx = 0;
+
+  const { layer } = makeTestLayer({
+    getState: () =>
+      Effect.suspend(() => {
+        pollIdx += 1;
+        if (pollIdx === 1) {
+          return Effect.succeed(
+            makeMockPluginState({
+              enabled: true,
+              activeRepoId: "rime-ice",
+              deployed: true,
+            }),
+          );
+        }
+        if (pollIdx === 2) {
+          // Pre-mutation poll that fails AFTER an uninstall mutation already committed!
+          return Deferred.await(lateErrorGate).pipe(
+            Effect.andThen(Effect.fail(new KbRpcError({ method: "get_state", message: "StaleSocketTimeout" }))),
+          );
+        }
+        return Effect.succeed(
+          makeMockPluginState({
+            enabled: false,
+            activeRepoId: null,
+            deployed: false,
+          }),
+        );
+      }),
+    setAppearanceConfig: (patch) =>
+      // Server captured old pre-uninstall state (enabled: true, activeRepoId: "rime-ice") when saving appearance,
+      // and responds AFTER Rime uninstall already committed enabled: false!
+      Deferred.await(appearanceFlushGate).pipe(
+        Effect.as(
+          makeMockPluginState({
+            enabled: true,
+            activeRepoId: "rime-ice",
+            deployed: true,
+            appearance: {
+              ...DEFAULT_APPEARANCE_CONFIG,
+              wallpapers: [{ id: "wp-deleted", name: "Deleted", sizeBytes: 1024 }],
+              wallpaperId: "wp-deleted",
+              ...patch,
+            },
+          }),
+        ),
+      ),
+  });
+
+  const app = createKeyboardBuddyApp(layer, {
+    pollMs: 5000,
+    appearanceDebounceMs: 10,
+    triggerThresholdDebounceMs: 20,
+    triggerHeartbeatMs: 5000,
+  });
+
+  try {
+    await app.refreshNow();
+    assert.equal(app.getEffectiveState()?.enabled, true);
+
+    // 1. Kick off pre-mutation poll (pollIdx=2) and debounced appearance save (themeId -> kb-slate-glass)
+    const staleFailingPoll = app.refreshNow();
+    app.patchAppearanceLive({ themeId: "kb-slate-glass", bgOpacity: 0.72 }, true);
+    await new Promise((r) => setTimeout(r, 15));
+
+    // 2. While both are in-flight, user completes Rime + wallpaper uninstall via runAction!
+    await app.runAction(async () =>
+      makeMockPluginState({
+        enabled: false,
+        activeRepoId: null,
+        deployed: false,
+        appearance: {
+          ...DEFAULT_APPEARANCE_CONFIG,
+          wallpapers: [],
+          wallpaperId: "",
+        },
+      }),
+    );
+    assert.equal(app.getEffectiveState()?.enabled, false);
+    assert.equal(app.getStore().error, "");
+
+    // 3. Late failing pre-mutation poll rejects -> MUST NOT pollute store.error or increment consecutiveRpcFailures!
+    Effect.runSync(Deferred.succeed(lateErrorGate, undefined));
+    await staleFailingPoll;
+    assert.equal(app.getStore().error, "", "Late pre-mutation poll error must be dropped by mutationEpoch guard");
+    assert.equal(app.getEffectiveState()?.enabled, false);
+
+    // 4. Out-of-order setAppearanceConfig resolves with stale enabled=true & deleted wallpaper ->
+    //    MUST merge ONLY appearance fields (preserving enabled=false, activeRepoId=null, and live empty wallpapers)!
+    Effect.runSync(Deferred.succeed(appearanceFlushGate, undefined));
+    await new Promise((r) => setTimeout(r, 20));
+    const finalState = app.getEffectiveState();
+    assert.equal(finalState?.enabled, false, "Out-of-order appearance flush must NEVER resurrect uninstalled Rime enabled=true");
+    assert.equal(finalState?.activeRepoId, null, "Out-of-order appearance flush must NEVER resurrect uninstalled activeRepoId");
+    assert.equal(finalState?.appearance.themeId, "kb-slate-glass", "Appearance themeId update itself is preserved");
+    assert.equal(finalState?.appearance.bgOpacity, 0.72);
+    assert.deepEqual(finalState?.appearance.wallpapers, [], "Deleted wallpapers must not be resurrected by stale appearance response");
+    assert.equal(finalState?.appearance.wallpaperId, "", "Deleted wallpaperId must not be resurrected");
+  } finally {
+    await app.dispose();
+  }
+});
+
+
+test("Global runAction busy rejection sets visible banner, stale LAN ingestServerState drops/merges safely without wiping pending scrubs or sticky errors, and appearance save invalidates pre-save polls", async () => {
+  const inFlightActionGate = Effect.runSync(Deferred.make());
+  const preSavePollGate = Effect.runSync(Deferred.make());
+  let pollSeq = 0;
+
+  const { layer } = makeTestLayer({
+    getState: () =>
+      Effect.suspend(() => {
+        pollSeq += 1;
+        if (pollSeq === 1) {
+          return Effect.succeed(
+            makeMockPluginState({
+              reloadEpoch: 5,
+              enabled: true,
+              activeRepoId: "rime-ice",
+              deployed: true,
+              appearance: {
+                ...DEFAULT_APPEARANCE_CONFIG,
+                themeId: "native-compat",
+                bgOpacity: 1.0,
+                keyOpacity: 1.0,
+                wallpapers: [],
+              },
+            }),
+          );
+        }
+        if (pollSeq === 2) {
+          // Slow poll started BEFORE appearance save: carries old themeId="native-compat"
+          return Deferred.await(preSavePollGate).pipe(
+            Effect.as(
+              makeMockPluginState({
+                reloadEpoch: 5,
+                enabled: true,
+                appearance: {
+                  ...DEFAULT_APPEARANCE_CONFIG,
+                  themeId: "native-compat",
+                  bgOpacity: 1.0,
+                  wallpapers: [],
+                },
+              }),
+            ),
+          );
+        }
+        return Effect.succeed(
+          makeMockPluginState({
+            reloadEpoch: 8,
+            enabled: false,
+            activeRepoId: null,
+            deployed: false,
+            appearance: {
+              ...DEFAULT_APPEARANCE_CONFIG,
+              themeId: "kb-slate-glass",
+              bgOpacity: 0.65,
+              wallpapers: [],
+            },
+          }),
+        );
+      }),
+    setAppearanceConfig: (patch) =>
+      Effect.succeed(
+        makeMockPluginState({
+          reloadEpoch: 6,
+          // Stale non-appearance fields in server response MUST NOT overwrite uninstalled state or other keys!
+          enabled: true,
+          activeRepoId: "rime-ice",
+          appearance: {
+            ...DEFAULT_APPEARANCE_CONFIG,
+            keyOpacity: 0.25, // unrelated key that wasn't in `patch`
+            wallpapers: [],
+            ...patch,
+          },
+        }),
+      ),
+  });
+
+  const app = createKeyboardBuddyApp(layer, {
+    pollMs: 5000,
+    appearanceDebounceMs: 10,
+    triggerThresholdDebounceMs: 20,
+    triggerHeartbeatMs: 5000,
+  });
+
+  try {
+    await app.refreshNow();
+    assert.equal(app.getEffectiveState()?.appearance.themeId, "native-compat");
+
+    // 1) Start pre-save poll (pollSeq=2), then save appearance (themeId -> kb-slate-glass, bgOpacity -> 0.65)
+    const slowPoll = app.refreshNow();
+    await new Promise((r) => setTimeout(r, 10));
+    app.patchAppearanceLive({ themeId: "kb-slate-glass", bgOpacity: 0.65 }, true);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(app.getEffectiveState()?.appearance.themeId, "kb-slate-glass");
+    // Un-patched keyOpacity must stay 1.0, NOT overwritten by unrelated 0.25 in full savedState!
+    assert.equal(app.getEffectiveState()?.appearance.keyOpacity, 1.0);
+
+    // Release slow pre-save poll -> MUST be invalidated by appearance save epoch bump!
+    Effect.runSync(Deferred.succeed(preSavePollGate, undefined));
+    await slowPoll;
+    assert.equal(
+      app.getEffectiveState()?.appearance.themeId,
+      "kb-slate-glass",
+      "Appearance flush must invalidate earlier in-flight get_state poll",
+    );
+
+    // 2) Cross-page busy rejection inside runAction: while Action 1 is running, Action 2 (e.g. RepositoriesPage / VoicePage modal confirm)
+    //    is rejected AND sets visible `storageBusyActionError` in store.error!
+    let secondActionExecuted = false;
+    const firstAction = app.runAction(async () => {
+      await Effect.runPromise(Deferred.await(inFlightActionGate));
+      return makeMockPluginState({
+        reloadEpoch: 8,
+        enabled: false,
+        activeRepoId: null,
+        deployed: false,
+        appearance: {
+          ...DEFAULT_APPEARANCE_CONFIG,
+          themeId: "kb-slate-glass",
+          bgOpacity: 0.65,
+          wallpapers: [],
+        },
+      });
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(app.isActionInFlight(), true);
+
+    const rejectedRes = await app.runAction(async () => {
+      secondActionExecuted = true;
+    });
+    assert.equal(rejectedRes, undefined);
+    assert.equal(secondActionExecuted, false, "Concurrent action must not execute while busy");
+    assert.ok(app.getStore().error.length > 0, "Global runAction busy guard must surface visible busy error message");
+
+    Effect.runSync(Deferred.succeed(inFlightActionGate, undefined));
+    await firstAction;
+    assert.equal(app.getEffectiveState()?.enabled, false);
+    assert.equal(app.getEffectiveState()?.reloadEpoch, 8);
+
+    // 3) Stale LAN config snapshot (reloadEpoch: 4 < live reloadEpoch: 8) MUST be dropped without resurrecting enabled=true!
+    app.patchAppearanceLive({ widthPct: 72 }, false); // pending un-flushed slider scrub
+    app.ingestServerState(
+      makeMockPluginState({
+        reloadEpoch: 4,
+        enabled: true,
+        activeRepoId: "rime-ice",
+        appearance: { ...DEFAULT_APPEARANCE_CONFIG, floating: true, wallpapers: [] },
+      }),
+    );
+    assert.equal(app.getEffectiveState()?.enabled, false, "Stale LAN snapshot with older reloadEpoch must be dropped");
+    assert.equal(app.getEffectiveState()?.appearance.widthPct, 72, "Pending appearance scrub must remain intact");
+
+    // 4) Newer LAN config snapshot (reloadEpoch: 9 >= 8) merges ONLY LAN-owned fields (appearance/swipe/voice/cursor),
+    //    NEVER resurrecting uninstalled lexicon `enabled: true` or `activeRepoId`, and preserving pending slider patch!
+    app.ingestServerState(
+      makeMockPluginState({
+        reloadEpoch: 9,
+        enabled: true, // even if stale payload had enabled=true, LAN channel cannot mutate lexicon domain!
+        activeRepoId: "rime-ice",
+        appearance: { ...DEFAULT_APPEARANCE_CONFIG, floating: true, themeId: "kb-slate-glass", wallpapers: [] },
+      }),
+    );
+    assert.equal(app.getEffectiveState()?.enabled, false, "LAN config event must never overwrite lexicon uninstall state");
+    assert.equal(app.getEffectiveState()?.activeRepoId, null);
+    assert.equal(app.getEffectiveState()?.appearance.floating, true, "LAN appearance update applied");
+    assert.equal(app.getEffectiveState()?.appearance.widthPct, 72, "Un-flushed local appearance patch preserved across LAN event");
+  } finally {
+    await app.dispose();
+  }
+});

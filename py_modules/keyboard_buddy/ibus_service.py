@@ -223,6 +223,7 @@ def reconcile_ibus_deployment(
     return {
         "daemonReloaded": True,
         "restartRequested": False,
+        "restartAttempted": False,
         "serviceRestarted": False,
         "serviceActive": False,
         "dropinInstalled": False,
@@ -291,6 +292,7 @@ def reload_and_maybe_restart(paths: KBPaths, restart_service: bool = True) -> di
     return {
         "daemonReloaded": daemon_reloaded,
         "restartRequested": bool(restart_service),
+        "restartAttempted": bool(restart_service),
         "serviceRestarted": restarted,
         "serviceActive": service_active,
         "dropinInstalled": dropin_installed,
@@ -388,6 +390,7 @@ async def async_reload_and_maybe_restart(paths: KBPaths, restart_service: bool =
     return {
         "daemonReloaded": daemon_reloaded,
         "restartRequested": bool(restart_service),
+        "restartAttempted": bool(restart_service),
         "serviceRestarted": restarted,
         "serviceActive": service_active,
         "dropinInstalled": dropin_installed,
@@ -429,6 +432,7 @@ async def async_reconcile_ibus_deployment(
             return {
                 "daemonReloaded": True,
                 "restartRequested": False,
+                "restartAttempted": False,
                 "serviceRestarted": False,
                 "serviceActive": True,
                 "dropinInstalled": True,
@@ -450,6 +454,7 @@ async def async_reconcile_ibus_deployment(
     return {
         "daemonReloaded": True,
         "restartRequested": False,
+        "restartAttempted": False,
         "serviceRestarted": False,
         "serviceActive": False,
         "dropinInstalled": False,

@@ -18,6 +18,7 @@ from .cdn_fetch import (
     sha256_file,
 )
 from .paths import KBPaths, atomic_write_json, compute_install_space_needed, ensure_disk_space, ensure_owned_by_target_user, load_state, save_state
+from .paths import KBPaths, atomic_write_json, cached_tree_bytes, ensure_owned_by_target_user, ensure_real_directory_chain, invalidate_tree_bytes_cache, is_orphan_stage_dir_safe_to_clean, load_state, purge_entry_no_follow, register_active_stage_path, save_state, unregister_active_stage_path
 
 
 def current_arch_key() -> str:
@@ -30,6 +31,22 @@ def current_arch_key() -> str:
 def load_runtime_manifest(plugin_dir: Path) -> dict[str, Any]:
     manifest_file = plugin_dir / "config" / "runtime-manifest.json"
     return json.loads(manifest_file.read_text(encoding="utf-8"))
+
+
+def _list_runtime_stage_residues(data_dir: Path) -> list[Path]:
+    if not data_dir.is_dir() or data_dir.is_symlink():
+        return []
+    found: list[Path] = []
+    try:
+        with os.scandir(data_dir) as it:
+            for ent in it:
+                if ent.name.startswith((".runtime-stage-", ".runtime-old-")):
+                    cand = Path(ent.path)
+                    if is_orphan_stage_dir_safe_to_clean(cand):
+                        found.append(cand)
+    except OSError:
+        pass
+    return found
 
 
 def get_runtime_status(plugin_dir: Path, paths: KBPaths) -> dict[str, Any]:
@@ -64,8 +81,16 @@ def get_runtime_status(plugin_dir: Path, paths: KBPaths) -> dict[str, Any]:
         and installed_sha != expected_sha
     )
 
+    rt_present = paths.runtime_dir.exists() or paths.runtime_dir.is_symlink()
+    stage_residues = _list_runtime_stage_residues(paths.data_dir)
+    disk_bytes = cached_tree_bytes(paths.runtime_dir) if rt_present else 0
+    for sp in stage_residues:
+        disk_bytes += cached_tree_bytes(sp)
+
     return {
         "installed": installed,
+        "hasResidue": bool((rt_present and not installed) or bool(stage_residues)),
+        "diskBytes": disk_bytes,
         "arch": arch,
         "version": receipt.get("version") or info.get("librimeVersion") or "",
         "librimeVersion": info.get("librimeVersion") or "",
@@ -126,7 +151,8 @@ def install_runtime_archive(
         label="librime runtime",
     )
     paths.data_dir.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".runtime-stage-", dir=str(paths.data_dir)))
+    staging = Path(tempfile.mkdtemp(prefix=f".runtime-stage-.pid{os.getpid()}.", dir=str(paths.data_dir)))
+    register_active_stage_path(staging)
     backup: Path | None = None
     try:
         extract_tar_any(archive_path, staging)
@@ -156,6 +182,7 @@ def install_runtime_archive(
             backup.rename(paths.runtime_dir)
         raise
     finally:
+        unregister_active_stage_path(staging)
         if backup and backup.exists():
             shutil.rmtree(backup, ignore_errors=True)
 
@@ -236,38 +263,28 @@ def download_and_install_runtime(
 
 
 def remove_runtime(paths: KBPaths) -> None:
-    import shutil
-    if paths.runtime_dir.exists():
-        shutil.rmtree(paths.runtime_dir)
+    if paths.data_dir.is_symlink():
+        raise ValueError("Unsafe data_dir: symbolic links are not allowed")
+    purge_entry_no_follow(paths.runtime_dir, anchor_root=paths.data_dir)
+    for sp in _list_runtime_stage_residues(paths.data_dir):
+        if is_orphan_stage_dir_safe_to_clean(sp):
+            purge_entry_no_follow(sp, anchor_root=paths.data_dir)
+    invalidate_tree_bytes_cache(paths.data_dir)
 
 
 def remove_rime_core_and_repos(paths: KBPaths) -> None:
-    """Uninstall librime runtime, installed Rime repositories, and compiled rime-user workspace while preserving custom_phrase.txt."""
-    import shutil
+    """Uninstall librime runtime, installed Rime repositories, and verified plugin-managed rime-user files while preserving all user files."""
+    from .repos import clean_managed_rime_user_entries, preflight_rime_workspace_safety
 
-    if paths.runtime_dir.exists() or paths.runtime_dir.is_symlink():
-        if paths.runtime_dir.is_symlink() or not paths.runtime_dir.is_dir():
-            paths.runtime_dir.unlink()
-        else:
-            shutil.rmtree(paths.runtime_dir)
+    preflight_rime_workspace_safety(paths, check_repos_root=True)
+    # CRITICAL ORDER: clean rime-user BEFORE deleting repos/ so pre-manifest legacy workspaces
+    # can still verify exact byte-for-byte SHA-256 provenance against repos/ files!
+    clean_managed_rime_user_entries(paths, remove_manifest=True)
 
-    if paths.repos_dir.exists() or paths.repos_dir.is_symlink():
-        if paths.repos_dir.is_symlink() or not paths.repos_dir.is_dir():
-            paths.repos_dir.unlink()
-        else:
-            shutil.rmtree(paths.repos_dir)
-
-    if paths.repos_state_file.exists() or paths.repos_state_file.is_symlink():
-        paths.repos_state_file.unlink(missing_ok=True)
-
-    if paths.rime_user_dir.is_dir() and not paths.rime_user_dir.is_symlink():
-        for entry in list(paths.rime_user_dir.iterdir()):
-            if entry.name in ("custom_phrase.txt", "installation.yaml", "user.yaml") or entry.name.endswith(".userdb"):
-                continue
-            if entry.is_symlink() or not entry.is_dir():
-                entry.unlink(missing_ok=True)
-            else:
-                shutil.rmtree(entry)
+    remove_runtime(paths)
+    purge_entry_no_follow(paths.repos_dir, anchor_root=paths.data_dir)
+    purge_entry_no_follow(paths.repos_state_file, anchor_root=paths.data_dir)
+    invalidate_tree_bytes_cache(paths.data_dir)
 
     if paths.cache_dir.is_dir() and not paths.cache_dir.is_symlink():
         for entry in list(paths.cache_dir.iterdir()):
@@ -278,7 +295,4 @@ def remove_rime_core_and_repos(paths: KBPaths) -> None:
                 or (name.startswith("pinyin-swipe-skeletons-") and name.endswith(".json"))
                 or name == "pinyin-swipe-lexicon.json"
             ):
-                if entry.is_symlink() or not entry.is_dir():
-                    entry.unlink(missing_ok=True)
-                else:
-                    shutil.rmtree(entry)
+                purge_entry_no_follow(entry, anchor_root=paths.cache_dir)

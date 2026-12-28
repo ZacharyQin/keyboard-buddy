@@ -355,6 +355,7 @@ fn apply_preset_to_appearance(app: &mut Map<String, Value>, preset: &str) {
 /// Rejects or ignores any secret/network fields (`apiKey`, `baseUrl`, `cdnBaseUrl`, etc.).
 pub fn apply_safe_remote_config_patch(paths: &KBPaths, body: &Value) -> Result<Value, String> {
     let obj = body.as_object().ok_or_else(|| "Patch must be a JSON object".to_string())?;
+    crate::paths::with_state_flock(paths, || {
     let mut st = load_state(paths);
     let mut changed = false;
 
@@ -510,6 +511,7 @@ pub fn apply_safe_remote_config_patch(paths: &KBPaths, body: &Value) -> Result<V
     }
 
     Ok(read_safe_remote_config(paths))
+    })
 }
 
 struct ActiveLanSession {

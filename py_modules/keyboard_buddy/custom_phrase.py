@@ -55,10 +55,20 @@ def list_phrases(paths: KBPaths) -> list[dict[str, Any]]:
 
 
 def save_phrases(paths: KBPaths, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    paths.rime_user_dir.mkdir(parents=True, exist_ok=True)
-    paths.custom_phrase_file.write_text(serialize_custom_phrases(items), encoding="utf-8")
-    ensure_owned_by_target_user(paths.rime_user_dir, paths.user)
-    return items
+    from .paths import _get_state_mutation_lock, atomic_write_text_no_follow, ensure_real_directory_chain
+
+    with _get_state_mutation_lock():
+        if paths.data_dir.is_symlink():
+            raise ValueError("Unsafe data_dir: symbolic links are not allowed")
+        ensure_real_directory_chain(paths.data_dir, paths.rime_user_dir, create=True)
+        atomic_write_text_no_follow(
+            paths.custom_phrase_file,
+            serialize_custom_phrases(items),
+            user=paths.user,
+            anchor_root=paths.rime_user_dir,
+            skip_if_unchanged=True,
+        )
+        return items
 
 
 def upsert_phrase(paths: KBPaths, word: str, code: str, weight: int = 100000) -> list[dict[str, Any]]:

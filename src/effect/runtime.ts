@@ -19,6 +19,7 @@ import type {
   LanInputSessionState,
   VoiceStateEvent,
 } from "../types.ts";
+import { t } from "../i18n.ts";
 import { formatKbError, KbRpcError } from "./errors.ts";
 import {
   KbEvents,
@@ -129,6 +130,7 @@ export interface KeyboardBuddyApp {
 
   receiveServerState(next: PluginState): void;
   refreshNow(): Promise<PluginState | null>;
+  isActionInFlight(): boolean;
   runAction<A>(action: () => Promise<A> | Effect.Effect<A, KbRpcError, KbRpc>): Promise<A | undefined>;
   runRpc<A>(fn: (rpc: KbRpcService) => Effect.Effect<A, KbRpcError>): Promise<A>;
 
@@ -203,6 +205,8 @@ export function createKeyboardBuddyApp(
   let rpcCircuitOpen = false;
 
   let actionInFlight = false;
+  let mutationEpoch = 0;
+  let hasStickyActionError = false;
   let refreshInFlightPromise: Promise<PluginState | null> | null = null;
   let appearanceFlushPromise: Promise<void> = Promise.resolve();
   let pendingPatchVersion = 0;
@@ -238,62 +242,85 @@ export function createKeyboardBuddyApp(
     return next;
   };
 
-  const receiveServerState = (next: PluginState) => {
+  const applyFetchedState = (next: PluginState, preserveStickyActionError = false) => {
     if (disposed) return;
     consecutiveRpcFailures = 0;
     rpcCircuitOpen = false;
+    if (!preserveStickyActionError) {
+      hasStickyActionError = false;
+    }
     updateStore(
       (prev) => ({
         ...prev,
         serverState: next,
         effectiveState: mergeEffectiveState(next, prev.pendingAppearancePatch),
         loading: false,
-        error: "",
+        error: preserveStickyActionError && hasStickyActionError ? prev.error : "",
       }),
       true,
     );
   };
 
-  const pullStateEffect = Effect.gen(function* () {
-    const rpc = yield* KbRpc;
-    const next = yield* rpc.getState();
-    receiveServerState(next);
-    return next;
-  }).pipe(
-    Effect.catch((err: KbRpcError) =>
-      Effect.sync(() => {
-        consecutiveRpcFailures += 1;
-        if (consecutiveRpcFailures >= MAX_CONSECUTIVE_RPC_FAILURES) {
-          rpcCircuitOpen = true;
+  const receiveServerState = (next: PluginState) => {
+    mutationEpoch += 1;
+    applyFetchedState(next, false);
+  };
+
+  const makePullStateEffect = (preserveStickyActionError = false) =>
+    Effect.suspend(() => {
+      const epochAtStart = mutationEpoch;
+      return Effect.gen(function* () {
+        const rpc = yield* KbRpc;
+        const next = yield* rpc.getState();
+        if (mutationEpoch !== epochAtStart) {
+          // A newer mutation / authoritative action result committed while get_state was in flight: drop stale snapshot!
+          return SubscriptionRef.getUnsafe(storeRef).serverState;
         }
-        updateStore(
-          (prev) => ({
-            ...prev,
-            serverState: rpcCircuitOpen ? null : prev.serverState,
-            effectiveState: rpcCircuitOpen ? null : prev.effectiveState,
-            loading: false,
-            error: formatKbError(err),
+        applyFetchedState(next, preserveStickyActionError);
+        return next;
+      }).pipe(
+        Effect.catch((err: KbRpcError) =>
+          Effect.sync(() => {
+            if (mutationEpoch !== epochAtStart) {
+              // Late error from a pre-mutation poll MUST NOT increment failure counter, trip circuit breaker, or overwrite post-mutation state!
+              return SubscriptionRef.getUnsafe(storeRef).serverState;
+            }
+            consecutiveRpcFailures += 1;
+            if (consecutiveRpcFailures >= MAX_CONSECUTIVE_RPC_FAILURES) {
+              rpcCircuitOpen = true;
+            }
+            updateStore(
+              (prev) => ({
+                ...prev,
+                serverState: rpcCircuitOpen ? null : prev.serverState,
+                effectiveState: rpcCircuitOpen ? null : prev.effectiveState,
+                loading: false,
+                error:
+                  preserveStickyActionError && hasStickyActionError && prev.error
+                    ? prev.error
+                    : formatKbError(err),
+              }),
+              rpcCircuitOpen,
+            );
+            return null;
           }),
-          rpcCircuitOpen,
-        );
-        return null;
-      }),
-    ),
-  );
+        ),
+      );
+    });
 
   const autoPollStateEffect = Effect.suspend(() =>
-    rpcCircuitOpen ? Effect.succeed<PluginState | null>(null) : pullStateEffect,
+    rpcCircuitOpen ? Effect.succeed<PluginState | null>(null) : makePullStateEffect(true),
   );
 
-  const refreshNow = (): Promise<PluginState | null> => {
+  const refreshNow = (preserveError = false): Promise<PluginState | null> => {
     if (disposed) return Promise.resolve(null);
-    if (refreshInFlightPromise) return refreshInFlightPromise;
+    if (refreshInFlightPromise && !preserveError) return refreshInFlightPromise;
     // Manual reconnect probe: allow single probe; if still broken, 1 failure re-trips circuit immediately.
     if (rpcCircuitOpen) {
       rpcCircuitOpen = false;
       consecutiveRpcFailures = MAX_CONSECUTIVE_RPC_FAILURES - 1;
     }
-    const p = runtime.runPromise(pullStateEffect).finally(() => {
+    const p = runtime.runPromise(makePullStateEffect(preserveError)).finally(() => {
       if (refreshInFlightPromise === p) {
         refreshInFlightPromise = null;
       }
@@ -310,6 +337,9 @@ export function createKeyboardBuddyApp(
     const entries = Object.entries(snap);
     if (entries.length === 0) return;
 
+    // Bump mutationEpoch so any get_state poll launched before this appearance write is invalidated!
+    mutationEpoch += 1;
+    const epochAtFlushStart = mutationEpoch;
     const sentVersions = new Map<string, number>();
     for (const [k] of entries) {
       sentVersions.set(k, keyVersions.get(k) ?? 0);
@@ -320,8 +350,20 @@ export function createKeyboardBuddyApp(
       .setAppearanceConfig(snap)
       .pipe(Effect.catch(() => Effect.succeed<PluginState | null>(null)));
 
+    if (savedState) {
+      mutationEpoch += 1;
+    }
+
     updateStore((prev) => {
       const remaining: Record<string, unknown> = {};
+      const committedKeys: string[] = [];
+      for (const [k] of entries) {
+        const curVer = keyVersions.get(k) ?? 0;
+        const flushedVer = sentVersions.get(k) ?? 0;
+        if (curVer <= flushedVer) {
+          committedKeys.push(k);
+        }
+      }
       for (const [k, v] of Object.entries(prev.pendingAppearancePatch)) {
         const curVer = keyVersions.get(k) ?? 0;
         const flushedVer = sentVersions.get(k);
@@ -330,7 +372,34 @@ export function createKeyboardBuddyApp(
         }
       }
       const nextPatch = remaining as Partial<AppearanceConfig>;
-      const baseServer = savedState ?? prev.serverState;
+      let baseServer = prev.serverState;
+      if (savedState) {
+        if (!prev.serverState) {
+          // Only adopt initial full snapshot if circuit breaker is NOT open and no intervening mutation invalidated it
+          if (!rpcCircuitOpen && mutationEpoch === epochAtFlushStart + 1) {
+            baseServer = savedState;
+          }
+        } else if (savedState.appearance && prev.serverState.appearance) {
+          // Strictly merge ONLY the exact appearance keys flushed in this call (preserving live wallpapers & other domains!)
+          const savedApp = savedState.appearance;
+          const liveApp = prev.serverState.appearance;
+          const mergedApp: Record<string, unknown> = { ...liveApp };
+          for (const k of committedKeys) {
+            if (k === "wallpaperId") {
+              const candWp = savedApp.wallpaperId;
+              const valid = !candWp || liveApp.wallpapers.some((w) => w.id === candWp);
+              if (valid) mergedApp.wallpaperId = candWp;
+            } else if (k in savedApp) {
+              mergedApp[k] = (savedApp as unknown as Record<string, unknown>)[k];
+            }
+          }
+          baseServer = {
+            ...prev.serverState,
+            reloadEpoch: Math.max(prev.serverState.reloadEpoch ?? 0, savedState.reloadEpoch ?? 0),
+            appearance: mergedApp as unknown as typeof liveApp,
+          };
+        }
+      }
       return {
         ...prev,
         serverState: baseServer,
@@ -395,8 +464,16 @@ export function createKeyboardBuddyApp(
   const runAction = async <A>(
     action: () => Promise<A> | Effect.Effect<A, KbRpcError, KbRpc>,
   ): Promise<A | undefined> => {
-    if (disposed || actionInFlight) return undefined;
+    if (disposed) return undefined;
+    const curSnap = SubscriptionRef.getUnsafe(storeRef);
+    if (actionInFlight || curSnap.busy || curSnap.serverState?.task?.status === "running") {
+      hasStickyActionError = true;
+      updateStore((prev) => ({ ...prev, error: t("storageBusyActionError") }));
+      return undefined;
+    }
     actionInFlight = true;
+    hasStickyActionError = false;
+    mutationEpoch += 1;
     updateStore((prev) => ({ ...prev, busy: true, error: "" }));
     const fastPollMs = Math.max(80, Math.min(350, intervals.pollMs));
     const progressTimer = setInterval(() => {
@@ -409,15 +486,22 @@ export function createKeyboardBuddyApp(
       const result = Effect.isEffect(candidate)
         ? await runtime.runPromise(candidate as Effect.Effect<A, KbRpcError, KbRpc>)
         : await candidate;
+      mutationEpoch += 1;
       if (result && typeof result === "object" && "repositories" in (result as Record<string, unknown>) && "runtime" in (result as Record<string, unknown>)) {
         receiveServerState(result as unknown as PluginState);
       } else {
-        await refreshNow();
+        refreshInFlightPromise = null;
+        await refreshNow(false);
       }
       return result;
     } catch (err) {
-      updateStore((prev) => ({ ...prev, error: formatKbError(err) }));
-      await refreshNow();
+      mutationEpoch += 1;
+      hasStickyActionError = true;
+      const errMsg = formatKbError(err);
+      updateStore((prev) => ({ ...prev, error: errMsg }));
+      refreshInFlightPromise = null;
+      await refreshNow(true);
+      updateStore((prev) => (prev.error ? prev : { ...prev, error: errMsg }));
       return undefined;
     } finally {
       clearInterval(progressTimer);
@@ -696,17 +780,65 @@ export function createKeyboardBuddyApp(
 
   const ingestServerState = (nextState: PluginState): void => {
     if (disposed || !nextState) return;
-    runtime.runSync(FiberHandle.clear(appearanceDebounceHandle));
-    keyVersions = new Map();
+    const prevSnap = SubscriptionRef.getUnsafe(storeRef);
+    const prevServer = prevSnap.serverState;
+    if (
+      prevServer &&
+      typeof prevServer.reloadEpoch === "number" &&
+      typeof nextState.reloadEpoch === "number" &&
+      nextState.reloadEpoch < prevServer.reloadEpoch
+    ) {
+      // Stale LAN config snapshot generated before a newer mutation committed: drop!
+      return;
+    }
+    mutationEpoch += 1;
     updateStore(
-      (prev) => ({
-        ...prev,
-        serverState: nextState,
-        pendingAppearancePatch: {},
-        effectiveState: nextState,
-        loading: false,
-        error: "",
-      }),
+      (prev) => {
+        if (!prev.serverState) {
+          return {
+            ...prev,
+            serverState: nextState,
+            effectiveState: mergeEffectiveState(nextState, prev.pendingAppearancePatch),
+            loading: false,
+            error: hasStickyActionError ? prev.error : "",
+          };
+        }
+        const cur = prev.serverState;
+        const nextApp = nextState.appearance && cur.appearance
+          ? {
+              ...cur.appearance,
+              ...nextState.appearance,
+              wallpapers: cur.appearance.wallpapers,
+              wallpaperId:
+                !nextState.appearance.wallpaperId ||
+                cur.appearance.wallpapers.some((w) => w.id === nextState.appearance!.wallpaperId)
+                  ? nextState.appearance.wallpaperId
+                  : cur.appearance.wallpaperId,
+            }
+          : cur.appearance;
+        const nextSwipe = nextState.swipe && cur.swipe
+          ? { ...cur.swipe, enabled: nextState.swipe.enabled }
+          : cur.swipe;
+        const nextVoice = nextState.voice && cur.voice
+          ? { ...cur.voice, enabled: nextState.voice.enabled }
+          : cur.voice;
+        const nextCursor = nextState.cursor ?? cur.cursor;
+        const mergedServer: PluginState = {
+          ...cur,
+          reloadEpoch: Math.max(cur.reloadEpoch ?? 0, nextState.reloadEpoch ?? 0),
+          appearance: nextApp,
+          swipe: nextSwipe,
+          voice: nextVoice,
+          cursor: nextCursor,
+        };
+        return {
+          ...prev,
+          serverState: mergedServer,
+          effectiveState: mergeEffectiveState(mergedServer, prev.pendingAppearancePatch),
+          loading: false,
+          error: hasStickyActionError ? prev.error : "",
+        };
+      },
       true,
     );
   };
@@ -943,6 +1075,7 @@ export function createKeyboardBuddyApp(
     },
     receiveServerState,
     refreshNow,
+    isActionInFlight: () => actionInFlight || SubscriptionRef.getUnsafe(storeRef).busy,
     runAction,
     runRpc(fn) {
       return runtime.runPromise(
@@ -981,6 +1114,8 @@ export function createKeyboardBuddyApp(
       runtime.runSync(FiberHandle.clear(appearanceDebounceHandle));
       consecutiveRpcFailures = 0;
       rpcCircuitOpen = false;
+      hasStickyActionError = false;
+      mutationEpoch = 0;
       pendingPatchVersion = 0;
       keyVersions = new Map();
       triggerLastAck = null;

@@ -68,9 +68,11 @@ export function computeInstalledAssetsSignature(state?: PluginState | null): str
 
 export function LicensesPage({
   state,
+  actionBusy = false,
   runAction,
 }: {
   state?: PluginState | null;
+  actionBusy?: boolean;
   runAction?: (action: () => Promise<PluginState | void>) => Promise<void>;
 } = {}) {
   const locale = useLocale();
@@ -449,7 +451,7 @@ export function LicensesPage({
   return (
     <>
       <UpdatePanel />
-      <StorageUsagePanel state={state} runAction={runAction} />
+      <StorageUsagePanel state={state} actionBusy={actionBusy} runAction={runAction} />
       <DiagnosticsPanel />
 
       {runAction && (

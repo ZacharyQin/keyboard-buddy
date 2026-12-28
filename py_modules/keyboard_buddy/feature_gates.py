@@ -52,6 +52,23 @@ def is_online_voice_configured(has_api_key: bool, base_url: str) -> bool:
     )
 
 
+def resolve_effective_voice_mode(
+    raw_mode: str,
+    offline_installed: bool,
+    has_api_key: bool,
+    base_url: str = "",
+) -> str:
+    """Single canonical Voice mode resolver shared across rpc_voice, rpc_swipe, and src/oskState.ts."""
+    clean_mode = (raw_mode or "").strip()
+    if clean_mode in ("local", "online"):
+        return clean_mode
+    if offline_installed:
+        return "local"
+    if is_online_voice_configured(has_api_key, base_url):
+        return "online"
+    return "local"
+
+
 def is_voice_engine_ready(mode: str, offline_installed: bool, has_api_key: bool, base_url: str) -> bool:
     """True iff the selected Voice ASR backend (local 5-stage bundle or online endpoint) is configured."""
     return bool(offline_installed) if mode == "local" else is_online_voice_configured(has_api_key, base_url)

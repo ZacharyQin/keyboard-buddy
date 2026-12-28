@@ -126,25 +126,29 @@ impl CoreDaemon {
     }
 
     pub fn ensure_rime_ready(&mut self) -> bool {
-        let stamp = fs::metadata(self.paths.state_file())
-            .map(|m| (m.mtime(), m.mtime_nsec()))
-            .unwrap_or((-1, -1));
-        if self.rime.is_some() && self.rime_state_stamp == Some(stamp) {
-            if let Some(lib) = self.rime.as_ref() {
-                self.probe_sid = lib.ensure_session(self.probe_sid, Some(&self.active_schema));
-                return self.probe_sid != 0;
-            }
-        }
         let cfg = load_state(&self.paths);
+        let want_enabled = cfg.get("enabled").and_then(Value::as_bool).unwrap_or(false);
         let sc = cfg
             .get("activeSchema")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("rime_ice")
             .to_string();
+        if !self.paths.librime_so().is_file()
+            || !self.paths.rime_user_dir().join("build/default.yaml").is_file()
+        {
+            self.probe_sid = 0;
+            self.active_schema.clear();
+            self.rime_state_stamp = None;
+            if let Some(mut lib) = self.rime.take() {
+                lib.finalize();
+            }
+            return false;
+        }
+        let stamp = fs::metadata(self.paths.state_file())
+            .map(|m| (m.mtime(), m.mtime_nsec()))
+            .unwrap_or((-1, -1));
         if self.rime.is_none()
-            && self.paths.librime_so().is_file()
-            && self.paths.rime_user_dir().join("build/default.yaml").is_file()
             && let Ok(mut lib) = RimeLibrary::open(&self.paths.librime_so())
         {
             lib.initialize(
@@ -154,19 +158,32 @@ impl CoreDaemon {
             );
             self.probe_sid = lib.create_session(Some(&sc));
             if self.probe_sid != 0 {
+                let _ = lib.select_schema(self.probe_sid, &sc);
                 lib.set_simplified(self.probe_sid, true);
+                self.active_schema = lib.current_schema(self.probe_sid);
+            } else {
+                self.active_schema.clear();
             }
-            self.active_schema = sc.clone();
             self.rime = Some(lib);
         }
         if let Some(lib) = self.rime.as_ref() {
             self.probe_sid = lib.ensure_session(self.probe_sid, Some(&sc));
-            if self.active_schema != sc && self.probe_sid != 0 {
-                lib.select_schema(self.probe_sid, &sc);
-                self.active_schema = sc;
+            if self.probe_sid == 0 {
+                self.active_schema.clear();
+                return false;
             }
+            let mut cur = lib.current_schema(self.probe_sid);
+            if cur != sc || self.rime_state_stamp != Some(stamp) {
+                let _ = lib.select_schema(self.probe_sid, &sc);
+                lib.set_simplified(self.probe_sid, true);
+                cur = lib.current_schema(self.probe_sid);
+            }
+            self.active_schema = cur.clone();
             self.rime_state_stamp = Some(stamp);
-            self.probe_sid != 0
+            if !want_enabled {
+                return !cur.is_empty();
+            }
+            !cur.is_empty() && cur == sc
         } else {
             false
         }
@@ -1748,23 +1765,51 @@ impl CoreDaemon {
                         .and_then(Value::as_array)
                         .map(|arr| arr.iter().any(|x| x.as_str() == Some("swipe-en-lexicon")))
                         .unwrap_or(false);
+                let target_schema = st
+                    .get("activeSchema")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("rime_ice")
+                    .to_string();
 
                 let has_librime = self.paths.librime_so().is_file();
                 let has_build_yaml = self.paths.rime_user_dir().join("build/default.yaml").is_file();
                 if !rime_wanted || !has_librime || !has_build_yaml {
                     self.rime = None;
                     self.probe_sid = 0;
+                    self.active_schema.clear();
                     self.rime_state_stamp = None;
                 }
 
-                let rime_ready = if rime_wanted {
+                let rime_init_ok = if rime_wanted {
                     self.ensure_rime_ready()
                 } else {
                     false
                 };
+                let mut live_engine_schemas: Vec<String> = Vec::new();
+                let mut live_engines_ok = true;
+                if rime_wanted
+                    && let Some(lib) = self.rime.as_ref()
+                {
+                    for eng in &self.pinyin_engines {
+                        if eng.enabled_flag {
+                            if eng.session_id == 0 {
+                                live_engines_ok = false;
+                            } else {
+                                let esc = lib.current_schema(eng.session_id);
+                                if esc != target_schema {
+                                    live_engines_ok = false;
+                                }
+                                live_engine_schemas.push(esc);
+                            }
+                        }
+                    }
+                }
+                let rime_ready = rime_init_ok && live_engines_ok;
                 let mandarin_synced = self.swipe.sync_mandarin(&self.paths);
                 let en_bundle_ready = self.swipe.sync_english_bundle(&self.paths);
-                let english_synced = self.swipe.sync_bilingual_english(&self.paths);
+                let english_bilingual = self.swipe.sync_bilingual_english(&self.paths);
+                let english_synced = en_bundle_ready || english_bilingual;
 
                 let mut reload_errors: Vec<&'static str> = Vec::new();
                 if rime_wanted && !rime_ready {
@@ -1772,8 +1817,10 @@ impl CoreDaemon {
                         reload_errors.push("librime.so runtime is missing");
                     } else if !has_build_yaml {
                         reload_errors.push("Rime build/default.yaml is missing");
-                    } else {
+                    } else if !rime_init_ok {
                         reload_errors.push("Failed to open librime.so or initialize Rime session");
+                    } else {
+                        reload_errors.push("Live Rime engine schema failed to synchronize");
                     }
                 }
                 if rime_wanted && swipe_wanted && !mandarin_synced {
@@ -1787,9 +1834,13 @@ impl CoreDaemon {
                     "ok": reload_errors.is_empty(),
                     "rimeWanted": rime_wanted,
                     "rimeReady": rime_ready,
+                    "targetSchema": target_schema,
+                    "activeSchema": self.active_schema,
+                    "liveEngineSchemas": live_engine_schemas,
                     "mandarinSynced": mandarin_synced,
                     "englishWanted": en_bundle_wanted,
                     "englishBundleReady": en_bundle_ready,
+                    "englishBundleSynced": en_bundle_ready,
                     "englishSynced": english_synced,
                     "ibusMode": self.ibus_mode,
                     "ibusConnected": self.dbus_chan.is_some(),

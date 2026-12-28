@@ -84,6 +84,7 @@ function pageContent(
   page: ManagerPageId,
   state: ReturnType<typeof useManagerState>["state"],
   loading: boolean,
+  busy: boolean,
   refresh: ReturnType<typeof useManagerState>["refresh"],
   runAction: ReturnType<typeof useManagerState>["runAction"],
 ) {
@@ -92,13 +93,13 @@ function pageContent(
   if (page === "swipe") return <SwipePage state={state} runAction={runAction} />;
   if (page === "voice") return <VoicePage state={state} runAction={runAction} />;
   if (page === "appearance") return <AppearancePage state={state} runAction={runAction} />;
-  return <LicensesPage state={state} runAction={runAction} />;
+  return <LicensesPage state={state} actionBusy={busy} runAction={runAction} />;
 }
 
 export function ManagerPage() {
   useLocale();
   const view = useView();
-  const { state, error, loading, refresh, runAction } = useManagerState();
+  const { state, error, busy, loading, refresh, runAction } = useManagerState();
   const page = normalizePageId((view.page || getView().page) as string | undefined);
   const connected = Boolean(state);
 
@@ -248,7 +249,7 @@ export function ManagerPage() {
             style={{ touchAction: "pan-y", overscrollBehaviorY: "contain" }}
           >
             <ErrorBanner error={error} />
-            {pageContent(page, state, loading, refresh, runAction)}
+            {pageContent(page, state, loading, busy, refresh, runAction)}
           </main>
         </Focusable>
       </Focusable>
