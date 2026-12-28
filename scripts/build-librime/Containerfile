@@ -1,64 +1,204 @@
-FROM docker.io/library/ubuntu:24.04
+FROM docker.io/library/almalinux:8@sha256:974135fa35c47f8406ae9f81e8479fe0c372bdd64244a48770848466ceb694ce
 
-ENV DEBIAN_FRONTEND=noninteractive
+ARG BASE_IMAGE_REF="docker.io/library/almalinux:8@sha256:974135fa35c47f8406ae9f81e8479fe0c372bdd64244a48770848466ceb694ce"
+ARG BUILD_HTTPS_PROXY=""
 ARG LIBRIME_TAG=1.19.0
 ARG LIBRIME_COMMIT=aca772d993f3cf6a5f51e1db03e33cfa1b58cd93
 ARG LIBRIME_LUA_COMMIT=6e3b5e22b4629d5df0a1b2707c631e8c760f9b88
+ARG LIBRIME_LUA_THIRDPARTY_COMMIT=9e5bb71db1544913f8005dadc3df8439c00d08b7
 ARG LIBRIME_OCTAGRAM_COMMIT=57d18b9f58e5284bd891d559f6bdd16cf60341e9
 ARG RIME_PRELUDE_COMMIT=f84155789a78912f7b7dada7549618a7146345b7
 ARG RIME_ESSAY_COMMIT=231c194e114d0cdd33cb8efb436d31faac55b8bc
-ENV LIBRIME_TAG=${LIBRIME_TAG} LIBRIME_COMMIT=${LIBRIME_COMMIT}
+ARG LEVELDB_COMMIT=bb74ef739973a70ca9f0d90788a1da89b788c0ad
+ARG MARISA_COMMIT=3e87d53b78e15f2f43783d5e376561a8c9722051
+ARG OPENCC_COMMIT=025f371dc76b598d77384fbdab90c937471844d8
+ARG YAML_CPP_COMMIT=56e3bb550c91fd7005566f19c079cb7a503223cf
+ARG BOOST_VERSION=1.83.0
+ARG BOOST_SHA256=6478edfe2f3305127cffe8caf73ea0176c53769f4bf1585be237eb30798c3b8e
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    ca-certificates \
-    cmake \
-    curl \
-    git \
-    ninja-build \
-    patchelf \
-    pkg-config \
-    python3 \
-    libboost-dev \
-    libboost-regex-dev \
-    libgoogle-glog-dev \
-    libleveldb-dev \
-    liblua5.4-dev \
-    libmarisa-dev \
-    libopencc-dev \
-    opencc \
-    libyaml-cpp-dev \
-    zlib1g-dev \
-    && rm -rf /var/lib/apt/lists/*
+ENV LIBRIME_TAG=${LIBRIME_TAG} \
+    LIBRIME_COMMIT=${LIBRIME_COMMIT} \
+    BASE_IMAGE_REF=${BASE_IMAGE_REF} \
+    BOOST_VERSION=${BOOST_VERSION} \
+    BOOST_SHA256=${BOOST_SHA256} \
+    PATH="/opt/rh/gcc-toolset-13/root/usr/bin:/usr/local/bin:${PATH}"
+
+RUN dnf install -y \
+        bzip2 \
+        ca-certificates \
+        cmake \
+        curl \
+        diffutils \
+        findutils \
+        gcc-toolset-13-binutils \
+        gcc-toolset-13-gcc \
+        gcc-toolset-13-gcc-c++ \
+        git \
+        gzip \
+        make \
+        python3.11 \
+        tar \
+        which \
+        xz \
+        zlib-devel \
+    && ln -sf /usr/bin/python3.11 /usr/local/bin/python3 \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
 
 WORKDIR /work
 
-RUN git clone https://github.com/rime/librime.git /work/librime \
-    && git -C /work/librime checkout "${LIBRIME_COMMIT}" \
-    && TAG_COMMIT="$(git -C /work/librime rev-list -n 1 "refs/tags/${LIBRIME_TAG}")" \
-    && test "${TAG_COMMIT}" = "${LIBRIME_COMMIT}" \
-    && git clone https://github.com/hchunhui/librime-lua.git /work/librime/plugins/lua \
-    && git -C /work/librime/plugins/lua checkout "${LIBRIME_LUA_COMMIT}" \
-    && git clone https://github.com/lotem/librime-octagram.git /work/librime/plugins/octagram \
-    && git -C /work/librime/plugins/octagram checkout "${LIBRIME_OCTAGRAM_COMMIT}" \
-    && git clone https://github.com/rime/rime-prelude.git /work/rime-prelude \
-    && git -C /work/rime-prelude checkout "${RIME_PRELUDE_COMMIT}" \
-    && git clone https://github.com/rime/rime-essay.git /work/rime-essay \
-    && git -C /work/rime-essay checkout "${RIME_ESSAY_COMMIT}"
+COPY licenses/Apache-2.0.txt /work/canonical-licenses/Apache-2.0.txt
+COPY licenses/GPL-3.0.txt /work/canonical-licenses/GPL-3.0.txt
 
-RUN cmake -S /work/librime -B /work/build -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX=/work/stage \
-    -DBUILD_MERGED_PLUGINS=ON \
-    -DBUILD_SHARED_LIBS=ON \
-    -DBUILD_TEST=OFF \
-    -DBUILD_SAMPLE=OFF \
-    -DENABLE_LOGGING=ON \
-    && cmake --build /work/build -j"$(nproc)" \
+RUN set -euxo pipefail; \
+    fetch_file() { \
+      local url="$1" dst="$2"; \
+      if [ -n "${BUILD_HTTPS_PROXY}" ]; then \
+        HTTP_PROXY="${BUILD_HTTPS_PROXY}" HTTPS_PROXY="${BUILD_HTTPS_PROXY}" curl -fL --retry 3 --connect-timeout 20 "$url" -o "$dst" \
+          || curl -fL --retry 3 --connect-timeout 20 "$url" -o "$dst"; \
+      else \
+        curl -fL --retry 3 --connect-timeout 20 "$url" -o "$dst"; \
+      fi; \
+    }; \
+    git_clone_locked() { \
+      local url="$1" dst="$2" ref_sha="$3"; \
+      if [ -n "${BUILD_HTTPS_PROXY}" ]; then \
+        HTTP_PROXY="${BUILD_HTTPS_PROXY}" HTTPS_PROXY="${BUILD_HTTPS_PROXY}" git clone "$url" "$dst" \
+          || { rm -rf "$dst"; git clone "$url" "$dst"; }; \
+      else \
+        git clone "$url" "$dst"; \
+      fi; \
+      git -C "$dst" checkout "$ref_sha"; \
+      local peeled_commit; \
+      peeled_commit="$(git -C "$dst" rev-parse "${ref_sha}^{commit}")"; \
+      test "$(git -C "$dst" rev-parse HEAD)" = "${peeled_commit}"; \
+    }; \
+    fetch_file "https://archives.boost.io/release/1.83.0/source/boost_1_83_0.tar.bz2" /work/boost_1_83_0.tar.bz2; \
+    echo "${BOOST_SHA256}  /work/boost_1_83_0.tar.bz2" | sha256sum -c -; \
+    tar -xjf /work/boost_1_83_0.tar.bz2 -C /work; \
+    rm -f /work/boost_1_83_0.tar.bz2; \
+    git_clone_locked https://github.com/rime/librime.git /work/librime "${LIBRIME_COMMIT}"; \
+    TAG_OBJ="$(git -C /work/librime rev-parse "refs/tags/${LIBRIME_TAG}")"; \
+    TAG_COMMIT="$(git -C /work/librime rev-list -n 1 "refs/tags/${LIBRIME_TAG}")"; \
+    test "${TAG_OBJ}" = "${LIBRIME_COMMIT}" || test "${TAG_COMMIT}" = "${LIBRIME_COMMIT}"; \
+    git_clone_locked https://github.com/hchunhui/librime-lua.git /work/librime/plugins/lua "${LIBRIME_LUA_COMMIT}"; \
+    git_clone_locked https://github.com/hchunhui/librime-lua.git /work/librime/plugins/lua/thirdparty "${LIBRIME_LUA_THIRDPARTY_COMMIT}"; \
+    git_clone_locked https://github.com/lotem/librime-octagram.git /work/librime/plugins/octagram "${LIBRIME_OCTAGRAM_COMMIT}"; \
+    git_clone_locked https://github.com/rime/rime-prelude.git /work/rime-prelude "${RIME_PRELUDE_COMMIT}"; \
+    git_clone_locked https://github.com/rime/rime-essay.git /work/rime-essay "${RIME_ESSAY_COMMIT}"; \
+    git_clone_locked https://github.com/s-yata/marisa-trie.git /work/marisa-trie "${MARISA_COMMIT}"; \
+    git_clone_locked https://github.com/jbeder/yaml-cpp.git /work/yaml-cpp "${YAML_CPP_COMMIT}"; \
+    git_clone_locked https://github.com/google/leveldb.git /work/leveldb "${LEVELDB_COMMIT}"; \
+    git_clone_locked https://github.com/BYVoid/OpenCC.git /work/opencc "${OPENCC_COMMIT}"
+
+RUN set -euxo pipefail; \
+    COMMON_FLAGS="-O2 -march=x86-64 -mtune=generic -fPIC"; \
+    export LIBRARY_PATH="/work/deps-prefix/lib:${LIBRARY_PATH:-}" CPATH="/work/deps-prefix/include:${CPATH:-}"; \
+    JOBS="$(nproc)"; \
+    cd /work/boost_1_83_0 \
+    && ./bootstrap.sh --prefix=/work/deps-prefix --libdir=/work/deps-prefix/lib \
+    && ./b2 -j"${JOBS}" \
+        cflags="${COMMON_FLAGS}" \
+        cxxflags="${COMMON_FLAGS}" \
+        variant=release \
+        link=static \
+        threading=multi \
+        runtime-link=shared \
+        --with-system \
+        --with-regex \
+        install \
+    && cmake -S /work/marisa-trie -B /work/marisa-trie/build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/work/deps-prefix \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_C_FLAGS="${COMMON_FLAGS}" \
+        -DCMAKE_CXX_FLAGS="${COMMON_FLAGS}" \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBUILD_TESTING=OFF \
+        -DENABLE_TOOLS=OFF \
+    && cmake --build /work/marisa-trie/build -j"${JOBS}" \
+    && cmake --install /work/marisa-trie/build \
+    && cmake -S /work/yaml-cpp -B /work/yaml-cpp/build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/work/deps-prefix \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_C_FLAGS="${COMMON_FLAGS}" \
+        -DCMAKE_CXX_FLAGS="${COMMON_FLAGS}" \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DYAML_CPP_BUILD_SHARED_LIBS=OFF \
+        -DYAML_CPP_BUILD_CONTRIB=OFF \
+        -DYAML_CPP_BUILD_TESTS=OFF \
+        -DYAML_CPP_BUILD_TOOLS=OFF \
+    && cmake --build /work/yaml-cpp/build -j"${JOBS}" \
+    && cmake --install /work/yaml-cpp/build \
+    && cmake -S /work/leveldb -B /work/leveldb/build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/work/deps-prefix \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_C_FLAGS="${COMMON_FLAGS}" \
+        -DCMAKE_CXX_FLAGS="${COMMON_FLAGS}" \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DLEVELDB_BUILD_TESTS=OFF \
+        -DLEVELDB_BUILD_BENCHMARKS=OFF \
+        -DHAVE_SNAPPY=0 \
+        -DHAVE_ZSTD=0 \
+        -DHAVE_CRC32C=0 \
+    && cmake --build /work/leveldb/build -j"${JOBS}" \
+    && cmake --install /work/leveldb/build \
+    && cmake -S /work/opencc -B /work/opencc/build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/work/deps-prefix \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_PREFIX_PATH=/work/deps-prefix \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_C_FLAGS="${COMMON_FLAGS} -I/work/deps-prefix/include" \
+        -DCMAKE_CXX_FLAGS="${COMMON_FLAGS} -I/work/deps-prefix/include" \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DOPENCC_ENABLE_INSTALL=ON \
+        -DUSE_SYSTEM_MARISA=ON \
+        -DENABLE_GTEST=OFF \
+        -DENABLE_BENCHMARK=OFF \
+        -DBUILD_DOCUMENTATION=OFF \
+        -DBUILD_PYTHON=OFF \
+    && cmake --build /work/opencc/build -j"${JOBS}" \
+    && cmake --install /work/opencc/build
+
+RUN set -euxo pipefail; \
+    COMMON_FLAGS="-O2 -march=x86-64 -mtune=generic -fPIC"; \
+    JOBS="$(nproc)"; \
+    cmake -S /work/librime -B /work/build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/work/stage \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_PREFIX_PATH=/work/deps-prefix \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_C_FLAGS="${COMMON_FLAGS}" \
+        -DCMAKE_CXX_FLAGS="${COMMON_FLAGS}" \
+        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+        -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+        -DCMAKE_SHARED_LINKER_FLAGS='-Wl,-rpath,$ORIGIN /work/deps-prefix/lib/libmarisa.a -ldl' \
+        -DCMAKE_EXE_LINKER_FLAGS='-ldl' \
+        -DBUILD_SHARED_LIBS=ON \
+        -DBUILD_STATIC=ON \
+        -DBUILD_MERGED_PLUGINS=ON \
+        -DENABLE_EXTERNAL_PLUGINS=OFF \
+        -DBUILD_TEST=OFF \
+        -DBUILD_SAMPLE=OFF \
+        -DENABLE_LOGGING=ON \
+    && cmake --build /work/build -j"${JOBS}" \
     && cmake --install /work/build
 
 RUN python3 - << 'BUNDLE'
-import glob, hashlib, json, os, re, shutil, subprocess
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
 
 OUT = "/out/runtime"
 LIB_DIR = os.path.join(OUT, "lib")
@@ -71,9 +211,9 @@ for d in (LIB_DIR, SHARE_DIR, OPENCC_DIR, LIC_DIR):
 
 stage_lib = "/work/stage/lib"
 if not os.path.isdir(stage_lib):
-    stage_lib = "/work/stage/lib/x86_64-linux-gnu"
+    stage_lib = "/work/stage/lib64"
 
-for entry in os.listdir(stage_lib):
+for entry in sorted(os.listdir(stage_lib)):
     if entry.startswith("librime.so"):
         src = os.path.join(stage_lib, entry)
         dst = os.path.join(LIB_DIR, entry)
@@ -114,66 +254,178 @@ for fn in sorted(os.listdir(LIB_DIR)):
     fp = os.path.join(LIB_DIR, fn)
     if os.path.isfile(fp) and not os.path.islink(fp):
         os.chmod(fp, 0o755)
-        subprocess.check_call(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN", fp])
         subprocess.check_call(["strip", "--strip-unneeded", fp])
 
 for pat in ("/work/rime-prelude/*.yaml", "/work/rime-essay/essay.txt"):
-    for p in glob.glob(pat):
+    for p in sorted(glob.glob(pat)):
         shutil.copy2(p, os.path.join(SHARE_DIR, os.path.basename(p)))
 
-for p in glob.glob("/usr/share/opencc/*"):
+for p in sorted(glob.glob("/work/deps-prefix/share/opencc/*")):
     if os.path.isfile(p):
         shutil.copy2(p, os.path.join(OPENCC_DIR, os.path.basename(p)))
+if not os.listdir(OPENCC_DIR):
+    raise RuntimeError("No OpenCC dictionary files staged into share/rime-data/opencc")
+
+# Extract Lua 5.4 MIT license block verbatim from thirdparty/lua5.4/lua.h
+lua_h = open("/work/librime/plugins/lua/thirdparty/lua5.4/lua.h", "r", encoding="utf-8").read()
+lua_blocks = [b for b in re.findall(r"/\*([\s\S]*?)\*/", lua_h) if "Permission is hereby granted" in b]
+if not lua_blocks:
+    raise RuntimeError("Failed to locate Lua 5.4 MIT copyright block in lua.h")
+lua_lic_lines = [ln.lstrip("* ").rstrip() for ln in lua_blocks[-1].strip().splitlines() if ln.strip("* ").strip()]
+lua_lic_text = "\n".join(lua_lic_lines).strip() + "\n"
+if "Permission is hereby granted, free of charge" not in lua_lic_text or "Lua.org, PUC-Rio" not in lua_lic_text:
+    raise RuntimeError("Extracted Lua 5.4 license text is missing required MIT clauses")
+with open(os.path.join(LIC_DIR, "lua5.4-MIT.txt"), "w", encoding="utf-8") as fh:
+    fh.write(lua_lic_text)
 
 license_sources = {
+    "Apache-2.0.txt": "/work/canonical-licenses/Apache-2.0.txt",
+    "GPL-3.0.txt": "/work/canonical-licenses/GPL-3.0.txt",
+    "libboost1.83-copyright.txt": "/work/boost_1_83_0/LICENSE_1_0.txt",
     "librime-BSD-3-Clause.txt": "/work/librime/LICENSE",
     "librime-lua-LICENSE.txt": "/work/librime/plugins/lua/LICENSE",
     "librime-octagram-BSD-3-Clause.txt": "/work/librime/plugins/octagram/LICENSE",
     "rime-prelude-LGPL-3.0.txt": "/work/rime-prelude/LICENSE",
     "rime-essay-LGPL-3.0.txt": "/work/rime-essay/LICENSE",
-    "Apache-2.0.txt": "/usr/share/common-licenses/Apache-2.0",
-    "GPL-3.0.txt": "/usr/share/common-licenses/GPL-3",
+    "libmarisa0-copyright.txt": "/work/marisa-trie/COPYING.md",
+    "leveldb-BSD-3-Clause.txt": "/work/leveldb/LICENSE",
+    "yaml-cpp-MIT.txt": "/work/yaml-cpp/LICENSE",
+    "opencc-Apache-2.0.txt": "/work/opencc/LICENSE",
 }
 for name, src in license_sources.items():
     if not os.path.isfile(src):
         raise RuntimeError(f"Required runtime license file missing: {src}")
     shutil.copy2(src, os.path.join(LIC_DIR, name))
 
-seen_debian_digests = {}
-for pkg_dir in sorted(glob.glob("/usr/share/doc/lib*")):
-    base = os.path.basename(pkg_dir)
-    if any(k in base for k in ("opencc", "leveldb", "marisa", "yaml-cpp", "glog", "gflags", "lua5.4", "boost", "unwind", "snappy")):
-        cp = os.path.join(pkg_dir, "copyright")
-        if not os.path.isfile(cp):
-            continue
-        raw = open(cp, "rb").read()
-        if b"This package does not contain the actual" in raw:
-            continue
-        digest = hashlib.sha256(raw).hexdigest()
-        if digest in seen_debian_digests:
-            continue
-        out_name = "libboost1.83-copyright.txt" if "boost" in base else f"{base}-copyright.txt"
-        seen_debian_digests[digest] = out_name
-        shutil.copy2(cp, os.path.join(LIC_DIR, out_name))
+# Measure exact GLIBC_* symbol requirement across all staged .so binaries
+def parse_ver(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in v.split("."))
 
-def git_head(repo_dir):
+glibc_set: set[str] = set()
+for fn in sorted(os.listdir(LIB_DIR)):
+    fp = os.path.join(LIB_DIR, fn)
+    if not os.path.isfile(fp) or os.path.islink(fp):
+        continue
+    rv = subprocess.check_output(["readelf", "--version-info", fp], text=True)
+    ot = subprocess.check_output(["objdump", "-T", fp], text=True)
+    glibc_set |= set(re.findall(r"\bGLIBC_(\d+(?:\.\d+)+)\b", rv))
+    glibc_set |= set(re.findall(r"\bGLIBC_(\d+(?:\.\d+)+)\b", ot))
+
+if not glibc_set:
+    raise RuntimeError("No GLIBC_* symbol versions detected on staged librime.so")
+glibc_max = max(glibc_set, key=parse_ver)
+if (parse_ver(glibc_max) + (0, 0, 0))[:3] > (2, 28, 0):
+    raise RuntimeError(f"ABI baseline violation: librime requires GLIBC_{glibc_max} > 2.28")
+
+host_glibc = os.confstr("CS_GNU_LIBC_VERSION").split()[-1]
+gxx_line = subprocess.check_output(["g++", "--version"], text=True).splitlines()[0].strip()
+distro_line = open("/etc/redhat-release", "r", encoding="utf-8").read().strip()
+
+def git_head(repo_dir: str) -> str:
     return subprocess.check_output(["git", "-C", repo_dir, "rev-parse", "HEAD"], text=True).strip()
+
+def git_locked_ref(repo_dir: str, expected_ref: str = "") -> str:
+    head = git_head(repo_dir)
+    if expected_ref and expected_ref != head:
+        peeled = subprocess.check_output(
+            ["git", "-C", repo_dir, "rev-parse", f"{expected_ref}^{{commit}}"],
+            text=True,
+        ).strip()
+        if peeled != head:
+            raise RuntimeError(f"Repo {repo_dir} HEAD {head} != peeled {expected_ref} ({peeled})")
+        return expected_ref
+    return head
+
+def sha256_path(fp: str) -> tuple[int, str]:
+    raw = open(fp, "rb").read()
+    return len(raw), hashlib.sha256(raw).hexdigest()
+
+source_commits = {
+    "rime/librime": git_locked_ref("/work/librime", os.environ["LIBRIME_COMMIT"]),
+    "hchunhui/librime-lua": git_head("/work/librime/plugins/lua"),
+    "lotem/librime-octagram": git_head("/work/librime/plugins/octagram"),
+    "rime/rime-prelude": git_head("/work/rime-prelude"),
+    "rime/rime-essay": git_head("/work/rime-essay"),
+}
+
+build_container = {
+    "image": os.environ["BASE_IMAGE_REF"],
+    "distro": distro_line,
+    "glibcVersion": host_glibc,
+    "compiler": gxx_line,
+}
 
 meta = {
     "librimeVersion": os.environ["LIBRIME_TAG"],
     "license": "BSD-3-Clause AND LGPL-3.0-only AND Apache-2.0 AND MIT AND BSL-1.0 AND (BSD-2-Clause OR LGPL-2.1-or-later)",
     "arch": "linux-x86_64",
-    "glibcBaseline": "2.39",
+    "glibcBaseline": host_glibc,
+    "glibcMaxRequired": glibc_max,
+    "buildContainer": build_container,
     "mergedPlugins": ["lua", "octagram"],
     "bundledLibraries": sorted(bundled),
-    "sourceCommits": {
-        "rime/librime": git_head("/work/librime"),
-        "hchunhui/librime-lua": git_head("/work/librime/plugins/lua"),
-        "lotem/librime-octagram": git_head("/work/librime/plugins/octagram"),
-        "rime/rime-prelude": git_head("/work/rime-prelude"),
-        "rime/rime-essay": git_head("/work/rime-essay"),
-    },
+    "sourceCommits": source_commits,
 }
 with open(os.path.join(OUT, "runtime-info.json"), "w", encoding="utf-8") as f:
     json.dump(meta, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+
+so_size, so_sha = sha256_path(real_librime)
+provenance = {
+    "schemaVersion": 1,
+    "artifactId": "librime-runtime",
+    "arch": "linux-x86_64",
+    "librimeVersion": os.environ["LIBRIME_TAG"],
+    "librimeTagRef": os.environ["LIBRIME_COMMIT"],
+    "librimePeeledCommit": git_head("/work/librime"),
+    "glibcBaseline": host_glibc,
+    "glibcMaxRequired": glibc_max,
+    "buildContainer": build_container,
+    "compileFlags": "-O2 -march=x86-64 -mtune=generic -fPIC -DBUILD_STATIC=ON -DBUILD_MERGED_PLUGINS=ON -DENABLE_EXTERNAL_PLUGINS=OFF",
+    "sourceCommits": source_commits,
+    "staticDependencies": {
+        "boost": {
+            "version": os.environ["BOOST_VERSION"],
+            "archive": "boost_1_83_0.tar.bz2",
+            "sha256": os.environ["BOOST_SHA256"],
+            "license": "BSL-1.0",
+            "licenseFile": "LICENSES/libboost1.83-copyright.txt",
+        },
+        "google/leveldb": {
+            "commit": git_head("/work/leveldb"),
+            "license": "BSD-3-Clause",
+            "licenseFile": "LICENSES/leveldb-BSD-3-Clause.txt",
+        },
+        "s-yata/marisa-trie": {
+            "commit": git_head("/work/marisa-trie"),
+            "license": "BSD-2-Clause OR LGPL-2.1-or-later",
+            "licenseFile": "LICENSES/libmarisa0-copyright.txt",
+        },
+        "BYVoid/OpenCC": {
+            "commit": git_head("/work/opencc"),
+            "license": "Apache-2.0",
+            "licenseFile": "LICENSES/opencc-Apache-2.0.txt",
+        },
+        "jbeder/yaml-cpp": {
+            "commit": git_head("/work/yaml-cpp"),
+            "license": "MIT",
+            "licenseFile": "LICENSES/yaml-cpp-MIT.txt",
+        },
+        "lua5.4": {
+            "repository": "hchunhui/librime-lua@thirdparty",
+            "commit": git_head("/work/librime/plugins/lua/thirdparty"),
+            "license": "MIT",
+            "licenseFile": "LICENSES/lua5.4-MIT.txt",
+        },
+    },
+    "outputs": {
+        f"lib/{os.path.basename(real_librime)}": {
+            "size": so_size,
+            "sha256": so_sha,
+        }
+    },
+}
+with open(os.path.join(OUT, "PROVENANCE.json"), "w", encoding="utf-8") as f:
+    json.dump(provenance, f, indent=2, ensure_ascii=False)
+    f.write("\n")
 BUNDLE

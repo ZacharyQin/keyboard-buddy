@@ -70,14 +70,29 @@ AUDITED_ARCHIVE_LICENSE_DIGESTS: dict[str, dict[str, tuple[int, str, tuple[str, 
             "fb981668c18a279e285fc4d83fba1e836cc84dd4daa73c9697d3cfd2d8aca6e0",
             ("GNU GENERAL PUBLIC LICENSE", "Version 3, 29 June 2007", "Disclaimer of Warranty"),
         ),
+        "LICENSES/leveldb-BSD-3-Clause.txt": (
+            1484,
+            "ccc19f1da0798ed666609b65a5b44dd8b3abe6fc08b9c0592eb76e82e174db19",
+            ("Redistribution and use in source and binary forms",),
+        ),
         "LICENSES/libboost1.83-copyright.txt": (
-            2175464,
-            "87ff229c71d391f951383b2246ba630c849e2024ea42a2ac9113dc9646f1e667",
-            ("Boost Software License - Version 1.0",),
+            1338,
+            "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+            ("Boost Software License - Version 1.0", "Permission is hereby granted, free of charge"),
+        ),
+        "LICENSES/libmarisa0-copyright.txt": (
+            2275,
+            "edf58dab34c3dc239ba4ba2d5d3d844d8c5b442aa4dd1149fac81b2d8c6cb8d1",
+            ("BSD-2-Clause OR LGPL-2.1-or-later", "Redistribution and use in source and binary forms"),
         ),
         "LICENSES/librime-BSD-3-Clause.txt": (
             1513,
             "f67d27a6d2d586fcfed4b4c886a83747095396a39b6641e18e855086be2ec400",
+            ("Redistribution and use in source and binary forms",),
+        ),
+        "LICENSES/librime-lua-LICENSE.txt": (
+            1520,
+            "c6bd4f58b13ae9d45c5e53adddeea5049114a25862797c6c6f64920431eea249",
             ("Redistribution and use in source and binary forms",),
         ),
         "LICENSES/librime-octagram-BSD-3-Clause.txt": (
@@ -85,20 +100,30 @@ AUDITED_ARCHIVE_LICENSE_DIGESTS: dict[str, dict[str, tuple[int, str, tuple[str, 
             "f67d27a6d2d586fcfed4b4c886a83747095396a39b6641e18e855086be2ec400",
             ("Redistribution and use in source and binary forms",),
         ),
-        "LICENSES/rime-prelude-LGPL-3.0.txt": (
-            7651,
-            "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768",
-            ("GNU LESSER GENERAL PUBLIC LICENSE", "Version 3, 29 June 2007"),
+        "LICENSES/lua5.4-MIT.txt": (
+            1063,
+            "004ceb694ea973ac2b10476726d2dfbe07f693f0e9e1f7ede0c33a07648169ca",
+            ("Permission is hereby granted, free of charge", "Lua.org, PUC-Rio"),
+        ),
+        "LICENSES/opencc-Apache-2.0.txt": (
+            9165,
+            "b534e465949558eec2597b04f5092b5e161236a68dfbfd04d547592ac3964308",
+            ("Apache License", "Version 2.0, January 2004"),
         ),
         "LICENSES/rime-essay-LGPL-3.0.txt": (
             7651,
             "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768",
             ("GNU LESSER GENERAL PUBLIC LICENSE", "Version 3, 29 June 2007"),
         ),
-        "LICENSES/libmarisa0-copyright.txt": (
-            3504,
-            "52631bb5805e10a6a9bb192b87252dfe4925f5aa8ba53b00c04007beff912e4a",
-            ("BSD-2-clause or LGPL-2.1+",),
+        "LICENSES/rime-prelude-LGPL-3.0.txt": (
+            7651,
+            "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768",
+            ("GNU LESSER GENERAL PUBLIC LICENSE", "Version 3, 29 June 2007"),
+        ),
+        "LICENSES/yaml-cpp-MIT.txt": (
+            1061,
+            "aa6fcc27be034e41e21dd832f9175bfe694a48491d9e14ff0fa278e19ad14f1b",
+            ("Permission is hereby granted, free of charge",),
         ),
     },
     "voice-zh-offline": {

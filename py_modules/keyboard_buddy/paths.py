@@ -887,7 +887,8 @@ def build_target_user_subprocess_env(
     return env, priv_kwargs
 
 
-INSTALL_DISK_MARGIN_BYTES = 32 * 1024 * 1024
+INSTALL_DISK_MARGIN_BYTES = 256 * 1024 * 1024
+MIN_POST_INSTALL_FREE_BYTES = 1024 * 1024 * 1024
 
 
 def compute_install_space_needed(
@@ -896,12 +897,18 @@ def compute_install_space_needed(
     *,
     archive_already_on_disk: bool = False,
     margin_bytes: int = INSTALL_DISK_MARGIN_BYTES,
+    min_post_install_free_bytes: int = MIN_POST_INSTALL_FREE_BYTES,
+    reclaimable_bytes: int = 0,
 ) -> int:
-    """Unified peak disk space budget shared between pre-download and pre-extraction gates."""
+    """Unified peak & post-install disk space budget shared between pre-download and pre-extraction gates."""
     arch = max(0, int(archive_bytes))
     unpacked = max(0, int(unpacked_bytes))
     margin = max(0, int(margin_bytes))
-    return (0 if archive_already_on_disk else arch) + unpacked + margin
+    floor = max(0, int(min_post_install_free_bytes))
+    reclaim = max(0, int(reclaimable_bytes))
+    peak_needed = (0 if archive_already_on_disk else arch) + unpacked + margin
+    post_install_needed = max(0, unpacked - reclaim) + floor
+    return max(peak_needed, post_install_needed)
 
 
 def get_available_disk_bytes(target_path: Path | str) -> int | None:
@@ -925,18 +932,26 @@ def ensure_disk_space(
     label: str = "install",
     *,
     available_override: int | None = None,
+    net_install_bytes: int = 0,
+    min_post_install_free_bytes: int = MIN_POST_INSTALL_FREE_BYTES,
 ) -> int:
-    """Pre-check peak archive + extraction free disk space before downloading or unpacking."""
+    """Pre-check peak archive + extraction headroom AND >= 1 GiB post-install free disk space floor."""
     import errno
 
     avail = available_override if available_override is not None else get_available_disk_bytes(target_path)
-    req = max(0, int(required_bytes))
+    peak_req = max(0, int(required_bytes))
+    floor_req = max(0, int(min_post_install_free_bytes))
+    post_install_req = max(0, int(net_install_bytes)) + floor_req
+    req = max(peak_req, post_install_req)
     if avail is not None and avail < req:
         req_mib = req / (1024.0 * 1024.0)
         avail_mib = avail / (1024.0 * 1024.0)
+        floor_mib = floor_req / (1024.0 * 1024.0)
+        post_note_zh = f"，且安装完成后需保留至少 {floor_mib:.0f} MiB 剩余空间" if floor_req > 0 else ""
+        post_note_en = f" (including >= {floor_mib:.0f} MiB post-install free floor)" if floor_req > 0 else ""
         raise OSError(
             errno.ENOSPC,
-            f"磁盘可用空间不足（{label} 峰值需要约 {req_mib:.1f} MiB，当前仅剩 {avail_mib:.1f} MiB），请先清理缓存后重试 / "
-            f"Insufficient disk space for {label}: requires {req_mib:.1f} MiB peak free space, only {avail_mib:.1f} MiB available",
+            f"磁盘可用空间不足（{label} 需要约 {req_mib:.1f} MiB 可用空间{post_note_zh}，当前仅剩 {avail_mib:.1f} MiB），请先清理空间后重试 / "
+            f"Insufficient disk space for {label}: requires {req_mib:.1f} MiB free space{post_note_en}, only {avail_mib:.1f} MiB available",
         )
     return int(avail) if avail is not None else (1 << 60)

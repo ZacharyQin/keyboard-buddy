@@ -10,8 +10,14 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any, Callable
 
+from contextlib import contextmanager
+import errno
+import fcntl
+import stat as _stat
+
 from .paths import (
     KBPaths,
+    MIN_POST_INSTALL_FREE_BYTES,
     atomic_write_json,
     compute_install_space_needed,
     cached_tree_bytes,
@@ -31,6 +37,84 @@ from .paths import (
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+class BundleInUseError(RuntimeError):
+    """Raised when a bundle directory is actively held under shared flock (.lease) by a worker process."""
+
+
+def _format_bundle_in_use_message(bundle_id: str) -> str:
+    if bundle_id == "voice-zh-offline":
+        return "Bundle voice-zh-offline is currently in use by an active voice session; please retry after transcription finishes"
+    return f"Bundle {bundle_id} is currently in use by an active session; please retry after it finishes"
+
+
+@contextmanager
+def _acquire_existing_bundle_exclusive_lease(
+    bundle_dir: Path,
+    bundle_id: str,
+    user: Any = None,
+):
+    """Acquire non-blocking exclusive flock on `<bundle_dir>/.lease` before overwriting or uninstalling an existing bundle."""
+    try:
+        st_dir = os.lstat(bundle_dir)
+    except FileNotFoundError:
+        yield -1
+        return
+    if _stat.S_ISLNK(st_dir.st_mode) or not _stat.S_ISDIR(st_dir.st_mode):
+        yield -1
+        return
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = os.open(str(bundle_dir), dir_flags)
+    lease_fd = -1
+    try:
+        lease_flags = (
+            os.O_RDONLY
+            | os.O_CREAT
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        try:
+            lease_fd = os.open(".lease", lease_flags, 0o644, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"Unsafe symlinked .lease file in bundle {bundle_id}") from exc
+            raise
+    finally:
+        os.close(dir_fd)
+
+    locked = False
+    try:
+        st_lease = os.fstat(lease_fd)
+        if not _stat.S_ISREG(st_lease.st_mode):
+            raise ValueError(f"Unsafe non-regular .lease entry in bundle {bundle_id}")
+        if user is not None and os.geteuid() == 0 and getattr(user, "uid", 0) > 0:
+            try:
+                os.fchown(lease_fd, user.uid, user.gid)
+            except OSError:
+                pass
+        try:
+            fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError as exc:
+            raise BundleInUseError(_format_bundle_in_use_message(bundle_id)) from exc
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise BundleInUseError(_format_bundle_in_use_message(bundle_id)) from exc
+            raise
+        yield lease_fd
+    finally:
+        if lease_fd >= 0:
+            if locked:
+                try:
+                    fcntl.flock(lease_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(lease_fd)
+            except OSError:
+                pass
 
 
 def load_bundles_manifest(plugin_dir: Path) -> dict[str, Any]:
@@ -282,8 +366,11 @@ def install_bundle_archive(
     expected_sha256: str = "",
     version: str = "",
     unpacked_size: int | None = None,
+    *,
+    reclaimable_bytes: int = 0,
+    min_post_install_free_bytes: int = MIN_POST_INSTALL_FREE_BYTES,
 ) -> dict[str, Any]:
-    """Verify, validate, and atomically install one bundle archive."""
+    """Verify, validate, and atomically install one bundle archive under exclusive .lease flock."""
     import shutil
     import tempfile
     from .cdn_fetch import extract_tar_any, sha256_file
@@ -304,12 +391,21 @@ def install_bundle_archive(
     bundle_root = paths.bundles_dir
     arch_size = archive.stat().st_size
     unpacked_est = _estimate_bundle_unpacked_bytes(safe_id, arch_size, unpacked_size)
+    reclaim = max(0, int(reclaimable_bytes))
     unpacked_peak = compute_install_space_needed(
         arch_size,
         unpacked_est,
         archive_already_on_disk=True,
+        reclaimable_bytes=reclaim,
+        min_post_install_free_bytes=min_post_install_free_bytes,
     )
-    ensure_disk_space(bundle_root, unpacked_peak, label=f"bundle {safe_id}")
+    ensure_disk_space(
+        bundle_root,
+        unpacked_peak,
+        label=f"bundle {safe_id}",
+        net_install_bytes=max(0, unpacked_est - reclaim),
+        min_post_install_free_bytes=min_post_install_free_bytes,
+    )
     bundle_root.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{safe_id}.stage-.pid{os.getpid()}.", dir=str(bundle_root)))
     register_active_stage_path(staging)
@@ -329,11 +425,15 @@ def install_bundle_archive(
             paths.user,
         )
 
-        if target.exists() or target.is_symlink():
-            backup = bundle_root / f".{safe_id}.old-{time.time_ns()}"
-            target.rename(backup)
-        staging.rename(target)
-        ensure_owned_by_target_user(target, paths.user)
+        with _acquire_existing_bundle_exclusive_lease(target, safe_id, user=paths.user):
+            if target.exists() or target.is_symlink():
+                backup = bundle_root / f".{safe_id}.old-{time.time_ns()}"
+                target.rename(backup)
+            staging.rename(target)
+            ensure_owned_by_target_user(target, paths.user)
+            if backup and backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+                backup = None
     except Exception:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
@@ -405,12 +505,20 @@ def download_and_install_bundle(
         expected,
         str(custom_url or "").strip(),
     )
+    existing_target = _bundle_path(paths, bundle_id)
+    with _acquire_existing_bundle_exclusive_lease(existing_target, bundle_id, user=paths.user):
+        pass
     peak_needed = compute_install_space_needed(
         expected_size,
         unpacked_est,
         archive_already_on_disk=already_cached,
     )
-    ensure_disk_space(paths.data_dir, peak_needed, label=f"bundle {bundle_id}")
+    ensure_disk_space(
+        paths.data_dir,
+        peak_needed,
+        label=f"bundle {bundle_id}",
+        net_install_bytes=unpacked_est,
+    )
     dl_path = fetch_verified_asset(
         asset_id=f"bundle-{bundle_id}",
         filename=filename,
@@ -430,6 +538,7 @@ def download_and_install_bundle(
         on_progress=on_progress,
     )
     is_cached = paths.cache_dir in dl_path.parents
+    reclaim_dl_bytes = 0 if is_cached else (dl_path.stat().st_size if dl_path.is_file() else 0)
     try:
         return install_bundle_archive(
             dl_path,
@@ -438,6 +547,7 @@ def download_and_install_bundle(
             expected_sha256=expected,
             version=str(entry.get("version") or "custom"),
             unpacked_size=unpacked_est,
+            reclaimable_bytes=reclaim_dl_bytes,
         )
     finally:
         if not is_cached and dl_path.exists():
@@ -457,7 +567,7 @@ def install_bundle(
 
 
 def remove_bundle(paths: KBPaths, bundle_id: str) -> None:
-    """Remove the bundle directory and any orphaned staging directories below the configured bundles root."""
+    """Remove the bundle directory (if not leased under shared flock) and any orphaned staging directories."""
     safe_id = _validate_bundle_id(bundle_id)
     target = _bundle_path(paths, safe_id)
     root = paths.bundles_dir.resolve()
@@ -465,7 +575,8 @@ def remove_bundle(paths: KBPaths, bundle_id: str) -> None:
         raise ValueError(f"Unsafe bundle path: {bundle_id!r}")
     if paths.bundles_dir.is_symlink():
         raise ValueError("Unsafe bundles root: symbolic links are not allowed")
-    removed_any = purge_entry_no_follow(target, anchor_root=paths.bundles_dir)
+    with _acquire_existing_bundle_exclusive_lease(target, safe_id, user=paths.user):
+        removed_any = purge_entry_no_follow(target, anchor_root=paths.bundles_dir)
     for sp in _list_bundle_stage_residues(paths.bundles_dir, safe_id):
         if sp.parent.resolve() == root and is_orphan_stage_dir_safe_to_clean(sp):
             removed_any = purge_entry_no_follow(sp, anchor_root=paths.bundles_dir) or removed_any
@@ -545,6 +656,7 @@ def list_installed_bundle_licenses(paths: KBPaths) -> list[dict[str, str]]:
 
 
 __all__ = [
+    "BundleInUseError",
     "download_and_install_bundle",
     "get_bundle_statuses",
     "import_local_bundle",
