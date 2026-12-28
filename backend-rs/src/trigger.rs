@@ -315,7 +315,7 @@ pub fn discover_neptune_hidraw() -> Option<String> {
         }
         let Ok(c_dev) = CString::new(dev_path.as_str()) else { continue };
         // Strictly read-only O_RDONLY | O_NONBLOCK (never sends feature reports or writes!)
-        let fd = unsafe { libc::open(c_dev.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+        let fd = unsafe { libc::open(c_dev.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
         if fd >= 0 {
             let mut pfd = libc::pollfd {
                 fd,
@@ -398,7 +398,7 @@ impl NeptuneTriggerMonitor {
             && let Ok(c_dev) = CString::new(dev.as_str())
         {
             // Strictly read-only O_RDONLY | O_NONBLOCK
-            let fd = unsafe { libc::open(c_dev.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+            let fd = unsafe { libc::open(c_dev.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
             if fd >= 0 {
                 self.fd = Some(fd);
                 self.dev_path = Some(dev);

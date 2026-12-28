@@ -93,60 +93,88 @@ impl BundleLeaseGuard {
         let dir_file = unsafe { fs::File::from_raw_fd(dir_fd) };
 
         let c_lease = CString::new(".lease").unwrap();
-        let lease_flags = libc::O_RDONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        let lease_fd = unsafe {
+        let create_flags = libc::O_RDONLY
+            | libc::O_CREAT
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK;
+        let mut lease_fd = unsafe {
             libc::openat(
                 dir_file.as_raw_fd(),
                 c_lease.as_ptr(),
-                lease_flags,
+                create_flags,
                 0o600 as libc::c_uint,
             )
         };
-
-        let target_file = if lease_fd >= 0 {
-            let f = unsafe { fs::File::from_raw_fd(lease_fd) };
-            let meta = f
-                .metadata()
-                .map_err(|e| format!("无法校验离线语音租约文件 .lease: {e}"))?;
-            if !meta.file_type().is_file() {
-                return Err("拒绝非普通文件 .lease 租约锁".to_string());
-            }
-            drop(dir_file);
-            f
-        } else {
-            let open_err = std::io::Error::last_os_error();
-            match open_err.raw_os_error() {
+        if lease_fd < 0 {
+            let create_err = std::io::Error::last_os_error();
+            match create_err.raw_os_error() {
                 Some(libc::EACCES | libc::EROFS | libc::EPERM) => {
-                    // Read-only bundle directory fallback: lock an existing read-only regular file or the directory fd itself
-                    let c_receipt = CString::new(".installed.json").unwrap();
-                    let ro_fd = unsafe {
+                    // Read-only fallback MUST ONLY open the pre-existing `.lease` inode (never another file or directory fd!)
+                    let ro_flags = libc::O_RDONLY
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC
+                        | libc::O_NONBLOCK;
+                    lease_fd = unsafe {
                         libc::openat(
                             dir_file.as_raw_fd(),
-                            c_receipt.as_ptr(),
-                            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                            c_lease.as_ptr(),
+                            ro_flags,
+                            0 as libc::c_uint,
                         )
                     };
-                    if ro_fd >= 0 {
-                        drop(dir_file);
-                        unsafe { fs::File::from_raw_fd(ro_fd) }
-                    } else {
-                        dir_file
+                    if lease_fd < 0 {
+                        let ro_err = std::io::Error::last_os_error();
+                        return Err(format!(
+                            "只读离线语音目录下无法打开既有 .lease 租约文件 (fail-closed): {ro_err}"
+                        ));
                     }
                 }
                 Some(libc::ELOOP) => {
                     return Err("检测到非法的符号链接 .lease，拒绝加载离线语音包".to_string());
                 }
                 _ => {
-                    return Err(format!("创建离线语音租约锁 .lease 失败: {open_err}"));
+                    return Err(format!("创建离线语音租约锁 .lease 失败: {create_err}"));
                 }
             }
-        };
+        }
 
-        // Acquire LOCK_SH (retry briefly on EWOULDBLOCK/EINTR; fail cleanly if an exclusive uninstall/update holds LOCK_EX)
+        let target_file = unsafe { fs::File::from_raw_fd(lease_fd) };
+        let mut st_open: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(target_file.as_raw_fd(), &mut st_open) } != 0 {
+            let ferr = std::io::Error::last_os_error();
+            return Err(format!("无法读取 .lease 描述符状态: {ferr}"));
+        }
+        if (st_open.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err("拒绝非普通文件 .lease 租约锁 (fail-closed)".to_string());
+        }
+        let opened_identity = (st_open.st_dev, st_open.st_ino);
+
+        // Acquire LOCK_SH (retry briefly on EWOULDBLOCK/EINTR; fail-closed if exclusive uninstall/update holds LOCK_EX)
         let deadline = Instant::now() + Duration::from_millis(120);
         loop {
             let rc = unsafe { libc::flock(target_file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
             if rc == 0 {
+                // Re-verify `(st_dev, st_ino)` at `<bundle_dir>/.lease` AFTER acquiring LOCK_SH to prevent concurrent unlink/replace race!
+                let mut st_path: libc::stat = unsafe { std::mem::zeroed() };
+                let stat_rc = unsafe {
+                    libc::fstatat(
+                        dir_file.as_raw_fd(),
+                        c_lease.as_ptr(),
+                        &mut st_path,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if stat_rc != 0
+                    || (st_path.st_mode & libc::S_IFMT) != libc::S_IFREG
+                    || (st_path.st_dev, st_path.st_ino) != opened_identity
+                {
+                    unsafe {
+                        let _ = libc::flock(target_file.as_raw_fd(), libc::LOCK_UN);
+                    }
+                    return Err("离线语音 .lease 租约文件在加锁期间发生换代或异常 (fail-closed)".to_string());
+                }
+                drop(dir_file);
                 return Ok(Self { file: target_file });
             }
             let ferr = std::io::Error::last_os_error();
@@ -322,7 +350,10 @@ impl ParaRecognizer {
                     0,
                 )
             };
-            if needed <= 0 {
+            if needed < 0 {
+                return Err(format!("Paraformer 离线声学解码失败 (code={needed})"));
+            }
+            if needed == 0 {
                 return Ok(String::new());
             }
             let mut big = vec![0u8; (needed as usize) + 16];
@@ -335,13 +366,16 @@ impl ParaRecognizer {
                     big.len(),
                 )
             };
-            if n2 <= 0 {
+            if n2 < 0 {
+                return Err(format!("Paraformer 离线声学解码失败 (code={n2})"));
+            }
+            if n2 == 0 {
                 return Ok(String::new());
             }
             return Ok(String::from_utf8_lossy(&big[..n2 as usize]).trim().to_string());
         }
         if n < 0 {
-            return Err("Paraformer 离线声学解码失败".into());
+            return Err(format!("Paraformer 离线声学解码失败 (code={n})"));
         }
         if n == 0 {
             return Ok(String::new());
@@ -438,15 +472,25 @@ pub fn spawn_para_prewarm(
     });
 }
 
-/// Calibrates the acoustic sample center of smoothed FireRedVAD frame `i` (`WIN=400`, `HOP=160`,
-/// causal 5-frame moving-average lag accounted for without secondary smoothing) in `trimmed` coordinates.
+/// Signed sample center `160 * frame_idx + 200 - trim_start_sample` for VAD frame `frame_idx` (`WIN=400`, `HOP=160`).
 #[inline]
-pub fn vad_frame_center_in_trimmed(frame_idx: usize, trim_start_sample: usize) -> isize {
-    let r0 = frame_idx.saturating_sub(VAD_SMOOTH_FRAMES - 1);
-    let raw_center = 80usize
-        .saturating_mul(r0.saturating_add(frame_idx))
+pub fn vad_frame_center_raw_signed(frame_idx: usize, trim_start_sample: usize) -> isize {
+    let raw_center = VAD_HOP_SAMPLES
+        .saturating_mul(frame_idx)
         .saturating_add(VAD_WIN_SAMPLES / 2);
     (raw_center as isize) - (trim_start_sample as isize)
+}
+
+/// Calibrates the acoustic sample center `160 * frame_idx + 200 - trim_start_sample`
+/// of FireRedVAD frame `frame_idx`, clamped to `[0, trimmed_len]`.
+#[inline]
+pub fn vad_frame_center_in_trimmed(
+    frame_idx: usize,
+    trim_start_sample: usize,
+    trimmed_len: usize,
+) -> usize {
+    vad_frame_center_raw_signed(frame_idx, trim_start_sample)
+        .clamp(0, trimmed_len as isize) as usize
 }
 
 fn find_best_silence_valley_cut(
@@ -476,8 +520,8 @@ fn find_best_silence_valley_cut(
             let f1 = idx - 1;
             let run_len = f1 - f0 + 1;
             if run_len >= min_run_frames {
-                let v_lo = vad_frame_center_in_trimmed(f0, trim_start_sample) - half_hop;
-                let v_hi = vad_frame_center_in_trimmed(f1, trim_start_sample) + half_hop;
+                let v_lo = vad_frame_center_raw_signed(f0, trim_start_sample) - half_hop;
+                let v_hi = vad_frame_center_raw_signed(f1, trim_start_sample) + half_hop;
                 let core_lo = (v_lo + margin_samples).max(abs_lo as isize);
                 let core_hi = (v_hi - margin_samples).min(abs_hi as isize);
                 if core_lo <= core_hi {
@@ -522,8 +566,8 @@ fn find_controlled_low_prob_cut(
         if w > 0 {
             rolling_sum += probs[w + LOCAL_FRAMES - 1] - probs[w - 1];
         }
-        let c0 = vad_frame_center_in_trimmed(w, trim_start_sample);
-        let c1 = vad_frame_center_in_trimmed(w + LOCAL_FRAMES - 1, trim_start_sample);
+        let c0 = vad_frame_center_raw_signed(w, trim_start_sample);
+        let c1 = vad_frame_center_raw_signed(w + LOCAL_FRAMES - 1, trim_start_sample);
         let mid = (c0 + c1) / 2;
         if mid >= (abs_lo as isize) && mid <= (abs_hi as isize) {
             let cut = mid as usize;

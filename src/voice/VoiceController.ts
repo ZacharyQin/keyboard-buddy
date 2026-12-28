@@ -145,6 +145,7 @@ export class VoiceController {
   private unsubVoiceEvents?: () => void;
   private activeVoiceBinding?: KeyboardBinding;
   private pttHeld = false;
+  private inFlightTranscribing = false;
   private pttGen = 0;
   private disposed = false;
 
@@ -153,8 +154,13 @@ export class VoiceController {
     this.unsubVoiceEvents = this.app.subscribeVoiceState((evt) => this.handleVoiceEvent(evt));
   }
 
+  private get hasActiveVoiceWork(): boolean {
+    return this.pttHeld || this.inFlightTranscribing;
+  }
+
   private handleWaveformAutoReset(): void {
     this.pttHeld = false;
+    this.inFlightTranscribing = false;
     for (const entry of this.attached.values()) {
       entry.resetHolds(false);
     }
@@ -167,7 +173,7 @@ export class VoiceController {
     this.waveform.setScalePct(state?.voice?.waveformScalePct);
     this.waveform.setColorHex(state?.voice?.waveformColor);
     if (!isVoiceEffectivelyActive(state)) {
-      if (this.pttHeld) this.cancelVoicePtt();
+      if (this.hasActiveVoiceWork) this.cancelVoicePtt();
       this.teardown();
       return;
     }
@@ -218,10 +224,21 @@ export class VoiceController {
 
   private handleVoiceEvent(evt: VoiceStateEvent): void {
     if (this.disposed || evt.stageOnly) return;
+    if (!evt.telemetryOnly) {
+      if (evt.phase === "transcribing") {
+        this.inFlightTranscribing = true;
+      } else if (evt.phase === "idle" || evt.phase === "committed" || evt.phase === "error") {
+        this.inFlightTranscribing = false;
+      }
+    }
     if (evt.telemetryOnly) return;
     this.waveform.onVoiceEvent(evt, this.waveformEnabled);
     if (evt.phase === "committed" && evt.text && !evt.committedViaIbus) {
       const targetBinding = this.activeVoiceBinding ?? Array.from(this.attached.values())[0]?.binding;
+      const targetEntry = targetBinding ? this.attached.get(targetBinding.id) : undefined;
+      if (!targetEntry || !this.isBindingEffectivelyVisible(targetEntry.binding, targetEntry.panel)) {
+        return;
+      }
       try {
         targetBinding?.manager?.HandleVirtualKeyDown?.(evt.text, false);
       } catch {
@@ -237,6 +254,7 @@ export class VoiceController {
     const inputContext = detectVoiceInputContext(binding, panel);
     const gen = ++this.pttGen;
     this.pttHeld = true;
+    this.inFlightTranscribing = false;
     this.activeVoiceBinding = binding;
     if (this.waveformEnabled) {
       this.waveform.onVoiceEvent({ phase: "listening", sessionId: 0, level: 0, bands: [0, 0, 0, 0, 0, 0, 0, 0] }, true);
@@ -251,6 +269,7 @@ export class VoiceController {
         if (this.disposed || gen !== this.pttGen) return;
         if (!res || !res.ok) {
           this.pttHeld = false;
+          this.inFlightTranscribing = false;
           this.waveform.onVoiceEvent(
             { phase: "error", sessionId: 0, error: res?.error || "Voice unavailable" },
             this.waveformEnabled,
@@ -258,23 +277,30 @@ export class VoiceController {
           return;
         }
         if (!this.pttHeld) {
-          this.issueVoiceStopRpc(gen);
+          if (panel && !this.isBindingEffectivelyVisible(binding, panel)) {
+            this.cancelVoicePtt();
+          } else {
+            this.issueVoiceStopRpc(gen);
+          }
         }
       })
       .catch(() => {
         if (this.disposed || gen !== this.pttGen) return;
         this.pttHeld = false;
+        this.inFlightTranscribing = false;
         this.waveform.reset();
       });
   }
 
   private issueVoiceStopRpc(genAtStop: number): void {
+    this.inFlightTranscribing = true;
     void this.app
       .runRpc((rpc) => (rpc.voiceStop ? rpc.voiceStop() : Effect.succeed({ ok: false })))
       .then((res) => {
         if (this.disposed || this.pttHeld || this.pttGen !== genAtStop) return;
         const rec = asRecord(res);
         if (!rec || !rec.ok || rec.stopping === false) {
+          this.inFlightTranscribing = false;
           if (this.waveform.getPhase() === "listening") {
             this.waveform.reset();
           }
@@ -282,6 +308,7 @@ export class VoiceController {
       })
       .catch(() => {
         if (!this.disposed && !this.pttHeld && this.pttGen === genAtStop) {
+          this.inFlightTranscribing = false;
           this.waveform.reset();
         }
       });
@@ -291,12 +318,18 @@ export class VoiceController {
     const wasHeld = this.pttHeld;
     this.pttHeld = false;
     if (!wasHeld && this.waveform.getPhase() !== "listening") return;
+    const activeEntry = this.activeVoiceBinding ? this.attached.get(this.activeVoiceBinding.id) : undefined;
+    if (activeEntry && !this.isBindingEffectivelyVisible(activeEntry.binding, activeEntry.panel)) {
+      this.cancelVoicePtt();
+      return;
+    }
     this.issueVoiceStopRpc(this.pttGen);
   }
 
   private cancelVoicePtt(): void {
     this.pttGen += 1;
     this.pttHeld = false;
+    this.inFlightTranscribing = false;
     this.waveform.reset();
     void this.app.runRpc((rpc) => (rpc.voiceCancel ? rpc.voiceCancel() : Effect.succeed({ ok: false }))).catch(() => {});
   }
@@ -330,9 +363,21 @@ export class VoiceController {
     return r.width > 40 && r.height > 40;
   }
 
+  private isBindingEffectivelyVisible(binding: KeyboardBinding, panel: HTMLElement): boolean {
+    const vkm = asRecord(binding.manager);
+    const vkmShowingObj = asRecord(vkm?.m_bIsVirtualKeyboardShowing);
+    const vkmExplicitlyHidden =
+      typeof vkm?.m_bIsVirtualKeyboardShowing === "boolean"
+        ? !vkm.m_bIsVirtualKeyboardShowing
+        : typeof vkmShowingObj?.Value === "boolean"
+          ? !vkmShowingObj.Value
+          : false;
+    return !vkmExplicitlyHidden && this.isBindingVisible(panel);
+  }
+
   private hasAnyVisibleAttachedPanel(): boolean {
     for (const entry of this.attached.values()) {
-      if (this.isBindingVisible(entry.panel)) return true;
+      if (this.isBindingEffectivelyVisible(entry.binding, entry.panel)) return true;
     }
     return false;
   }
@@ -394,10 +439,8 @@ export class VoiceController {
         releasePadVoiceHold(true);
       }
       const hadChord = chordTracker.forceReleaseIfActive() === "stop";
-      if (
-        cancelActivePtt &&
-        (hadTouchLatch || hadChord || (this.activeVoiceBinding?.id === binding.id && this.pttHeld))
-      ) {
+      const ownsActiveVoice = this.activeVoiceBinding?.id === binding.id && this.hasActiveVoiceWork;
+      if (cancelActivePtt && (hadTouchLatch || hadChord || ownsActiveVoice)) {
         this.cancelVoicePtt();
       }
     };
@@ -552,21 +595,23 @@ export class VoiceController {
       }
     }
 
-    let wasPanelVisible = this.isBindingVisible(panel);
+    let wasPanelVisible = this.isBindingEffectivelyVisible(binding, panel);
     const checkPanelVisibility = () => {
       if (this.disposed) return;
-      const vkm = asRecord(binding.manager);
-      const vkmShowingObj = asRecord(vkm?.m_bIsVirtualKeyboardShowing);
-      const vkmExplicitlyHidden =
-        typeof vkm?.m_bIsVirtualKeyboardShowing === "boolean"
-          ? !vkm.m_bIsVirtualKeyboardShowing
-          : typeof vkmShowingObj?.Value === "boolean"
-            ? !vkmShowingObj.Value
-            : false;
-      const nowVisible = !vkmExplicitlyHidden && this.isBindingVisible(panel);
-      if (!nowVisible && (wasPanelVisible || padVoiceHand !== undefined || touchVoiceId !== undefined || chordTracker.isActive())) {
+      const nowVisible = this.isBindingEffectivelyVisible(binding, panel);
+      const ownsActiveVoice = this.activeVoiceBinding?.id === binding.id && this.hasActiveVoiceWork;
+      if (
+        !nowVisible &&
+        (wasPanelVisible ||
+          padVoiceHand !== undefined ||
+          touchVoiceId !== undefined ||
+          chordTracker.isActive() ||
+          ownsActiveVoice)
+      ) {
         resetHolds(true);
-        if (!this.pttHeld && !this.hasAnyVisibleAttachedPanel() && this.waveform.getPhase() === "listening") {
+        if (this.hasActiveVoiceWork && (ownsActiveVoice || !this.hasAnyVisibleAttachedPanel())) {
+          this.cancelVoicePtt();
+        } else if (!this.pttHeld && !this.hasAnyVisibleAttachedPanel() && this.waveform.getPhase() === "listening") {
           this.waveform.reset();
         }
       }
@@ -586,6 +631,22 @@ export class VoiceController {
       }
     }
 
+    const MutationObsCtor =
+      (doc.defaultView as unknown as { MutationObserver?: typeof MutationObserver } | null)?.MutationObserver ??
+      (typeof MutationObserver !== "undefined" ? MutationObserver : undefined);
+    let mutationObs: MutationObserver | undefined;
+    if (typeof MutationObsCtor === "function") {
+      try {
+        mutationObs = new MutationObsCtor(() => checkPanelVisibility());
+        mutationObs.observe(panel, { attributes: true, attributeFilter: ["class", "style", "hidden"] });
+        if (binding.root !== panel) {
+          mutationObs.observe(binding.root, { attributes: true, attributeFilter: ["class", "style", "hidden"] });
+        }
+      } catch {
+        mutationObs = undefined;
+      }
+    }
+
     let unsubVkmShowing: (() => void) | undefined;
     try {
       const subObj = asRecord(asRecord(binding.manager)?.m_bIsVirtualKeyboardShowing);
@@ -601,6 +662,7 @@ export class VoiceController {
     const cleanup = () => {
       resetHolds(false);
       resizeObs?.disconnect();
+      mutationObs?.disconnect();
       unsubVkmShowing?.();
       doc.removeEventListener("visibilitychange", checkPanelVisibility);
       doc.removeEventListener("touchstart", onTouchStart, true);
@@ -622,7 +684,7 @@ export class VoiceController {
   private detachBinding(id: number): void {
     const entry = this.attached.get(id);
     if (!entry) return;
-    if (this.activeVoiceBinding?.id === id && this.pttHeld) {
+    if (this.activeVoiceBinding?.id === id && this.hasActiveVoiceWork) {
       this.cancelVoicePtt();
     }
     entry.cleanup();
@@ -632,7 +694,7 @@ export class VoiceController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    if (this.pttHeld) this.cancelVoicePtt();
+    if (this.hasActiveVoiceWork) this.cancelVoicePtt();
     this.unsubVoiceEvents?.();
     this.unsubVoiceEvents = undefined;
     this.teardown();

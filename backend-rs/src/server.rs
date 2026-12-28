@@ -865,6 +865,29 @@ impl CoreDaemon {
                     }
                     self.broadcast_event_json(&payload);
                 }
+                VoiceWorkerEvent::SelfTestTelemetry { pipeline } => {
+                    self.broadcast_event_json(&json!({
+                        "event": "voice_state",
+                        "phase": "idle",
+                        "sessionId": 0,
+                        "stageOnly": true,
+                        "telemetryOnly": true,
+                        "offlinePipeline": pipeline,
+                    }));
+                }
+                VoiceWorkerEvent::SelfTestFinished {
+                    client_stream,
+                    response,
+                } => {
+                    if let Ok(mut guard) = client_stream.lock()
+                        && let Some(mut stream) = guard.take()
+                        && let Ok(mut bytes) = serde_json::to_vec(&response)
+                    {
+                        bytes.push(b'\n');
+                        let _ = stream.write_all(&bytes);
+                        let _ = stream.flush();
+                    }
+                }
             }
         }
     }
@@ -2788,6 +2811,7 @@ impl CoreDaemon {
                 let sid = self.voice.current_session_id;
                 let stage_only = self.voice.is_stage_session(sid);
                 self.active_voice_focus = None;
+                self.bump_focus_epoch();
                 let res = self.voice.cancel_session();
                 self.broadcast_event_json(&json!({
                     "event": "voice_state",
@@ -2971,7 +2995,7 @@ impl CoreDaemon {
                 let pct = req.get("thresholdPct").and_then(Value::as_i64).map(|v| v as i32);
                 let lease = req.get("leaseSec").and_then(Value::as_f64).unwrap_or(18.0);
                 let (transitions, is_open, eff_pct, dev) = self.trigger.set_watch(active, pct, lease);
-                if was_open && (!is_open || !active) {
+                if !active || (was_open && !is_open) {
                     self.bump_focus_epoch();
                 }
                 self.broadcast_trigger_transitions(&transitions);
@@ -3194,6 +3218,14 @@ impl CoreDaemon {
                     let _ = stream.write_all(&bytes);
                 }
             });
+            return;
+        }
+        if action_name == "voice_test" {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(2500)));
+            let ov = req.get("override").and_then(Value::as_object);
+            let cfg = ResolvedVoiceConfig::load(&self.paths, ov);
+            self.voice
+                .dispatch_voice_test_async(self.paths.clone(), cfg, stream);
             return;
         }
         let resp = self.handle_ipc_request(&req);
@@ -3480,25 +3512,9 @@ impl CoreDaemon {
                 break;
             }
 
-            // 2. High-priority Neptune soft-trigger hidraw reads & Voice acoustic/transcription events
-            if let Some(tidx) = trig_idx
-                && (pfds[tidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
-            {
-                let tr = self.trigger.on_readable();
-                self.broadcast_trigger_transitions(&tr);
-            }
-            if let Some(vidx) = voice_idx
-                && (pfds[vidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
-            {
-                self.pump_voice_events();
-            }
-            if let Some(lidx) = lan_idx
-                && (pfds[lidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
-            {
-                self.pump_lan_input_events();
-            }
-
-            // 3. Unix socket control / RPC requests
+            // 2. Drain ALL ready Unix socket control / RPC requests BEFORE pumping voice commit events
+            // so same-turn `voice_cancel`, `osk_collapsed`, `set_trigger_watch(false)`, or `reload_state`
+            // ALWAYS fences any pending `VoiceWorkerEvent::Completed`!
             if (pfds[0].revents & libc::POLLIN) != 0 {
                 while let Ok((stream, _)) = listener.accept() {
                     self.handle_unix_client(stream);
@@ -3506,6 +3522,54 @@ impl CoreDaemon {
                         break;
                     }
                 }
+            }
+            if self.should_quit {
+                break;
+            }
+
+            // 3. Neptune soft-trigger hidraw & LAN input events
+            if let Some(tidx) = trig_idx
+                && (pfds[tidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+            {
+                let tr = self.trigger.on_readable();
+                self.broadcast_trigger_transitions(&tr);
+            }
+            if let Some(lidx) = lan_idx
+                && (pfds[lidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+            {
+                self.pump_lan_input_events();
+            }
+
+            // 4. Re-drain any zero-wait D-Bus focus updates that arrived during IPC handling, then pump voice events LAST!
+            if self.dbus_chan.is_some() {
+                let disconnected = self
+                    .dbus_chan
+                    .as_ref()
+                    .map(|c| c.read_write(Some(Duration::ZERO)).is_err())
+                    .unwrap_or(false);
+                if disconnected {
+                    self.dbus_chan = None;
+                    if self.ibus_mode {
+                        break;
+                    }
+                } else {
+                    while let Some(msg) = self.dbus_chan.as_ref().and_then(|c| c.pop_message()) {
+                        self.handle_dbus_message(msg);
+                        if self.should_quit {
+                            break;
+                        }
+                    }
+                }
+            }
+            if self.should_quit {
+                break;
+            }
+
+            let voice_fd_ready = voice_idx
+                .map(|vidx| (pfds[vidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0)
+                .unwrap_or(false);
+            if voice_fd_ready || self.voice.has_pending_events() {
+                self.pump_voice_events();
             }
         }
 

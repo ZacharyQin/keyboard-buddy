@@ -805,7 +805,7 @@ impl BertScratch {
         if cur > self.peak_bytes {
             self.peak_bytes = cur;
         }
-        debug_assert!(
+        assert!(
             self.peak_bytes <= BERT_SCRATCH_MAX_BYTES,
             "BertScratch exceeded 20 MiB budget: {} > {}",
             self.peak_bytes,
@@ -1032,8 +1032,10 @@ impl BertModel {
         }
         scratch.offsets.clear();
         scratch.offsets.push(0usize);
+        let mut rem_budget = BERT_SCRATCH_MAX_PACKED_ROWS;
         for w in windows {
-            let l = w.len().min(self.max_pos).min(BERT_SCRATCH_MAX_PACKED_ROWS);
+            let l = w.len().min(self.max_pos).min(rem_budget);
+            rem_budget -= l;
             let next = scratch.offsets.last().copied().unwrap() + l;
             scratch.offsets.push(next);
         }
@@ -1041,7 +1043,10 @@ impl BertModel {
         if total_rows == 0 {
             return 0;
         }
-        debug_assert!(total_rows <= BERT_SCRATCH_MAX_PACKED_ROWS);
+        assert!(
+            total_rows <= BERT_SCRATCH_MAX_PACKED_ROWS,
+            "BertScratch total_rows={total_rows} exceeds hard limit {BERT_SCRATCH_MAX_PACKED_ROWS}"
+        );
 
         resize_exact_vec(&mut scratch.hidden, total_rows * BERT_D);
         let w_u8 = &self.mmap[self.w_emb_off..self.w_emb_off + self.vocab_size * BERT_D];
@@ -1309,18 +1314,57 @@ impl BertModel {
         if chunk_with_cls.len() <= 1 {
             return Vec::new();
         }
-        let single = [chunk_with_cls];
-        let total_rows = self.encode_packed_into(&single, scratch);
-        if total_rows <= 1 {
-            return Vec::new();
+        let max_body = BERT_SCRATCH_MAX_PACKED_ROWS
+            .min(self.max_pos)
+            .saturating_sub(1)
+            .max(1);
+        let cls_tok = chunk_with_cls[0];
+        let body = &chunk_with_cls[1..];
+
+        if body.len() <= max_body {
+            let single = [chunk_with_cls];
+            let total_rows = self.encode_packed_into(&single, scratch);
+            if total_rows <= 1 {
+                return Vec::new();
+            }
+            let seq_body = &scratch.hidden[BERT_D..total_rows * BERT_D];
+            quantize_rows_into(seq_body, BERT_D, &mut scratch.quant_act);
+            self.linear_into(&scratch.quant_act, classifier, &mut scratch.q);
+            scratch.record_watermark();
+            return scratch
+                .q
+                .chunks_exact(classifier.rows)
+                .map(|row| {
+                    let mut best_i = 0usize;
+                    let mut best_v = f32::NEG_INFINITY;
+                    for (i, &v) in row.iter().enumerate() {
+                        if v > best_v {
+                            best_v = v;
+                            best_i = i;
+                        }
+                    }
+                    best_i
+                })
+                .collect();
         }
-        let seq_body = &scratch.hidden[BERT_D..total_rows * BERT_D];
-        quantize_rows_into(seq_body, BERT_D, &mut scratch.quant_act);
-        self.linear_into(&scratch.quant_act, classifier, &mut scratch.q);
-        scratch.record_watermark();
-        scratch.q
-            .chunks_exact(classifier.rows)
-            .map(|row| {
+
+        let mut out = Vec::with_capacity(body.len());
+        let mut sub_buf = Vec::with_capacity(max_body + 1);
+        for sub in body.chunks(max_body) {
+            sub_buf.clear();
+            sub_buf.push(cls_tok);
+            sub_buf.extend_from_slice(sub);
+            let single = [sub_buf.as_slice()];
+            let total_rows = self.encode_packed_into(&single, scratch);
+            if total_rows <= 1 {
+                out.resize(out.len() + sub.len(), 0);
+                continue;
+            }
+            let seq_body = &scratch.hidden[BERT_D..total_rows * BERT_D];
+            quantize_rows_into(seq_body, BERT_D, &mut scratch.quant_act);
+            self.linear_into(&scratch.quant_act, classifier, &mut scratch.q);
+            scratch.record_watermark();
+            for row in scratch.q.chunks_exact(classifier.rows) {
                 let mut best_i = 0usize;
                 let mut best_v = f32::NEG_INFINITY;
                 for (i, &v) in row.iter().enumerate() {
@@ -1329,9 +1373,10 @@ impl BertModel {
                         best_i = i;
                     }
                 }
-                best_i
-            })
-            .collect()
+                out.push(best_i);
+            }
+        }
+        out
     }
 
     /// Reference pre-`BertScratch` unbuffered encoder retained under `#[cfg(test)]`

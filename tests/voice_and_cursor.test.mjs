@@ -1355,6 +1355,51 @@ test("VoiceController releases Gamepad A (button=1) PTT cleanly, ignores D-pad o
   assert.equal(rpcCalls.filter((c) => c.op === "cancel").length, 1, "OSK hide mid-hold must cancel PTT");
   assert.equal(panel.getAttribute("data-kb-voice-active"), null, "OSK hide must clear stuck data-kb-voice-active");
 
+  // 4. [B07] PTT released into transcribing phase (pttHeld === false, inFlightTranscribing === true) -> OSK hide MUST send voiceCancel!
+  let injectedVirtualText = [];
+  binding.manager.HandleVirtualKeyDown = (txt) => {
+    injectedVirtualText.push(txt);
+  };
+  vkmShowing = true;
+  panelRect = { width: 640, height: 260, left: 100, top: 240, right: 740, bottom: 500 };
+  for (const fn of vkmListeners) fn();
+  await sleep(10);
+
+  nextStopResponse = { ok: true, sessionId: 3, stopping: true };
+  panelTarget.dispatch(makeVgpEvent("vgp_onbuttondown", 1, 1));
+  await sleep(VOICE_KEY_HOLD_MS + 35);
+  assert.equal(rpcCalls.filter((c) => c.op === "start").length, 3);
+
+  // User releases PTT normally -> voiceStop enters in-flight transcribing phase (pttHeld === false)
+  docTarget.dispatch(makeVgpEvent("vgp_onbuttonup", 1, 1, panel));
+  await sleep(20);
+  assert.equal(rpcCalls.filter((c) => c.op === "stop").length, 2, "releasing PTT enters transcribing");
+  app.emitVoiceStateForTest?.({ phase: "transcribing", sessionId: 3, durationMs: 420 });
+  await sleep(10);
+  assert.equal(rpcCalls.filter((c) => c.op === "cancel").length, 1, "no cancel yet while OSK remains visible");
+
+  // Now OSK hides/collapses while transcribing is still in flight -> MUST unconditionally fire voiceCancel!
+  vkmShowing = false;
+  panelRect = { width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 };
+  for (const fn of vkmListeners) fn();
+  await sleep(20);
+  assert.equal(
+    rpcCalls.filter((c) => c.op === "cancel").length,
+    2,
+    "OSK hide during post-release transcribing phase MUST send voiceCancel RPC",
+  );
+  assert.equal(panel.getAttribute("data-kb-voice-active"), null);
+
+  // Even if a stale committed frame arrived while panel is hidden, HandleVirtualKeyDown must never fire!
+  app.emitVoiceStateForTest?.({
+    phase: "committed",
+    sessionId: 3,
+    text: "隐藏后残影",
+    committedViaIbus: false,
+  });
+  await sleep(10);
+  assert.deepEqual(injectedVirtualText, [], "hidden OSK must never inject committed text via HandleVirtualKeyDown");
+
   vc.dispose();
   await app.dispose();
 });
