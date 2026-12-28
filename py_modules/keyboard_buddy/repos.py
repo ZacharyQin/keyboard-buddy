@@ -283,16 +283,152 @@ def _write_managed_rime_manifest(paths: KBPaths, file_hashes: dict[str, str]) ->
     )
 
 
-def render_base_custom_patch(base_default_schema: str, base_dict: str) -> str:
-    return "\n".join([
+def detect_schema_grammar_language(schema_yaml_text: str, default_schema: str = "") -> str:
+    """Extract `grammar/language` stem (e.g. `wanxiang-lts-zh-hans`) from a Rime `.schema.yaml`."""
+    if schema_yaml_text:
+        in_grammar = False
+        for raw_line in schema_yaml_text.splitlines():
+            code = raw_line.split("#", 1)[0].rstrip()
+            if not code.strip():
+                continue
+            if re.match(r"^grammar:\s*$", code):
+                in_grammar = True
+                continue
+            if in_grammar:
+                if re.match(r"^\S", code):
+                    in_grammar = False
+                    continue
+                m = re.match(r'^\s+language:\s*["\x27]?([A-Za-z0-9_.-]+)["\x27]?\s*$', code)
+                if m:
+                    return m.group(1).strip()
+    if default_schema == "wanxiang":
+        return "wanxiang-lts-zh-hans"
+    return ""
+
+
+_OCTAGRAM_FORMAT_MAGIC = b"Rime::Grammar/1.0"
+_OCTAGRAM_HEADER_BYTES = 44
+_OCTAGRAM_OFFSET_PTR_POS = 40
+_OCTAGRAM_DARTS_UNIT_BYTES = 4
+_OCTAGRAM_DARTS_BLOCK_UNITS = 256
+
+
+def _is_valid_gram_model_file(path: Path) -> bool:
+    """Return True iff `path` is a non-symlink regular Octagram `Rime::Grammar/1.0` binary with valid Darts 256-unit blocks."""
+    import stat as _stat
+    import struct
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError:
+        return False
+
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            return False
+        file_size = int(st.st_size)
+        min_valid_bytes = _OCTAGRAM_HEADER_BYTES + (_OCTAGRAM_DARTS_BLOCK_UNITS * _OCTAGRAM_DARTS_UNIT_BYTES)
+        if file_size < min_valid_bytes:
+            return False
+
+        buf = bytearray()
+        while len(buf) < _OCTAGRAM_HEADER_BYTES:
+            chunk = os.read(fd, _OCTAGRAM_HEADER_BYTES - len(buf))
+            if not chunk:
+                return False
+            buf.extend(chunk)
+    except OSError:
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    format_field = bytes(buf[:32])
+    nul_pos = format_field.find(b"\x00")
+    if nul_pos <= 0 or format_field[:nul_pos] != _OCTAGRAM_FORMAT_MAGIC:
+        return False
+
+    _db_checksum, double_array_size, double_array_rel_offset = struct.unpack("<IIi", bytes(buf[32:44]))
+    if (
+        double_array_size < _OCTAGRAM_DARTS_BLOCK_UNITS
+        or (double_array_size % _OCTAGRAM_DARTS_BLOCK_UNITS) != 0
+        or double_array_rel_offset <= 0
+    ):
+        return False
+    array_file_offset = _OCTAGRAM_OFFSET_PTR_POS + double_array_rel_offset
+    if array_file_offset < _OCTAGRAM_HEADER_BYTES or (array_file_offset % _OCTAGRAM_DARTS_UNIT_BYTES) != 0:
+        return False
+    array_byte_len = double_array_size * _OCTAGRAM_DARTS_UNIT_BYTES
+    if array_file_offset + array_byte_len > file_size:
+        return False
+    return True
+
+
+def has_installed_gram_model(
+    paths: KBPaths,
+    gram_language: str,
+    repo_dir: Path | None = None,
+) -> bool:
+    """Check whether Rime will resolve `<gram_language>.gram` to a valid Octagram binary (`rime-user` shadows `shared_data_dir`)."""
+    stem = str(gram_language or "").strip()
+    if not stem:
+        return False
+    gram_name = stem if stem.endswith(".gram") else f"{stem}.gram"
+    if paths.rime_user_dir.is_symlink():
+        return False
+    user_cand = paths.rime_user_dir / gram_name
+    if os.path.lexists(user_cand):
+        # In librime ResourceResolver, user_data_dir always shadows shared_data_dir when a path entry exists.
+        return _is_valid_gram_model_file(user_cand)
+    if repo_dir is not None and not repo_dir.is_symlink():
+        repo_cand = repo_dir / gram_name
+        if _is_valid_gram_model_file(repo_cand):
+            return True
+    if not paths.shared_data_dir.is_symlink():
+        shared_cand = paths.shared_data_dir / gram_name
+        if _is_valid_gram_model_file(shared_cand):
+            return True
+    return False
+
+
+def render_base_custom_patch(
+    base_default_schema: str,
+    base_dict: str,
+    *,
+    disable_grammar: bool = False,
+) -> str:
+    lines = [
         "patch:",
         "  menu/page_size: 5",
         f"  translator/prism: {base_default_schema}",
         f"  translator/dictionary: {base_dict}",
-    ]) + "\n"
+    ]
+    if disable_grammar:
+        lines.extend([
+            '  grammar/language: ""',
+            "  translator/contextual_suggestions: false",
+            "  translator/max_homophones: 1",
+            "  translator/max_homographs: 1",
+        ])
+    return "\n".join(lines) + "\n"
 
 
-def render_shuangpin_custom_patch(sp_key: str, sp_sid: str, base_dict: str) -> str:
+def render_shuangpin_custom_patch(
+    sp_key: str,
+    sp_sid: str,
+    base_dict: str,
+    *,
+    disable_grammar: bool = False,
+) -> str:
     from .shuangpin import RIME_ALGEBRA_LINES
 
     alg_lines = RIME_ALGEBRA_LINES.get(sp_key) or RIME_ALGEBRA_LINES["flypy"]
@@ -311,6 +447,13 @@ def render_shuangpin_custom_patch(sp_key: str, sp_sid: str, base_dict: str) -> s
         "  speller/algebra:",
         *(f"    - {rule}" for rule in alg_lines),
     ]
+    if disable_grammar:
+        sp_patch.extend([
+            '  grammar/language: ""',
+            "  translator/contextual_suggestions: false",
+            "  translator/max_homophones: 1",
+            "  translator/max_homographs: 1",
+        ])
     return "\n".join(sp_patch) + "\n"
 
 
@@ -436,13 +579,21 @@ def _compute_legacy_provenance_hashes(paths: KBPaths) -> dict[str, set[str]]:
                         break
         base_dicts_by_schema[base_schema] = bdict
 
-        _allow(f"{base_schema}.custom.yaml", _sha256_text(render_base_custom_patch(base_schema, bdict)))
+        for dis_gram in (False, True):
+            _allow(
+                f"{base_schema}.custom.yaml",
+                _sha256_text(render_base_custom_patch(base_schema, bdict, disable_grammar=dis_gram)),
+            )
 
         for sp_key, sp_sid in SHUANGPIN_RIME_SCHEMA_IDS.items():
             if raw_yaml:
                 synth_schema = synthesize_fallback_shuangpin_schema(raw_yaml, base_schema, sp_sid, sp_key)
                 _allow(f"{sp_sid}.schema.yaml", _sha256_text(synth_schema))
-            _allow(f"{sp_sid}.custom.yaml", _sha256_text(render_shuangpin_custom_patch(sp_key, sp_sid, bdict)))
+            for dis_gram in (False, True):
+                _allow(
+                    f"{sp_sid}.custom.yaml",
+                    _sha256_text(render_shuangpin_custom_patch(sp_key, sp_sid, bdict, disable_grammar=dis_gram)),
+                )
 
         cand_actives = {base_schema, *SHUANGPIN_RIME_SCHEMA_IDS.values()}
         if active_schema:
@@ -973,7 +1124,7 @@ def download_repo(
                 downloaded = False
                 cand_urls: list[tuple[str, str]] = []
                 if prefer_upstream:
-                    for branch in ("main", "master"):
+                    for branch in (("wanxiang", "main", "master") if slug == "amzxyz/rime-wanxiang" else ("main", "master")):
                         raw_codeload = f"https://codeload.github.com/{slug}/tar.gz/refs/heads/{branch}"
                         for u in apply_github_mirror_prefix(raw_codeload, mirror_prefix):
                             cand_urls.append((branch, u))
@@ -985,7 +1136,7 @@ def download_repo(
                         cand_urls.append((f"cdn:{src_name}", f"{base.rstrip('/')}/{cdn_archive}"))
                 # Upstream GitHub codeload (when not already placed first)
                 if not prefer_upstream:
-                    for branch in ("main", "master"):
+                    for branch in (("wanxiang", "main", "master") if slug == "amzxyz/rime-wanxiang" else ("main", "master")):
                         raw_codeload = f"https://codeload.github.com/{slug}/tar.gz/refs/heads/{branch}"
                         for u in apply_github_mirror_prefix(raw_codeload, mirror_prefix):
                             cand_urls.append((branch, u))
@@ -1273,7 +1424,7 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
         if state.get("activeSchema") != schema_id:
             save_state(paths, {"activeSchema": schema_id})
         ensure_real_directory_chain(paths.data_dir, paths.rime_user_dir, create=True)
-        ensure_disk_space(paths.rime_user_dir, 32 * 1024 * 1024, label="Rime workspace deploy")
+        ensure_disk_space(paths.rime_user_dir, 32 * 1024 * 1024, label="Rime workspace deploy", min_post_install_free_bytes=0)
 
         had_user_custom_phrase = paths.custom_phrase_file.is_file()
 
@@ -1341,6 +1492,8 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                     continue
                 src_fp = Path(root_d) / fn
                 if src_fp.is_symlink() or not src_fp.is_file():
+                    continue
+                if fn.endswith(".gram") and not _is_valid_gram_model_file(src_fp):
                     continue
                 _copy_managed_file(src_fp, rel_posix)
 
@@ -1411,15 +1564,20 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                 if bd_sha:
                     managed_hashes[base_dict_rel] = bd_sha
 
+        gram_lang = detect_schema_grammar_language(base_schema_raw, base_default_schema)
+        disable_grammar = bool(
+            gram_lang and not has_installed_gram_model(paths, gram_lang, repo_dir=repo_dir)
+        )
+
         _write_managed_text(
             f"{base_default_schema}.custom.yaml",
-            render_base_custom_patch(base_default_schema, base_dict),
+            render_base_custom_patch(base_default_schema, base_dict, disable_grammar=disable_grammar),
         )
 
         for sp_key, sp_sid in SHUANGPIN_RIME_SCHEMA_IDS.items():
             _write_managed_text(
                 f"{sp_sid}.custom.yaml",
-                render_shuangpin_custom_patch(sp_key, sp_sid, base_dict),
+                render_shuangpin_custom_patch(sp_key, sp_sid, base_dict, disable_grammar=disable_grammar),
             )
 
         _write_managed_text(

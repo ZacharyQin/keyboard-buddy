@@ -6,13 +6,20 @@
       "version": "librime-1.19.0-r1",
       "librimeVersion": "1.19.0",
       "filename": "librime-runtime-linux-x86_64.tar.zst",
-      "sha256": "9da57126f6f6f14a2f55bd8b3ac667af1855344fe49599fff8c1e71f7bacd4c8",
-      "size": 4670862,
+      "sha256": "5d7dcf003c5df8f649cb41e1bdb08a9c7b70e890e9abf69a2daeaa29c655f31f",
+      "size": 4686876,
       "mergedPlugins": [
         "lua",
         "octagram"
       ],
-      "glibcBaseline": "2.39",
+      "glibcBaseline": "2.28",
+      "glibcMaxRequired": "2.25",
+      "buildContainer": {
+        "image": "docker.io/library/almalinux:8@sha256:974135fa35c47f8406ae9f81e8479fe0c372bdd64244a48770848466ceb694ce",
+        "distro": "AlmaLinux release 8.10 (Cerulean Leopard)",
+        "glibcVersion": "2.28",
+        "compiler": "g++ (GCC) 13.3.1 20240611 (Red Hat 13.3.1-2)"
+      },
       "license": "BSD-3-Clause AND LGPL-3.0-only AND Apache-2.0 AND MIT AND BSL-1.0 AND (BSD-2-Clause OR LGPL-2.1-or-later)",
       "source": "https://github.com/rime/librime/tree/1.19.0",
       "sourceCommits": {

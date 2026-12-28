@@ -49,12 +49,43 @@ if (existsSync(join(root, "bin/backend.json"))) {
 }
 
 
+const parseDottedVersion = (value) => {
+  if (typeof value !== "string" || !/^\d+\.\d+(?:\.\d+)?$/.test(value.trim())) return null;
+  const parts = value.trim().split(".").map((n) => Number.parseInt(n, 10));
+  while (parts.length < 3) parts.push(0);
+  return parts.slice(0, 3);
+};
+const compareVersionTuples = (a, b) => {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+};
+const MAX_ALLOWED_GLIBC = [2, 28, 0];
+
 let manifest;
 try { manifest = JSON.parse(read("config/runtime-manifest.json")); } catch (error) { fail(`Invalid runtime-manifest.json: ${error.message}`); }
 for (const [arch, artifact] of Object.entries(manifest?.artifacts || {})) {
   if (!/^[0-9a-f]{64}$/i.test(String(artifact?.sha256 || ""))) fail(`Invalid runtime SHA-256 for ${arch}`);
   if (!Number.isInteger(artifact?.size) || artifact.size <= 0) fail(`Runtime size must be positive for ${arch}`);
   if (!artifact?.filename || !artifact?.version) fail(`Runtime artifact is incomplete for ${arch}`);
+  if (arch.startsWith("linux-")) {
+    const baseVer = parseDottedVersion(artifact?.glibcBaseline);
+    const maxReqVer = parseDottedVersion(artifact?.glibcMaxRequired);
+    if (!baseVer) {
+      fail(`Missing or invalid glibcBaseline for ${arch}: ${JSON.stringify(artifact?.glibcBaseline)}`);
+    } else if (compareVersionTuples(baseVer, MAX_ALLOWED_GLIBC) > 0) {
+      fail(`Runtime glibcBaseline ${artifact.glibcBaseline} exceeds 2.28 ceiling for ${arch}`);
+    }
+    if (!maxReqVer) {
+      fail(`Missing or invalid glibcMaxRequired for ${arch}: ${JSON.stringify(artifact?.glibcMaxRequired)}`);
+    } else if (compareVersionTuples(maxReqVer, MAX_ALLOWED_GLIBC) > 0) {
+      fail(`Runtime glibcMaxRequired ${artifact.glibcMaxRequired} exceeds 2.28 ceiling for ${arch}`);
+    }
+    if (baseVer && maxReqVer && compareVersionTuples(maxReqVer, baseVer) > 0) {
+      fail(`Runtime glibcMaxRequired (${artifact.glibcMaxRequired}) exceeds glibcBaseline (${artifact.glibcBaseline}) for ${arch}`);
+    }
+  }
 }
 if (!manifest?.artifacts || Object.keys(manifest.artifacts).length === 0) fail("runtime-manifest.json has no artifacts");
 

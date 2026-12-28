@@ -1128,17 +1128,42 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         self.assertIn("Permission denied", res_no_handoff["localZipSaveError"])
                         self.assertEqual(mock_ipc.await_count, 0, "Must NOT start loopback server when host lacks native installer")
 
-                    # 2) H-06: Unified pre-download & pre-extraction peak disk budget for voice-zh-offline
-                    #    (size = 402,622,227 B, unpackedSize = 488,999,740 B, margin = 33,554,432 B)
+                    # 2) H-06 + Storage Floor: Unified pre-download & pre-extraction disk budget for voice-zh-offline
+                    #    (size = 402,622,227 B, unpackedSize = 488,999,740 B, margin = 256 MiB, post-install floor = 1 GiB)
                     voice_manifest = load_bundles_manifest(REPO_ROOT)["bundles"]["voice-zh-offline"]
                     arch_sz = int(voice_manifest["size"])
                     unpacked_sz = int(voice_manifest["unpackedSize"])
                     self.assertEqual(
                         compute_install_space_needed(arch_sz, unpacked_sz, archive_already_on_disk=False),
+                        unpacked_sz + 1024 * 1024 * 1024,
+                    )
+                    self.assertEqual(
+                        compute_install_space_needed(
+                            arch_sz,
+                            unpacked_sz,
+                            archive_already_on_disk=True,
+                            reclaimable_bytes=arch_sz,
+                        ),
+                        (unpacked_sz - arch_sz) + 1024 * 1024 * 1024,
+                    )
+                    self.assertEqual(
+                        compute_install_space_needed(
+                            arch_sz,
+                            unpacked_sz,
+                            archive_already_on_disk=False,
+                            margin_bytes=32 * 1024 * 1024,
+                            min_post_install_free_bytes=0,
+                        ),
                         925_176_399,
                     )
                     self.assertEqual(
-                        compute_install_space_needed(arch_sz, unpacked_sz, archive_already_on_disk=True),
+                        compute_install_space_needed(
+                            arch_sz,
+                            unpacked_sz,
+                            archive_already_on_disk=True,
+                            margin_bytes=32 * 1024 * 1024,
+                            min_post_install_free_bytes=0,
+                        ),
                         522_554_172,
                     )
 
@@ -1202,7 +1227,7 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                     m_copy["bundles"]["voice-zh-offline"]["sha256"] = arc_sha
                     (plugin_copy / "config/bundles-manifest.json").write_text(json.dumps(m_copy), encoding="utf-8")
 
-                    free_bytes_state = [1024 * 1024 * 1024]  # 1.0 GiB before download
+                    free_bytes_state = [1900 * 1024 * 1024]  # 1900 MiB before sparse download (leaves ~1532.5 MiB with 0 sparse reclaim)
 
                     class DynamicStatVfs:
                         f_frsize = 1
