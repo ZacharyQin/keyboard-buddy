@@ -1,6 +1,6 @@
 use std::time::Instant;
 use crate::diagnostics::{DaemonLiveSnapshot, DiagnosticShareManager};
-use crate::engine_state::{EnglishEngineInstance, PinyinEngineInstance, UiAction};
+use crate::engine_state::{EnglishEngineInstance, FocusedEngineKind, PinyinEngineInstance, UiAction, VoiceFocusSnapshot, is_password_or_pin_purpose};
 use crate::updater::{LoopbackHandoffServer, start_loopback_handoff};
 use crate::lan_input::{LanInputEngine, LanInputWorkerEvent};
 use crate::ibus_dbus::{
@@ -10,7 +10,7 @@ use crate::ibus_dbus::{
 };
 use crate::paths::{KBPaths, PROTOCOL_VERSION, VERSION, current_binary_identity, load_state};
 use crate::rime_ffi::{
-    PinyinRerankResult, RimeLibrary, RimeSessionId, merge_bilingual_pinyin_candidates, rerank_pinyin_paths_with_rime,
+    PinyinRerankResult, RimeLibrary, RimeSessionId, is_ibus_content_sensitive, merge_bilingual_pinyin_candidates, rerank_pinyin_paths_with_rime,
 };
 use std::collections::{HashMap, VecDeque};
 use crate::swipe::SwipeEngine;
@@ -18,7 +18,7 @@ use crate::trace_recorder::{
     AsyncTraceRecorder, clear_recorded_traces, get_trace_recording_stats,
 };
 use crate::trigger::NeptuneTriggerMonitor;
-use crate::voice::{ResolvedVoiceConfig, VoiceEngine, VoiceInputContext, VoiceWorkerEvent, clear_dev_voice_recordings, get_dev_voice_recording_stats, test_voice_endpoint_http};
+use crate::voice::{ResolvedVoiceConfig, VoiceEngine, VoiceInputContext, VoiceWorkerEvent, clear_dev_voice_recordings, get_dev_voice_recording_stats, reset_legacy_dev_recording_in_state, test_voice_endpoint_http};
 use dbus::arg::messageitem::MessageItem;
 use dbus::channel::{Channel, default_reply};
 use dbus::strings::Path as DbusPath;
@@ -38,6 +38,26 @@ enum FocusedKind {
     None,
     Pinyin(u32),
     English(u32),
+}
+
+fn read_suspend_clock_offset_ns() -> u64 {
+    unsafe {
+        let mut bt: libc::timespec = std::mem::zeroed();
+        let mut mt: libc::timespec = std::mem::zeroed();
+        if libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut bt) == 0
+            && libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut mt) == 0
+        {
+            let bt_ns = (bt.tv_sec.max(0) as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(bt.tv_nsec.max(0) as u64);
+            let mt_ns = (mt.tv_sec.max(0) as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(mt.tv_nsec.max(0) as u64);
+            bt_ns.saturating_sub(mt_ns)
+        } else {
+            0
+        }
+    }
 }
 
 const MAX_SWIPE_FENCE_BINDINGS: usize = 128;
@@ -81,6 +101,9 @@ pub struct CoreDaemon {
     pinyin_engines: Vec<PinyinEngineInstance>,
     english_engines: Vec<EnglishEngineInstance>,
     focused: FocusedKind,
+    pub focus_epoch: u64,
+    pub active_voice_focus: Option<VoiceFocusSnapshot>,
+    last_suspend_offset_ns: u64,
     next_engine_id: u32,
     dbus_chan: Option<Channel>,
     subscribers: Vec<UnixStream>,
@@ -91,6 +114,8 @@ pub struct CoreDaemon {
     recent_applied_requests: VecDeque<(String, Value)>,
     #[cfg(test)]
     pub test_recorded_ui_actions: std::cell::RefCell<Vec<(String, UiAction)>>,
+    #[cfg(test)]
+    pub test_broadcast_events: std::cell::RefCell<Vec<Value>>,
     pub should_quit: bool,
 }
 
@@ -105,7 +130,7 @@ impl CoreDaemon {
         self.next_engine_id += 1;
         let path = format!("/org/freedesktop/IBus/Engine/{id}");
         self.english_engines.push(EnglishEngineInstance::new(id, path));
-        self.focused = FocusedKind::English(id);
+        self.set_focused_engine(FocusedKind::English(id));
         id
     }
 
@@ -117,7 +142,7 @@ impl CoreDaemon {
         let mut eng = PinyinEngineInstance::new(id, path, &self.active_schema, 0);
         eng.enabled_flag = true;
         self.pinyin_engines.push(eng);
-        self.focused = FocusedKind::Pinyin(id);
+        self.set_focused_engine(FocusedKind::Pinyin(id));
         id
     }
 
@@ -163,17 +188,57 @@ impl CoreDaemon {
 
     #[cfg(test)]
     pub fn focus_mock_pinyin_engine_for_test(&mut self, id: u32) {
-        self.focused = FocusedKind::Pinyin(id);
+        self.set_focused_engine(FocusedKind::Pinyin(id));
     }
 
     #[cfg(test)]
     pub fn focus_mock_english_engine_for_test(&mut self, id: u32) {
-        self.focused = FocusedKind::English(id);
+        self.set_focused_engine(FocusedKind::English(id));
+    }
+
+    #[cfg(test)]
+    pub fn simulate_focus_out_for_test(&mut self, id: u32) {
+        if let Some(pos) = self.pinyin_engines.iter().position(|e| e.id == id) {
+            let mut acts = Vec::new();
+            self.pinyin_engines[pos].on_focus_out_or_reset(self.rime.as_ref(), &mut acts);
+            if self.focused == FocusedKind::Pinyin(id) {
+                self.focused = FocusedKind::None;
+            }
+        } else if let Some(pos) = self.english_engines.iter().position(|e| e.id == id) {
+            let mut acts = Vec::new();
+            self.english_engines[pos].on_focus_out_or_reset(&mut acts);
+            if self.focused == FocusedKind::English(id) {
+                self.focused = FocusedKind::None;
+            }
+        }
+        self.bump_focus_epoch();
+    }
+
+    #[cfg(test)]
+    pub fn simulate_reset_for_test(&mut self, id: u32) {
+        if let Some(pos) = self.pinyin_engines.iter().position(|e| e.id == id) {
+            let mut acts = Vec::new();
+            self.pinyin_engines[pos].on_focus_out_or_reset(self.rime.as_ref(), &mut acts);
+        } else if let Some(pos) = self.english_engines.iter().position(|e| e.id == id) {
+            let mut acts = Vec::new();
+            self.english_engines[pos].on_focus_out_or_reset(&mut acts);
+        }
+        self.bump_focus_epoch();
+    }
+
+    #[cfg(test)]
+    pub fn simulate_set_content_type_for_test(&mut self, id: u32, purpose: u32, hints: u32) {
+        self.apply_engine_content_type(id, purpose, hints);
     }
 
     #[cfg(test)]
     pub fn take_recorded_ui_actions_for_test(&self) -> Vec<(String, UiAction)> {
         std::mem::take(&mut *self.test_recorded_ui_actions.borrow_mut())
+    }
+
+    #[cfg(test)]
+    pub fn take_broadcast_events_for_test(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.test_broadcast_events.borrow_mut())
     }
 
     #[cfg(test)]
@@ -228,6 +293,7 @@ impl CoreDaemon {
     }
 
     pub fn new_with_channel(paths: KBPaths, ibus_mode: bool, dbus_chan: Option<Channel>) -> Self {
+        reset_legacy_dev_recording_in_state(&paths);
         let init_state = load_state(&paths);
         let active_schema = init_state
             .get("activeSchema")
@@ -278,6 +344,9 @@ impl CoreDaemon {
             pinyin_engines: Vec::new(),
             english_engines: Vec::new(),
             focused: FocusedKind::None,
+            focus_epoch: 1,
+            active_voice_focus: None,
+            last_suspend_offset_ns: read_suspend_clock_offset_ns(),
             next_engine_id: 1,
             dbus_chan,
             subscribers: Vec::new(),
@@ -288,6 +357,8 @@ impl CoreDaemon {
             recent_applied_requests: VecDeque::new(),
             #[cfg(test)]
             test_recorded_ui_actions: std::cell::RefCell::new(Vec::new()),
+            #[cfg(test)]
+            test_broadcast_events: std::cell::RefCell::new(Vec::new()),
             should_quit: false,
         }
     }
@@ -413,7 +484,116 @@ impl CoreDaemon {
         chan.flush();
     }
 
+    pub fn bump_focus_epoch(&mut self) -> u64 {
+        self.focus_epoch = self.focus_epoch.saturating_add(1);
+        self.focus_epoch
+    }
+
+    pub fn poll_system_suspend_epoch_bump(&mut self) -> bool {
+        let cur = read_suspend_clock_offset_ns();
+        if cur.saturating_sub(self.last_suspend_offset_ns) >= 500_000_000 {
+            self.last_suspend_offset_ns = cur;
+            self.bump_focus_epoch();
+            true
+        } else {
+            if cur > self.last_suspend_offset_ns {
+                self.last_suspend_offset_ns = cur;
+            }
+            false
+        }
+    }
+
+    fn set_focused_engine(&mut self, next: FocusedKind) {
+        if self.focused != next {
+            self.focused = next;
+            self.bump_focus_epoch();
+        }
+    }
+
+    fn apply_engine_content_type(&mut self, eid: u32, purpose: u32, hints: u32) {
+        if let Some(py) = self.pinyin_engines.iter_mut().find(|e| e.id == eid) {
+            py.on_set_content_type(purpose, hints);
+        } else if let Some(en) = self.english_engines.iter_mut().find(|e| e.id == eid) {
+            en.on_set_content_type(purpose, hints);
+        }
+        if is_ibus_content_sensitive(purpose, hints) || is_password_or_pin_purpose(purpose) {
+            self.bump_focus_epoch();
+        }
+    }
+
+    fn current_focus_state(&self) -> (FocusedEngineKind, u32, bool, u32) {
+        match self.focused {
+            FocusedKind::Pinyin(id) => self
+                .pinyin_engines
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| {
+                    (
+                        FocusedEngineKind::Pinyin,
+                        id,
+                        e.sensitive_context || is_password_or_pin_purpose(e.content_purpose),
+                        e.content_purpose,
+                    )
+                })
+                .unwrap_or((FocusedEngineKind::None, 0, false, 0)),
+            FocusedKind::English(id) => self
+                .english_engines
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| {
+                    (
+                        FocusedEngineKind::English,
+                        id,
+                        e.sensitive_context || is_password_or_pin_purpose(e.content_purpose),
+                        e.content_purpose,
+                    )
+                })
+                .unwrap_or((FocusedEngineKind::None, 0, false, 0)),
+            FocusedKind::None => (FocusedEngineKind::None, 0, false, 0),
+        }
+    }
+
+    fn verify_six_tuple_commit_gate(
+        &self,
+        request_id: u64,
+        session_id: u64,
+    ) -> Result<(), &'static str> {
+        if !self.voice.is_request_uncanceled(request_id) {
+            return Err("request_canceled");
+        }
+        let Some(snap) = self.active_voice_focus else {
+            return Err("request_inactive");
+        };
+        if snap.request_id != request_id {
+            return Err("request_superseded");
+        }
+        if snap.session_id != session_id {
+            return Err("session_mismatch");
+        }
+        let (cur_kind, cur_eid, cur_sens, cur_purpose) = self.current_focus_state();
+        if cur_sens
+            || is_password_or_pin_purpose(cur_purpose)
+            || is_password_or_pin_purpose(snap.purpose)
+        {
+            return Err("sensitive_input_purpose");
+        }
+        if (snap.engine_kind, snap.engine_id) != (cur_kind, cur_eid) {
+            return Err("engine_focus_changed");
+        }
+        if snap.focus_epoch != self.focus_epoch {
+            return Err("focus_epoch_changed");
+        }
+        if snap.purpose != cur_purpose {
+            return Err("input_purpose_changed");
+        }
+        Ok(())
+    }
+
     fn broadcast_event_json(&mut self, payload: &Value) {
+        #[cfg(test)]
+        {
+            self.test_broadcast_events.borrow_mut().push(payload.clone());
+        }
         if self.subscribers.is_empty() {
             return;
         }
@@ -424,7 +604,7 @@ impl CoreDaemon {
     }
 
     fn try_commit_focused_ibus_text(&mut self, text: &str) -> bool {
-        if self.dbus_chan.is_none() || text.is_empty() {
+        if (self.dbus_chan.is_none() && !(cfg!(test) && self.ibus_mode)) || text.is_empty() {
             return false;
         }
         match self.focused {
@@ -461,74 +641,26 @@ impl CoreDaemon {
         }
     }
 
-    fn run_offline_self_test_streaming(
-        paths: &KBPaths,
-        para_slot: &crate::offline_voice::ParaPrewarmSlot,
-        on_telemetry: &mut dyn FnMut(Value),
-    ) -> Value {
-        if !crate::voice::is_offline_voice_bundle_ready(paths) {
-            return json!({
-                "ok": false,
-                "status": 0,
-                "latencyMs": 0,
-                "message": "本地离线语音工作流尚未下载安装",
-                "models": [],
-            });
-        }
-        let bdir = crate::voice::offline_voice_bundle_dir(paths);
-        let mut synth = vec![0i16; 6400];
-        for (i, slot) in synth.iter_mut().enumerate() {
-            let ph = (i as f32) * 0.095;
-            *slot = ((ph.sin() * 0.6 + (ph * 2.1).cos() * 0.4) * 3200.0) as i16;
-        }
-        let t0 = std::time::Instant::now();
-        match crate::offline_voice::execute_offline_5stage_pipeline(
-            &bdir,
-            para_slot,
-            &synth,
-            false,
-            true,
-            on_telemetry,
-        ) {
-            Ok((sample_out, snap)) => {
-                let total_ms = snap
-                    .get("totalDurationMs")
-                    .and_then(Value::as_f64)
-                    .unwrap_or_else(|| t0.elapsed().as_millis() as f64)
-                    .round() as u64;
-                json!({
-                    "ok": true,
-                    "status": 200,
-                    "latencyMs": total_ms,
-                    "message": format!("本地离线语音自检通过（推理耗时 {total_ms} ms，内存已释放）：{sample_out}"),
-                    "sampleOut": sample_out,
-                    "offlinePipeline": snap,
-                })
-            }
-            Err(err) => json!({
-                "ok": false,
-                "status": 0,
-                "latencyMs": t0.elapsed().as_millis() as u64,
-                "message": err,
-                "models": [],
-            }),
-        }
-    }
-
     pub fn pump_voice_events(&mut self) {
+        self.poll_system_suspend_epoch_bump();
         let events = self.voice.drain_events();
         for ev in events {
             match ev {
                 VoiceWorkerEvent::Listening {
+                    request_id,
                     session_id,
                     level,
                     bands,
                     duration_ms,
                 } => {
+                    if !self.voice.is_request_uncanceled(request_id) {
+                        continue;
+                    }
                     let stage_only = self.voice.is_stage_session(session_id);
                     self.broadcast_event_json(&json!({
                         "event": "voice_state",
                         "phase": "listening",
+                        "requestId": request_id,
                         "sessionId": session_id,
                         "stageOnly": stage_only,
                         "level": (level * 1000.0).round() / 1000.0,
@@ -537,26 +669,36 @@ impl CoreDaemon {
                     }));
                 }
                 VoiceWorkerEvent::Transcribing {
+                    request_id,
                     session_id,
                     duration_ms,
                 } => {
+                    if !self.voice.is_request_uncanceled(request_id) {
+                        continue;
+                    }
                     let stage_only = self.voice.is_stage_session(session_id);
                     self.broadcast_event_json(&json!({
                         "event": "voice_state",
                         "phase": "transcribing",
+                        "requestId": request_id,
                         "sessionId": session_id,
                         "stageOnly": stage_only,
                         "durationMs": duration_ms,
                     }));
                 }
                 VoiceWorkerEvent::OfflineTelemetry {
+                    request_id,
                     session_id,
                     pipeline,
                 } => {
+                    if !self.voice.is_request_uncanceled(request_id) {
+                        continue;
+                    }
                     let stage_only = self.voice.is_stage_session(session_id);
                     self.broadcast_event_json(&json!({
                         "event": "voice_state",
                         "phase": "transcribing",
+                        "requestId": request_id,
                         "sessionId": session_id,
                         "stageOnly": stage_only,
                         "telemetryOnly": true,
@@ -564,6 +706,7 @@ impl CoreDaemon {
                     }));
                 }
                 VoiceWorkerEvent::Completed {
+                    request_id,
                     session_id,
                     text,
                     latency_ms,
@@ -571,13 +714,17 @@ impl CoreDaemon {
                 } => {
                     let stage_only = self.voice.is_stage_session(session_id);
                     let trimmed = text.trim();
-                    if trimmed.is_empty() {
+                    if stage_only {
+                        if !self.voice.is_request_uncanceled(request_id) {
+                            continue;
+                        }
                         let mut payload = json!({
                             "event": "voice_state",
-                            "phase": "idle",
+                            "phase": if trimmed.is_empty() { "idle" } else { "committed" },
+                            "requestId": request_id,
                             "sessionId": session_id,
-                            "stageOnly": stage_only,
-                            "text": "",
+                            "stageOnly": true,
+                            "text": trimmed,
                             "committedViaIbus": false,
                             "latencyMs": latency_ms,
                         });
@@ -585,45 +732,131 @@ impl CoreDaemon {
                             payload["offlinePipeline"] = op;
                         }
                         self.broadcast_event_json(&payload);
-                    } else {
-                        let via_ibus = if stage_only {
-                            false
-                        } else {
-                            self.try_commit_focused_ibus_text(trimmed)
-                        };
+                        continue;
+                    }
+
+                    if trimmed.is_empty() {
+                        if self.active_voice_focus.is_some_and(|s| s.request_id == request_id) {
+                            self.active_voice_focus = None;
+                        }
+                        let newer_active = self
+                            .active_voice_focus
+                            .is_some_and(|s| s.request_id > request_id);
                         let mut payload = json!({
                             "event": "voice_state",
-                            "phase": "committed",
+                            "phase": if newer_active { self.voice.phase } else { "idle" },
+                            "requestId": request_id,
                             "sessionId": session_id,
-                            "stageOnly": stage_only,
-                            "text": trimmed,
-                            "committedViaIbus": via_ibus,
+                            "stageOnly": false,
+                            "text": "",
+                            "committedViaIbus": false,
                             "latencyMs": latency_ms,
                         });
+                        if newer_active {
+                            payload["telemetryOnly"] = Value::Bool(true);
+                        }
                         if let Some(op) = offline_pipeline {
                             payload["offlinePipeline"] = op;
                         }
                         self.broadcast_event_json(&payload);
+                        continue;
+                    }
+
+                    match self.verify_six_tuple_commit_gate(request_id, session_id) {
+                        Ok(()) => {
+                            self.active_voice_focus = None;
+                            let via_ibus = self.try_commit_focused_ibus_text(trimmed);
+                            let mut payload = json!({
+                                "event": "voice_state",
+                                "phase": "committed",
+                                "requestId": request_id,
+                                "sessionId": session_id,
+                                "stageOnly": false,
+                                "text": trimmed,
+                                "committedViaIbus": via_ibus,
+                                "latencyMs": latency_ms,
+                            });
+                            if let Some(op) = offline_pipeline {
+                                payload["offlinePipeline"] = op;
+                            }
+                            self.broadcast_event_json(&payload);
+                        }
+                        Err(reason) => {
+                            if self.active_voice_focus.is_some_and(|s| s.request_id == request_id) {
+                                self.active_voice_focus = None;
+                            }
+                            let newer_active = self
+                                .active_voice_focus
+                                .is_some_and(|s| s.request_id > request_id);
+                            let mut payload = json!({
+                                "event": "voice_state",
+                                "phase": if newer_active { self.voice.phase } else { "idle" },
+                                "requestId": request_id,
+                                "sessionId": session_id,
+                                "stageOnly": false,
+                                "text": "",
+                                "committedViaIbus": false,
+                                "commitBlocked": true,
+                                "commitBlockedReason": reason,
+                                "latencyMs": latency_ms,
+                            });
+                            if newer_active {
+                                payload["telemetryOnly"] = Value::Bool(true);
+                            }
+                            if let Some(op) = offline_pipeline {
+                                payload["offlinePipeline"] = op;
+                            }
+                            self.broadcast_event_json(&payload);
+                        }
                     }
                 }
-                VoiceWorkerEvent::Error { session_id, error } => {
+                VoiceWorkerEvent::Error {
+                    request_id,
+                    session_id,
+                    error,
+                    error_code,
+                    circuit_open,
+                } => {
+                    if self.active_voice_focus.is_some_and(|s| s.request_id == request_id) {
+                        self.active_voice_focus = None;
+                    }
+                    let newer_active = self
+                        .active_voice_focus
+                        .is_some_and(|s| s.request_id > request_id);
+                    if newer_active && !self.voice.is_request_uncanceled(request_id) {
+                        continue;
+                    }
                     let stage_only = self.voice.is_stage_session(session_id);
-                    self.broadcast_event_json(&json!({
+                    let mut payload = json!({
                         "event": "voice_state",
                         "phase": "error",
+                        "requestId": request_id,
                         "sessionId": session_id,
                         "stageOnly": stage_only,
                         "error": error,
-                    }));
+                        "circuitBreakerOpen": circuit_open,
+                    });
+                    if let Some(code) = error_code {
+                        payload["errorCode"] = Value::String(code);
+                    }
+                    self.broadcast_event_json(&payload);
                 }
                 VoiceWorkerEvent::Idle {
+                    request_id,
                     session_id,
                     offline_pipeline,
                 } => {
+                    if self.active_voice_focus.is_some_and(|s| s.request_id == request_id) {
+                        self.active_voice_focus = None;
+                    }
+                    if self.active_voice_focus.is_some_and(|s| s.request_id > request_id) {
+                        continue;
+                    }
                     let stage_only = self.voice.is_stage_session(session_id);
                     let mut payload = json!({
                         "event": "voice_state",
                         "phase": "idle",
+                        "requestId": request_id,
                         "sessionId": session_id,
                         "stageOnly": stage_only,
                     });
@@ -688,6 +921,7 @@ impl CoreDaemon {
                 }
                 LanInputWorkerEvent::ConfigUpdated { session_id } => {
                     self.voice.on_reload_state(&self.paths);
+                    self.bump_focus_epoch();
                     self.broadcast_event_json(&json!({
                         "event": "lan_config_updated",
                         "sessionId": session_id,
@@ -858,11 +1092,7 @@ impl CoreDaemon {
                     && let Ok("ContentType") = items[1].inner::<&str>()
                     && let Some((purpose, hints)) = extract_content_type_tuple(&items[2])
                 {
-                    if let Some(py) = self.pinyin_engines.iter_mut().find(|e| e.id == eid) {
-                        py.on_set_content_type(purpose, hints);
-                    } else if let Some(en) = self.english_engines.iter_mut().find(|e| e.id == eid) {
-                        en.on_set_content_type(purpose, hints);
-                    }
+                    self.apply_engine_content_type(eid, purpose, hints);
                 }
                 if let Some(c) = self.dbus_chan.as_ref() {
                     let _ = c.send(Message::new_method_return(msg).unwrap());
@@ -916,11 +1146,13 @@ impl CoreDaemon {
                 if self.focused == FocusedKind::Pinyin(eid) {
                     self.focused = FocusedKind::None;
                 }
+                self.bump_focus_epoch();
             } else if let Some(pos) = self.english_engines.iter().position(|e| e.id == eid) {
                 self.english_engines.remove(pos);
                 if self.focused == FocusedKind::English(eid) {
                     self.focused = FocusedKind::None;
                 }
+                self.bump_focus_epoch();
             }
             if let Some(c) = self.dbus_chan.as_ref() {
                 let _ = c.send(Message::new_method_return(msg).unwrap());
@@ -959,7 +1191,7 @@ impl CoreDaemon {
                     bool_reply = Some(handled);
                 }
                 "Enable" => {
-                    self.focused = FocusedKind::Pinyin(eid);
+                    self.set_focused_engine(FocusedKind::Pinyin(eid));
                     self.pinyin_engines[pos].on_enable(
                         &self.paths,
                         &mut self.rime,
@@ -968,7 +1200,7 @@ impl CoreDaemon {
                     );
                 }
                 "FocusIn" | "FocusInId" => {
-                    self.focused = FocusedKind::Pinyin(eid);
+                    self.set_focused_engine(FocusedKind::Pinyin(eid));
                     self.pinyin_engines[pos].on_focus_in(
                         &self.paths,
                         &mut self.rime,
@@ -977,10 +1209,26 @@ impl CoreDaemon {
                     );
                 }
                 "Disable" => {
+                    if self.focused == FocusedKind::Pinyin(eid) {
+                        self.focused = FocusedKind::None;
+                    }
+                    self.bump_focus_epoch();
                     self.pinyin_engines[pos].on_disable(self.rime.as_ref(), &mut actions);
                 }
-                "FocusOut" | "FocusOutId" | "Reset" => {
+                "FocusOut" | "FocusOutId" => {
+                    if self.focused == FocusedKind::Pinyin(eid) {
+                        self.focused = FocusedKind::None;
+                    }
+                    self.bump_focus_epoch();
                     self.pinyin_engines[pos].on_focus_out_or_reset(self.rime.as_ref(), &mut actions);
+                }
+                "Reset" => {
+                    self.bump_focus_epoch();
+                    self.pinyin_engines[pos].on_focus_out_or_reset(self.rime.as_ref(), &mut actions);
+                }
+                "SetContentType" => {
+                    let (purpose, hints): (u32, u32) = msg.read2().unwrap_or((0, 0));
+                    self.apply_engine_content_type(eid, purpose, hints);
                 }
                 "PropertyActivate" => {
                     let (pname, _pstate): (String, u32) = msg.read2().unwrap_or_default();
@@ -1039,18 +1287,34 @@ impl CoreDaemon {
                     bool_reply = Some(handled);
                 }
                 "Enable" => {
-                    self.focused = FocusedKind::English(eid);
+                    self.set_focused_engine(FocusedKind::English(eid));
                     self.english_engines[pos].on_enable(&mut actions);
                 }
                 "FocusIn" | "FocusInId" => {
-                    self.focused = FocusedKind::English(eid);
+                    self.set_focused_engine(FocusedKind::English(eid));
                     self.english_engines[pos].on_focus_in(&mut actions);
                 }
                 "Disable" => {
+                    if self.focused == FocusedKind::English(eid) {
+                        self.focused = FocusedKind::None;
+                    }
+                    self.bump_focus_epoch();
                     self.english_engines[pos].on_disable(&mut actions);
                 }
-                "FocusOut" | "FocusOutId" | "Reset" => {
+                "FocusOut" | "FocusOutId" => {
+                    if self.focused == FocusedKind::English(eid) {
+                        self.focused = FocusedKind::None;
+                    }
+                    self.bump_focus_epoch();
                     self.english_engines[pos].on_focus_out_or_reset(&mut actions);
+                }
+                "Reset" => {
+                    self.bump_focus_epoch();
+                    self.english_engines[pos].on_focus_out_or_reset(&mut actions);
+                }
+                "SetContentType" => {
+                    let (purpose, hints): (u32, u32) = msg.read2().unwrap_or((0, 0));
+                    self.apply_engine_content_type(eid, purpose, hints);
                 }
                 "CandidateClicked" => {
                     let (idx, _btn, _st): (u32, u32, u32) = msg.read3().unwrap_or((0, 0, 0));
@@ -2457,34 +2721,21 @@ impl CoreDaemon {
             }
 
             "voice_start" => {
-                let ibus_sens = match self.focused {
-                    FocusedKind::Pinyin(id) => self
-                        .pinyin_engines
-                        .iter()
-                        .find(|e| e.id == id)
-                        .map(|e| (e.sensitive_context, e.content_purpose))
-                        .unwrap_or((false, 0)),
-                    FocusedKind::English(id) => self
-                        .english_engines
-                        .iter()
-                        .find(|e| e.id == id)
-                        .map(|e| (e.sensitive_context, e.content_purpose))
-                        .unwrap_or((false, 0)),
-                    FocusedKind::None => (false, 0),
-                };
+                self.poll_system_suspend_epoch_bump();
+                let (cur_kind, cur_eid, cur_sens, cur_purpose) = self.current_focus_state();
                 let is_stage = req
                     .get("source")
                     .and_then(Value::as_str)
                     .is_some_and(|s| s.starts_with("stage_"));
                 let req_sens = req.get("sensitive").and_then(Value::as_bool).unwrap_or(false);
-                let sensitive = if is_stage { req_sens } else { req_sens || ibus_sens.0 };
+                let sensitive = if is_stage { req_sens } else { req_sens || cur_sens };
                 let wire_ctx = VoiceInputContext::from_wire(
                     req.get("inputContext")
                         .or_else(|| req.get("input_context"))
                         .and_then(Value::as_str),
                 );
-                let eff_ctx = if !is_stage && wire_ctx == VoiceInputContext::Prose && ibus_sens.1 != 0 {
-                    VoiceInputContext::from_ibus_purpose(ibus_sens.1)
+                let eff_ctx = if !is_stage && wire_ctx == VoiceInputContext::Prose && cur_purpose != 0 {
+                    VoiceInputContext::from_ibus_purpose(cur_purpose)
                 } else {
                     wire_ctx
                 };
@@ -2492,19 +2743,56 @@ impl CoreDaemon {
                     .get("syntheticPcm")
                     .and_then(Value::as_array)
                     .map(|arr| arr.iter().filter_map(|v| v.as_i64().map(|n| n as i16)).collect::<Vec<i16>>());
-                self.voice
-                    .start_session_for_source(&self.paths, sensitive, eff_ctx, synth, is_stage)
+                let mut res = self
+                    .voice
+                    .start_session_for_source(&self.paths, sensitive, eff_ctx, synth, is_stage);
+                if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                    let rid = res
+                        .get("requestId")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.voice.current_request_id);
+                    let sid = res
+                        .get("sessionId")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.voice.current_session_id);
+                    if !is_stage {
+                        self.active_voice_focus = Some(VoiceFocusSnapshot {
+                            request_id: rid,
+                            session_id: sid,
+                            engine_kind: cur_kind,
+                            engine_id: cur_eid,
+                            focus_epoch: self.focus_epoch,
+                            purpose: cur_purpose,
+                        });
+                        res["focusEpoch"] = json!(self.focus_epoch);
+                    }
+                } else if res.get("circuitBreakerOpen").and_then(Value::as_bool) == Some(true) {
+                    self.broadcast_event_json(&json!({
+                        "event": "voice_state",
+                        "phase": "error",
+                        "requestId": 0,
+                        "sessionId": 0,
+                        "stageOnly": is_stage,
+                        "error": res.get("error").cloned().unwrap_or(Value::String("离线语音已触发熔断".into())),
+                        "errorCode": res.get("errorCode").cloned().unwrap_or(Value::String("VOICE_WORKER_CIRCUIT_OPEN".into())),
+                        "circuitBreakerOpen": true,
+                    }));
+                }
+                res
             }
 
             "voice_stop" => self.voice.stop_session(),
 
             "voice_cancel" => {
+                let rid = self.voice.current_request_id;
                 let sid = self.voice.current_session_id;
                 let stage_only = self.voice.is_stage_session(sid);
+                self.active_voice_focus = None;
                 let res = self.voice.cancel_session();
                 self.broadcast_event_json(&json!({
                     "event": "voice_state",
                     "phase": "idle",
+                    "requestId": rid,
                     "sessionId": sid,
                     "stageOnly": stage_only,
                 }));
@@ -2514,8 +2802,18 @@ impl CoreDaemon {
             "voice_status" => json!({
                 "ok": true,
                 "phase": self.voice.phase,
+                "requestId": self.voice.current_request_id,
                 "sessionId": self.voice.current_session_id,
+                "focusEpoch": self.focus_epoch,
             }),
+
+            "osk_collapsed" | "system_suspend" | "voice_focus_fence" => {
+                let ep = self.bump_focus_epoch();
+                json!({
+                    "ok": true,
+                    "focusEpoch": ep,
+                })
+            }
 
             "voice_trace_stats" => get_dev_voice_recording_stats(&self.paths),
 
@@ -2526,18 +2824,29 @@ impl CoreDaemon {
                 let cfg = ResolvedVoiceConfig::load(&self.paths, ov);
                 if cfg.mode == "local" {
                     let paths_clone = self.paths.clone();
-                    let para_slot = self.voice.para_prewarm_handle();
-                    let mut stream_cb = |snap: Value| {
-                        self.broadcast_event_json(&json!({
+                    let subs = &mut self.subscribers;
+                    #[cfg(test)]
+                    let test_log = &self.test_broadcast_events;
+                    self.voice.test_offline_workflow_with_telemetry(&paths_clone, &mut |snap| {
+                        let payload = json!({
                             "event": "voice_state",
                             "phase": "idle",
                             "sessionId": 0,
                             "stageOnly": true,
                             "telemetryOnly": true,
                             "offlinePipeline": snap,
-                        }));
-                    };
-                    Self::run_offline_self_test_streaming(&paths_clone, &para_slot, &mut stream_cb)
+                        });
+                        #[cfg(test)]
+                        {
+                            test_log.borrow_mut().push(payload.clone());
+                        }
+                        if !subs.is_empty()
+                            && let Ok(mut bytes) = serde_json::to_vec(&payload)
+                        {
+                            bytes.push(b'\n');
+                            subs.retain_mut(|stream| stream.write_all(&bytes).is_ok());
+                        }
+                    })
                 } else {
                     test_voice_endpoint_http(&cfg)
                 }
@@ -2657,10 +2966,14 @@ impl CoreDaemon {
             }
 
             "set_trigger_watch" => {
+                let was_open = self.trigger.is_open();
                 let active = req.get("active").and_then(Value::as_bool).unwrap_or(false);
                 let pct = req.get("thresholdPct").and_then(Value::as_i64).map(|v| v as i32);
                 let lease = req.get("leaseSec").and_then(Value::as_f64).unwrap_or(18.0);
                 let (transitions, is_open, eff_pct, dev) = self.trigger.set_watch(active, pct, lease);
+                if was_open && (!is_open || !active) {
+                    self.bump_focus_epoch();
+                }
                 self.broadcast_trigger_transitions(&transitions);
                 json!({
                     "ok": true,
@@ -2672,6 +2985,7 @@ impl CoreDaemon {
 
             "reload_state" => {
                 self.voice.on_reload_state(&self.paths);
+                self.bump_focus_epoch();
                 let st = load_state(&self.paths);
                 if let Some(pct) = st
                     .get("appearance")
@@ -3137,25 +3451,9 @@ impl CoreDaemon {
                 break;
             }
 
-            // 1. High-priority Neptune soft-trigger hidraw reads & Voice acoustic/transcription events
-            if let Some(tidx) = trig_idx
-                && (pfds[tidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
-            {
-                let tr = self.trigger.on_readable();
-                self.broadcast_trigger_transitions(&tr);
-            }
-            if let Some(vidx) = voice_idx
-                && (pfds[vidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
-            {
-                self.pump_voice_events();
-            }
-            if let Some(lidx) = lan_idx
-                && (pfds[lidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
-            {
-                self.pump_lan_input_events();
-            }
+            self.poll_system_suspend_epoch_bump();
 
-            // 2. IBus D-Bus channel pump
+            // 1. Drain pending IBus D-Bus focus / ContentType updates FIRST so any same-turn FocusOut or PASSWORD transition fences voice commit!
             if let Some(didx) = dbus_idx
                 && (pfds[didx].revents & (libc::POLLIN | libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0
             {
@@ -3177,6 +3475,27 @@ impl CoreDaemon {
                         }
                     }
                 }
+            }
+            if self.should_quit {
+                break;
+            }
+
+            // 2. High-priority Neptune soft-trigger hidraw reads & Voice acoustic/transcription events
+            if let Some(tidx) = trig_idx
+                && (pfds[tidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+            {
+                let tr = self.trigger.on_readable();
+                self.broadcast_trigger_transitions(&tr);
+            }
+            if let Some(vidx) = voice_idx
+                && (pfds[vidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+            {
+                self.pump_voice_events();
+            }
+            if let Some(lidx) = lan_idx
+                && (pfds[lidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+            {
+                self.pump_lan_input_events();
             }
 
             // 3. Unix socket control / RPC requests

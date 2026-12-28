@@ -1,8 +1,8 @@
 use keyboard_buddy_core::diagnostics::export_diagnostic_report_with;
 use keyboard_buddy_core::ibus_dbus::{connect_ibus_channel, resolve_ibus_address};
 use keyboard_buddy_core::paths::{
-    KBPaths, MAX_CRASHES, VERSION, check_modes, fallback_to_native_execv, read_recent_crashes,
-    prewarm_binary_identity, record_crash,
+    KBPaths, MAX_CRASHES, VERSION, check_modes, fallback_to_native_execv,
+    prewarm_binary_identity, read_recent_crashes, record_crash,
 };
 use keyboard_buddy_core::server::CoreDaemon;
 use keyboard_buddy_core::storage::{clear_storage_category, compute_storage_usage};
@@ -10,6 +10,7 @@ use keyboard_buddy_core::updater::{
     CurlFetcher, RELEASE_PUBLIC_KEY, check_for_updates_with_for_plugin,
     get_updater_status_for_plugin, install_update_direct_with, stage_verified_update_zip_with,
 };
+use keyboard_buddy_core::voice::{reset_legacy_dev_recording_in_state, run_voice_worker_from_env_or_fd};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::PathBuf;
@@ -84,6 +85,8 @@ fn main() {
     let mut ibus_mode = false;
     let mut daemon_mode = false;
     let mut maintenance_mode = false;
+    let mut voice_worker_mode = false;
+    let mut worker_fd_arg: Option<i32> = None;
     let mut data_dir_override: Option<PathBuf> = None;
     let mut plugin_dir_override: Option<PathBuf> = None;
     let mut i = 0;
@@ -92,6 +95,13 @@ fn main() {
             "--ibus" | "-i" => ibus_mode = true,
             "--daemon" => daemon_mode = true,
             "--maintenance" => maintenance_mode = true,
+            "--voice-worker" => voice_worker_mode = true,
+            "--worker-fd" => {
+                if let Some(val) = args.get(i + 1) {
+                    worker_fd_arg = val.parse::<i32>().ok();
+                    i += 1;
+                }
+            }
             "--data-dir" => {
                 if let Some(val) = args.get(i + 1) {
                     data_dir_override = Some(PathBuf::from(val));
@@ -109,6 +119,11 @@ fn main() {
         i += 1;
     }
 
+    if voice_worker_mode {
+        let code = run_voice_worker_from_env_or_fd(worker_fd_arg);
+        std::process::exit(code);
+    }
+
     prewarm_binary_identity();
     let paths = KBPaths::resolve(data_dir_override.as_deref());
 
@@ -116,6 +131,9 @@ fn main() {
         run_maintenance_oneshot(&paths, plugin_dir_override);
         return;
     }
+
+    // Production privacy guard: reset any legacy persisted `devRecordingEnabled: true` unless `KB_ALLOW_DEV_RECORDING=1`
+    reset_legacy_dev_recording_in_state(&paths);
 
     if ibus_mode {
         // Line-1 Fail-Safe Host Non-Bricking Guard:

@@ -276,6 +276,14 @@ pub struct QuantAct {
 }
 
 impl QuantAct {
+    pub const fn empty() -> Self {
+        Self {
+            data: Vec::new(),
+            row_scales: Vec::new(),
+            cols: 0,
+        }
+    }
+
     pub fn with_shape(rows: usize, cols: usize) -> Self {
         Self {
             data: vec![0i8; rows * cols],
@@ -283,13 +291,26 @@ impl QuantAct {
             cols,
         }
     }
+
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize {
+        self.data.capacity() * std::mem::size_of::<i8>()
+            + self.row_scales.capacity() * std::mem::size_of::<f32>()
+    }
 }
 
 pub fn quantize_rows_into(x: &[f32], cols: usize, out: &mut QuantAct) {
     let rows = x.len() / cols;
     out.cols = cols;
-    if out.data.len() != rows * cols {
-        out.data.resize(rows * cols, 0);
+    let need_data = rows * cols;
+    if need_data > out.data.capacity() {
+        out.data.reserve_exact(need_data - out.data.len());
+    }
+    if out.data.len() != need_data {
+        out.data.resize(need_data, 0);
+    }
+    if rows > out.row_scales.capacity() {
+        out.row_scales.reserve_exact(rows - out.row_scales.len());
     }
     if out.row_scales.len() != rows {
         out.row_scales.resize(rows, 0.0);
@@ -1245,6 +1266,9 @@ pub fn qgemm_per_row_into(
     out: &mut Vec<f32>,
 ) {
     let need = x.row_scales.len() * out_n;
+    if need > out.capacity() {
+        out.reserve_exact(need - out.len());
+    }
     if out.len() != need {
         out.resize(need, 0.0);
     }

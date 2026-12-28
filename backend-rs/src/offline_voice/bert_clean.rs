@@ -7,7 +7,7 @@
 use super::simd::{
     QuantAct, axpy_f32, dot_f32, dot_i8_1x1, enter_worker_pool, gelu_inplace,
     layer_norm_inplace as simd_layer_norm_inplace, par_for, qgemm_per_row, qgemm_per_row_into,
-    quantize_one_row, quantize_rows, quantize_rows_into, softmax_norm_f32,
+    quantize_one_row, quantize_rows_into, softmax_norm_f32,
 };
 use super::mmap::Mmap;
 use std::collections::{HashMap, HashSet};
@@ -716,6 +716,104 @@ const BERT_HEADS: usize = 12;
 const BERT_HD: usize = BERT_D / BERT_HEADS;
 const BERT_FF: usize = 3072;
 
+pub const BERT_SCRATCH_MAX_BYTES: usize = 20 * 1024 * 1024;
+pub const BERT_SCRATCH_MAX_PACKED_ROWS: usize = 512;
+
+#[inline]
+fn resize_exact_vec<T: Copy + Default>(buf: &mut Vec<T>, need: usize) {
+    if need > buf.capacity() {
+        buf.reserve_exact(need - buf.len());
+    }
+    if buf.len() != need {
+        buf.resize(need, T::default());
+    }
+}
+
+/// Request-scoped reusable activation & INT8 quantization workspace shared across
+/// all 12 Transformer layers, Stage 4 MLM Pass 1/Pass 2, and Stage 5 FireRedPunc.
+/// Preserves AICB v1 INT8 weights and bit-exact arithmetic while capping peak
+/// workspace heap allocation strictly `<= 20 MiB` (`~15.4 MiB` at 512 packed rows).
+pub struct BertScratch {
+    pub hidden: Vec<f32>,
+    pub q: Vec<f32>,
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub attn_out: Vec<f32>,
+    pub ffn_buf: Vec<f32>,
+    pub quant_act: QuantAct,
+    pub quant_ffn: QuantAct,
+    pub offsets: Vec<usize>,
+    pub row_bounds: Vec<(usize, usize)>,
+    pub attn_scores: Vec<f32>,
+    peak_bytes: usize,
+    encode_passes: usize,
+}
+
+impl Default for BertScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BertScratch {
+    pub const fn new() -> Self {
+        Self {
+            hidden: Vec::new(),
+            q: Vec::new(),
+            k: Vec::new(),
+            v: Vec::new(),
+            attn_out: Vec::new(),
+            ffn_buf: Vec::new(),
+            quant_act: QuantAct::empty(),
+            quant_ffn: QuantAct::empty(),
+            offsets: Vec::new(),
+            row_bounds: Vec::new(),
+            attn_scores: Vec::new(),
+            peak_bytes: 0,
+            encode_passes: 0,
+        }
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        (self.hidden.capacity()
+            + self.q.capacity()
+            + self.k.capacity()
+            + self.v.capacity()
+            + self.attn_out.capacity()
+            + self.ffn_buf.capacity()
+            + self.attn_scores.capacity())
+            * std::mem::size_of::<f32>()
+            + self.quant_act.allocated_bytes()
+            + self.quant_ffn.allocated_bytes()
+            + self.offsets.capacity() * std::mem::size_of::<usize>()
+            + self.row_bounds.capacity() * std::mem::size_of::<(usize, usize)>()
+    }
+
+    #[inline]
+    pub fn peak_allocated_bytes(&self) -> usize {
+        self.peak_bytes.max(self.allocated_bytes())
+    }
+
+    #[inline]
+    pub fn encode_passes(&self) -> usize {
+        self.encode_passes
+    }
+
+    #[inline]
+    fn record_watermark(&mut self) {
+        let cur = self.allocated_bytes();
+        if cur > self.peak_bytes {
+            self.peak_bytes = cur;
+        }
+        debug_assert!(
+            self.peak_bytes <= BERT_SCRATCH_MAX_BYTES,
+            "BertScratch exceeded 20 MiB budget: {} > {}",
+            self.peak_bytes,
+            BERT_SCRATCH_MAX_BYTES
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 struct QLinOff {
     w_off: usize,
@@ -924,37 +1022,40 @@ impl BertModel {
         );
     }
 
-    fn encode(&self, ids: &[u16]) -> Vec<f32> {
-        let single = [ids];
-        self.encode_packed(&single).0
-    }
-
-    /// Packed zero-pad batch encoder: concatenates B variable-length windows into one `[total_rows, 768]`
-    /// matrix so all 72 INT8 GEMMs stream the 85 MB BERT weights from RAM only ONCE across the batch.
-    fn encode_packed(&self, windows: &[&[u16]]) -> (Vec<f32>, Vec<usize>) {
-        let mut offsets = Vec::with_capacity(windows.len() + 1);
-        offsets.push(0usize);
+    /// Packed zero-pad batch encoder writing directly into reusable `BertScratch` (`<= 20 MiB`).
+    /// Concatenates B variable-length windows (`total_rows <= 512`) into `[total_rows, 768]`
+    /// with zero per-layer heap allocations across all 12 INT8 Transformer layers.
+    pub fn encode_packed_into(&self, windows: &[&[u16]], scratch: &mut BertScratch) -> usize {
+        let need_offs = windows.len() + 1;
+        if need_offs > scratch.offsets.capacity() {
+            scratch.offsets.reserve_exact(need_offs - scratch.offsets.len());
+        }
+        scratch.offsets.clear();
+        scratch.offsets.push(0usize);
         for w in windows {
-            let l = w.len().min(self.max_pos);
-            offsets.push(offsets.last().copied().unwrap() + l);
+            let l = w.len().min(self.max_pos).min(BERT_SCRATCH_MAX_PACKED_ROWS);
+            let next = scratch.offsets.last().copied().unwrap() + l;
+            scratch.offsets.push(next);
         }
-        let total_rows = *offsets.last().unwrap();
+        let total_rows = *scratch.offsets.last().unwrap();
         if total_rows == 0 {
-            return (Vec::new(), offsets);
+            return 0;
         }
-        let mut hidden = vec![0.0f32; total_rows * BERT_D];
+        debug_assert!(total_rows <= BERT_SCRATCH_MAX_PACKED_ROWS);
+
+        resize_exact_vec(&mut scratch.hidden, total_rows * BERT_D);
         let w_u8 = &self.mmap[self.w_emb_off..self.w_emb_off + self.vocab_size * BERT_D];
         let p_u8 = &self.mmap[self.p_emb_off..self.p_emb_off + self.max_pos * BERT_D];
         let t_u8 = &self.mmap[self.t_emb_off..self.t_emb_off + BERT_D];
 
         for (wi, w) in windows.iter().enumerate() {
-            let base = offsets[wi];
-            let slen = offsets[wi + 1] - base;
+            let base = scratch.offsets[wi];
+            let slen = scratch.offsets[wi + 1] - base;
             for (pos, &tid) in w[..slen].iter().enumerate() {
                 let wid = (tid as usize).min(self.vocab_size - 1);
                 let w_row = &w_u8[wid * BERT_D..(wid + 1) * BERT_D];
                 let p_row = &p_u8[pos * BERT_D..(pos + 1) * BERT_D];
-                let dst = &mut hidden[(base + pos) * BERT_D..(base + pos + 1) * BERT_D];
+                let dst = &mut scratch.hidden[(base + pos) * BERT_D..(base + pos + 1) * BERT_D];
                 for d in 0..BERT_D {
                     let wv = ((w_row[d] as f32) - self.w_emb_z) * self.w_emb_s;
                     let pv = ((p_row[d] as f32) - self.p_emb_z) * self.p_emb_s;
@@ -964,120 +1065,136 @@ impl BertModel {
             }
         }
         layer_norm_inplace(
-            &mut hidden,
+            &mut scratch.hidden,
             self.f32s(self.emb_ln_w, BERT_D),
             self.f32s(self.emb_ln_b, BERT_D),
         );
 
-        // Precompute (win_start, win_len) for each row so row-wise attention can run in parallel
-        let mut row_bounds = Vec::with_capacity(total_rows);
+        if total_rows > scratch.row_bounds.capacity() {
+            scratch.row_bounds.reserve_exact(total_rows - scratch.row_bounds.len());
+        }
+        scratch.row_bounds.clear();
         let mut max_win = 0usize;
         for wi in 0..windows.len() {
-            let s = offsets[wi];
-            let l = offsets[wi + 1] - s;
+            let s = scratch.offsets[wi];
+            let l = scratch.offsets[wi + 1] - s;
             if l > max_win {
                 max_win = l;
             }
             for _ in 0..l {
-                row_bounds.push((s, l));
+                scratch.row_bounds.push((s, l));
             }
         }
 
-        let mut attn = vec![0.0f32; total_rows * BERT_D];
-        let mut x_q = QuantAct::with_shape(total_rows, BERT_D);
-        let mut ff_q = QuantAct::with_shape(total_rows, BERT_FF);
-        let mut q = vec![0.0f32; total_rows * BERT_D];
-        let mut k = vec![0.0f32; total_rows * BERT_D];
-        let mut v = vec![0.0f32; total_rows * BERT_D];
-        let mut attn_proj = vec![0.0f32; total_rows * BERT_D];
-        let mut ff = vec![0.0f32; total_rows * BERT_FF];
-        let mut ff_out = vec![0.0f32; total_rows * BERT_D];
-        for lyr in &self.layers {
-            quantize_rows_into(&hidden, BERT_D, &mut x_q);
-            self.linear_into(&x_q, &lyr.wq, &mut q);
-            self.linear_into(&x_q, &lyr.wk, &mut k);
-            self.linear_into(&x_q, &lyr.wv, &mut v);
+        resize_exact_vec(&mut scratch.attn_out, total_rows * BERT_D);
+        resize_exact_vec(&mut scratch.attn_scores, max_win);
 
-            attn.fill(0.0);
-            let compute_row = |scores: &mut Vec<f32>, (row_idx, dst_row): (usize, &mut [f32])| {
-                let (w_start, w_len) = row_bounds[row_idx];
-                let sc_slice = &mut scores[..w_len];
-                for h in 0..BERT_HEADS {
-                    let ho = h * BERT_HD;
-                    let qh = &q[row_idx * BERT_D + ho..row_idx * BERT_D + ho + BERT_HD];
-                    let mut max_s = f32::NEG_INFINITY;
-                    for tj in 0..w_len {
-                        let kh = &k[(w_start + tj) * BERT_D + ho..(w_start + tj) * BERT_D + ho + BERT_HD];
-                        let sc = dot_f32(qh, kh) * 0.125;
-                        sc_slice[tj] = sc;
-                        if sc > max_s {
-                            max_s = sc;
+        for lyr in &self.layers {
+            quantize_rows_into(&scratch.hidden, BERT_D, &mut scratch.quant_act);
+            self.linear_into(&scratch.quant_act, &lyr.wq, &mut scratch.q);
+            self.linear_into(&scratch.quant_act, &lyr.wk, &mut scratch.k);
+            self.linear_into(&scratch.quant_act, &lyr.wv, &mut scratch.v);
+
+            scratch.attn_out.fill(0.0);
+            {
+                let q_ref = &scratch.q;
+                let k_ref = &scratch.k;
+                let v_ref = &scratch.v;
+                let rb_ref = &scratch.row_bounds;
+                let compute_row = |scores: &mut [f32], (row_idx, dst_row): (usize, &mut [f32])| {
+                    let (w_start, w_len) = rb_ref[row_idx];
+                    let sc_slice = &mut scores[..w_len];
+                    for h in 0..BERT_HEADS {
+                        let ho = h * BERT_HD;
+                        let qh = &q_ref[row_idx * BERT_D + ho..row_idx * BERT_D + ho + BERT_HD];
+                        let mut max_s = f32::NEG_INFINITY;
+                        for tj in 0..w_len {
+                            let kh = &k_ref[(w_start + tj) * BERT_D + ho..(w_start + tj) * BERT_D + ho + BERT_HD];
+                            let sc = dot_f32(qh, kh) * 0.125;
+                            sc_slice[tj] = sc;
+                            if sc > max_s {
+                                max_s = sc;
+                            }
+                        }
+                        softmax_norm_f32(sc_slice, max_s);
+                        let out_h = &mut dst_row[ho..ho + BERT_HD];
+                        for (tj, &a) in sc_slice.iter().enumerate() {
+                            let vh = &v_ref[(w_start + tj) * BERT_D + ho..(w_start + tj) * BERT_D + ho + BERT_HD];
+                            axpy_f32(out_h, a, vh);
                         }
                     }
-                    softmax_norm_f32(sc_slice, max_s);
-                    let out_h = &mut dst_row[ho..ho + BERT_HD];
-                    for (tj, &a) in sc_slice.iter().enumerate() {
-                        let vh = &v[(w_start + tj) * BERT_D + ho..(w_start + tj) * BERT_D + ho + BERT_HD];
-                        axpy_f32(out_h, a, vh);
-                    }
-                }
-            };
+                };
 
-            if total_rows >= 12 {
-                #[derive(Clone, Copy)]
-                struct SendAttnPtr(*mut f32);
-                unsafe impl Send for SendAttnPtr {}
-                unsafe impl Sync for SendAttnPtr {}
-                let attn_ptr = SendAttnPtr(attn.as_mut_ptr());
-                const ATTN_CHUNK: usize = 6;
-                let n_chunks = total_rows.div_ceil(ATTN_CHUNK);
-                par_for(n_chunks, |ci| {
-                    let ap = attn_ptr;
-                    let mut scores = vec![0.0f32; max_win];
-                    let r0 = ci * ATTN_CHUNK;
-                    let r1 = (r0 + ATTN_CHUNK).min(total_rows);
-                    for ri in r0..r1 {
-                        let dst_row = unsafe {
-                            std::slice::from_raw_parts_mut(ap.0.add(ri * BERT_D), BERT_D)
-                        };
-                        compute_row(&mut scores, (ri, dst_row));
+                if total_rows >= 12 {
+                    #[derive(Clone, Copy)]
+                    struct SendAttnPtr(*mut f32);
+                    unsafe impl Send for SendAttnPtr {}
+                    unsafe impl Sync for SendAttnPtr {}
+                    let attn_ptr = SendAttnPtr(scratch.attn_out.as_mut_ptr());
+                    const ATTN_CHUNK: usize = 6;
+                    let n_chunks = total_rows.div_ceil(ATTN_CHUNK);
+                    par_for(n_chunks, |ci| {
+                        let ap = attn_ptr;
+                        let mut stack_scores = [0.0f32; BERT_SCRATCH_MAX_PACKED_ROWS];
+                        let r0 = ci * ATTN_CHUNK;
+                        let r1 = (r0 + ATTN_CHUNK).min(total_rows);
+                        for ri in r0..r1 {
+                            let dst_row = unsafe {
+                                std::slice::from_raw_parts_mut(ap.0.add(ri * BERT_D), BERT_D)
+                            };
+                            compute_row(&mut stack_scores[..max_win], (ri, dst_row));
+                        }
+                    });
+                } else {
+                    let scores_buf = &mut scratch.attn_scores[..max_win];
+                    for (ri, dst_row) in scratch.attn_out.chunks_exact_mut(BERT_D).enumerate() {
+                        compute_row(scores_buf, (ri, dst_row));
                     }
-                });
-            } else {
-                let mut scores = vec![0.0f32; max_win];
-                for (ri, dst_row) in attn.chunks_exact_mut(BERT_D).enumerate() {
-                    compute_row(&mut scores, (ri, dst_row));
                 }
             }
 
-            quantize_rows_into(&attn, BERT_D, &mut x_q);
-            self.linear_into(&x_q, &lyr.wo, &mut attn_proj);
-            axpy_f32(&mut hidden, 1.0, &attn_proj);
+            // Reuse `scratch.q` for attention output projection (`wo`)
+            quantize_rows_into(&scratch.attn_out, BERT_D, &mut scratch.quant_act);
+            self.linear_into(&scratch.quant_act, &lyr.wo, &mut scratch.q);
+            axpy_f32(&mut scratch.hidden, 1.0, &scratch.q);
             layer_norm_inplace(
-                &mut hidden,
+                &mut scratch.hidden,
                 self.f32s(lyr.attn_ln_w, BERT_D),
                 self.f32s(lyr.attn_ln_b, BERT_D),
             );
 
-            quantize_rows_into(&hidden, BERT_D, &mut x_q);
-            self.linear_into(&x_q, &lyr.ff1, &mut ff);
-            gelu_inplace(&mut ff);
-            quantize_rows_into(&ff, BERT_FF, &mut ff_q);
-            self.linear_into(&ff_q, &lyr.ff2, &mut ff_out);
-            axpy_f32(&mut hidden, 1.0, &ff_out);
+            // Reuse `scratch.ffn_buf`, `scratch.quant_ffn`, and `scratch.q` for FFN (`ff1 -> GELU -> ff2`)
+            quantize_rows_into(&scratch.hidden, BERT_D, &mut scratch.quant_act);
+            self.linear_into(&scratch.quant_act, &lyr.ff1, &mut scratch.ffn_buf);
+            gelu_inplace(&mut scratch.ffn_buf);
+            quantize_rows_into(&scratch.ffn_buf, BERT_FF, &mut scratch.quant_ffn);
+            self.linear_into(&scratch.quant_ffn, &lyr.ff2, &mut scratch.q);
+            axpy_f32(&mut scratch.hidden, 1.0, &scratch.q);
             layer_norm_inplace(
-                &mut hidden,
+                &mut scratch.hidden,
                 self.f32s(lyr.out_ln_w, BERT_D),
                 self.f32s(lyr.out_ln_b, BERT_D),
             );
         }
-        (hidden, offsets)
+
+        scratch.encode_passes += 1;
+        scratch.record_watermark();
+        total_rows
     }
 
-    /// Packed multi-window sparse MLM scoring: runs up to 16 windows per single BERT weight pass.
     pub fn score_masked_batch(
         &self,
         jobs: &[(Vec<u16>, Vec<usize>, Vec<Vec<u16>>)],
+    ) -> Vec<Vec<Vec<f32>>> {
+        let mut scratch = BertScratch::new();
+        self.score_masked_batch_with_scratch(jobs, &mut scratch)
+    }
+
+    /// Packed multi-window sparse MLM scoring reusing `BertScratch` (`<= 20 MiB`).
+    pub fn score_masked_batch_with_scratch(
+        &self,
+        jobs: &[(Vec<u16>, Vec<usize>, Vec<Vec<u16>>)],
+        scratch: &mut BertScratch,
     ) -> Vec<Vec<Vec<f32>>> {
         let BertHeadOff::Mlm {
             trans,
@@ -1096,30 +1213,57 @@ impl BertModel {
         let dec_b = self.f32s(decoder.b_off, decoder.rows);
 
         let mut all_out = Vec::with_capacity(jobs.len());
-        for chunk in jobs.chunks(16) {
-            let win_refs: Vec<&[u16]> = chunk.iter().map(|j| j.0.as_slice()).collect();
-            let (hidden, offsets) = self.encode_packed(&win_refs);
+        let mut idx = 0usize;
+        while idx < jobs.len() {
+            let mut end = idx;
+            let mut packed_rows = 0usize;
+            while end < jobs.len() && (end - idx) < 16 {
+                let wlen = jobs[end].0.len().min(self.max_pos).min(BERT_SCRATCH_MAX_PACKED_ROWS);
+                if end > idx && packed_rows + wlen > BERT_SCRATCH_MAX_PACKED_ROWS {
+                    break;
+                }
+                packed_rows += wlen;
+                end += 1;
+            }
+            let chunk = &jobs[idx..end];
+            idx = end;
+
+            let mut win_refs: [&[u16]; 16] = [&[]; 16];
+            for (ci, j) in chunk.iter().enumerate() {
+                win_refs[ci] = j.0.as_slice();
+            }
+            let _total_rows = self.encode_packed_into(&win_refs[..chunk.len()], scratch);
 
             let total_masks: usize = chunk.iter().map(|j| j.1.len()).sum();
-            let mut m_acts = vec![0.0f32; total_masks * BERT_D];
+            if total_masks == 0 {
+                for _ in chunk {
+                    all_out.push(Vec::new());
+                }
+                continue;
+            }
+
+            // Reuse `scratch.q` for gathered `m_acts` and `scratch.k` for `t_out`
+            resize_exact_vec(&mut scratch.q, total_masks * BERT_D);
             let mut cursor = 0usize;
             for (ji, job) in chunk.iter().enumerate() {
-                let base = offsets[ji];
+                let base = scratch.offsets[ji];
                 for &rel_pos in &job.1 {
                     let row = base + rel_pos;
-                    m_acts[cursor * BERT_D..(cursor + 1) * BERT_D]
-                        .copy_from_slice(&hidden[row * BERT_D..(row + 1) * BERT_D]);
+                    scratch.q[cursor * BERT_D..(cursor + 1) * BERT_D]
+                        .copy_from_slice(&scratch.hidden[row * BERT_D..(row + 1) * BERT_D]);
                     cursor += 1;
                 }
             }
 
-            let mut t_out = self.linear(&quantize_rows(&m_acts, BERT_D), trans);
-            gelu_inplace(&mut t_out);
+            quantize_rows_into(&scratch.q, BERT_D, &mut scratch.quant_act);
+            self.linear_into(&scratch.quant_act, trans, &mut scratch.k);
+            gelu_inplace(&mut scratch.k);
             layer_norm_inplace(
-                &mut t_out,
+                &mut scratch.k,
                 self.f32s(*ln_w, BERT_D),
                 self.f32s(*ln_b, BERT_D),
             );
+            scratch.record_watermark();
 
             let mut q_row = [0i8; BERT_D];
             let mut q_scale = 1.0f32;
@@ -1128,7 +1272,7 @@ impl BertModel {
                 let mut job_scores = Vec::with_capacity(job.1.len());
                 for cands in &job.2 {
                     quantize_one_row(
-                        &t_out[m_idx * BERT_D..(m_idx + 1) * BERT_D],
+                        &scratch.k[m_idx * BERT_D..(m_idx + 1) * BERT_D],
                         &mut q_row,
                         &mut q_scale,
                     );
@@ -1150,16 +1294,31 @@ impl BertModel {
 
     /// 5-class punctuation prediction on `[CLS, t_0, ..., t_{n-1}]` -> returns `n` class IDs in `0..5`.
     pub fn predict_punc(&self, chunk_with_cls: &[u16]) -> Vec<usize> {
+        let mut scratch = BertScratch::new();
+        self.predict_punc_with_scratch(chunk_with_cls, &mut scratch)
+    }
+
+    pub fn predict_punc_with_scratch(
+        &self,
+        chunk_with_cls: &[u16],
+        scratch: &mut BertScratch,
+    ) -> Vec<usize> {
         let BertHeadOff::Punc { classifier } = &self.head else {
             return vec![0; chunk_with_cls.len().saturating_sub(1)];
         };
         if chunk_with_cls.len() <= 1 {
             return Vec::new();
         }
-        let hidden = self.encode(chunk_with_cls);
-        let seq_body = &hidden[BERT_D..]; // drop leading [CLS]
-        let logits = self.linear(&quantize_rows(seq_body, BERT_D), classifier);
-        logits
+        let single = [chunk_with_cls];
+        let total_rows = self.encode_packed_into(&single, scratch);
+        if total_rows <= 1 {
+            return Vec::new();
+        }
+        let seq_body = &scratch.hidden[BERT_D..total_rows * BERT_D];
+        quantize_rows_into(seq_body, BERT_D, &mut scratch.quant_act);
+        self.linear_into(&scratch.quant_act, classifier, &mut scratch.q);
+        scratch.record_watermark();
+        scratch.q
             .chunks_exact(classifier.rows)
             .map(|row| {
                 let mut best_i = 0usize;
@@ -1173,6 +1332,107 @@ impl BertModel {
                 best_i
             })
             .collect()
+    }
+
+    /// Reference pre-`BertScratch` unbuffered encoder retained under `#[cfg(test)]`
+    /// to verify bit-for-bit & token-for-token equivalence in regression tests.
+    #[cfg(test)]
+    pub fn encode_packed_unbuffered_reference(&self, windows: &[&[u16]]) -> (Vec<f32>, Vec<usize>) {
+        let mut offsets = Vec::with_capacity(windows.len() + 1);
+        offsets.push(0usize);
+        for w in windows {
+            let l = w.len().min(self.max_pos);
+            offsets.push(offsets.last().copied().unwrap() + l);
+        }
+        let total_rows = *offsets.last().unwrap();
+        if total_rows == 0 {
+            return (Vec::new(), offsets);
+        }
+        let mut hidden = vec![0.0f32; total_rows * BERT_D];
+        let w_u8 = &self.mmap[self.w_emb_off..self.w_emb_off + self.vocab_size * BERT_D];
+        let p_u8 = &self.mmap[self.p_emb_off..self.p_emb_off + self.max_pos * BERT_D];
+        let t_u8 = &self.mmap[self.t_emb_off..self.t_emb_off + BERT_D];
+        for (wi, w) in windows.iter().enumerate() {
+            let base = offsets[wi];
+            let slen = offsets[wi + 1] - base;
+            for (pos, &tid) in w[..slen].iter().enumerate() {
+                let wid = (tid as usize).min(self.vocab_size - 1);
+                let w_row = &w_u8[wid * BERT_D..(wid + 1) * BERT_D];
+                let p_row = &p_u8[pos * BERT_D..(pos + 1) * BERT_D];
+                let dst = &mut hidden[(base + pos) * BERT_D..(base + pos + 1) * BERT_D];
+                for d in 0..BERT_D {
+                    let wv = ((w_row[d] as f32) - self.w_emb_z) * self.w_emb_s;
+                    let pv = ((p_row[d] as f32) - self.p_emb_z) * self.p_emb_s;
+                    let tv = ((t_u8[d] as f32) - self.t_emb_z) * self.t_emb_s;
+                    dst[d] = wv + pv + tv;
+                }
+            }
+        }
+        layer_norm_inplace(&mut hidden, self.f32s(self.emb_ln_w, BERT_D), self.f32s(self.emb_ln_b, BERT_D));
+        let mut row_bounds = Vec::with_capacity(total_rows);
+        let mut max_win = 0usize;
+        for wi in 0..windows.len() {
+            let s = offsets[wi];
+            let l = offsets[wi + 1] - s;
+            if l > max_win {
+                max_win = l;
+            }
+            for _ in 0..l {
+                row_bounds.push((s, l));
+            }
+        }
+        let mut attn = vec![0.0f32; total_rows * BERT_D];
+        let mut x_q = QuantAct::with_shape(total_rows, BERT_D);
+        let mut ff_q = QuantAct::with_shape(total_rows, BERT_FF);
+        let mut q = vec![0.0f32; total_rows * BERT_D];
+        let mut k = vec![0.0f32; total_rows * BERT_D];
+        let mut v = vec![0.0f32; total_rows * BERT_D];
+        let mut attn_proj = vec![0.0f32; total_rows * BERT_D];
+        let mut ff = vec![0.0f32; total_rows * BERT_FF];
+        let mut ff_out = vec![0.0f32; total_rows * BERT_D];
+        for lyr in &self.layers {
+            quantize_rows_into(&hidden, BERT_D, &mut x_q);
+            self.linear_into(&x_q, &lyr.wq, &mut q);
+            self.linear_into(&x_q, &lyr.wk, &mut k);
+            self.linear_into(&x_q, &lyr.wv, &mut v);
+            attn.fill(0.0);
+            let mut scores = vec![0.0f32; max_win];
+            for (ri, dst_row) in attn.chunks_exact_mut(BERT_D).enumerate() {
+                let (w_start, w_len) = row_bounds[ri];
+                let sc_slice = &mut scores[..w_len];
+                for h in 0..BERT_HEADS {
+                    let ho = h * BERT_HD;
+                    let qh = &q[ri * BERT_D + ho..ri * BERT_D + ho + BERT_HD];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for tj in 0..w_len {
+                        let kh = &k[(w_start + tj) * BERT_D + ho..(w_start + tj) * BERT_D + ho + BERT_HD];
+                        let sc = dot_f32(qh, kh) * 0.125;
+                        sc_slice[tj] = sc;
+                        if sc > max_s {
+                            max_s = sc;
+                        }
+                    }
+                    softmax_norm_f32(sc_slice, max_s);
+                    let out_h = &mut dst_row[ho..ho + BERT_HD];
+                    for (tj, &a) in sc_slice.iter().enumerate() {
+                        let vh = &v[(w_start + tj) * BERT_D + ho..(w_start + tj) * BERT_D + ho + BERT_HD];
+                        axpy_f32(out_h, a, vh);
+                    }
+                }
+            }
+            quantize_rows_into(&attn, BERT_D, &mut x_q);
+            self.linear_into(&x_q, &lyr.wo, &mut attn_proj);
+            axpy_f32(&mut hidden, 1.0, &attn_proj);
+            layer_norm_inplace(&mut hidden, self.f32s(lyr.attn_ln_w, BERT_D), self.f32s(lyr.attn_ln_b, BERT_D));
+            quantize_rows_into(&hidden, BERT_D, &mut x_q);
+            self.linear_into(&x_q, &lyr.ff1, &mut ff);
+            gelu_inplace(&mut ff);
+            quantize_rows_into(&ff, BERT_FF, &mut ff_q);
+            self.linear_into(&ff_q, &lyr.ff2, &mut ff_out);
+            axpy_f32(&mut hidden, 1.0, &ff_out);
+            layer_norm_inplace(&mut hidden, self.f32s(lyr.out_ln_w, BERT_D), self.f32s(lyr.out_ln_b, BERT_D));
+        }
+        (hidden, offsets)
     }
 }
 
@@ -1328,6 +1588,7 @@ impl SpeechCleaner {
         mlm: &BertModel,
         ids: &[u16],
         items: &[(Vec<usize>, Vec<Vec<u16>>)],
+        scratch: &mut BertScratch,
     ) -> Vec<Vec<Vec<f32>>> {
         if items.is_empty() {
             return Vec::new();
@@ -1394,7 +1655,7 @@ impl SpeechCleaner {
             batch_jobs.push((win, rels, g.cand_lists.clone()));
         }
 
-        let group_scores = mlm.score_masked_batch(&batch_jobs);
+        let group_scores = mlm.score_masked_batch_with_scratch(&batch_jobs, scratch);
         let mut out: Vec<Vec<Vec<f32>>> = vec![Vec::new(); items.len()];
         for (g, g_sc) in groups.into_iter().zip(group_scores.into_iter()) {
             let mut cursor = 0usize;
@@ -1584,14 +1845,15 @@ impl SpeechCleaner {
         &self.lex
     }
 
-    fn repair(&self, text: &str) -> String {
-        self.repair_with_overlay(text, None)
+    fn repair(&self, text: &str, scratch: &mut BertScratch) -> String {
+        self.repair_with_overlay(text, None, scratch)
     }
 
     fn repair_with_overlay(
         &self,
         text: &str,
         overlay: Option<&VoiceLexiconOverlay>,
+        scratch: &mut BertScratch,
     ) -> String {
         let mut chars: Vec<char> = text.chars().collect();
         if let Some(ov) = overlay {
@@ -1650,7 +1912,7 @@ impl SpeechCleaner {
                 p1_meta.push((ti, is_adj, cand_buf));
             }
             let Some(mlm_arc) = self.mlm.lock().ok().and_then(|g| g.clone()) else { return chars.into_iter().collect(); };
-            let p1_scores = self.score_packed_mask_items(&mlm_arc, &ids, &p1_items);
+            let p1_scores = self.score_packed_mask_items(&mlm_arc, &ids, &p1_items, scratch);
             for ((ti, is_adj, cand_buf), scores_vec) in p1_meta.into_iter().zip(p1_scores.into_iter()) {
                 let thresh = if is_adj { 2.6f32 } else { 3.8f32 };
                 let scores = &scores_vec[0];
@@ -1749,7 +2011,7 @@ impl SpeechCleaner {
             })
             .collect();
         let Some(mlm_arc2) = self.mlm.lock().ok().and_then(|g| g.clone()) else { return chars.into_iter().collect(); };
-        let p2_scores = self.score_packed_mask_items(&mlm_arc2, &ids, &p2_items);
+        let p2_scores = self.score_packed_mask_items(&mlm_arc2, &ids, &p2_items, scratch);
 
         for ((pos, c0_old, c1_old, alts, _, _), sc) in span_jobs.into_iter().zip(p2_scores.into_iter()) {
             let (s0, s1) = (&sc[0], &sc[1]);
@@ -1814,7 +2076,7 @@ impl SpeechCleaner {
         pieces
     }
 
-    fn restore_punc_if_missing(&self, text: &str) -> String {
+    fn restore_punc_if_missing(&self, text: &str, scratch: &mut BertScratch) -> String {
         let raw = text.trim();
         if raw.chars().count() < 8 {
             return raw.to_string();
@@ -1909,7 +2171,7 @@ impl SpeechCleaner {
             let mut inp = Vec::with_capacity(chunk.len() + 1);
             inp.push(self.lex.cls_id);
             inp.extend_from_slice(chunk);
-            preds.extend(punc_model.predict_punc(&inp));
+            preds.extend(punc_model.predict_punc_with_scratch(&inp, scratch));
         }
 
         let mut out = String::with_capacity(raw.len() + 32);
@@ -1943,8 +2205,13 @@ impl SpeechCleaner {
     }
 
     pub fn repair_stage4(&self, text: &str) -> String {
+        let mut scratch = BertScratch::new();
+        self.repair_stage4_with_scratch(text, &mut scratch)
+    }
+
+    pub fn repair_stage4_with_scratch(&self, text: &str, scratch: &mut BertScratch) -> String {
         let _pool = enter_worker_pool(1);
-        self.repair(text)
+        self.repair(text, scratch)
     }
 
     pub fn repair_stage4_with_overlay(
@@ -1952,22 +2219,43 @@ impl SpeechCleaner {
         text: &str,
         overlay: Option<&VoiceLexiconOverlay>,
     ) -> String {
+        let mut scratch = BertScratch::new();
         let _pool = enter_worker_pool(1);
-        self.repair_with_overlay(text, overlay)
+        self.repair_with_overlay(text, overlay, &mut scratch)
     }
 
     pub fn repair_stage4_with_data_dir(&self, text: &str, data_dir: Option<&Path>) -> String {
+        let mut scratch = BertScratch::new();
+        self.repair_stage4_with_data_dir_and_scratch(text, data_dir, &mut scratch)
+    }
+
+    pub fn repair_stage4_with_data_dir_and_scratch(
+        &self,
+        text: &str,
+        data_dir: Option<&Path>,
+        scratch: &mut BertScratch,
+    ) -> String {
         let _pool = enter_worker_pool(1);
         let ov = data_dir.and_then(|d| VoiceLexiconOverlay::load_for_data_dir(&self.lex, d));
-        self.repair_with_overlay(text, ov.as_deref())
+        self.repair_with_overlay(text, ov.as_deref(), scratch)
     }
 
     pub fn punctuate_stage5(&self, repaired: &str, restore_punc: bool) -> String {
+        let mut scratch = BertScratch::new();
+        self.punctuate_stage5_with_scratch(repaired, restore_punc, &mut scratch)
+    }
+
+    pub fn punctuate_stage5_with_scratch(
+        &self,
+        repaired: &str,
+        restore_punc: bool,
+        scratch: &mut BertScratch,
+    ) -> String {
         if !restore_punc {
             return strip_copular_echo(repaired).trim().to_string();
         }
         let _pool = enter_worker_pool(1);
-        let seeded = self.restore_punc_if_missing(repaired);
+        let seeded = self.restore_punc_if_missing(repaired, scratch);
         let puncted = punctuate_rules(&seeded);
         strip_copular_echo(&puncted)
     }
@@ -1977,8 +2265,19 @@ impl SpeechCleaner {
     }
 
     pub fn clean_with_options(&self, text: &str, restore_punc: bool) -> String {
-        let repaired = self.repair_stage4(text);
-        self.punctuate_stage5(&repaired, restore_punc)
+        let mut scratch = BertScratch::new();
+        let repaired = self.repair_stage4_with_scratch(text, &mut scratch);
+        self.punctuate_stage5_with_scratch(&repaired, restore_punc, &mut scratch)
+    }
+
+    pub fn clean_with_scratch(
+        &self,
+        text: &str,
+        restore_punc: bool,
+        scratch: &mut BertScratch,
+    ) -> String {
+        let repaired = self.repair_stage4_with_scratch(text, scratch);
+        self.punctuate_stage5_with_scratch(&repaired, restore_punc, scratch)
     }
 }
 
