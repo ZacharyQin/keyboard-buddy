@@ -49,72 +49,402 @@ def _format_bundle_in_use_message(bundle_id: str) -> str:
     return f"Bundle {bundle_id} is currently in use by an active session; please retry after it finishes"
 
 
-@contextmanager
-def _acquire_existing_bundle_exclusive_lease(
-    bundle_dir: Path,
-    bundle_id: str,
-    user: Any = None,
-):
-    """Acquire non-blocking exclusive flock on `<bundle_dir>/.lease` before overwriting or uninstalling an existing bundle."""
-    try:
-        st_dir = os.lstat(bundle_dir)
-    except FileNotFoundError:
-        yield -1
-        return
-    if _stat.S_ISLNK(st_dir.st_mode) or not _stat.S_ISDIR(st_dir.st_mode):
-        yield -1
-        return
+_BUNDLE_FS_METADATA_OVERHEAD_BYTES = 1 * 1024 * 1024
 
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    dir_fd = os.open(str(bundle_dir), dir_flags)
-    lease_fd = -1
-    try:
-        lease_flags = (
-            os.O_RDONLY
-            | os.O_CREAT
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-        )
+
+def _close_fd_quiet(fd: int) -> None:
+    if fd >= 0:
         try:
-            lease_fd = os.open(".lease", lease_flags, 0o644, dir_fd=dir_fd)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise ValueError(f"Unsafe symlinked .lease file in bundle {bundle_id}") from exc
-            raise
-    finally:
-        os.close(dir_fd)
+            os.close(fd)
+        except OSError:
+            pass
 
+
+def _unlock_and_close_fd_quiet(fd: int, locked: bool) -> None:
+    if fd >= 0:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        _close_fd_quiet(fd)
+
+
+def _measure_stage_allocated_bytes(root: Path) -> int:
+    """Measure real block-aligned disk consumption of a staged bundle tree (never following symlinks)."""
+    try:
+        st_root = os.lstat(root)
+    except OSError:
+        return 0
+    if _stat.S_ISLNK(st_root.st_mode) or not _stat.S_ISDIR(st_root.st_mode):
+        return 0
+
+    total = max(4096, int(getattr(st_root, "st_blocks", 0)) * 512)
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for ent in it:
+                    try:
+                        st = ent.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    mode = st.st_mode
+                    if _stat.S_ISLNK(mode):
+                        total += max(int(st.st_size), int(getattr(st, "st_blocks", 0)) * 512)
+                    elif _stat.S_ISDIR(mode):
+                        total += max(4096, int(getattr(st, "st_blocks", 0)) * 512)
+                        stack.append(Path(ent.path))
+                    elif _stat.S_ISREG(mode):
+                        logical = max(0, int(st.st_size))
+                        block_aligned = ((logical + 4095) // 4096) * 4096 if logical > 0 else 0
+                        blocks_bytes = max(0, int(getattr(st, "st_blocks", 0)) * 512)
+                        total += max(logical, block_aligned, blocks_bytes)
+        except OSError:
+            continue
+    return total
+
+
+def _measure_reclaimable_tree_bytes(root: Path) -> int:
+    """Conservatively measure disk bytes actually freed when an existing bundle directory is removed."""
+    try:
+        st_root = os.lstat(root)
+    except OSError:
+        return 0
+    if _stat.S_ISLNK(st_root.st_mode) or not _stat.S_ISDIR(st_root.st_mode):
+        return 0
+
+    total = 0
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for ent in it:
+                    try:
+                        st = ent.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    mode = st.st_mode
+                    if _stat.S_ISLNK(mode):
+                        continue
+                    if _stat.S_ISDIR(mode):
+                        stack.append(Path(ent.path))
+                    elif _stat.S_ISREG(mode):
+                        logical = max(0, int(st.st_size))
+                        if hasattr(st, "st_blocks"):
+                            total += min(logical, max(0, int(st.st_blocks) * 512))
+                        else:
+                            total += logical
+        except OSError:
+            continue
+    return total
+
+
+@contextmanager
+def _acquire_bundle_publish_lock(paths: KBPaths, bundle_id: str):
+    """Serialize all cross-process install/replace/remove writers per bundle (including first-time publish)."""
+    safe_id = _validate_bundle_id(bundle_id)
+    if paths.data_dir.is_symlink():
+        raise ValueError("Unsafe data root: symbolic links are not allowed")
+    if paths.bundles_dir.is_symlink():
+        raise ValueError("Unsafe bundles root: symbolic links are not allowed")
+    ensure_real_directory_chain(paths.data_dir, paths.data_dir, create=True)
+
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    lock_flags = (
+        os.O_RDONLY
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    lock_name = f".bundle-{safe_id}.publish.lock"
+
+    data_dir_fd = -1
+    lock_fd = -1
+    locked = False
+    for _attempt in range(8):
+        data_dir_fd = os.open(str(paths.data_dir), dir_flags)
+        try:
+            st_data_fd = os.fstat(data_dir_fd)
+            st_data_path = os.lstat(paths.data_dir)
+            if not _stat.S_ISDIR(st_data_path.st_mode) or (
+                st_data_fd.st_dev,
+                st_data_fd.st_ino,
+            ) != (st_data_path.st_dev, st_data_path.st_ino):
+                _close_fd_quiet(data_dir_fd)
+                data_dir_fd = -1
+                continue
+
+            try:
+                lock_fd = os.open(lock_name, lock_flags, 0o644, dir_fd=data_dir_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"Unsafe symlinked publish lock for bundle {safe_id}") from exc
+                raise
+
+            st_lock_fd = os.fstat(lock_fd)
+            if not _stat.S_ISREG(st_lock_fd.st_mode):
+                raise ValueError(f"Unsafe non-regular publish lock for bundle {safe_id}")
+            if paths.user is not None and os.geteuid() == 0 and getattr(paths.user, "uid", 0) > 0:
+                try:
+                    os.fchown(lock_fd, paths.user.uid, paths.user.gid)
+                except OSError:
+                    pass
+
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            locked = True
+
+            try:
+                st_lock_now = os.stat(lock_name, dir_fd=data_dir_fd, follow_symlinks=False)
+                st_data_now = os.lstat(paths.data_dir)
+            except FileNotFoundError:
+                st_lock_now = None
+                st_data_now = None
+
+            if (
+                st_lock_now is None
+                or st_data_now is None
+                or not _stat.S_ISREG(st_lock_now.st_mode)
+                or (st_lock_now.st_dev, st_lock_now.st_ino) != (st_lock_fd.st_dev, st_lock_fd.st_ino)
+                or (st_data_now.st_dev, st_data_now.st_ino) != (st_data_fd.st_dev, st_data_fd.st_ino)
+            ):
+                _unlock_and_close_fd_quiet(lock_fd, locked)
+                lock_fd = -1
+                locked = False
+                _close_fd_quiet(data_dir_fd)
+                data_dir_fd = -1
+                continue
+
+            break
+        except Exception:
+            _unlock_and_close_fd_quiet(lock_fd, locked)
+            lock_fd = -1
+            locked = False
+            _close_fd_quiet(data_dir_fd)
+            data_dir_fd = -1
+            raise
+    else:
+        raise BundleInUseError(_format_bundle_in_use_message(safe_id))
+
+    try:
+        yield lock_fd
+    finally:
+        _unlock_and_close_fd_quiet(lock_fd, locked)
+        _close_fd_quiet(data_dir_fd)
+
+
+@contextmanager
+def _prepare_and_lock_stage_lease(staging_dir: Path, bundle_id: str, user: Any = None):
+    """Pre-create an empty regular `.lease` file inside `staging_dir` and hold `LOCK_EX` across atomic publish."""
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    lease_flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    stage_dir_fd = os.open(str(staging_dir), dir_flags)
+    lease_fd = -1
     locked = False
     try:
+        try:
+            lease_fd = os.open(".lease", lease_flags, 0o644, dir_fd=stage_dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"Unsafe symlinked .lease file in staged bundle {bundle_id}") from exc
+            raise
         st_lease = os.fstat(lease_fd)
         if not _stat.S_ISREG(st_lease.st_mode):
-            raise ValueError(f"Unsafe non-regular .lease entry in bundle {bundle_id}")
+            raise ValueError(f"Unsafe non-regular .lease entry in staged bundle {bundle_id}")
         if user is not None and os.geteuid() == 0 and getattr(user, "uid", 0) > 0:
             try:
                 os.fchown(lease_fd, user.uid, user.gid)
             except OSError:
                 pass
-        try:
-            fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-        except BlockingIOError as exc:
-            raise BundleInUseError(_format_bundle_in_use_message(bundle_id)) from exc
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                raise BundleInUseError(_format_bundle_in_use_message(bundle_id)) from exc
-            raise
+        fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locked = True
         yield lease_fd
     finally:
-        if lease_fd >= 0:
-            if locked:
+        _unlock_and_close_fd_quiet(lease_fd, locked)
+        _close_fd_quiet(stage_dir_fd)
+
+
+@contextmanager
+def _acquire_existing_bundle_exclusive_lease(
+    bundle_dir: Path,
+    bundle_id: str,
+    user: Any = None,
+    *,
+    _before_flock_hook: Callable[[], None] | None = None,
+):
+    """Acquire non-blocking exclusive flock on live `<bundle_dir>/.lease` with post-lock `(st_dev, st_ino)` verification."""
+    parent_dir = bundle_dir.parent
+    entry_name = bundle_dir.name
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    lease_flags = (
+        os.O_RDONLY
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+
+    parent_fd = -1
+    dir_fd = -1
+    lease_fd = -1
+    locked = False
+
+    for _attempt in range(8):
+        try:
+            st_parent_path = os.lstat(parent_dir)
+        except FileNotFoundError:
+            yield -1
+            return
+        if _stat.S_ISLNK(st_parent_path.st_mode):
+            raise ValueError("Unsafe bundles root: symbolic links are not allowed")
+        if not _stat.S_ISDIR(st_parent_path.st_mode):
+            yield -1
+            return
+
+        try:
+            parent_fd = os.open(str(parent_dir), dir_flags)
+        except FileNotFoundError:
+            yield -1
+            return
+
+        try:
+            st_parent_fd = os.fstat(parent_fd)
+            if (st_parent_fd.st_dev, st_parent_fd.st_ino) != (st_parent_path.st_dev, st_parent_path.st_ino):
+                _close_fd_quiet(parent_fd)
+                parent_fd = -1
+                continue
+
+            try:
+                st_entry = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                _close_fd_quiet(parent_fd)
+                parent_fd = -1
+                yield -1
+                return
+
+            if _stat.S_ISLNK(st_entry.st_mode) or not _stat.S_ISDIR(st_entry.st_mode):
+                _close_fd_quiet(parent_fd)
+                parent_fd = -1
+                yield -1
+                return
+
+            try:
+                dir_fd = os.open(entry_name, dir_flags, dir_fd=parent_fd)
+            except FileNotFoundError:
+                _close_fd_quiet(parent_fd)
+                parent_fd = -1
+                continue
+
+            st_dir_fd = os.fstat(dir_fd)
+
+            try:
+                lease_fd = os.open(".lease", lease_flags, 0o644, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"Unsafe symlinked .lease file in bundle {bundle_id}") from exc
+                raise
+
+            st_lease_fd = os.fstat(lease_fd)
+            if not _stat.S_ISREG(st_lease_fd.st_mode):
+                raise ValueError(f"Unsafe non-regular .lease entry in bundle {bundle_id}")
+            if user is not None and os.geteuid() == 0 and getattr(user, "uid", 0) > 0:
                 try:
-                    fcntl.flock(lease_fd, fcntl.LOCK_UN)
+                    os.fchown(lease_fd, user.uid, user.gid)
                 except OSError:
                     pass
+
+            if _before_flock_hook is not None:
+                _before_flock_hook()
+
             try:
-                os.close(lease_fd)
-            except OSError:
-                pass
+                fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except BlockingIOError as exc:
+                raise BundleInUseError(_format_bundle_in_use_message(bundle_id)) from exc
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise BundleInUseError(_format_bundle_in_use_message(bundle_id)) from exc
+                raise
+
+            # Post-lock identity re-verification: confirm parent_dir, target_dir, and target_dir/.lease
+            # at the live filesystem path STILL refer to the exact (st_dev, st_ino) fds we hold locked.
+            try:
+                st_parent_now = os.lstat(parent_dir)
+                st_dir_now = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+                st_lease_in_dir = os.stat(".lease", dir_fd=dir_fd, follow_symlinks=False)
+                st_lease_path_now = os.lstat(bundle_dir / ".lease")
+            except FileNotFoundError:
+                st_parent_now = None
+                st_dir_now = None
+                st_lease_in_dir = None
+                st_lease_path_now = None
+
+            if (
+                st_parent_now is None
+                or st_dir_now is None
+                or st_lease_in_dir is None
+                or st_lease_path_now is None
+                or not _stat.S_ISDIR(st_dir_now.st_mode)
+                or not _stat.S_ISREG(st_lease_in_dir.st_mode)
+                or not _stat.S_ISREG(st_lease_path_now.st_mode)
+                or (st_parent_now.st_dev, st_parent_now.st_ino) != (st_parent_fd.st_dev, st_parent_fd.st_ino)
+                or (st_dir_now.st_dev, st_dir_now.st_ino) != (st_dir_fd.st_dev, st_dir_fd.st_ino)
+                or (st_lease_in_dir.st_dev, st_lease_in_dir.st_ino) != (st_lease_fd.st_dev, st_lease_fd.st_ino)
+                or (st_lease_path_now.st_dev, st_lease_path_now.st_ino) != (st_lease_fd.st_dev, st_lease_fd.st_ino)
+            ):
+                _unlock_and_close_fd_quiet(lease_fd, locked)
+                lease_fd = -1
+                locked = False
+                _close_fd_quiet(dir_fd)
+                dir_fd = -1
+                _close_fd_quiet(parent_fd)
+                parent_fd = -1
+                continue
+
+            break
+        except Exception:
+            _unlock_and_close_fd_quiet(lease_fd, locked)
+            lease_fd = -1
+            locked = False
+            _close_fd_quiet(dir_fd)
+            dir_fd = -1
+            _close_fd_quiet(parent_fd)
+            parent_fd = -1
+            raise
+    else:
+        raise BundleInUseError(_format_bundle_in_use_message(bundle_id))
+
+    try:
+        yield lease_fd
+    finally:
+        _unlock_and_close_fd_quiet(lease_fd, locked)
+        _close_fd_quiet(dir_fd)
+        _close_fd_quiet(parent_fd)
 
 
 def load_bundles_manifest(plugin_dir: Path) -> dict[str, Any]:
@@ -370,10 +700,10 @@ def install_bundle_archive(
     reclaimable_bytes: int = 0,
     min_post_install_free_bytes: int = MIN_POST_INSTALL_FREE_BYTES,
 ) -> dict[str, Any]:
-    """Verify, validate, and atomically install one bundle archive under exclusive .lease flock."""
+    """Verify, validate, and atomically install one bundle archive under publish lock + verified .lease flock."""
     import shutil
     import tempfile
-    from .cdn_fetch import extract_tar_any, sha256_file
+    from .cdn_fetch import extract_tar_any, inspect_tar_unpacked_bytes, sha256_file
 
     archive = Path(archive_path)
     if not archive.is_file():
@@ -388,62 +718,96 @@ def install_bundle_archive(
     if actual.lower() != expected:
         raise ValueError(f"Bundle SHA-256 mismatch: expected {expected}, got {actual}")
 
-    bundle_root = paths.bundles_dir
     arch_size = archive.stat().st_size
-    unpacked_est = _estimate_bundle_unpacked_bytes(safe_id, arch_size, unpacked_size)
-    reclaim = max(0, int(reclaimable_bytes))
-    unpacked_peak = compute_install_space_needed(
-        arch_size,
-        unpacked_est,
-        archive_already_on_disk=True,
-        reclaimable_bytes=reclaim,
-        min_post_install_free_bytes=min_post_install_free_bytes,
-    )
-    ensure_disk_space(
-        bundle_root,
-        unpacked_peak,
-        label=f"bundle {safe_id}",
-        net_install_bytes=max(0, unpacked_est - reclaim),
-        min_post_install_free_bytes=min_post_install_free_bytes,
-    )
-    bundle_root.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{safe_id}.stage-.pid{os.getpid()}.", dir=str(bundle_root)))
-    register_active_stage_path(staging)
-    backup: Path | None = None
-    target = _bundle_path(paths, safe_id)
-    try:
-        extract_tar_any(archive, staging)
-        word_count, _payload = _validate_archive_contents(staging, safe_id)
-        atomic_write_json(
-            staging / ".installed.json",
-            {
-                "version": version or "custom",
-                "sha256": actual,
-                "installedAt": int(time.time()),
-                "wordCount": word_count,
-            },
-            paths.user,
-        )
+    actual_archive_unpacked = inspect_tar_unpacked_bytes(archive)
+    manifest_unpacked = _estimate_bundle_unpacked_bytes(safe_id, arch_size, unpacked_size)
+    effective_unpacked = max(manifest_unpacked, actual_archive_unpacked) + _BUNDLE_FS_METADATA_OVERHEAD_BYTES
 
+    with _acquire_bundle_publish_lock(paths, safe_id):
+        bundle_root = paths.bundles_dir
+        target = _bundle_path(paths, safe_id)
         with _acquire_existing_bundle_exclusive_lease(target, safe_id, user=paths.user):
-            if target.exists() or target.is_symlink():
-                backup = bundle_root / f".{safe_id}.old-{time.time_ns()}"
-                target.rename(backup)
-            staging.rename(target)
-            ensure_owned_by_target_user(target, paths.user)
-            if backup and backup.exists():
-                shutil.rmtree(backup, ignore_errors=True)
-                backup = None
-    except Exception:
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
-        if backup and backup.exists() and not target.exists():
-            backup.rename(target)
-        raise
-    finally:
-        unregister_active_stage_path(staging)
-        if backup and backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
+            old_target_reclaim = _measure_reclaimable_tree_bytes(target)
+            reclaim_after_publish = max(0, int(reclaimable_bytes)) + old_target_reclaim
+
+            # Gate 2 (pre-unpack): archive + old_target + new .stage coexist at peak,
+            # while reclaim_after_publish only credits post-publish >= 1 GiB free floor.
+            unpacked_peak = compute_install_space_needed(
+                arch_size,
+                effective_unpacked,
+                archive_already_on_disk=True,
+                reclaimable_bytes=reclaim_after_publish,
+                min_post_install_free_bytes=min_post_install_free_bytes,
+            )
+            avail_before_stage = ensure_disk_space(
+                bundle_root,
+                unpacked_peak,
+                label=f"bundle {safe_id}",
+                net_install_bytes=effective_unpacked,
+                reclaimable_bytes=reclaim_after_publish,
+                min_post_install_free_bytes=min_post_install_free_bytes,
+            )
+
+            ensure_real_directory_chain(paths.data_dir, bundle_root, create=True)
+            staging = Path(tempfile.mkdtemp(prefix=f".{safe_id}.stage-.pid{os.getpid()}.", dir=str(bundle_root)))
+            register_active_stage_path(staging)
+            backup: Path | None = None
+            try:
+                extract_tar_any(archive, staging)
+                word_count, _payload = _validate_archive_contents(staging, safe_id)
+                atomic_write_json(
+                    staging / ".installed.json",
+                    {
+                        "version": version or "custom",
+                        "sha256": actual,
+                        "installedAt": int(time.time()),
+                        "wordCount": word_count,
+                    },
+                    paths.user,
+                )
+
+                with _prepare_and_lock_stage_lease(staging, safe_id, user=paths.user):
+                    # Gate 3 (post-stage, pre-replace): verify >= 1 GiB post-install free floor
+                    # against BOTH live filesystem free bytes (with .stage already allocated)
+                    # AND measured block-aligned .stage footprint before touching old target_dir.
+                    actual_stage_bytes = _measure_stage_allocated_bytes(staging)
+                    ensure_disk_space(
+                        bundle_root,
+                        0,
+                        label=f"bundle {safe_id}",
+                        net_install_bytes=0,
+                        reclaimable_bytes=reclaim_after_publish,
+                        min_post_install_free_bytes=min_post_install_free_bytes,
+                    )
+                    ensure_disk_space(
+                        bundle_root,
+                        0,
+                        label=f"bundle {safe_id}",
+                        available_override=avail_before_stage,
+                        net_install_bytes=actual_stage_bytes,
+                        reclaimable_bytes=reclaim_after_publish,
+                        min_post_install_free_bytes=min_post_install_free_bytes,
+                    )
+
+                    if target.exists() or target.is_symlink():
+                        backup = bundle_root / f".{safe_id}.old-{time.time_ns()}"
+                        target.rename(backup)
+                    staging.rename(target)
+                    ensure_owned_by_target_user(target, paths.user)
+                    if backup and backup.exists():
+                        shutil.rmtree(backup, ignore_errors=True)
+                        backup = None
+                invalidate_tree_bytes_cache(bundle_root)
+            except Exception:
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+                if backup and backup.exists() and not target.exists():
+                    backup.rename(target)
+                raise
+            finally:
+                unregister_active_stage_path(staging)
+                if backup and backup.exists():
+                    shutil.rmtree(backup, ignore_errors=True)
 
     state = load_state(paths)
     save_state(paths, {"reloadEpoch": int(state.get("reloadEpoch") or 0) + 1})
@@ -498,7 +862,8 @@ def download_and_install_bundle(
     chunks = entry.get("chunks") if isinstance(entry.get("chunks"), list) else None
 
     raw_unpacked = int(entry.get("unpackedSize") or 0) or None
-    unpacked_est = _estimate_bundle_unpacked_bytes(bundle_id, expected_size, raw_unpacked)
+    manifest_unpacked = _estimate_bundle_unpacked_bytes(bundle_id, expected_size, raw_unpacked)
+    pre_dl_unpacked_est = manifest_unpacked + _BUNDLE_FS_METADATA_OVERHEAD_BYTES
     already_cached = is_verified_cache_reusable(
         paths.cache_dir,
         filename,
@@ -507,17 +872,19 @@ def download_and_install_bundle(
     )
     existing_target = _bundle_path(paths, bundle_id)
     with _acquire_existing_bundle_exclusive_lease(existing_target, bundle_id, user=paths.user):
-        pass
+        old_target_reclaim = _measure_reclaimable_tree_bytes(existing_target)
     peak_needed = compute_install_space_needed(
         expected_size,
-        unpacked_est,
+        pre_dl_unpacked_est,
         archive_already_on_disk=already_cached,
+        reclaimable_bytes=old_target_reclaim,
     )
     ensure_disk_space(
         paths.data_dir,
         peak_needed,
         label=f"bundle {bundle_id}",
-        net_install_bytes=unpacked_est,
+        net_install_bytes=pre_dl_unpacked_est,
+        reclaimable_bytes=old_target_reclaim,
     )
     dl_path = fetch_verified_asset(
         asset_id=f"bundle-{bundle_id}",
@@ -546,7 +913,7 @@ def download_and_install_bundle(
             bundle_id,
             expected_sha256=expected,
             version=str(entry.get("version") or "custom"),
-            unpacked_size=unpacked_est,
+            unpacked_size=manifest_unpacked,
             reclaimable_bytes=reclaim_dl_bytes,
         )
     finally:
@@ -567,19 +934,32 @@ def install_bundle(
 
 
 def remove_bundle(paths: KBPaths, bundle_id: str) -> None:
-    """Remove the bundle directory (if not leased under shared flock) and any orphaned staging directories."""
+    """Remove the bundle directory (under publish lock + verified .lease flock) and any orphaned staging directories."""
     safe_id = _validate_bundle_id(bundle_id)
-    target = _bundle_path(paths, safe_id)
-    root = paths.bundles_dir.resolve()
-    if target == root or target.parent != root:
-        raise ValueError(f"Unsafe bundle path: {bundle_id!r}")
     if paths.bundles_dir.is_symlink():
         raise ValueError("Unsafe bundles root: symbolic links are not allowed")
-    with _acquire_existing_bundle_exclusive_lease(target, safe_id, user=paths.user):
-        removed_any = purge_entry_no_follow(target, anchor_root=paths.bundles_dir)
-    for sp in _list_bundle_stage_residues(paths.bundles_dir, safe_id):
-        if sp.parent.resolve() == root and is_orphan_stage_dir_safe_to_clean(sp):
-            removed_any = purge_entry_no_follow(sp, anchor_root=paths.bundles_dir) or removed_any
+    removed_any = False
+    with _acquire_bundle_publish_lock(paths, safe_id):
+        target = _bundle_path(paths, safe_id)
+        root = paths.bundles_dir.resolve()
+        if target == root or target.parent != root:
+            raise ValueError(f"Unsafe bundle path: {bundle_id!r}")
+        with _acquire_existing_bundle_exclusive_lease(target, safe_id, user=paths.user):
+            try:
+                st_target = os.lstat(target)
+            except FileNotFoundError:
+                st_target = None
+            if st_target is not None:
+                if _stat.S_ISDIR(st_target.st_mode) and not _stat.S_ISLNK(st_target.st_mode):
+                    retiring = paths.bundles_dir / f".{safe_id}.old-{time.time_ns()}"
+                    target.rename(retiring)
+                    purge_entry_no_follow(retiring, anchor_root=paths.bundles_dir)
+                    removed_any = True
+                else:
+                    removed_any = purge_entry_no_follow(target, anchor_root=paths.bundles_dir)
+        for sp in _list_bundle_stage_residues(paths.bundles_dir, safe_id):
+            if sp.parent.resolve() == root and is_orphan_stage_dir_safe_to_clean(sp):
+                removed_any = purge_entry_no_follow(sp, anchor_root=paths.bundles_dir) or removed_any
     invalidate_tree_bytes_cache(paths.bundles_dir)
     if removed_any:
         state = load_state(paths)

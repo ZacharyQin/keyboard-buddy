@@ -306,24 +306,64 @@ def detect_schema_grammar_language(schema_yaml_text: str, default_schema: str = 
     return ""
 
 
-def _is_valid_gram_model_file(path: Path) -> bool:
-    """Return True iff `path` is a non-symlink, non-empty regular `.gram` binary (not a Git LFS pointer)."""
-    import stat as _stat
+_OCTAGRAM_FORMAT_MAGIC = b"Rime::Grammar/1.0"
+_OCTAGRAM_HEADER_BYTES = 44
+_OCTAGRAM_OFFSET_PTR_POS = 40
+_OCTAGRAM_DARTS_UNIT_BYTES = 4
 
+
+def _is_valid_gram_model_file(path: Path) -> bool:
+    """Return True iff `path` is a non-symlink regular Octagram `Rime::Grammar/1.0` binary with valid header & bounds."""
+    import stat as _stat
+    import struct
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
-        st = os.lstat(path)
+        fd = os.open(os.fspath(path), flags)
     except OSError:
         return False
-    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode) or st.st_size <= 0:
-        return False
-    if st.st_size < 1024:
-        try:
-            with path.open("rb") as fh:
-                head = fh.read(96)
-            if head.startswith(b"version https://git-lfs.github.com/spec/"):
-                return False
-        except OSError:
+
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
             return False
+        file_size = int(st.st_size)
+        if file_size < _OCTAGRAM_HEADER_BYTES + _OCTAGRAM_DARTS_UNIT_BYTES:
+            return False
+
+        buf = bytearray()
+        while len(buf) < _OCTAGRAM_HEADER_BYTES:
+            chunk = os.read(fd, _OCTAGRAM_HEADER_BYTES - len(buf))
+            if not chunk:
+                return False
+            buf.extend(chunk)
+    except OSError:
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    format_field = bytes(buf[:32])
+    nul_pos = format_field.find(b"\x00")
+    if nul_pos <= 0 or format_field[:nul_pos] != _OCTAGRAM_FORMAT_MAGIC:
+        return False
+
+    _db_checksum, double_array_size, double_array_rel_offset = struct.unpack("<IIi", bytes(buf[32:44]))
+    if double_array_size <= 0 or double_array_rel_offset <= 0:
+        return False
+    array_file_offset = _OCTAGRAM_OFFSET_PTR_POS + double_array_rel_offset
+    if array_file_offset < _OCTAGRAM_HEADER_BYTES or (array_file_offset % _OCTAGRAM_DARTS_UNIT_BYTES) != 0:
+        return False
+    array_byte_len = double_array_size * _OCTAGRAM_DARTS_UNIT_BYTES
+    if array_file_offset + array_byte_len > file_size:
+        return False
     return True
 
 
@@ -332,17 +372,26 @@ def has_installed_gram_model(
     gram_language: str,
     repo_dir: Path | None = None,
 ) -> bool:
-    """Check whether `<gram_language>.gram` exists as a valid regular model file in `rime-user`, `repo_dir`, or `shared_data_dir`."""
+    """Check whether Rime will resolve `<gram_language>.gram` to a valid Octagram binary (`rime-user` shadows `shared_data_dir`)."""
     stem = str(gram_language or "").strip()
     if not stem:
         return False
     gram_name = stem if stem.endswith(".gram") else f"{stem}.gram"
-    candidates: list[Path] = [paths.rime_user_dir / gram_name]
+    if paths.rime_user_dir.is_symlink():
+        return False
+    user_cand = paths.rime_user_dir / gram_name
+    if os.path.lexists(user_cand):
+        # In librime ResourceResolver, user_data_dir always shadows shared_data_dir when a path entry exists.
+        return _is_valid_gram_model_file(user_cand)
     if repo_dir is not None and not repo_dir.is_symlink():
-        candidates.append(repo_dir / gram_name)
+        repo_cand = repo_dir / gram_name
+        if _is_valid_gram_model_file(repo_cand):
+            return True
     if not paths.shared_data_dir.is_symlink():
-        candidates.append(paths.shared_data_dir / gram_name)
-    return any(_is_valid_gram_model_file(cand) for cand in candidates)
+        shared_cand = paths.shared_data_dir / gram_name
+        if _is_valid_gram_model_file(shared_cand):
+            return True
+    return False
 
 
 def render_base_custom_patch(
@@ -1437,6 +1486,8 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                     continue
                 src_fp = Path(root_d) / fn
                 if src_fp.is_symlink() or not src_fp.is_file():
+                    continue
+                if fn.endswith(".gram") and not _is_valid_gram_model_file(src_fp):
                     continue
                 _copy_managed_file(src_fp, rel_posix)
 

@@ -907,21 +907,47 @@ def compute_install_space_needed(
     floor = max(0, int(min_post_install_free_bytes))
     reclaim = max(0, int(reclaimable_bytes))
     peak_needed = (0 if archive_already_on_disk else arch) + unpacked + margin
-    post_install_needed = max(0, unpacked - reclaim) + floor
+    post_install_needed = max(0, unpacked + floor - reclaim)
     return max(peak_needed, post_install_needed)
 
 
-def get_available_disk_bytes(target_path: Path | str) -> int | None:
-    """Query unprivileged free bytes via `os.statvfs`, walking up parents if `target_path` does not exist yet."""
-    cur = Path(target_path)
+def _resolve_statvfs_probe_path(target_path: Path | str) -> Path:
+    cur = Path(os.path.abspath(os.fspath(target_path)))
     while not cur.exists() and cur != cur.parent:
         cur = cur.parent
-    if not cur.exists():
-        cur = Path(".")
+    return cur
+
+
+def _statvfs_available_bytes_strict(target_path: Path | str, label: str = "install") -> int:
+    import errno
+
+    cur = _resolve_statvfs_probe_path(target_path)
     try:
         st = os.statvfs(cur)
-        unit = int(st.f_frsize or st.f_bsize or 4096)
-        return int(st.f_bavail) * unit
+    except OSError as exc:
+        err_no = exc.errno if getattr(exc, "errno", None) else errno.EIO
+        raise OSError(
+            err_no,
+            f"无法核验目标分区可用磁盘空间（{label}: {cur}）：{exc} / "
+            f"Failed to verify available disk space for {label} ({cur}): {exc}",
+        ) from exc
+    unit = int(getattr(st, "f_frsize", 0) or getattr(st, "f_bsize", 0) or 0)
+    bavail = int(getattr(st, "f_bavail", -1))
+    if unit <= 0 or bavail < 0:
+        raise OSError(
+            errno.EIO,
+            f"目标分区返回无效的 statvfs 空间参数（{label}: {cur}, f_bavail={bavail}, unit={unit}） / "
+            f"Invalid statvfs disk space metrics for {label} ({cur}): f_bavail={bavail}, unit={unit}",
+        )
+    return bavail * unit
+
+
+def get_available_disk_bytes(target_path: Path | str, *, strict: bool = False) -> int | None:
+    """Query unprivileged free bytes via `os.statvfs`, walking up parents if `target_path` does not exist yet."""
+    if strict:
+        return _statvfs_available_bytes_strict(target_path)
+    try:
+        return _statvfs_available_bytes_strict(target_path)
     except OSError:
         return None
 
@@ -933,17 +959,25 @@ def ensure_disk_space(
     *,
     available_override: int | None = None,
     net_install_bytes: int = 0,
+    reclaimable_bytes: int = 0,
     min_post_install_free_bytes: int = MIN_POST_INSTALL_FREE_BYTES,
 ) -> int:
-    """Pre-check peak archive + extraction headroom AND >= 1 GiB post-install free disk space floor."""
+    """Fail-closed pre-check for peak archive + extraction headroom AND >= 1 GiB post-install free disk space floor."""
     import errno
 
-    avail = available_override if available_override is not None else get_available_disk_bytes(target_path)
+    if available_override is not None:
+        avail = int(available_override)
+        if avail < 0:
+            raise OSError(errno.EIO, f"Invalid negative available_override for {label}: {avail}")
+    else:
+        avail = _statvfs_available_bytes_strict(target_path, label=label)
+
     peak_req = max(0, int(required_bytes))
     floor_req = max(0, int(min_post_install_free_bytes))
-    post_install_req = max(0, int(net_install_bytes)) + floor_req
+    reclaim = max(0, int(reclaimable_bytes))
+    post_install_req = max(0, int(net_install_bytes) + floor_req - reclaim)
     req = max(peak_req, post_install_req)
-    if avail is not None and avail < req:
+    if avail < req:
         req_mib = req / (1024.0 * 1024.0)
         avail_mib = avail / (1024.0 * 1024.0)
         floor_mib = floor_req / (1024.0 * 1024.0)
@@ -954,4 +988,4 @@ def ensure_disk_space(
             f"磁盘可用空间不足（{label} 需要约 {req_mib:.1f} MiB 可用空间{post_note_zh}，当前仅剩 {avail_mib:.1f} MiB），请先清理空间后重试 / "
             f"Insufficient disk space for {label}: requires {req_mib:.1f} MiB free space{post_note_en}, only {avail_mib:.1f} MiB available",
         )
-    return int(avail) if avail is not None else (1 << 60)
+    return avail

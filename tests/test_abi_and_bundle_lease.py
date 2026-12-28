@@ -1,15 +1,18 @@
-"""Regression suite for AlmaLinux 8 GLIBC <= 2.28 librime ABI, Wanxiang .gram isolation,
-cross-process .lease flock bundle protection, and 1 GiB post-install free disk floor.
+"""Regression suite for AlmaLinux 8 GLIBC <= 2.28 librime ABI, Wanxiang .gram Octagram validation,
+cross-process .lease + publish-lock directory swap protection, custom-URL unpacked disk floor,
+and fail-closed os.statvfs verification.
 """
 from __future__ import annotations
 
 import asyncio
 import errno
+import gzip
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tarfile
@@ -25,6 +28,7 @@ if str(REPO_ROOT / "scripts" / "build-librime") not in sys.path:
 
 from keyboard_buddy.bundles import (  # noqa: E402
     BundleInUseError,
+    _acquire_existing_bundle_exclusive_lease,
     download_and_install_bundle,
     install_bundle_archive,
     is_voice_offline_bundle_ready,
@@ -42,6 +46,7 @@ from keyboard_buddy.paths import (  # noqa: E402
 )
 from keyboard_buddy.plugin import Plugin  # noqa: E402
 from keyboard_buddy.repos import (  # noqa: E402
+    _is_valid_gram_model_file,
     assemble_rime_workspace,
     download_repo,
 )
@@ -50,9 +55,22 @@ import verify_abi  # noqa: E402
 DEFAULT_HOST_CDN_DIR = Path("/tmp/keyboard-buddy-cdn-artifacts")
 
 
-def _build_voice_bundle_tar(dest: Path, marker: bytes = b"V1") -> tuple[str, int]:
+def _build_valid_octagram_bytes(num_units: int = 256, rel_offset: int = 4) -> bytes:
+    """Construct a binary-accurate `rime::grammar::Metadata` + Darts DoubleArray image."""
+    header = struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0xA55A1234, num_units, rel_offset)
+    pad_len = max(0, (40 + rel_offset) - len(header))
+    return header + (b"\x00" * pad_len) + (b"\x01\x00\x00\x00" * num_units)
+
+
+def _build_voice_bundle_tar(
+    dest: Path,
+    marker: bytes = b"V1",
+    *,
+    extra_payload_bytes: int = 0,
+    compress_gz: bool = False,
+) -> tuple[str, int]:
     elf64_stub = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56
-    members = {
+    members: dict[str, bytes] = {
         "libonnxruntime.so": elf64_stub + marker,
         "firered_stream_vad.aicv": b"AICV-" + marker,
         "lexicon.aicl": b"AICL-" + marker,
@@ -61,13 +79,44 @@ def _build_voice_bundle_tar(dest: Path, marker: bytes = b"V1") -> tuple[str, int
         "paraformer/model.int8.ort": b"ORT-MODEL-" + marker,
         "paraformer/tokens.txt": b"<blk> 0\nni 1\nhao 2\n",
     }
-    with tarfile.open(dest, mode="w") as tf:
+    total_unpacked = sum(len(v) for v in members.values()) + max(0, int(extra_payload_bytes))
+
+    def _write_members(tf: tarfile.TarFile) -> None:
         for rel, body in members.items():
             ti = tarfile.TarInfo(name=rel)
             ti.size = len(body)
             ti.mode = 0o755 if rel.endswith(".so") else 0o644
             tf.addfile(ti, io.BytesIO(body))
-    return sha256_file(dest), sum(len(v) for v in members.values())
+        if extra_payload_bytes > 0:
+            # Stream zero chunks so we can create multi-hundred-MiB uncompressed tar members cleanly in <0.5s.
+            class _ZeroReader(io.RawIOBase):
+                def __init__(self, remaining: int) -> None:
+                    self._rem = remaining
+
+                def readable(self) -> bool:
+                    return True
+
+                def readinto(self, b) -> int:  # type: ignore[no-untyped-def]
+                    if self._rem <= 0:
+                        return 0
+                    n = min(len(b), self._rem)
+                    b[:n] = b"\x00" * n
+                    self._rem -= n
+                    return n
+
+            ti_big = tarfile.TarInfo(name="paraformer/extra_weights.bin")
+            ti_big.size = int(extra_payload_bytes)
+            ti_big.mode = 0o644
+            tf.addfile(ti_big, io.BufferedReader(_ZeroReader(int(extra_payload_bytes))))
+
+    if compress_gz:
+        with gzip.open(dest, "wb", compresslevel=1) as gzf:
+            with tarfile.open(mode="w", fileobj=gzf) as tf:
+                _write_members(tf)
+    else:
+        with tarfile.open(dest, mode="w") as tf:
+            _write_members(tf)
+    return sha256_file(dest), total_unpacked
 
 
 def _snapshot_tree_digests(root: Path) -> dict[str, tuple[int, str]]:
@@ -79,6 +128,52 @@ def _snapshot_tree_digests(root: Path) -> dict[str, tuple[int, str]]:
         st = p.stat()
         snap[rel] = (st.st_ino, hashlib.sha256(p.read_bytes()).hexdigest())
     return snap
+
+
+def _spawn_shared_lease_holder(lease_file: Path) -> subprocess.Popen[str]:
+    holder_code = (
+        "import fcntl, os, sys\n"
+        f"fd = os.open({str(lease_file)!r}, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)\n"
+        "fcntl.flock(fd, fcntl.LOCK_SH)\n"
+        "sys.stdout.write('LOCK_SH_ACQUIRED\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdin.readline()\n"
+        "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+        "os.close(fd)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder_code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    banner = proc.stdout.readline().strip()
+    if banner != "LOCK_SH_ACQUIRED":
+        err = proc.stderr.read() if proc.stderr else ""
+        _stop_process_cleanly(proc)
+        raise AssertionError(f"Failed to acquire LOCK_SH in helper: banner={banner!r}, stderr={err!r}")
+    return proc
+
+
+def _stop_process_cleanly(proc: subprocess.Popen[str]) -> None:
+    if proc.stdin is not None:
+        try:
+            proc.stdin.write("release\n")
+            proc.stdin.flush()
+        except OSError:
+            pass
+        proc.stdin.close()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+    if proc.stdout is not None:
+        proc.stdout.close()
+    if proc.stderr is not None:
+        proc.stderr.close()
 
 
 class AbiStorageAndLeaseTests(unittest.TestCase):
@@ -106,32 +201,13 @@ class AbiStorageAndLeaseTests(unittest.TestCase):
                 )
                 bundle_dir = paths.bundles_dir / "voice-zh-offline"
                 self.assertTrue(is_voice_offline_bundle_ready(bundle_dir))
+                lease_file = bundle_dir / ".lease"
+                self.assertTrue(lease_file.is_file() and not lease_file.is_symlink())
                 pre_snap = _snapshot_tree_digests(bundle_dir)
                 self.assertIn("paraformer/model.int8.ort", pre_snap)
 
-                lease_file = bundle_dir / ".lease"
-                holder_code = (
-                    "import fcntl, os, sys\n"
-                    f"fd = os.open({str(lease_file)!r}, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)\n"
-                    "fcntl.flock(fd, fcntl.LOCK_SH)\n"
-                    "sys.stdout.write('LOCK_SH_ACQUIRED\\n')\n"
-                    "sys.stdout.flush()\n"
-                    "sys.stdin.readline()\n"
-                    "fcntl.flock(fd, fcntl.LOCK_UN)\n"
-                    "os.close(fd)\n"
-                )
-                holder = subprocess.Popen(
-                    [sys.executable, "-c", holder_code],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
+                holder = _spawn_shared_lease_holder(lease_file)
                 try:
-                    assert holder.stdout is not None
-                    banner = holder.stdout.readline().strip()
-                    self.assertEqual(banner, "LOCK_SH_ACQUIRED")
-
                     # 1) Direct remove_bundle MUST abort with BundleInUseError and preserve all files & inodes
                     with self.assertRaises(BundleInUseError) as ctx_rm:
                         remove_bundle(paths, "voice-zh-offline")
@@ -163,18 +239,7 @@ class AbiStorageAndLeaseTests(unittest.TestCase):
                     ]
                     self.assertEqual(leftover_stages, [], "Failed overwrite must clean up temporary .stage dir")
                 finally:
-                    if holder.stdin is not None:
-                        try:
-                            holder.stdin.write("release\n")
-                            holder.stdin.flush()
-                        except OSError:
-                            pass
-                        holder.stdin.close()
-                    holder.wait(timeout=5)
-                    if holder.stdout is not None:
-                        holder.stdout.close()
-                    if holder.stderr is not None:
-                        holder.stderr.close()
+                    _stop_process_cleanly(holder)
 
                 # 4) Once external LOCK_SH is released, overwrite reinstall and uninstall succeed immediately!
                 res_v2 = install_bundle_archive(
@@ -190,9 +255,144 @@ class AbiStorageAndLeaseTests(unittest.TestCase):
                     b"UPDATED_MMAP_MODEL",
                     (bundle_dir / "paraformer" / "model.int8.ort").read_bytes(),
                 )
+                self.assertTrue((bundle_dir / ".lease").is_file() and not (bundle_dir / ".lease").is_symlink())
 
                 remove_bundle(paths, "voice-zh-offline")
                 self.assertFalse(bundle_dir.exists())
+
+    def test_lease_directory_generation_swap_inode_recheck_and_publish_lock(self) -> None:
+        """[Astra R1 P1-1] Verify post-flock (st_dev, st_ino) recheck on concurrent dir swap + first-publish lock."""
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            paths = KBPaths.resolve(troot / "kb-race")
+            bundle_dir = paths.bundles_dir / "voice-zh-offline"
+
+            # Subcase A: Mid-flight directory swap between open(.lease) and flock(LOCK_EX | LOCK_NB)
+            # where the NEW generation directory is actively held under LOCK_SH by a voice worker.
+            bundle_dir.mkdir(parents=True, exist_ok=True)
+            (bundle_dir / "gen.txt").write_text("gen-1", encoding="utf-8")
+            (bundle_dir / ".lease").write_bytes(b"")
+            old_lease_ino = os.lstat(bundle_dir / ".lease").st_ino
+
+            gen2_dir = paths.bundles_dir / ".prebuilt-gen2"
+            gen2_dir.mkdir(parents=True, exist_ok=True)
+            (gen2_dir / "gen.txt").write_text("gen-2-active-worker", encoding="utf-8")
+            (gen2_dir / ".lease").write_bytes(b"")
+
+            holder_holder: list[subprocess.Popen[str]] = []
+            swapped_once = False
+
+            def _inject_swap_to_locked_gen2() -> None:
+                nonlocal swapped_once
+                if swapped_once:
+                    return
+                swapped_once = True
+                retired = paths.bundles_dir / ".retired-gen1"
+                bundle_dir.rename(retired)
+                gen2_dir.rename(bundle_dir)
+                holder_holder.append(_spawn_shared_lease_holder(bundle_dir / ".lease"))
+
+            try:
+                with self.assertRaises(BundleInUseError):
+                    with _acquire_existing_bundle_exclusive_lease(
+                        bundle_dir,
+                        "voice-zh-offline",
+                        _before_flock_hook=_inject_swap_to_locked_gen2,
+                    ):
+                        self.fail("Must NOT acquire stale unlinked gen-1 .lease when gen-2 holds LOCK_SH!")
+                self.assertEqual((bundle_dir / "gen.txt").read_text(encoding="utf-8"), "gen-2-active-worker")
+                self.assertNotEqual(os.lstat(bundle_dir / ".lease").st_ino, old_lease_ino)
+            finally:
+                for hp in holder_holder:
+                    _stop_process_cleanly(hp)
+
+            # Subcase B: Mid-flight directory swap to an UNLOCKED gen-3 -> retries and locks gen-3's live .lease inode!
+            gen3_dir = paths.bundles_dir / ".prebuilt-gen3"
+            gen3_dir.mkdir(parents=True, exist_ok=True)
+            (gen3_dir / "gen.txt").write_text("gen-3-live", encoding="utf-8")
+            (gen3_dir / ".lease").write_bytes(b"")
+            gen3_lease_ino = os.lstat(gen3_dir / ".lease").st_ino
+            swapped_gen3 = False
+
+            def _inject_swap_to_unlocked_gen3() -> None:
+                nonlocal swapped_gen3
+                if swapped_gen3:
+                    return
+                swapped_gen3 = True
+                retired2 = paths.bundles_dir / ".retired-gen2"
+                bundle_dir.rename(retired2)
+                gen3_dir.rename(bundle_dir)
+
+            with _acquire_existing_bundle_exclusive_lease(
+                bundle_dir,
+                "voice-zh-offline",
+                _before_flock_hook=_inject_swap_to_unlocked_gen3,
+            ) as locked_fd:
+                self.assertGreaterEqual(locked_fd, 0)
+                self.assertEqual(os.fstat(locked_fd).st_ino, gen3_lease_ino)
+                self.assertEqual(os.lstat(bundle_dir / ".lease").st_ino, gen3_lease_ino)
+                # External process attempting non-blocking LOCK_SH on live gen-3/.lease MUST be blocked!
+                probe_rc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import errno, fcntl, os, sys\n"
+                            f"fd = os.open({str(bundle_dir / '.lease')!r}, os.O_RDONLY | os.O_NOFOLLOW)\n"
+                            "try:\n"
+                            "    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)\n"
+                            "    sys.exit(0)\n"
+                            "except BlockingIOError:\n"
+                            "    sys.exit(42)\n"
+                            "finally:\n"
+                            "    os.close(fd)\n"
+                        ),
+                    ],
+                    check=False,
+                ).returncode
+                self.assertEqual(probe_rc, 42, "Live gen-3 .lease must be exclusively locked!")
+
+            # Subcase C: Cross-process concurrent FIRST-TIME publish serialization (target does not exist yet).
+            paths_first = KBPaths.resolve(troot / "kb-concurrent-first")
+            arc_a = troot / "first-a.tar"
+            arc_b = troot / "first-b.tar"
+            sha_a, unp_a = _build_voice_bundle_tar(arc_a, marker=b"CONCURRENT_FIRST_A")
+            sha_b, unp_b = _build_voice_bundle_tar(arc_b, marker=b"CONCURRENT_FIRST_B")
+
+            worker_script = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"sys.path.insert(0, {str(REPO_ROOT / 'py_modules')!r})\n"
+                "from keyboard_buddy.bundles import install_bundle_archive\n"
+                "from keyboard_buddy.paths import KBPaths\n"
+                "paths = KBPaths.resolve(Path(sys.argv[1]))\n"
+                "install_bundle_archive(\n"
+                "    Path(sys.argv[2]), paths, bundle_id='voice-zh-offline',\n"
+                "    expected_sha256=sys.argv[3], version=sys.argv[4],\n"
+                "    unpacked_size=int(sys.argv[5]), min_post_install_free_bytes=0,\n"
+                ")\n"
+            )
+            p1 = subprocess.Popen(
+                [sys.executable, "-c", worker_script, str(paths_first.data_dir), str(arc_a), sha_a, "vA", str(unp_a)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            p2 = subprocess.Popen(
+                [sys.executable, "-c", worker_script, str(paths_first.data_dir), str(arc_b), sha_b, "vB", str(unp_b)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            out1, err1 = p1.communicate(timeout=15)
+            out2, err2 = p2.communicate(timeout=15)
+            self.assertEqual(p1.returncode, 0, f"Worker 1 failed: {out1}\n{err1}")
+            self.assertEqual(p2.returncode, 0, f"Worker 2 failed: {out2}\n{err2}")
+            published_dir = paths_first.bundles_dir / "voice-zh-offline"
+            self.assertTrue(is_voice_offline_bundle_ready(published_dir))
+            self.assertTrue((published_dir / ".lease").is_file() and not (published_dir / ".lease").is_symlink())
+            residues = [p.name for p in paths_first.bundles_dir.iterdir() if p.name != "voice-zh-offline"]
+            self.assertEqual(residues, [])
 
     def test_post_install_1gib_free_disk_floor_and_256mib_peak_margin(self) -> None:
         self.assertEqual(MIN_POST_INSTALL_FREE_BYTES, 1024 * 1024 * 1024)
@@ -256,7 +456,170 @@ class AbiStorageAndLeaseTests(unittest.TestCase):
                     )
                 self.assertEqual(ctx_local.exception.errno, errno.ENOSPC)
 
+    def test_custom_url_oversized_unpacked_and_post_stage_floor_preserve_old_target(self) -> None:
+        """[Astra R1 P1-2] Custom URL with 512 MiB real unpacked payload (> 466 MiB manifest) must fail < 1 GiB floor."""
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            paths = KBPaths.resolve(troot / "kb-custom-floor")
+
+            class GenerousStatVfs:
+                f_bavail = (8 * 1024 * 1024 * 1024) // 4096
+                f_frsize = 4096
+
+            # Install baseline v1 bundle first so we can prove failed custom upgrades preserve old target & inodes 100%.
+            arc_v1 = troot / "baseline-v1.tar"
+            sha_v1, unp_v1 = _build_voice_bundle_tar(arc_v1, marker=b"BASELINE_SAFE_V1")
+            with patch("os.statvfs", return_value=GenerousStatVfs()):
+                install_bundle_archive(
+                    arc_v1,
+                    paths,
+                    bundle_id="voice-zh-offline",
+                    expected_sha256=sha_v1,
+                    version="2026.05.1",
+                    unpacked_size=unp_v1,
+                )
+            bundle_dir = paths.bundles_dir / "voice-zh-offline"
+            snap_v1 = _snapshot_tree_digests(bundle_dir)
+
+            # Build a custom .tar.gz whose actual unpacked size is 512 MiB (> manifest's ~466 MiB)!
+            # At 1500 MiB initial free space:
+            #   - Manifest estimate (~466 MiB + 1 MiB) passes pre-download Gate 1 (leaving ~1033 MiB >= 1024 MiB).
+            #   - After downloading the custom archive, inspect_tar_unpacked_bytes() reveals 512 MiB unpacked,
+            #     leaving 1500 - 513 = 987 MiB < 1024 MiB -> MUST fail with ENOSPC and keep v1 untouched!
+            custom_tgz = troot / "custom-512m.tar.gz"
+            custom_sha, actual_unp = _build_voice_bundle_tar(
+                custom_tgz,
+                marker=b"CUSTOM_512M",
+                extra_payload_bytes=512 * 1024 * 1024,
+                compress_gz=True,
+            )
+            self.assertGreaterEqual(actual_unp, 512 * 1024 * 1024)
+            dl_sz = custom_tgz.stat().st_size
+
+            free_state = [1500 * 1024 * 1024]
+
+            class SimStatVfs:
+                f_frsize = 1
+
+                @property
+                def f_bavail(self) -> int:
+                    return free_state[0]
+
+            def _fake_custom_fetch(**_kwargs):
+                dl_tmp = paths.data_dir / ".dl-custom-512m.tar.gz"
+                dl_tmp.parent.mkdir(parents=True, exist_ok=True)
+                dl_tmp.unlink(missing_ok=True)
+                os.link(custom_tgz, dl_tmp)
+                free_state[0] -= dl_sz
+                return dl_tmp
+
+            with (
+                patch("os.statvfs", side_effect=lambda _p: SimStatVfs()),
+                patch("keyboard_buddy.cdn_fetch.fetch_verified_asset", side_effect=_fake_custom_fetch),
+            ):
+                with self.assertRaises(OSError) as ctx_custom:
+                    download_and_install_bundle(
+                        REPO_ROOT,
+                        paths,
+                        "voice-zh-offline",
+                        custom_url="https://mirror.example.com/voice-custom-512m.tar.gz",
+                        custom_sha256=custom_sha,
+                    )
+                self.assertEqual(ctx_custom.exception.errno, errno.ENOSPC)
+
+            self.assertEqual(_snapshot_tree_digests(bundle_dir), snap_v1, "Existing target_dir must stay untouched")
+            self.assertFalse((paths.data_dir / ".dl-custom-512m.tar.gz").exists(), "Temp archive must be unlinked")
+            self.assertEqual(
+                [p.name for p in paths.bundles_dir.iterdir() if p.name != "voice-zh-offline"],
+                [],
+                "Staged directory must be cleaned up",
+            )
+
+            # Part B: Gate 3 post-stage final check — simulate disk free space dropping during extraction
+            # so Gate 2 passed (1600 MiB before unpack), but after .stage + .installed.json + .lease are written,
+            # live statvfs reports only 990 MiB post-publish free (< 1 GiB) -> MUST abort before replacing v1!
+            arc_v2_small = troot / "v2-small.tar"
+            sha_v2_small, unp_v2_small = _build_voice_bundle_tar(arc_v2_small, marker=b"V2_ABORTED_AT_GATE3")
+            gate3_free = [1600 * 1024 * 1024]
+
+            class Gate3DropStatVfs:
+                f_frsize = 1
+
+                @property
+                def f_bavail(self) -> int:
+                    return gate3_free[0]
+
+            from keyboard_buddy import cdn_fetch as _cdn_mod
+            real_extract = _cdn_mod.extract_tar_any
+
+            def _extract_then_drop_free(archive_p: Path, dest_p: Path) -> None:
+                real_extract(archive_p, dest_p)
+                # Drop live partition free space to 990 MiB (< 1024 MiB floor) right as extraction completes!
+                gate3_free[0] = 990 * 1024 * 1024
+
+            with (
+                patch("os.statvfs", side_effect=lambda _p: Gate3DropStatVfs()),
+                patch("keyboard_buddy.cdn_fetch.extract_tar_any", side_effect=_extract_then_drop_free),
+            ):
+                with self.assertRaises(OSError) as ctx_gate3:
+                    install_bundle_archive(
+                        arc_v2_small,
+                        paths,
+                        bundle_id="voice-zh-offline",
+                        expected_sha256=sha_v2_small,
+                        version="2026.05.3",
+                        unpacked_size=unp_v2_small,
+                    )
+                self.assertEqual(ctx_gate3.exception.errno, errno.ENOSPC)
+
+            self.assertEqual(_snapshot_tree_digests(bundle_dir), snap_v1, "Gate 3 abort must preserve old target_dir")
+            self.assertEqual([p.name for p in paths.bundles_dir.iterdir() if p.name != "voice-zh-offline"], [])
+
+    def test_statvfs_oserror_fails_closed_across_disk_gates(self) -> None:
+        """[Astra R1 P2-4] os.statvfs() failure or invalid metrics must fail closed, never returning 1 << 60."""
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            paths = KBPaths.resolve(troot / "kb-statvfs-fail")
+            arc = troot / "voice.tar"
+            arc_sha, unp = _build_voice_bundle_tar(arc)
+
+            with patch("os.statvfs", side_effect=PermissionError(errno.EACCES, "sandbox statvfs denied")):
+                with self.assertRaises(OSError) as ctx_e1:
+                    ensure_disk_space(paths.data_dir, 4096, label="unit-probe")
+                self.assertEqual(ctx_e1.exception.errno, errno.EACCES)
+                self.assertIsInstance(ctx_e1.exception.__cause__, PermissionError)
+
+                with self.assertRaises(OSError) as ctx_e2:
+                    install_bundle_archive(
+                        arc,
+                        paths,
+                        bundle_id="voice-zh-offline",
+                        expected_sha256=arc_sha,
+                        version="2026.05.2",
+                        unpacked_size=unp,
+                    )
+                self.assertEqual(ctx_e2.exception.errno, errno.EACCES)
+
+                with (
+                    patch("keyboard_buddy.cdn_fetch.fetch_verified_asset") as spy_fetch,
+                    self.assertRaises(OSError) as ctx_e3,
+                ):
+                    download_and_install_bundle(REPO_ROOT, paths, "voice-zh-offline")
+                self.assertEqual(ctx_e3.exception.errno, errno.EACCES)
+                self.assertEqual(spy_fetch.call_count, 0)
+
+            class BrokenZeroUnitStatVfs:
+                f_bavail = 1000
+                f_frsize = 0
+                f_bsize = 0
+
+            with patch("os.statvfs", return_value=BrokenZeroUnitStatVfs()):
+                with self.assertRaises(OSError) as ctx_bad_unit:
+                    ensure_disk_space(paths.data_dir, 4096, label="zero-unit")
+                self.assertEqual(ctx_bad_unit.exception.errno, errno.EIO)
+
     def test_wanxiang_gram_isolation_disables_grammar_when_absent_and_enables_when_present(self) -> None:
+        """[Astra R1 P2-3] Verify Wanxiang .gram isolation + strict Octagram Rime::Grammar/1.0 header & bounds checks."""
         with tempfile.TemporaryDirectory() as tmp:
             troot = Path(tmp)
             paths = KBPaths.resolve(troot / "kb-wanxiang")
@@ -313,26 +676,45 @@ class AbiStorageAndLeaseTests(unittest.TestCase):
             self.assertIn("translator/contextual_suggestions: false", wx_custom)
             flypy_custom = (paths.rime_user_dir / "double_pinyin_flypy.custom.yaml").read_text(encoding="utf-8")
             self.assertIn('grammar/language: ""', flypy_custom)
-            self.assertEqual(
-                (repo_wx_dir / "wanxiang.schema.yaml").read_bytes(),
-                repo_schema_before,
-                "repos/rime-wanxiang/wanxiang.schema.yaml must NEVER be mutated",
-            )
+            self.assertEqual((repo_wx_dir / "wanxiang.schema.yaml").read_bytes(), repo_schema_before)
 
-            # Case B: Git LFS pointer file is NOT a real .gram model -> must still disable grammar
+            # Case B: Corrupt / 1-byte / Git LFS / HTML 404 / bad magic / bad offset / truncated .gram files MUST all be rejected!
             gram_user_path = paths.rime_user_dir / "wanxiang-lts-zh-hans.gram"
-            gram_user_path.write_text(
-                "version https://git-lfs.github.com/spec/v1\noid sha256:0000\nsize 384000000\n",
-                encoding="utf-8",
-            )
-            assemble_rime_workspace(REPO_ROOT, paths)
-            self.assertIn(
-                'grammar/language: ""',
-                (paths.rime_user_dir / "wanxiang.custom.yaml").read_text(encoding="utf-8"),
-            )
+            valid_full = _build_valid_octagram_bytes(num_units=256, rel_offset=4)
+            invalid_payloads: list[tuple[str, bytes]] = [
+                ("empty", b""),
+                ("1-byte-garbage", b"x"),
+                ("git-lfs-pointer", b"version https://git-lfs.github.com/spec/v1\noid sha256:0000\nsize 384000000\n"),
+                ("html-error-page-8k", b"<!DOCTYPE html><html><head><title>404 Not Found</title></head><body>Gateway Error</body></html>\n" * 90),
+                ("short-magic-only", b"Rime::Grammar/1.0\x00"),
+                ("unterminated-format", b"Rime::Grammar/1.0" + (b"X" * 15) + struct.pack("<IIi", 0, 256, 4) + (b"\x00" * 1024)),
+                ("wrong-magic-version", struct.pack("<32sIIi", b"Rime::Grammar/2.0", 0, 256, 4) + (b"\x00" * 1024)),
+                ("zero-array-units", struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0, 0, 4) + (b"\x00" * 64)),
+                ("overlapping-offset-2", struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0, 16, 2) + (b"\x00" * 128)),
+                ("negative-offset", struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0, 16, -8) + (b"\x00" * 128)),
+                ("truncated-by-1-byte", valid_full[:-1]),
+            ]
+            for label, bad_bytes in invalid_payloads:
+                gram_user_path.write_bytes(bad_bytes)
+                self.assertFalse(_is_valid_gram_model_file(gram_user_path), f"Corrupt .gram ({label}) must be rejected")
+                assemble_rime_workspace(REPO_ROOT, paths)
+                self.assertIn(
+                    'grammar/language: ""',
+                    (paths.rime_user_dir / "wanxiang.custom.yaml").read_text(encoding="utf-8"),
+                    f"Overlay must disable grammar for corrupt .gram ({label})",
+                )
 
-            # Case C: User installs valid wanxiang-lts-zh-hans.gram -> grammar stays ENABLED!
-            gram_user_path.write_bytes(b"Rime::Grammar/1.0\x00" + b"\x01\x02\x03\x04" * 64)
+            # Symlinked .gram MUST also be rejected via O_NOFOLLOW
+            real_elsewhere = troot / "external-valid.gram"
+            real_elsewhere.write_bytes(valid_full)
+            gram_user_path.unlink(missing_ok=True)
+            gram_user_path.symlink_to(real_elsewhere)
+            self.assertFalse(_is_valid_gram_model_file(gram_user_path), "Symlinked .gram must be rejected")
+            gram_user_path.unlink()
+
+            # Case C: User installs valid Octagram `Rime::Grammar/1.0` binary -> grammar stays ENABLED!
+            gram_user_path.write_bytes(valid_full)
+            self.assertTrue(_is_valid_gram_model_file(gram_user_path))
             assemble_rime_workspace(REPO_ROOT, paths)
             self.assertTrue(gram_user_path.is_file(), "User-installed .gram file must be preserved across assemble")
             wx_custom_with_gram = (paths.rime_user_dir / "wanxiang.custom.yaml").read_text(encoding="utf-8")
