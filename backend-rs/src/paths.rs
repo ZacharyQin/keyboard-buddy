@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -230,11 +230,61 @@ pub fn load_state(paths: &KBPaths) -> Map<String, Value> {
     base
 }
 
-/// Open `data_dir` as an `O_DIRECTORY | O_NOFOLLOW` directory FD, creating it only if absent
-/// and strictly refusing symlinked `data_dir` (or symlinked parent). Keeping the returned
-/// `fs::File` alive anchors subsequent `mkdirat` / `openat` calls against TOCTOU symlink swaps.
-pub fn open_anchored_data_dir(data_dir: &Path) -> std::io::Result<fs::File> {
-    match fs::symlink_metadata(data_dir) {
+/// Normalize `raw_path` by stripping all trailing `/` and `.` (`Component::CurDir`) components,
+/// rejecting `..` (`Component::ParentDir`) or paths without a final `Component::Normal` leaf.
+/// On Linux/POSIX, passing `symlink_dir/` or `symlink_dir/.` to `symlink_metadata` or
+/// `open(..., O_DIRECTORY | O_NOFOLLOW)` traverses the symlink as an intermediate component;
+/// normalizing and opening via `openat(parent_fd, leaf, O_DIRECTORY | O_NOFOLLOW)` closes that bypass.
+fn normalize_anchored_dir_path(raw_path: &Path) -> std::io::Result<(PathBuf, PathBuf, CString)> {
+    let mut clean = PathBuf::new();
+    let mut last_normal: Option<std::ffi::OsString> = None;
+    for comp in raw_path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                clean.push(p.as_os_str());
+                last_normal = None;
+            }
+            Component::RootDir => {
+                clean.push(comp.as_os_str());
+                last_normal = None;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Refusing data_dir containing parent traversal '..'",
+                ));
+            }
+            Component::Normal(seg) => {
+                clean.push(seg);
+                last_normal = Some(seg.to_os_string());
+            }
+        }
+    }
+    let Some(leaf) = last_normal else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing root or empty data_dir without leaf directory component",
+        ));
+    };
+    let parent = match clean.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let c_leaf = CString::new(leaf.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "data_dir leaf contains NUL")
+    })?;
+    Ok((clean, parent, c_leaf))
+}
+
+/// Open `raw_path` as an `O_DIRECTORY | O_NOFOLLOW` directory FD, creating it only if absent
+/// and strictly refusing symlinked `data_dir` (including trailing `/` or `/.` variants) or
+/// symlinked parent. Keeping the returned `fs::File` alive anchors subsequent `mkdirat` /
+/// `openat` calls against TOCTOU symlink swaps.
+pub fn open_anchored_data_dir(raw_path: &Path) -> std::io::Result<fs::File> {
+    let (clean_dir, parent_dir, c_leaf) = normalize_anchored_dir_path(raw_path)?;
+
+    match fs::symlink_metadata(&clean_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(std::io::Error::new(
@@ -250,30 +300,48 @@ pub fn open_anchored_data_dir(data_dir: &Path) -> std::io::Result<fs::File> {
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = data_dir.parent()
-                && fs::symlink_metadata(parent)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false)
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Refusing to create data_dir inside symlinked parent directory",
-                ));
+            match fs::symlink_metadata(&parent_dir) {
+                Ok(pmeta) if pmeta.file_type().is_symlink() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Refusing to create data_dir inside symlinked parent directory",
+                    ));
+                }
+                Ok(pmeta) if !pmeta.file_type().is_dir() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "data_dir parent exists and is not a directory",
+                    ));
+                }
+                Ok(_) => {}
+                Err(pe) if pe.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir_all(&parent_dir)?;
+                }
+                Err(pe) => return Err(pe),
             }
-            fs::create_dir_all(data_dir)?;
         }
         Err(e) => return Err(e),
     }
 
-    let c_data = CString::new(data_dir.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "data_dir contains NUL")
+    let c_parent = CString::new(parent_dir.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "data_dir parent contains NUL")
     })?;
-    let dfd = unsafe {
-        libc::open(
-            c_data.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let pfd = unsafe { libc::open(c_parent.as_ptr(), dir_flags) };
+    if pfd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let parent_folder = unsafe { fs::File::from_raw_fd(pfd) };
+
+    let mk_rc = unsafe { libc::mkdirat(parent_folder.as_raw_fd(), c_leaf.as_ptr(), 0o700) };
+    if mk_rc != 0 {
+        let mk_err = std::io::Error::last_os_error();
+        if mk_err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(mk_err);
+        }
+    }
+
+    let dfd = unsafe { libc::openat(parent_folder.as_raw_fd(), c_leaf.as_ptr(), dir_flags) };
     if dfd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -829,48 +897,64 @@ mod tests {
         //    & `save_user_download_anchored_with_euid`) MUST reject without creating `.state.lock` or subdirs in `outside_victim`!
         let sym_data = tmp.join("symlink-data-dir");
         symlink(&outside_victim, &sym_data).unwrap();
-        let sym_paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, missing_home.clone(), sym_data);
+        let sym_variants = [
+            sym_data.clone(),
+            PathBuf::from(format!("{}/", sym_data.display())),
+            PathBuf::from(format!("{}/.", sym_data.display())),
+        ];
+        for variant in &sym_variants {
+            let sym_paths = KBPaths::isolated_for_test(
+                unsafe { libc::getuid() },
+                missing_home.clone(),
+                variant.clone(),
+            );
 
-        let flock_sym_err = with_state_flock(&sym_paths, || Ok("must-not-run"));
-        assert!(
-            flock_sym_err.is_err(),
-            "with_state_flock MUST reject symlinked data_dir: {flock_sym_err:?}"
-        );
-        assert!(
-            !outside_victim.join(".state.lock").exists(),
-            "Must NEVER create .state.lock inside symlink target"
-        );
+            assert!(
+                open_anchored_data_dir(variant).is_err(),
+                "open_anchored_data_dir MUST reject symlinked data_dir variant {variant:?}"
+            );
 
-        let diag_fb_sym_err = save_user_download_anchored_no_overwrite_with_euid(
-            &sym_paths,
-            "diagnostics",
-            "kb-diag.json",
-            b"{\"ok\":true}",
-            0o600,
-            0,
-        );
-        assert!(
-            diag_fb_sym_err.is_err(),
-            "Diagnostic export fallback MUST reject symlinked data_dir: {diag_fb_sym_err:?}"
-        );
-        assert!(
-            !outside_victim.join("diagnostics").exists(),
-            "Must NEVER create fallback_subdir inside symlink target"
-        );
+            let flock_sym_err = with_state_flock(&sym_paths, || Ok("must-not-run"));
+            assert!(
+                flock_sym_err.is_err(),
+                "with_state_flock MUST reject symlinked data_dir variant {variant:?}: {flock_sym_err:?}"
+            );
+            assert!(
+                !outside_victim.join(".state.lock").exists(),
+                "Must NEVER create .state.lock inside symlink target for {variant:?}"
+            );
 
-        let upd_fb_sym_err = save_user_download_anchored_with_euid(
-            &sym_paths,
-            "updates",
-            "kb-update.zip",
-            b"PK",
-            0o600,
-            0,
-        );
-        assert!(
-            upd_fb_sym_err.is_err(),
-            "Download fallback MUST reject symlinked data_dir: {upd_fb_sym_err:?}"
-        );
-        assert!(!outside_victim.join("updates").exists());
+            let diag_fb_sym_err = save_user_download_anchored_no_overwrite_with_euid(
+                &sym_paths,
+                "diagnostics",
+                "kb-diag.json",
+                b"{\"ok\":true}",
+                0o600,
+                0,
+            );
+            assert!(
+                diag_fb_sym_err.is_err(),
+                "Diagnostic export fallback MUST reject symlinked data_dir variant {variant:?}: {diag_fb_sym_err:?}"
+            );
+            assert!(
+                !outside_victim.join("diagnostics").exists(),
+                "Must NEVER create fallback_subdir inside symlink target for {variant:?}"
+            );
+
+            let upd_fb_sym_err = save_user_download_anchored_with_euid(
+                &sym_paths,
+                "updates",
+                "kb-update.zip",
+                b"PK",
+                0o600,
+                0,
+            );
+            assert!(
+                upd_fb_sym_err.is_err(),
+                "Download fallback MUST reject symlinked data_dir variant {variant:?}: {upd_fb_sym_err:?}"
+            );
+            assert!(!outside_victim.join("updates").exists());
+        }
 
         // 2) Real `data_dir`, but `.state.lock` or `data_dir/diagnostics` is a symlink pointing outside!
         let real_data = tmp.join("real-data-dir");

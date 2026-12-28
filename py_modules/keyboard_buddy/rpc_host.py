@@ -872,15 +872,19 @@ class HostContext:
 
     @staticmethod
     def _is_idempotent_read_ipc_payload(payload: dict[str, Any]) -> bool:
-        action = str(payload.get("action") or "").strip()
+        raw_action = payload.get("action")
+        action = raw_action if isinstance(raw_action, str) else ""
         if action in _IDEMPOTENT_IPC_READ_ACTIONS:
             return True
         if action == "decode_swipe":
             tr = payload.get("trace")
-            phase = str(tr.get("phase") or "").strip() if isinstance(tr, dict) else ""
-            return phase in ("decode_only", "fence")
+            if isinstance(tr, dict):
+                raw_phase = tr.get("phase")
+                return isinstance(raw_phase, str) and raw_phase in ("decode_only", "fence")
+            raw_stage = payload.get("stage")
+            return isinstance(raw_stage, str) and raw_stage in ("decode_only", "fence")
         if action == "clear_composition":
-            return bool(payload.get("snapshot_only", False))
+            return payload.get("snapshot_only") is True
         return False
 
     @classmethod
