@@ -139,13 +139,18 @@ export function RepositoriesPage({
   };
 
   const renderAddon = (repo: RepoItem) => {
-    const sizeText = repo.estimatedSize ? formatCompactSize(repo.estimatedSize) : "";
+    const addonBytes = (repo.diskBytes && repo.diskBytes > 0 ? repo.diskBytes : repo.estimatedSize) || 0;
+    const sizeText = addonBytes ? formatCompactSize(addonBytes) : "";
     const isThisBusy = taskRunning && (pendingTarget === repo.id || state.task.message.includes(repo.name));
+    const isAddonEnabled = Boolean(repo.active || (state.enabledAddons || []).includes(repo.id));
+    const addonCascadeKey = state.runtime.installed
+      ? "repoAddonUninstallCascadeFmt"
+      : "repoAddonUninstallOfflineCascadeFmt";
     const confirmRemove = () =>
       confirmDestructive({
         title: t("repoConfirmTitle"),
         description: t("repoConfirmDesc"),
-        cascadeItems: repo.active ? [t("repoAddonUninstallCascadeFmt", { name: repo.name })] : undefined,
+        cascadeItems: isAddonEnabled ? [t(addonCascadeKey, { name: repo.name })] : undefined,
         okText: t("commonDelete"),
         cancelText: t("commonCancel"),
         onConfirm: () => runTracked(repo.id, () => uninstallRepo(repo.id)),
@@ -225,7 +230,7 @@ export function RepositoriesPage({
         title: isPrimarySelected ? t("storageRepoPrimaryRemoveTitleFmt", { name: repo.name }) : t("repoConfirmTitle"),
         description: isPrimarySelected
           ? t("storageRepoPrimaryRemoveDescFmt", { id: repo.id })
-          : t("repoConfirmDesc"),
+          : t("storageRepoPrimaryInactiveRemoveDescFmt", { id: repo.id }),
         cascadeItems: isPrimarySelected
           ? computePrimaryRepoUninstallCascadeKeys(state).map((k) => t(k))
           : undefined,

@@ -352,6 +352,7 @@ export interface PluginState {
   enabledAddons: string[];
   cdnBaseUrl: string;
   mirrorPrefix?: string;
+  reloadEpoch?: number;
   deployed: boolean;
   runtime: RuntimeStatus;
   ibus: IBusStatus;

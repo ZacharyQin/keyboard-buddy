@@ -374,6 +374,23 @@ impl RimeLibrary {
         unsafe { (*self.api).select_schema.map(|f| f(sid, cs.as_ptr()) != 0).unwrap_or(false) }
     }
 
+    pub fn current_schema(&self, sid: RimeSessionId) -> String {
+        if sid == 0 {
+            return String::new();
+        }
+        let mut buf = [0 as c_char; 128];
+        let ok = unsafe {
+            (*self.api)
+                .get_current_schema
+                .map(|f| f(sid, buf.as_mut_ptr(), buf.len()) != 0)
+                .unwrap_or(false)
+        };
+        if !ok {
+            return String::new();
+        }
+        unsafe { cstr_to_string(buf.as_ptr()) }
+    }
+
     pub fn set_simplified(&self, sid: RimeSessionId, simplified: bool) {
         let trad_flag: RimeBool = if simplified { 0 } else { 1 };
         let simp_flag: RimeBool = if simplified { 1 } else { 0 };

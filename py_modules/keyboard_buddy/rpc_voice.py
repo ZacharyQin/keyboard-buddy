@@ -8,7 +8,7 @@ if TYPE_CHECKING:
     from .paths import KBPaths
     from .rpc_host import HostContext
 
-from .feature_gates import is_voice_engine_ready
+from .feature_gates import is_voice_engine_ready, resolve_effective_voice_mode
 from .ibus_ipc import async_send_ibus_command, is_ibus_socket_ready
 from .paths import atomic_write_json, load_state, save_state
 
@@ -99,14 +99,7 @@ def normalize_voice_state(paths: KBPaths, state: dict[str, Any]) -> dict[str, An
     rec_count, rec_bytes = _fast_voice_dev_stats(paths)
     offline_installed = is_voice_offline_bundle_ready(paths.bundles_dir / "voice-zh-offline")
     raw_mode = str(v.get("mode") or "").strip()
-    if raw_mode in _VALID_VOICE_MODES:
-        mode = raw_mode
-    elif offline_installed:
-        mode = "local"
-    elif has_key:
-        mode = "online"
-    else:
-        mode = "local"
+    mode = resolve_effective_voice_mode(raw_mode, offline_installed, has_key, base_url)
     ready = is_voice_engine_ready(mode, offline_installed, has_key, base_url)
     return {
         "enabled": bool(v.get("enabled", True)),

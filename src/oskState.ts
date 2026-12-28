@@ -143,7 +143,7 @@ export function resolveVoiceMode(state?: PluginState | null): VoiceModeId {
   const offlineInstalled = Boolean(voice?.offlineInstalled ?? offlineBundle?.installed);
   if (voice?.mode === "online") return "online";
   if (voice?.mode === "local") return "local";
-  return offlineInstalled || !voice?.hasApiKey ? "local" : "online";
+  return offlineInstalled || !isOnlineVoiceConfigured(state) ? "local" : "online";
 }
 
 /** True iff online ASR has either an API key or a non-default custom/self-hosted endpoint URL. */

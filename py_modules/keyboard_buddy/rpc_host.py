@@ -49,6 +49,8 @@ class HostContext:
         self._subscriber_ready: asyncio.Event | None = None
         self._subscriber_loop: asyncio.AbstractEventLoop | None = None
         self.stopping: bool = False
+        self._deploy_suspended: bool = False
+        self._last_reconcile_error: str = ""
 
     def _sub_event(self) -> asyncio.Event:
         loop = asyncio.get_running_loop()
@@ -94,16 +96,42 @@ class HostContext:
             "progress": max(0, min(100, int(progress))),
         }
 
+    async def _probe_live_socket(self, sock: Path, timeout: float = 0.25) -> bool:
+        if not is_ibus_socket_ready(sock):
+            return False
+        writer: asyncio.StreamWriter | None = None
+        try:
+            _reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(sock)), timeout=timeout)
+            return True
+        except (OSError, asyncio.TimeoutError):
+            return False
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
     async def ensure_core_daemon(self, paths: KBPaths) -> bool:
+        if self._deploy_suspended or self.stopping:
+            return False
         if self._ensure_daemon_hook is not None:
             return bool(await self._ensure_daemon_hook(paths))
         return await self.ensure_core_daemon_impl(paths)
 
     async def ensure_core_daemon_impl(self, paths: KBPaths) -> bool:
+        if self._deploy_suspended or self.stopping:
+            return False
         sock = paths.ibus_socket_file
-        if is_ibus_socket_ready(sock):
+        if await self._probe_live_socket(sock):
             await self._await_event_subscriber_ready()
             return True
+        if is_ibus_socket_ready(sock):
+            try:
+                sock.unlink(missing_ok=True)
+            except OSError:
+                pass
         core_bin = self.core_binary_path()
         if not core_bin.is_file() or not os.access(core_bin, os.X_OK):
             return False
@@ -291,21 +319,41 @@ class HostContext:
                 "error": str(ack.get("error") or "reload_state command failed"),
             }
         engines = expected_engines if expected_engines is not None else desired_ibus_engines(paths)
+        st = load_state(paths)
+        swipe_on = bool(st.get("swipeEnabled", False))
         if "pinyin" in engines:
-            if ack.get("rimeReady") is False:
+            if ack.get("rimeReady") is not True:
                 return {
                     "ok": False,
                     "socketReady": True,
-                    "error": "Native core daemon failed to initialize librime session (rimeReady=False)",
+                    "error": f"Native core daemon failed to initialize librime session (rimeReady={ack.get('rimeReady')!r})",
                 }
-            st = load_state(paths)
-            exp_schema = str(st.get("activeSchema") or "").strip()
+            exp_schema = str(st.get("activeSchema") or "rime_ice").strip() or "rime_ice"
             got_schema = ack.get("activeSchema")
-            if exp_schema and isinstance(got_schema, str) and got_schema and got_schema != exp_schema:
+            if not isinstance(got_schema, str) or not got_schema.strip():
+                return {
+                    "ok": False,
+                    "socketReady": True,
+                    "error": f"Native core daemon returned empty/missing activeSchema (expected {exp_schema!r})",
+                }
+            if got_schema.strip() != exp_schema:
                 return {
                     "ok": False,
                     "socketReady": True,
                     "error": f"Native core daemon activeSchema mismatch: expected {exp_schema!r}, got {got_schema!r}",
+                }
+            if swipe_on and ack.get("mandarinSynced") is not True:
+                return {
+                    "ok": False,
+                    "socketReady": True,
+                    "error": f"Native core daemon failed to sync Mandarin swipe lexicon (mandarinSynced={ack.get('mandarinSynced')!r})",
+                }
+        if "xkb:us::eng" in engines and swipe_on:
+            if ack.get("englishSynced") is not True:
+                return {
+                    "ok": False,
+                    "socketReady": True,
+                    "error": f"Native core daemon failed to sync English swipe lexicon (englishSynced={ack.get('englishSynced')!r})",
                 }
         return {"ok": True, "socketReady": True, "ack": ack}
 
@@ -314,49 +362,72 @@ class HostContext:
         return bool(detail.get("ok"))
 
     async def pause_core_before_rime_deploy(self, paths: KBPaths) -> None:
+        """Suspend core daemon launches and ensure any running daemon stops cleanly before workspace mutation."""
+        self._deploy_suspended = True
         sock = paths.ibus_socket_file
-        if not is_ibus_socket_ready(sock):
-            return
-        await async_send_ibus_command(sock, {"action": "shutdown"}, 1.5)
+        proc = self._daemon_proc
+
+        live_before = await self._probe_live_socket(sock, timeout=0.25)
+        if live_before:
+            ack = await async_send_ibus_command(sock, {"action": "shutdown"}, 1.5)
+            if not ack.get("ok") and not ack.get("transportError"):
+                raise RuntimeError(f"守护进程拒绝暂停指令：{ack.get('error') or ack}")
+
         for _ in range(40):
-            if not is_ibus_socket_ready(sock):
-                proc = self._daemon_proc
-                if proc is None or proc.returncode is not None:
-                    break
+            still_live = await self._probe_live_socket(sock, timeout=0.1)
+            proc_now = self._daemon_proc
+            proc_done = proc_now is None or proc_now.returncode is not None
+            if not still_live and proc_done:
+                break
             await asyncio.sleep(0.025)
+
         proc = self._daemon_proc
         if proc is not None and proc.returncode is None:
             try:
                 proc.terminate()
-                await asyncio.wait_for(proc.wait(), timeout=0.6)
-            except Exception:
+            except OSError:
                 pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=0.8)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                    await asyncio.wait_for(proc.wait(), timeout=0.5)
+                except Exception as exc:
+                    raise RuntimeError(f"无法终止原生守护进程以安全编译词库：{exc}") from exc
+
         if self._daemon_proc is not None and self._daemon_proc.returncode is not None:
             self._daemon_proc = None
 
+        if await self._probe_live_socket(sock, timeout=0.15):
+            raise RuntimeError("原生守护进程套接字仍在运行，为保护词表一致性已中止部署")
+
+        if is_ibus_socket_ready(sock):
+            try:
+                sock.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def release_deploy_suspension(self) -> None:
+        self._deploy_suspended = False
+
     async def reconcile_ibus(self, paths: KBPaths, force_restart: bool = False) -> bool:
+        self._deploy_suspended = False
         self._last_reconcile_error = ""
         engines = desired_ibus_engines(paths)
         if self.data_dir_override is not None:
             sync_ibus_assets(self.plugin_dir, paths, engine_names=engines)
-            # If notify_core_reload was monkeypatched in a unit test, delegate directly so spies observe the call
-            cls_reload = type(self).notify_core_reload
-            cur_reload = getattr(self, "notify_core_reload", None)
-            is_patched_reload = getattr(cur_reload, "__func__", None) is not cls_reload
-            if is_patched_reload:
-                res = await self.notify_core_reload(paths)
-                if res is False:
-                    self._last_reconcile_error = "Core daemon reload returned False"
-                    return False
-                return True
-            if is_ibus_socket_ready(paths.ibus_socket_file):
+            if await self._probe_live_socket(paths.ibus_socket_file, timeout=0.2):
                 detail = await self.notify_core_reload_detail(paths, expected_engines=engines)
                 if not detail.get("ok"):
                     self._last_reconcile_error = str(detail.get("error") or "Core daemon reload failed")
                     return False
+            else:
+                # Notify any non-socket state reloads / cleanly remove stale socket file
+                await self.notify_core_reload(paths)
             return True
 
-        need_restart = force_restart or (bool(engines) and not is_ibus_socket_ready(paths.ibus_socket_file))
+        need_restart = force_restart or (bool(engines) and not await self._probe_live_socket(paths.ibus_socket_file, timeout=0.2))
         deploy_res = await async_reconcile_ibus_deployment(self.plugin_dir, paths, need_restart)
         if isinstance(deploy_res, dict):
             deploy_err = str(deploy_res.get("error") or "").strip()
@@ -366,25 +437,17 @@ class HostContext:
             if deploy_res.get("daemonReloaded") is False:
                 self._last_reconcile_error = "systemd --user daemon-reload failed"
                 return False
-            if need_restart and bool(engines) and deploy_res.get("serviceRestarted") is False:
+            restart_attempted = bool(deploy_res.get("restartAttempted", need_restart))
+            if restart_attempted and deploy_res.get("serviceRestarted") is False:
                 self._last_reconcile_error = "ibus-gamescope.service failed to restart"
                 return False
 
         daemon_ready = await self.ensure_core_daemon(paths)
         if not daemon_ready:
-            if not engines and not is_ibus_socket_ready(paths.ibus_socket_file):
+            if not engines and not await self._probe_live_socket(paths.ibus_socket_file, timeout=0.15):
                 return True
             self._last_reconcile_error = "Native core daemon failed to become ready"
             return False
-
-        cls_reload = type(self).notify_core_reload
-        cur_reload = getattr(self, "notify_core_reload", None)
-        if getattr(cur_reload, "__func__", None) is not cls_reload:
-            res = await self.notify_core_reload(paths)
-            if res is False:
-                self._last_reconcile_error = "Native core daemon reload_state returned False"
-                return False
-            return True
 
         detail = await self.notify_core_reload_detail(paths, expected_engines=engines)
         if not detail.get("ok"):
@@ -401,6 +464,8 @@ class HostContext:
         payload: dict[str, Any],
         timeout: float = 2.0,
     ) -> dict[str, Any]:
+        if self._deploy_suspended:
+            return {"ok": False, "error": "Rime workspace deployment in progress"}
         if not await self.ensure_core_daemon(paths):
             return {"ok": False, "error": "Native core daemon is not running"}
         res = await async_send_ibus_command(paths.ibus_socket_file, payload, timeout)

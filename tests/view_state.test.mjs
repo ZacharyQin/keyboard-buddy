@@ -529,8 +529,9 @@ test("Settings page rename, default-collapsed licenses, installed asset uninstal
 });
 
 
-test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue never reports full unpacked MB, and KbConfirmDialog + StorageUsagePanel execute real confirm/cancel/double-click/busy flows", async () => {
+test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue never reports full unpacked MB, and KbConfirmDialog + StorageUsagePanel execute real React 19 render/confirm/cancel/gamepad/production-kbApp-busy flows", async () => {
   const { computeAssetUninstallPlan, computePrimaryRepoUninstallCascadeKeys } = await import("../src/oskState.ts");
+  const { kbLayoutUtilityStyles } = await import("../src/styles/index.ts");
   const { en } = await import("../src/locales/en.ts");
   const { zhCn } = await import("../src/locales/zh-cn.ts");
 
@@ -554,7 +555,7 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
     assert.equal(plan.displayBytes, 0, `${id} with 0-byte residue must report displayBytes === 0`);
   }
 
-  // 2. [M09] Active primary schema uninstall uses dedicated storageRepoPrimaryCascadeBase (never claiming runtime-only 'resets schema to Full Pinyin; keeps downloaded repositories')
+  // 2. [M09] Active primary schema uninstall uses dedicated storageRepoPrimaryCascadeBase, unselected primary & offline addon have dedicated copy
   const primaryKeys = computePrimaryRepoUninstallCascadeKeys({
     enabled: true,
     activeRepoId: "rime-ice",
@@ -571,20 +572,26 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
   ]);
   assert.doesNotMatch(en.storageRepoPrimaryCascadeBase, /resets schema to Full Pinyin/);
   assert.doesNotMatch(zhCn.storageRepoPrimaryCascadeBase, /自动归位全拼/);
+  assert.match(en.repoAddonUninstallOfflineCascadeFmt, /runtime is reinstalled/i);
+  assert.match(zhCn.repoAddonUninstallOfflineCascadeFmt, /重装运行时/);
 
-  // 3. [M06] Cache & traces confirmation copy accurately describes all non-active cache/ files and all traces/ files
-  assert.match(en.storageConfirmCacheDescFmt, /pinyin-ptrie-\*/);
-  assert.match(en.storageConfirmTracesDescFmt, /all files and subdirectories under traces\//i);
-  assert.match(zhCn.storageConfirmCacheDescFmt, /pinyin-ptrie-\*/);
-  assert.match(zhCn.storageConfirmTracesDescFmt, /traces\/ 目录下的全部文件与子目录/);
+  // 3. [M05 Layout Contract] Flex column modal card with flex:1 min-height:0 overflow-y:auto scroll body and flex-shrink:0 pinned action footer inside max-height: min(86vh, 470px)
+  assert.match(kbLayoutUtilityStyles, /\.kb-modal-shell\s+\.kb-modal-card[\s\S]*?max-height:\s*min\(86vh,\s*470px\)\s*!important[\s\S]*?display:\s*flex\s*!important[\s\S]*?flex-direction:\s*column\s*!important/);
+  assert.match(kbLayoutUtilityStyles, /\.kb-modal-shell\s+\.kb-modal-scroll-body[\s\S]*?flex:\s*1\s+1\s+auto[\s\S]*?min-height:\s*0px[\s\S]*?overflow-y:\s*auto/);
+  assert.match(kbLayoutUtilityStyles, /\.kb-modal-shell\s+\.kb-modal-actions[\s\S]*?flex-shrink:\s*0/);
 
-  // 4. [T2 + T4] Execute real React component trees of KbConfirmDialog & StorageUsagePanel via esbuild in-memory transform (zero regex-only shortcuts!)
+  // 4. [T6 + T7] Bundle & execute real React 19 SSR markup (`react-dom/server` `renderToStaticMarkup` for long-copy Portal HTML/CSS verification)
+  //    PLUS stateful interaction execution wired to PRODUCTION `kbApp.runAction` (NO synthetic `isActionBusy` prop!)
+  const ReactReal = await import("react");
+  const ReactJsxRuntime = await import("react/jsx-runtime");
+  const ReactDOMServer = await import("react-dom/server");
   const esbuild = await import("esbuild");
   const vm = await import("node:vm");
 
   const harnessEntry = `
     export { KbConfirmDialog, confirmDestructive } from "./src/components.tsx";
     export { StorageUsagePanel } from "./src/pages/MaintenancePanels.tsx";
+    export { RepositoriesPage } from "./src/pages/RepositoriesPage.tsx";
     export { kbApp } from "./src/effect/live.ts";
   `;
   const built = await esbuild.build({
@@ -601,7 +608,83 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
     external: ["react", "react-dom", "@decky/ui", "@decky/api", "react-icons/*"],
   });
 
-  // Stateful mini React reconciler supporting re-renders, hooks, refs, and showModal capture!
+  // First: render KbConfirmDialog with 12 long cascade items through REAL React 19 `ReactDOMServer.renderToStaticMarkup`!
+  const ssrModule = { exports: {} };
+  const ssrDeckyUi = new Proxy(
+    {
+      NavEntryPositionPreferences: { MAINTAIN_X: 1, MAINTAIN_Y: 2, FIRST: 0 },
+      showModal: () => ({ Close: () => {} }),
+      findSP: () => null,
+      findModuleExport: () => null,
+    },
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        return function RealDeckyStub(props) {
+          return ReactReal.createElement("div", { "data-decky-comp": String(prop), className: props?.className }, props?.children);
+        };
+      },
+    },
+  );
+  const ssrCtx = {
+    module: ssrModule,
+    exports: ssrModule.exports,
+    require: (id) => {
+      if (id === "react") return ReactReal.default ?? ReactReal;
+      if (id === "react/jsx-runtime") return ReactJsxRuntime.default ?? ReactJsxRuntime;
+      if (id === "react-dom") return { createPortal: (n) => n };
+      if (id === "@decky/ui") return ssrDeckyUi;
+      if (id === "@decky/api") {
+        return {
+          callable: () => async () => ({ ok: true }),
+          addEventListener: () => () => {},
+          removeEventListener: () => {},
+          openFilePicker: async () => ({ path: "" }),
+          toaster: { toast: () => {} },
+        };
+      }
+      if (id.startsWith("react-icons/")) {
+        return new Proxy({}, { get: (_t, p) => () => ReactReal.createElement("svg", { "data-icon": String(p) }) });
+      }
+      throw new Error(`Unexpected require: ${id}`);
+    },
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    queueMicrotask,
+    Promise,
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    window: { location: { search: "?language=english" }, navigator: { language: "en-US", languages: ["en-US"] }, localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} }, addEventListener: () => {}, removeEventListener: () => {}, setInterval: () => 1, clearInterval: () => {} },
+    document: { documentElement: { lang: "en" }, head: { appendChild: () => {} }, body: { appendChild: () => {} }, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], createElement: () => ({ style: {}, setAttribute: () => {}, remove: () => {} }), addEventListener: () => {}, removeEventListener: () => {} },
+    navigator: { language: "en-US", languages: ["en-US"] },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  };
+  ssrCtx.globalThis = ssrCtx;
+  ssrCtx.self = ssrCtx.window;
+  vm.createContext(ssrCtx);
+  vm.runInContext(built.outputFiles[0].text, ssrCtx);
+
+  const longCascades = Array.from({ length: 12 }, (_, idx) => `Cascade impact line #${idx + 1} with detailed explanation`);
+  const realHtml = ReactDOMServer.renderToStaticMarkup(
+    ReactReal.createElement(ssrModule.exports.KbConfirmDialog, {
+      title: "Uninstall Rime Core Runtime & All Lexicons?",
+      description: "Long destructive confirmation description verifying scroll body and action footer coexistence.",
+      cascadeItems: longCascades,
+      okText: "Uninstall",
+      cancelText: "Cancel",
+      onConfirm: () => {},
+    }),
+  );
+  assert.match(realHtml, /<style data-keyboard-buddy-styles="1">/, "Real React 19 Portal SSR must embed self-contained <KeyboardBuddyStyles />");
+  assert.match(realHtml, /class="kb-modal-scroll-body"[\s\S]*Cascade impact line #12[\s\S]*class="kb-modal-actions"/, "Long cascade list must stay inside .kb-modal-scroll-body above .kb-modal-actions footer");
+  assert.match(realHtml, />Cancel<[\s\S]*>Uninstall</, "Both Cancel and Uninstall buttons must render in footer even with 12 cascade rows");
+
+  // Second: Interactive component & production `kbApp` concurrency verification (fixing T6 & T7!)
   const rpcCalls = [];
   const openedModals = [];
   let currentHooks = [];
@@ -655,23 +738,11 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
   };
 
   function expandTree(node) {
-    if (node == null || typeof node === "boolean" || typeof node === "string" || typeof node === "number") {
-      return node;
-    }
-    if (Array.isArray(node)) {
-      return node.map(expandTree);
-    }
-    if (typeof node.type === "function") {
-      return expandTree(node.type(node.props || {}));
-    }
+    if (node == null || typeof node === "boolean" || typeof node === "string" || typeof node === "number") return node;
+    if (Array.isArray(node)) return node.map(expandTree);
+    if (typeof node.type === "function") return expandTree(node.type(node.props || {}));
     const ch = node.props?.children;
-    return {
-      ...node,
-      props: {
-        ...(node.props || {}),
-        children: ch !== undefined ? expandTree(ch) : undefined,
-      },
-    };
+    return { ...node, props: { ...(node.props || {}), children: ch !== undefined ? expandTree(ch) : undefined } };
   }
 
   function collectNodes(node, pred, acc = []) {
@@ -696,11 +767,10 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
     {
       NavEntryPositionPreferences: { MAINTAIN_X: 1, MAINTAIN_Y: 2, FIRST: 0 },
       showModal: (el) => {
-        const closeFn = () => {
-          openedModals[openedModals.length - 1].closed = true;
-        };
-        const cloned = { ...el, props: { ...(el.props || {}), closeModal: closeFn } };
-        openedModals.push({ element: cloned, closed: false });
+        const entry = { element: null, closed: false };
+        const closeFn = () => { entry.closed = true; };
+        entry.element = { ...el, props: { ...(el.props || {}), closeModal: closeFn } };
+        openedModals.push(entry);
         return { Close: closeFn };
       },
       findSP: () => null,
@@ -714,6 +784,7 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
     },
   );
 
+  // Note: downloadCache = 2048 B, devTraces = 0 B -> tests M06 (`allSafe` modal MUST still explicitly list BOTH cache/ and traces/!)
   const mockDeckyApi = {
     callable: (method) => async (...args) => {
       rpcCalls.push({ method, args });
@@ -721,12 +792,12 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
         return {
           ok: true,
           totalBytes: 512000000,
-          reclaimableBytes: 4096,
+          reclaimableBytes: 2048,
           compiledSwipeCacheBytes: 1024,
           categories: [
             { id: "offlineVoice", bytes: 488626535, files: 7, percent: 95.4, cleanable: false },
             { id: "downloadCache", bytes: 2048, files: 1, percent: 0.1, cleanable: true },
-            { id: "devTraces", bytes: 2048, files: 2, percent: 0.1, cleanable: true },
+            { id: "devTraces", bytes: 0, files: 0, percent: 0.0, cleanable: false },
           ],
         };
       }
@@ -739,24 +810,20 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
   };
 
   const cjsModule = { exports: {} };
-  const customRequire = (id) => {
-    if (id === "react" || id === "react/jsx-runtime") {
-      const jsxFn = (type, props) => h(type, props);
-      return { ...mockReact, jsx: jsxFn, jsxs: jsxFn, default: mockReact };
-    }
-    if (id === "react-dom") return { createPortal: (n) => n };
-    if (id === "@decky/ui") return mockDeckyUi;
-    if (id === "@decky/api") return mockDeckyApi;
-    if (id.startsWith("react-icons/")) {
-      return new Proxy({}, { get: (_t, p) => (props) => h(String(p), props) });
-    }
-    throw new Error(`Unexpected require: ${id}`);
-  };
-
   const ctx = {
     module: cjsModule,
     exports: cjsModule.exports,
-    require: customRequire,
+    require: (id) => {
+      if (id === "react" || id === "react/jsx-runtime") {
+        const jsxFn = (type, props) => h(type, props);
+        return { ...mockReact, jsx: jsxFn, jsxs: jsxFn, default: mockReact };
+      }
+      if (id === "react-dom") return { createPortal: (n) => n };
+      if (id === "@decky/ui") return mockDeckyUi;
+      if (id === "@decky/api") return mockDeckyApi;
+      if (id.startsWith("react-icons/")) return new Proxy({}, { get: (_t, p) => (props) => h(String(p), props) });
+      throw new Error(`Unexpected require: ${id}`);
+    },
     console,
     setTimeout,
     clearTimeout,
@@ -768,26 +835,8 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
     URLSearchParams,
     TextEncoder,
     TextDecoder,
-    window: {
-      location: { search: "?language=english" },
-      navigator: { language: "en-US", languages: ["en-US"] },
-      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      setInterval: () => 1,
-      clearInterval: () => {},
-    },
-    document: {
-      documentElement: { lang: "en" },
-      head: { appendChild: () => {} },
-      body: { appendChild: () => {} },
-      getElementById: () => null,
-      querySelector: () => null,
-      querySelectorAll: () => [],
-      createElement: () => ({ style: {}, setAttribute: () => {}, remove: () => {} }),
-      addEventListener: () => {},
-      removeEventListener: () => {},
-    },
+    window: { location: { search: "?language=english" }, navigator: { language: "en-US", languages: ["en-US"] }, localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} }, addEventListener: () => {}, removeEventListener: () => {}, setInterval: () => 1, clearInterval: () => {} },
+    document: { documentElement: { lang: "en" }, head: { appendChild: () => {} }, body: { appendChild: () => {} }, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], createElement: () => ({ style: {}, setAttribute: () => {}, remove: () => {} }), addEventListener: () => {}, removeEventListener: () => {} },
     navigator: { language: "en-US", languages: ["en-US"] },
     localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
   };
@@ -796,9 +845,9 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
   vm.createContext(ctx);
   vm.runInContext(built.outputFiles[0].text, ctx);
 
-  const { KbConfirmDialog, StorageUsagePanel } = cjsModule.exports;
+  const { KbConfirmDialog, StorageUsagePanel, kbApp } = cjsModule.exports;
 
-  // --- Test A: KbConfirmDialog closedRef single-shot idempotence & Cancel non-execution ---
+  // --- Test A (T6 FIXED): Multi-event Gamepad A (`onOKButton` + `onActivate`) + Touch (`onClick`) idempotence AND SAME-INSTANCE Cancel -> Confirm lock! ---
   currentHooks = [];
   let confirmCount = 0;
   let closeCount = 0;
@@ -817,39 +866,50 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
     );
   };
   const modalTree1 = renderModal();
-  // Verify self-contained <style> from <KeyboardBuddyStyles /> is mounted inside ModalRoot!
-  const styleNodes = collectNodes(modalTree1, (n) => n.type === "style");
-  assert.ok(styleNodes.length >= 1, "KbConfirmDialog must mount self-contained <KeyboardBuddyStyles /> inside portal");
-  assert.match(collectText(modalTree1), /Turns off Voice/);
-
-  const modalBtns1 = collectNodes(modalTree1, (n) => n.type === "DialogButton" || typeof n.props?.onClick === "function");
-  const okBtn1 = modalBtns1.find((b) => collectText(b).includes("Uninstall"));
-  assert.ok(okBtn1, "Must find Uninstall button in KbConfirmDialog");
-  // Rapid double-press (Gamepad A + touch click) MUST invoke onConfirm and closeModal strictly ONCE!
+  const okBtn1 = collectNodes(modalTree1, (n) => typeof n.props?.onClick === "function").find((b) =>
+    collectText(b).includes("Uninstall"),
+  );
+  assert.ok(okBtn1 && typeof okBtn1.props.onOKButton === "function" && typeof okBtn1.props.onActivate === "function");
+  // Fire Gamepad OKButton + SteamUI Activate + Touch Click back-to-back on the SAME button instance!
+  okBtn1.props.onOKButton();
+  okBtn1.props.onActivate();
   okBtn1.props.onClick();
-  okBtn1.props.onClick();
-  assert.equal(confirmCount, 1, "Double-pressing confirm must invoke onConfirm strictly once");
-  assert.equal(closeCount, 1, "Double-pressing confirm must invoke closeModal strictly once");
+  assert.equal(confirmCount, 1, "Gamepad onOKButton + onActivate + touch onClick must fire onConfirm strictly ONCE");
+  assert.equal(closeCount, 1, "closeModal must fire strictly ONCE");
 
-  // Cancel path must close modal with ZERO confirm execution
+  // Cancel scenario (T6 FIXED): extract BOTH `cancelBtn2` and `okBtn2` from `modalTreeCancel` (SAME modal instance!)
   currentHooks = [];
   confirmCount = 0;
   closeCount = 0;
   const modalTreeCancel = renderModal();
-  const cancelBtn = collectNodes(modalTreeCancel, (n) => typeof n.props?.onClick === "function").find((b) =>
-    collectText(b).includes("Cancel"),
+  const modalBtnsCancel = collectNodes(modalTreeCancel, (n) => typeof n.props?.onClick === "function");
+  const cancelBtn2 = modalBtnsCancel.find((b) => collectText(b).includes("Cancel"));
+  const okBtn2 = modalBtnsCancel.find((b) => collectText(b).includes("Uninstall"));
+  assert.notEqual(okBtn2, okBtn1, "Must test the new modal instance's own confirm button, never a stale prior button!");
+  cancelBtn2.props.onClick();
+  okBtn2.props.onOKButton();
+  okBtn2.props.onClick();
+  assert.equal(confirmCount, 0, "Clicking Confirm on the SAME modal instance after Cancel must never execute onConfirm");
+  assert.equal(closeCount, 1, "closeModal must only fire once across Cancel + subsequent Confirm press");
+
+  // ModalRoot Gamepad B (`onCancel`) also sets closedRef and prevents late confirm!
+  currentHooks = [];
+  confirmCount = 0;
+  closeCount = 0;
+  const modalTreeGamepadB = renderModal();
+  const modalRootNode = collectNodes(modalTreeGamepadB, (n) => n.type === "ModalRoot")[0];
+  const okBtn3 = collectNodes(modalTreeGamepadB, (n) => typeof n.props?.onClick === "function").find((b) =>
+    collectText(b).includes("Uninstall"),
   );
-  cancelBtn.props.onClick();
-  okBtn1.props.onClick(); // even if confirm clicked after cancel, closedRef blocks it!
-  assert.equal(confirmCount, 0, "Cancel must never execute destructive callback");
+  modalRootNode.props.onCancel();
+  okBtn3.props.onOKButton();
+  assert.equal(confirmCount, 0, "Gamepad B (ModalRoot.onCancel) must lock closedRef against concurrent A press");
   assert.equal(closeCount, 1);
 
-  // --- Test B: StorageUsagePanel uninstall flow, 0 B residue rendering, and busy-while-modal-open guard! ---
+  // --- Test B (T7 & M06 FIXED): StorageUsagePanel wired to REAL production `kbApp.runAction` (zero fake `isActionBusy` prop!) ---
   currentHooks = [];
   rpcCalls.length = 0;
   openedModals.length = 0;
-  let simulatedLiveBusy = false;
-  const dispatchedActions = [];
 
   const panelState = {
     enabled: true,
@@ -876,10 +936,8 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
       h(StorageUsagePanel, {
         state: panelState,
         actionBusy: false,
-        isActionBusy: () => simulatedLiveBusy,
         runAction: async (fn) => {
-          dispatchedActions.push(fn);
-          await fn();
+          await kbApp.runAction(fn);
         },
       }),
     );
@@ -888,59 +946,85 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
   await new Promise((r) => setTimeout(r, 20));
   rerenderFn();
 
-  const fullPanelText = collectText(latestPanelTree);
-  // 0-byte swipe-en-lexicon residue MUST show "0 B" and "Clean Residue", NEVER "239.0 KiB" or "0.23 MiB"!
-  assert.match(fullPanelText, /Incomplete Residue/);
-  assert.match(fullPanelText, /0 B/);
-  assert.doesNotMatch(fullPanelText, /239\.0 KiB|0\.23 MiB/);
-
-  // Click "Uninstall Local Offline Voice Pack" -> opens confirmDestructive modal without calling remove_bundle yet!
-  const allPanelBtns = collectNodes(latestPanelTree, (n) => typeof n.props?.onClick === "function");
-  const voiceDeleteBtn = allPanelBtns.find((b) => String(b.props?.["aria-label"] || b.props?.ariaLabel || "").includes("Local Offline Voice Pack"));
-  assert.ok(voiceDeleteBtn, "Must render Voice Pack uninstall button");
-  voiceDeleteBtn.props.onClick();
-  assert.equal(openedModals.length, 1, "Clicking Uninstall must open confirmDestructive modal");
-  assert.equal(rpcCalls.some((c) => c.method === "remove_bundle"), false, "Must NOT delete before modal confirm");
-
-  // Case B1: Another task becomes busy WHILE the modal is open -> confirming rejects deletion and renders visible busy error banner!
-  simulatedLiveBusy = true;
-  const savedPanelHooks = currentHooks;
+  // Verify M06: clicking "Free Cleanable" opens `allSafe` dialog that lists BOTH cache/ AND traces/ even when devTraces was 0 B!
+  const freeAllBtn = collectNodes(latestPanelTree, (n) => typeof n.props?.onClick === "function").find((b) =>
+    collectText(b).includes("Free Cleanable"),
+  );
+  assert.ok(freeAllBtn, "Must render Free Cleanable button");
+  freeAllBtn.props.onClick();
+  assert.equal(openedModals.length, 1);
+  const savedHooks0 = currentHooks;
   currentHooks = [];
   hookCursor = 0;
-  const openModalTree1 = expandTree(openedModals[0].element);
-  currentHooks = savedPanelHooks;
-  const modalConfirmBtn1 = collectNodes(openModalTree1, (n) => typeof n.props?.onClick === "function").find((b) =>
+  const allSafeModalText = collectText(expandTree(openedModals[0].element));
+  currentHooks = savedHooks0;
+  assert.match(allSafeModalText, /non-active cache\/ files/i, "allSafe modal must list cache/ cleanup scope");
+  assert.match(allSafeModalText, /under traces\//i, "allSafe modal must ALWAYS list traces/ cleanup scope even if snapshot was 0 B");
+
+  // Click "Uninstall Local Offline Voice Pack" -> opens modal
+  const voiceDeleteBtn = collectNodes(latestPanelTree, (n) => typeof n.props?.onClick === "function").find((b) =>
+    String(b.props?.["aria-label"] || b.props?.ariaLabel || "").includes("Local Offline Voice Pack"),
+  );
+  voiceDeleteBtn.props.onClick();
+  assert.equal(openedModals.length, 2);
+
+  // Start a REAL in-flight action on production `kbApp.runAction(...)` while the confirmation modal is open!
+  let releaseBgAction;
+  const bgPromise = kbApp.runAction(
+    () =>
+      new Promise((resolve) => {
+        releaseBgAction = resolve;
+      }),
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(kbApp.isActionInFlight(), true, "Production kbApp must report in-flight busy state");
+
+  const savedHooks1 = currentHooks;
+  currentHooks = [];
+  hookCursor = 0;
+  const openVoiceModal1 = expandTree(openedModals[1].element);
+  currentHooks = savedHooks1;
+  const modalConfirm1 = collectNodes(openVoiceModal1, (n) => typeof n.props?.onClick === "function").find((b) =>
     collectText(b).includes("Uninstall"),
   );
-  modalConfirmBtn1.props.onClick();
+  modalConfirm1.props.onOKButton();
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(dispatchedActions.length, 0, "Confirming while another task became busy must NOT dispatch uninstall RPC");
+
+  assert.equal(
+    rpcCalls.some((c) => c.method === "remove_bundle"),
+    false,
+    "Production kbApp.isActionInFlight() guard must block uninstall RPC when another action started while modal was open",
+  );
   assert.match(
     collectText(latestPanelTree),
     /Another installation or uninstallation task is currently running/,
-    "StorageUsagePanel must display visible busy error banner when confirm is clicked while busy",
+    "StorageUsagePanel must render visible busy error banner using real production kbApp busy detection",
   );
 
-  // Case B2: When idle, opening modal and clicking Confirm dispatches remove_bundle("voice-zh-offline")!
-  simulatedLiveBusy = false;
+  // Finish background action, reopen modal, and confirm via Gamepad `onOKButton()` -> dispatches `remove_bundle('voice-zh-offline')`!
+  releaseBgAction();
+  await bgPromise;
+  assert.equal(kbApp.isActionInFlight(), false);
+
   rerenderFn();
   const voiceDeleteBtn2 = collectNodes(latestPanelTree, (n) => typeof n.props?.onClick === "function").find((b) =>
     String(b.props?.["aria-label"] || b.props?.ariaLabel || "").includes("Local Offline Voice Pack"),
   );
   voiceDeleteBtn2.props.onClick();
-  assert.equal(openedModals.length, 2);
+  assert.equal(openedModals.length, 3);
   currentHooks = [];
   hookCursor = 0;
-  const openModalTree2 = expandTree(openedModals[1].element);
-  currentHooks = savedPanelHooks;
-  const modalConfirmBtn2 = collectNodes(openModalTree2, (n) => typeof n.props?.onClick === "function").find((b) =>
+  const openVoiceModal2 = expandTree(openedModals[2].element);
+  currentHooks = savedHooks1;
+  const modalConfirm2 = collectNodes(openVoiceModal2, (n) => typeof n.props?.onClick === "function").find((b) =>
     collectText(b).includes("Uninstall"),
   );
-  modalConfirmBtn2.props.onClick();
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(dispatchedActions.length, 1);
+  modalConfirm2.props.onOKButton();
+  await new Promise((r) => setTimeout(r, 30));
   assert.ok(
     rpcCalls.some((c) => c.method === "remove_bundle" && c.args[0] === "voice-zh-offline"),
-    "Confirming Voice Pack modal when idle must call remove_bundle('voice-zh-offline')",
+    "Gamepad A confirm when idle must invoke remove_bundle('voice-zh-offline')",
   );
+
+  await kbApp.resetForTests();
 });

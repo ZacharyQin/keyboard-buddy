@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from .paths import KBPaths
     from .rpc_host import HostContext
 
-from .feature_gates import can_configure_swipe_ctc, can_enable_swipe_input
+from .feature_gates import can_configure_swipe_ctc, can_enable_swipe_input, resolve_effective_voice_mode
 from .ibus_ipc import async_send_ibus_command, is_ibus_socket_ready
 from .paths import load_state, save_state
 from .rpc_host import check_reconcile_ibus, run_ephemeral_worker
@@ -230,17 +230,8 @@ def _infer_pre_removal_voice_mode(paths: KBPaths, state: dict[str, Any], had_off
     voice_raw = state.get("voice")
     v = voice_raw if isinstance(voice_raw, dict) else {}
     raw_mode = str(v.get("mode") or "").strip()
-    if raw_mode in ("local", "online"):
-        return raw_mode
-    if had_offline_bundle:
-        return "local"
-    base_url = str(v.get("baseUrl") or "").strip().lower()
-    has_custom_online = bool(
-        base_url and "api.openai.com" not in base_url and "api.elevenlabs.io" not in base_url
-    )
-    if _has_saved_voice_api_key(paths) or has_custom_online:
-        return "online"
-    return "local"
+    base_url = str(v.get("baseUrl") or "").strip()
+    return resolve_effective_voice_mode(raw_mode, had_offline_bundle, _has_saved_voice_api_key(paths), base_url)
 
 
 async def remove_bundle(host: HostContext, bundle_id: str) -> None:

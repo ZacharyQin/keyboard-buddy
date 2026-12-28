@@ -15,15 +15,21 @@ from .custom_phrase import HEADER as CUSTOM_PHRASE_HEADER
 from .paths import (
     KBPaths,
     _get_state_mutation_lock,
+    atomic_copy_file_no_follow,
     atomic_write_json,
+    atomic_write_text_no_follow,
     cached_tree_bytes,
     create_ssl_context,
     ensure_owned_by_target_user,
+    ensure_real_directory_chain,
     invalidate_tree_bytes_cache,
+    is_orphan_stage_dir_safe_to_clean,
     load_state,
     purge_entry_no_follow,
+    register_active_stage_path,
     run_as_target_user,
     save_state,
+    unregister_active_stage_path,
 )
 
 
@@ -60,6 +66,8 @@ def validate_repo_id(plugin_dir: Path, repo_id: str) -> dict[str, Any]:
 def resolve_safe_repo_path(paths: KBPaths, repo_id: str) -> Path:
     if not isinstance(repo_id, str) or not _REPO_ID_RE.fullmatch(repo_id) or repo_id in {".", ".."}:
         raise ValueError(f"Invalid repository id: {repo_id!r}")
+    if paths.data_dir.is_symlink():
+        raise ValueError("Unsafe data root: symbolic links are not allowed")
     raw_root = paths.repos_dir
     if raw_root.is_symlink():
         raise ValueError("Unsafe repos root: symbolic links are not allowed")
@@ -74,16 +82,56 @@ def resolve_safe_repo_path(paths: KBPaths, repo_id: str) -> Path:
     return target
 
 
+def preflight_rime_workspace_safety(paths: KBPaths, check_repos_root: bool = True) -> None:
+    """Reject symlinked data_dir, rime_user_dir, build/, custom_phrase.txt, manifest, or repos_dir BEFORE any destructive mutation."""
+    import stat as _stat
+
+    if paths.data_dir.is_symlink():
+        raise ValueError("Unsafe data_dir: symbolic links are not allowed")
+    if check_repos_root and paths.repos_dir.is_symlink():
+        raise ValueError("Unsafe repos root: symbolic links are not allowed")
+    rdir = paths.rime_user_dir
+    if rdir.is_symlink():
+        raise ValueError("Unsafe rime-user root: symbolic links are not allowed")
+    if rdir.exists():
+        st = os.lstat(rdir)
+        if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISDIR(st.st_mode):
+            raise ValueError("Unsafe rime-user root: expected a real directory")
+        for special_name in ("custom_phrase.txt", MANAGED_RIME_MANIFEST_NAME):
+            sp = rdir / special_name
+            if sp.is_symlink():
+                raise ValueError(f"Unsafe symlink inside rime-user: {special_name}")
+        mf = rdir / MANAGED_RIME_MANIFEST_NAME
+        if mf.exists():
+            mst = os.lstat(mf)
+            if _stat.S_ISLNK(mst.st_mode):
+                raise ValueError("Unsafe managed manifest symlink in rime-user")
+
+
+def purge_rime_build_dir_safely(paths: KBPaths) -> bool:
+    """Safely remove ONLY rime-user/build/ after validating data_dir and rime-user/ are real non-symlink directories."""
+    preflight_rime_workspace_safety(paths, check_repos_root=False)
+    rdir = paths.rime_user_dir
+    if not rdir.exists():
+        return False
+    ensure_real_directory_chain(paths.data_dir, rdir, create=False)
+    build_dir = rdir / "build"
+    return purge_entry_no_follow(build_dir, anchor_root=rdir)
+
+
 def _list_repo_stage_residues(repos_dir: Path, repo_id: str) -> list[Path]:
+    """List ONLY safe orphaned `.repo-<id>-*` download staging directories (never `.removing-*` recovery copies or live PIDs)."""
     if not repos_dir.is_dir() or repos_dir.is_symlink():
         return []
-    prefixes = (f".repo-{repo_id}-", f".removing-{repo_id}-")
+    prefix = f".repo-{repo_id}-"
     found: list[Path] = []
     try:
         with os.scandir(repos_dir) as it:
             for ent in it:
-                if ent.name.startswith(prefixes):
-                    found.append(Path(ent.path))
+                if ent.name.startswith(prefix):
+                    cand = Path(ent.path)
+                    if is_orphan_stage_dir_safe_to_clean(cand):
+                        found.append(cand)
     except OSError:
         pass
     return found
@@ -174,11 +222,17 @@ def _validate_rime_user_rel_no_symlink(
 
 
 def _read_managed_rime_manifest(rime_user_dir: Path) -> dict[str, str] | None:
-    """Read verified v2 SHA-256 manifest `{rel_posix: sha256_hex}` (returns None if missing, corrupted, or legacy v1)."""
+    """Read verified v2 SHA-256 manifest `{rel_posix: sha256_hex}` (returns None if missing, corrupted, non-regular, or legacy v1)."""
+    import stat as _stat
+
     if rime_user_dir.is_symlink():
         return None
     mf = rime_user_dir / MANAGED_RIME_MANIFEST_NAME
-    if not mf.is_file() or mf.is_symlink():
+    try:
+        st_m = os.lstat(mf)
+    except OSError:
+        return None
+    if _stat.S_ISLNK(st_m.st_mode) or not _stat.S_ISREG(st_m.st_mode):
         return None
     try:
         obj = json.loads(mf.read_text(encoding="utf-8"))
@@ -203,32 +257,85 @@ def _read_managed_rime_manifest(rime_user_dir: Path) -> dict[str, str] | None:
 
 
 def _write_managed_rime_manifest(paths: KBPaths, file_hashes: dict[str, str]) -> None:
+    import stat as _stat
+
     if paths.rime_user_dir.is_symlink():
         raise ValueError("Unsafe rime-user root: symbolic links are not allowed")
-    clean = {k: v.lower() for k, v in sorted(file_hashes.items()) if _is_safe_rel_path(k)}
     mf = paths.rime_user_dir / MANAGED_RIME_MANIFEST_NAME
-    if mf.is_symlink():
-        raise ValueError("Unsafe managed manifest symlink in rime-user")
-    atomic_write_json(
+    try:
+        st_m = os.lstat(mf)
+        if _stat.S_ISLNK(st_m.st_mode):
+            raise ValueError("Unsafe managed manifest symlink in rime-user")
+        if _stat.S_ISDIR(st_m.st_mode):
+            # B1-2: If user or anomaly created a directory named `.kb-managed-files.json`, NEVER delete or overwrite it!
+            return
+    except FileNotFoundError:
+        pass
+    clean = {k: v.lower() for k, v in sorted(file_hashes.items()) if _is_safe_rel_path(k)}
+    serialized = json.dumps({"schemaVersion": 2, "files": clean}, indent=2, ensure_ascii=False) + "\n"
+    atomic_write_text_no_follow(
         mf,
-        {"schemaVersion": 2, "files": clean},
-        paths.user,
+        serialized,
+        user=paths.user,
+        anchor_root=paths.rime_user_dir,
     )
 
 
-def _compute_legacy_provenance_hashes(paths: KBPaths) -> dict[str, set[str]]:
-    """Compute exact byte-for-byte SHA-256 hashes provably generated by Keyboard Buddy or installed repos.
+def render_base_custom_patch(base_default_schema: str, base_dict: str) -> str:
+    return "\n".join([
+        "patch:",
+        "  menu/page_size: 5",
+        f"  translator/prism: {base_default_schema}",
+        f"  translator/dictionary: {base_dict}",
+    ]) + "\n"
 
-    Used ONLY when upgrading from a pre-v2 workspace (or missing/corrupted manifest). Any file whose SHA-256
-    cannot be matched byte-for-byte to an installed repo file or deterministic plugin template is NEVER touched!
+
+def render_shuangpin_custom_patch(sp_key: str, sp_sid: str, base_dict: str) -> str:
+    from .shuangpin import RIME_ALGEBRA_LINES
+
+    alg_lines = RIME_ALGEBRA_LINES.get(sp_key) or RIME_ALGEBRA_LINES["flypy"]
+    alphabet = (
+        "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA;`"
+        if sp_key in ("ms", "sogou")
+        else "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA`"
+    )
+    sp_patch = [
+        "patch:",
+        "  menu/page_size: 5",
+        f"  translator/prism: {sp_sid}",
+        f"  translator/dictionary: {base_dict}",
+        f'  speller/alphabet: "{alphabet}"',
+        '  speller/initials: "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA"',
+        "  speller/algebra:",
+        *(f"    - {rule}" for rule in alg_lines),
+    ]
+    return "\n".join(sp_patch) + "\n"
+
+
+def render_default_custom_yaml(base_default_schema: str, effective_schema_id: str) -> str:
+    from .shuangpin import all_workspace_schema_ids
+
+    all_sids = all_workspace_schema_ids(base_default_schema, effective_schema_id)
+    schema_list_yaml = "\n".join(f"    - schema: {sid}" for sid in all_sids)
+    return f"patch:\n  schema_list:\n{schema_list_yaml}\n  menu/page_size: 5\n"
+
+
+def _compute_legacy_provenance_hashes(paths: KBPaths) -> dict[str, set[str]]:
+    """Compute exact byte-for-byte SHA-256 hashes provably written by Keyboard Buddy in a pre-v2 workspace.
+
+    Strict scoping rules (B1-2 + H04):
+    1. Only inspects the primary `activeRepoId` (or, if `activeRepoId` was cleared, recorded installed `schema-pack` repos
+       from `repos-installed.json`) for full tree file copies — NEVER arbitrary unrecorded/unactivated directories in `repos/`!
+    2. For `dict-addon` repositories, ONLY inspects `enabledAddons` (recorded in `state.json` and `repos-installed.json`),
+       and ONLY their top-level `*.dict.yaml` files (matching baseline `assemble_rime_workspace` copy rules)!
+    3. Recognizes deterministic plugin-synthesized `.custom.yaml`, fallback Shuangpin `.schema.yaml`, `custom_phrase_double.txt`,
+       AND deterministic addon-injected `<base_dict>.dict.yaml` (using any subset/order of active `enabledAddons` or current
+       `import_tables` entries matching installed addon stems) so first-time addon uninstall on an upgraded 69442df workspace
+       cleanly recognizes and strips the old addon!
     """
     from .shuangpin import (
-        RIME_ALGEBRA_LINES,
         SHUANGPIN_RIME_SCHEMA_IDS,
-        _collect_upstream_demo_phrase_pairs,
-        _segment_full_pinyin,
-        all_workspace_schema_ids,
-        syllable_to_shuangpin,
+        render_custom_phrase_double_text,
         synthesize_fallback_shuangpin_schema,
     )
 
@@ -238,42 +345,75 @@ def _compute_legacy_provenance_hashes(paths: KBPaths) -> dict[str, set[str]]:
         if digest and _is_safe_rel_path(rel):
             allowed.setdefault(rel, set()).add(digest.lower())
 
+    state = load_state(paths)
+    installed_map = load_installed_repos(paths)
+    active_repo_id = str(state.get("activeRepoId") or "").strip()
+    active_schema = str(state.get("activeSchema") or "").strip()
+    enabled_addon_ids = [
+        str(a)
+        for a in (state.get("enabledAddons") or [])
+        if isinstance(a, str) and _REPO_ID_RE.fullmatch(str(a))
+    ]
+
+    candidate_primary_ids: list[str] = []
+    if active_repo_id and _REPO_ID_RE.fullmatch(active_repo_id):
+        candidate_primary_ids.append(active_repo_id)
+    elif installed_map:
+        for rid, meta in installed_map.items():
+            if (
+                isinstance(rid, str)
+                and _REPO_ID_RE.fullmatch(rid)
+                and isinstance(meta, dict)
+                and meta.get("kind") == "schema-pack"
+            ):
+                candidate_primary_ids.append(rid)
+
     schema_candidates: dict[str, str] = {}
-    repo_root_dicts: list[tuple[Path, str]] = []
+    primary_repo_dirs: list[Path] = []
 
     if paths.repos_dir.is_dir() and not paths.repos_dir.is_symlink():
-        try:
-            for rdir in paths.repos_dir.iterdir():
-                if not rdir.is_dir() or rdir.is_symlink() or rdir.name.startswith("."):
-                    continue
-                for root_d, dirs, files in os.walk(rdir, followlinks=False):
-                    dirs[:] = [d for d in dirs if not (Path(root_d) / d).is_symlink()]
-                    rel_dir = Path(root_d).relative_to(rdir)
-                    for fn in files:
-                        src_fp = Path(root_d) / fn
-                        if src_fp.is_symlink():
-                            continue
-                        rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
-                        digest = _sha256_regular_file(src_fp)
-                        _allow(rel, digest)
-                        if str(rel_dir) == "." and fn.endswith(".dict.yaml"):
-                            _allow(fn, digest)
-                            stem = fn[: -len(".dict.yaml")]
-                            repo_root_dicts.append((rdir, stem))
-                        if str(rel_dir) == "." and fn.endswith(".schema.yaml"):
-                            stem = fn[: -len(".schema.yaml")]
-                            try:
-                                schema_candidates[stem] = src_fp.read_text(encoding="utf-8", errors="replace")
-                            except OSError:
-                                schema_candidates[stem] = ""
-        except OSError:
-            pass
+        # 1. Primary schema-pack files (ONLY from activeRepoId / recorded primary schema-packs)
+        for pid in candidate_primary_ids:
+            rdir = paths.repos_dir / pid
+            if not rdir.is_dir() or rdir.is_symlink():
+                continue
+            primary_repo_dirs.append(rdir)
+            for root_d, dirs, files in os.walk(rdir, followlinks=False):
+                dirs[:] = [d for d in dirs if not (Path(root_d) / d).is_symlink()]
+                rel_dir = Path(root_d).relative_to(rdir)
+                for fn in files:
+                    src_fp = Path(root_d) / fn
+                    if src_fp.is_symlink() or not src_fp.is_file():
+                        continue
+                    rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+                    _allow(rel, _sha256_regular_file(src_fp))
+                    if str(rel_dir) == "." and fn.endswith(".schema.yaml"):
+                        stem = fn[: -len(".schema.yaml")]
+                        try:
+                            schema_candidates[stem] = src_fp.read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            schema_candidates[stem] = ""
 
-    state = load_state(paths)
-    active_schema = str(state.get("activeSchema") or "").strip()
-    if not schema_candidates:
-        for fallback_base in ("rime_ice", "wanxiang", "rime_frost"):
-            schema_candidates[fallback_base] = ""
+        # 2. Enabled dict-addon files: ONLY top-level `*.dict.yaml` from `enabledAddons`!
+        active_addon_stems: list[str] = []
+        for aid in enabled_addon_ids:
+            adir = paths.repos_dir / aid
+            if not adir.is_dir() or adir.is_symlink():
+                continue
+            for df in sorted(adir.glob("*.dict.yaml")):
+                if df.is_symlink() or not df.is_file():
+                    continue
+                _allow(df.name, _sha256_regular_file(df))
+                stem = df.name[: -len(".dict.yaml")]
+                if stem not in active_addon_stems:
+                    active_addon_stems.append(stem)
+    else:
+        active_addon_stems = []
+
+    if not schema_candidates and active_schema:
+        for known_base in ("rime_ice", "wanxiang", "rime_frost"):
+            if active_schema == known_base or active_schema in SHUANGPIN_RIME_SCHEMA_IDS.values():
+                schema_candidates[known_base] = ""
 
     base_dicts_by_schema: dict[str, str] = {}
     for base_schema, raw_yaml in schema_candidates.items():
@@ -294,102 +434,41 @@ def _compute_legacy_provenance_hashes(paths: KBPaths) -> dict[str, set[str]]:
                         break
         base_dicts_by_schema[base_schema] = bdict
 
-        base_patch = "\n".join([
-            "patch:",
-            "  menu/page_size: 5",
-            f"  translator/prism: {base_schema}",
-            f"  translator/dictionary: {bdict}",
-        ]) + "\n"
-        _allow(f"{base_schema}.custom.yaml", _sha256_text(base_patch))
+        _allow(f"{base_schema}.custom.yaml", _sha256_text(render_base_custom_patch(base_schema, bdict)))
 
         for sp_key, sp_sid in SHUANGPIN_RIME_SCHEMA_IDS.items():
             if raw_yaml:
                 synth_schema = synthesize_fallback_shuangpin_schema(raw_yaml, base_schema, sp_sid, sp_key)
                 _allow(f"{sp_sid}.schema.yaml", _sha256_text(synth_schema))
-            alg_lines = RIME_ALGEBRA_LINES.get(sp_key) or RIME_ALGEBRA_LINES["flypy"]
-            alphabet = (
-                "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA;`"
-                if sp_key in ("ms", "sogou")
-                else "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA`"
-            )
-            sp_patch = [
-                "patch:",
-                "  menu/page_size: 5",
-                f"  translator/prism: {sp_sid}",
-                f"  translator/dictionary: {bdict}",
-                f'  speller/alphabet: "{alphabet}"',
-                '  speller/initials: "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA"',
-                "  speller/algebra:",
-                *(f"    - {rule}" for rule in alg_lines),
-            ]
-            _allow(f"{sp_sid}.custom.yaml", _sha256_text("\n".join(sp_patch) + "\n"))
+            _allow(f"{sp_sid}.custom.yaml", _sha256_text(render_shuangpin_custom_patch(sp_key, sp_sid, bdict)))
 
         cand_actives = {base_schema, *SHUANGPIN_RIME_SCHEMA_IDS.values()}
         if active_schema:
             cand_actives.add(active_schema)
         for eff_sid in cand_actives:
-            all_sids = all_workspace_schema_ids(base_schema, eff_sid)
-            schema_list_yaml = "\n".join(f"    - schema: {sid}" for sid in all_sids)
-            def_yaml = f"patch:\n  schema_list:\n{schema_list_yaml}\n  menu/page_size: 5\n"
-            _allow("default.custom.yaml", _sha256_text(def_yaml))
+            _allow("default.custom.yaml", _sha256_text(render_default_custom_yaml(base_schema, eff_sid)))
 
-    double_hdr = CUSTOM_PHRASE_HEADER.replace("custom_phrase.txt", "custom_phrase_double.txt")
-    _allow("custom_phrase_double.txt", _sha256_text(double_hdr))
-    if paths.custom_phrase_file.is_file() and not paths.custom_phrase_file.is_symlink():
-        upstream_demos = _collect_upstream_demo_phrase_pairs(paths)
-        try:
-            src_lines = paths.custom_phrase_file.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            src_lines = []
-        for sp_scheme in ("flypy", "zrm", "ms", "sogou"):
-            out_lines = [double_hdr.rstrip("\n")]
-            seen_pairs: set[tuple[str, str]] = set()
-            in_fm = False
-            for raw in src_lines:
-                stripped = raw.strip()
-                if stripped == "---" and len(out_lines) <= 1:
-                    in_fm = True
-                    continue
-                if in_fm:
-                    if stripped == "...":
-                        in_fm = False
-                    continue
-                if not stripped or stripped.startswith("#"):
-                    continue
-                parts = raw.split("\t")
-                if len(parts) < 2:
-                    continue
-                word, code = parts[0].strip(), parts[1].strip().lower()
-                weight = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else ""
-                if not word or not code or (word, code) in upstream_demos:
-                    continue
-                syls = _segment_full_pinyin(code)
-                if syls:
-                    sp_codes = [syllable_to_shuangpin(sy, sp_scheme, False) for sy in syls]
-                    if all(sp_codes):
-                        proj = "".join(c for c in sp_codes if c)
-                        if proj and (word, proj) not in seen_pairs:
-                            seen_pairs.add((word, proj))
-                            out_lines.append(f"{word}\t{proj}\t{weight}".rstrip("\t"))
-                elif (word, code) not in seen_pairs:
-                    seen_pairs.add((word, code))
-                    out_lines.append(f"{word}\t{code}\t{weight}".rstrip("\t"))
-            _allow("custom_phrase_double.txt", _sha256_text("\n".join(out_lines) + "\n"))
+    for sp_scheme in ("flypy", "zrm", "ms", "sogou"):
+        _allow("custom_phrase_double.txt", _sha256_text(render_custom_phrase_double_text(paths, sp_scheme)))
 
-    enabled_addon_ids = [str(a) for a in (state.get("enabledAddons") or []) if isinstance(a, str)]
-    active_addon_stems: list[str] = []
-    for aid in enabled_addon_ids:
-        adir = paths.repos_dir / aid
-        if adir.is_dir() and not adir.is_symlink():
-            for df in sorted(adir.glob("*.dict.yaml")):
-                if not df.is_symlink():
-                    active_addon_stems.append(df.name[: -len(".dict.yaml")])
-    if active_addon_stems:
-        for rdir, stem in repo_root_dicts:
-            if stem in set(base_dicts_by_schema.values()):
-                rendered = _render_injected_base_dictionary_text(rdir, stem, active_addon_stems)
+    # 3. Deterministic addon-injected `<base_dict>.dict.yaml` provenance for pre-manifest 69442df workspaces!
+    for rdir in primary_repo_dirs:
+        for bdict in set(base_dicts_by_schema.values()):
+            if active_addon_stems:
+                rendered = _render_injected_base_dictionary_text(rdir, bdict, active_addon_stems)
                 if rendered is not None:
-                    _allow(f"{stem}.dict.yaml", _sha256_text(rendered))
+                    _allow(f"{bdict}.dict.yaml", _sha256_text(rendered))
+            # Also check if current rime-user/<bdict>.dict.yaml is byte-for-byte equal to injecting its current
+            # non-base import_tables stems onto `rdir/<bdict>.dict.yaml` (handles pre-manifest multi-addon orderings)
+            cur_user_bd = paths.rime_user_dir / f"{bdict}.dict.yaml"
+            if cur_user_bd.is_file() and not cur_user_bd.is_symlink():
+                base_stems = set(_collect_flattened_import_tables(rdir, bdict))
+                cur_imports = _parse_dict_yaml_imports(cur_user_bd)
+                extra_stems = [s for s in cur_imports if s not in base_stems and s != bdict]
+                if extra_stems:
+                    rendered_cur = _render_injected_base_dictionary_text(rdir, bdict, extra_stems)
+                    if rendered_cur is not None:
+                        _allow(f"{bdict}.dict.yaml", _sha256_text(rendered_cur))
 
     return allowed
 
@@ -412,19 +491,110 @@ def _is_verified_plugin_owned_file(
     return False
 
 
+def is_managed_rime_user_file(paths: KBPaths, rel_posix: str) -> bool:
+    """Check whether `rime-user/<rel_posix>` is currently a SHA-256-verified plugin-managed file."""
+    with _get_state_mutation_lock():
+        rdir = paths.rime_user_dir
+        if not rdir.is_dir() or rdir.is_symlink() or not _is_safe_rel_path(rel_posix):
+            return False
+        try:
+            target = _validate_rime_user_rel_no_symlink(rdir, rel_posix, create_parents=False)
+        except ValueError:
+            return False
+        if not target.exists():
+            return False
+        recorded = _read_managed_rime_manifest(rdir)
+        legacy_prov = _compute_legacy_provenance_hashes(paths) if recorded is None else None
+        return _is_verified_plugin_owned_file(rel_posix, target, recorded, legacy_prov)
+
+
+def record_managed_rime_user_file(paths: KBPaths, rel_posix: str) -> None:
+    """Update `.kb-managed-files.json` with the latest SHA-256 of a verified plugin-written file."""
+    with _get_state_mutation_lock():
+        rdir = paths.rime_user_dir
+        if not rdir.is_dir() or rdir.is_symlink() or not _is_safe_rel_path(rel_posix):
+            return
+        try:
+            target = _validate_rime_user_rel_no_symlink(rdir, rel_posix, create_parents=False)
+        except ValueError:
+            return
+        digest = _sha256_regular_file(target)
+        if not digest:
+            return
+        recorded = _read_managed_rime_manifest(rdir)
+        if recorded is None:
+            # Upgrade legacy workspace to v2 manifest before single-file update so existing managed files aren't orphaned!
+            recorded = snapshot_verified_managed_files(paths)
+        recorded[rel_posix] = digest
+        _write_managed_rime_manifest(paths, recorded)
+
+
+def snapshot_verified_managed_files(paths: KBPaths) -> dict[str, str]:
+    """Scan rime-user/ against v2 manifest (or pre-v2 exact SHA-256 provenance) and return `{rel_posix: sha256}`."""
+    with _get_state_mutation_lock():
+        rdir = paths.rime_user_dir
+        if not rdir.is_dir() or rdir.is_symlink():
+            return {}
+        recorded = _read_managed_rime_manifest(rdir)
+        if recorded is not None:
+            verified: dict[str, str] = {}
+            for rel, exp_sha in recorded.items():
+                try:
+                    target = _validate_rime_user_rel_no_symlink(rdir, rel, create_parents=False)
+                except ValueError:
+                    continue
+                cur_sha = _sha256_regular_file(target)
+                if cur_sha and cur_sha == exp_sha:
+                    verified[rel] = cur_sha
+            return verified
+
+        legacy_prov = _compute_legacy_provenance_hashes(paths)
+        migrated: dict[str, str] = {}
+        for rel in sorted(legacy_prov.keys()):
+            try:
+                target = _validate_rime_user_rel_no_symlink(rdir, rel, create_parents=False)
+            except ValueError:
+                continue
+            cur_sha = _sha256_regular_file(target)
+            if cur_sha and cur_sha in legacy_prov.get(rel, set()):
+                migrated[rel] = cur_sha
+        return migrated
+
+
+def ensure_managed_manifest_migrated(paths: KBPaths) -> dict[str, str]:
+    """Materialize v2 `.kb-managed-files.json` BEFORE mutating repos/ or enabledAddons on legacy/corrupted workspaces."""
+    with _get_state_mutation_lock():
+        preflight_rime_workspace_safety(paths, check_repos_root=False)
+        rdir = paths.rime_user_dir
+        if not rdir.exists():
+            return {}
+        existing = _read_managed_rime_manifest(rdir)
+        if existing is not None:
+            return existing
+        verified = snapshot_verified_managed_files(paths)
+        if verified:
+            _write_managed_rime_manifest(paths, verified)
+        return verified
+
+
 def clean_managed_rime_user_entries(paths: KBPaths, remove_manifest: bool = False) -> dict[str, str]:
     """Remove ONLY build/ and SHA-256-verified plugin-managed files in rime-user/.
 
-    User-authored files and user-modified files (whose SHA-256 no longer matches the manifest) are strictly preserved!
+    - Strictly preserves all user-authored or user-modified files.
+    - B1-2: Only unlinks `.kb-managed-files.json` if `lstat` confirms `S_ISREG` (NEVER `rmtree` on a same-named directory!).
     """
+    import stat as _stat
+
     with _get_state_mutation_lock():
+        preflight_rime_workspace_safety(paths, check_repos_root=False)
         rdir = paths.rime_user_dir
-        if not rdir.exists() or rdir.is_symlink() or not rdir.is_dir():
+        if not rdir.exists():
             return {}
+        ensure_real_directory_chain(paths.data_dir, rdir, create=False)
 
         build_dir = rdir / "build"
         if build_dir.exists() or build_dir.is_symlink():
-            purge_entry_no_follow(build_dir)
+            purge_entry_no_follow(build_dir, anchor_root=rdir)
 
         recorded = _read_managed_rime_manifest(rdir)
         legacy_prov = _compute_legacy_provenance_hashes(paths) if recorded is None else None
@@ -466,8 +636,13 @@ def clean_managed_rime_user_entries(paths: KBPaths, remove_manifest: bool = Fals
         invalidate_tree_bytes_cache(rdir)
         if remove_manifest:
             mf = rdir / MANAGED_RIME_MANIFEST_NAME
-            if mf.exists() or mf.is_symlink():
-                purge_entry_no_follow(mf)
+            try:
+                mst = os.lstat(mf)
+                # B1-2: ONLY unlink if it is a regular file (`S_ISREG`), NEVER recursively delete a directory!
+                if _stat.S_ISREG(mst.st_mode):
+                    mf.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
         return {}
 
 
@@ -580,7 +755,8 @@ def download_repo(
 
     paths.repos_dir.mkdir(parents=True, exist_ok=True)
     target_dir = paths.repos_dir / repo_id
-    stage_dir = Path(tempfile.mkdtemp(prefix=f".repo-{repo_id}-", dir=str(paths.repos_dir)))
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".repo-{repo_id}-.pid{os.getpid()}.", dir=str(paths.repos_dir)))
+    register_active_stage_path(stage_dir)
 
     version_ref = "HEAD"
     try:
@@ -774,11 +950,14 @@ def download_repo(
         if target_dir.exists():
             shutil.rmtree(target_dir)
         stage_dir.rename(target_dir)
+        invalidate_tree_bytes_cache(paths.repos_dir)
         ensure_owned_by_target_user(paths.repos_dir, paths.user)
     except Exception:
         if stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)
         raise
+    finally:
+        unregister_active_stage_path(stage_dir)
 
     installed = load_installed_repos(paths)
     installed[repo_id] = {
@@ -905,8 +1084,9 @@ def inject_addons_into_base_dictionary(
     base_dict: str,
     addon_dict_names: list[str],
     allow_write_fn: Callable[[str, Path], bool] | None = None,
+    user: Any = None,
 ) -> bool:
-    """Mount enabled `dict-addon` tables directly into `<base_dict>.dict.yaml` with flattened transitive imports."""
+    """Mount enabled `dict-addon` tables directly into `<base_dict>.dict.yaml` using exclusive non-symlink atomic write."""
     if not addon_dict_names:
         return False
     rel_name = f"{base_dict}.dict.yaml"
@@ -916,13 +1096,7 @@ def inject_addons_into_base_dictionary(
     rendered = _render_injected_base_dictionary_text(rime_user_dir, base_dict, addon_dict_names)
     if rendered is None:
         return False
-    tmp_fp = base_file.parent / f".{base_file.name}.{os.getpid()}.tmp"
-    try:
-        tmp_fp.write_text(rendered, encoding="utf-8")
-        os.replace(tmp_fp, base_file)
-    finally:
-        if tmp_fp.exists():
-            tmp_fp.unlink(missing_ok=True)
+    atomic_write_text_no_follow(base_file, rendered, user=user, anchor_root=rime_user_dir)
     return True
 
 
@@ -944,15 +1118,43 @@ def detect_base_dictionary(schema_yaml_path: Path, default_name: str) -> str:
     return default_name
 
 
-def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
-    """Populate rime-user from active schema-pack + enabled dict-addons while strictly guarding symlinks and preserving unmanaged user files."""
-    import shutil
+def verify_addon_stems_absent_from_workspace(
+    plugin_dir: Path,
+    paths: KBPaths,
+    forbidden_stems: list[str],
+) -> None:
+    """H04 post-assembly verification: ensure removed addon `.dict.yaml` and base `import_tables` references are truly gone!"""
+    if not forbidden_stems:
+        return
+    rdir = paths.rime_user_dir
+    if not rdir.is_dir() or rdir.is_symlink():
+        return
+    for stem in forbidden_stems:
+        dict_fp = rdir / f"{stem}.dict.yaml"
+        if dict_fp.exists() or dict_fp.is_symlink():
+            raise RuntimeError(
+                f"无法移除扩展词表 {stem}.dict.yaml（检测到用户自定义或手工修改冲突，已中止卸载以保护数据）"
+            )
+    st = load_state(paths)
+    active_repo_id = str(st.get("activeRepoId") or "").strip()
+    catalog = {str(r.get("id") or ""): r for r in load_recommended_repos(plugin_dir)}
+    base_default_schema = str((catalog.get(active_repo_id) or {}).get("defaultSchema") or "rime_ice")
+    base_schema_fp = rdir / f"{base_default_schema}.schema.yaml"
+    base_dict = detect_base_dictionary(base_schema_fp, base_default_schema)
+    base_dict_fp = rdir / f"{base_dict}.dict.yaml"
+    if base_dict_fp.is_file() and not base_dict_fp.is_symlink():
+        cur_imports = set(_parse_dict_yaml_imports(base_dict_fp))
+        lingering = [s for s in forbidden_stems if s in cur_imports]
+        if lingering:
+            raise RuntimeError(
+                f"主词典 {base_dict}.dict.yaml 含有用户自定义修改且仍引用 {lingering!r}，无法安全剥离扩展词典"
+            )
 
+
+def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
+    """Populate rime-user from active schema-pack + enabled dict-addons with exclusive O_NOFOLLOW writes & strict user-file protection."""
     with _get_state_mutation_lock():
-        if paths.rime_user_dir.is_symlink():
-            raise ValueError("Unsafe rime-user root: symbolic links are not allowed")
-        if paths.repos_dir.is_symlink():
-            raise ValueError("Unsafe repos root: symbolic links are not allowed")
+        preflight_rime_workspace_safety(paths, check_repos_root=True)
 
         state = load_state(paths)
         catalog = {r["id"]: r for r in load_recommended_repos(plugin_dir)}
@@ -965,9 +1167,7 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
             raise FileNotFoundError(f"方案仓库未安装：{active_repo_id}")
 
         from .shuangpin import (
-            RIME_ALGEBRA_LINES,
             SHUANGPIN_RIME_SCHEMA_IDS,
-            all_workspace_schema_ids,
             normalize_shuangpin_state,
             resolve_effective_rime_schema,
             sync_custom_phrase_double,
@@ -979,13 +1179,9 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
         schema_id = resolve_effective_rime_schema(base_default_schema, state)
         if state.get("activeSchema") != schema_id:
             save_state(paths, {"activeSchema": schema_id})
-        paths.rime_user_dir.mkdir(parents=True, exist_ok=True)
-        if paths.custom_phrase_file.is_symlink():
-            raise ValueError("Unsafe custom_phrase.txt: symbolic links are not allowed")
+        ensure_real_directory_chain(paths.data_dir, paths.rime_user_dir, create=True)
 
-        preserved_phrase = None
-        if paths.custom_phrase_file.is_file():
-            preserved_phrase = paths.custom_phrase_file.read_text(encoding="utf-8")
+        had_user_custom_phrase = paths.custom_phrase_file.is_file()
 
         clean_managed_rime_user_entries(paths, remove_manifest=False)
         managed_hashes: dict[str, str] = {}
@@ -1001,13 +1197,13 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
             dst_fp = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, rel_posix, create_parents=True)
             if not _can_write_managed(rel_posix, dst_fp):
                 return False
-            tmp_fp = dst_fp.parent / f".{dst_fp.name}.{os.getpid()}.tmp"
-            try:
-                tmp_fp.write_text(content, encoding="utf-8")
-                os.replace(tmp_fp, dst_fp)
-            finally:
-                if tmp_fp.exists():
-                    tmp_fp.unlink(missing_ok=True)
+            atomic_write_text_no_follow(
+                dst_fp,
+                content,
+                user=paths.user,
+                anchor_root=paths.rime_user_dir,
+                skip_if_unchanged=True,
+            )
             digest = _sha256_regular_file(dst_fp)
             if digest:
                 managed_hashes[rel_posix] = digest
@@ -1017,28 +1213,35 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
             dst_fp = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, rel_posix, create_parents=True)
             if not _can_write_managed(rel_posix, dst_fp):
                 return False
-            tmp_fp = dst_fp.parent / f".{dst_fp.name}.{os.getpid()}.tmp"
-            try:
-                shutil.copy2(src_fp, tmp_fp, follow_symlinks=False)
-                os.replace(tmp_fp, dst_fp)
-            finally:
-                if tmp_fp.exists():
-                    tmp_fp.unlink(missing_ok=True)
+            atomic_copy_file_no_follow(
+                src_fp,
+                dst_fp,
+                user=paths.user,
+                anchor_root=paths.rime_user_dir,
+            )
             digest = _sha256_regular_file(dst_fp)
             if digest:
                 managed_hashes[rel_posix] = digest
             return True
 
+        seeded_phrase_from_repo = False
         for root_d, dirs, files in os.walk(repo_dir, followlinks=False):
             dirs[:] = [d for d in dirs if not (Path(root_d) / d).is_symlink()]
             rel_dir = Path(root_d).relative_to(repo_dir)
             for fn in files:
                 rel_posix = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
                 if rel_posix == "custom_phrase.txt":
-                    if preserved_phrase is None and not paths.custom_phrase_file.exists():
+                    # B3-2: Never touch or rewrite existing user `custom_phrase.txt`; only seed via O_NOFOLLOW when absent!
+                    if not had_user_custom_phrase and not paths.custom_phrase_file.exists():
                         src_cp = Path(root_d) / fn
                         if not src_cp.is_symlink() and src_cp.is_file():
-                            shutil.copy2(src_cp, paths.custom_phrase_file, follow_symlinks=False)
+                            atomic_copy_file_no_follow(
+                                src_cp,
+                                paths.custom_phrase_file,
+                                user=paths.user,
+                                anchor_root=paths.rime_user_dir,
+                            )
+                            seeded_phrase_from_repo = True
                     continue
                 if not _is_safe_rel_path(rel_posix):
                     continue
@@ -1047,10 +1250,13 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                     continue
                 _copy_managed_file(src_fp, rel_posix)
 
-        if preserved_phrase is not None:
-            paths.custom_phrase_file.write_text(preserved_phrase, encoding="utf-8")
-        elif not paths.custom_phrase_file.is_file():
-            paths.custom_phrase_file.write_text(CUSTOM_PHRASE_HEADER, encoding="utf-8")
+        if not had_user_custom_phrase and not seeded_phrase_from_repo and not paths.custom_phrase_file.exists():
+            atomic_write_text_no_follow(
+                paths.custom_phrase_file,
+                CUSTOM_PHRASE_HEADER,
+                user=paths.user,
+                anchor_root=paths.rime_user_dir,
+            )
 
         addon_dict_names: list[str] = []
         for addon_id in state.get("enabledAddons") or []:
@@ -1087,7 +1293,12 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                     ),
                 )
 
-        if sync_custom_phrase_double(paths, sp_state["scheme"], allow_unmanaged_check=_can_write_managed):
+        if sync_custom_phrase_double(
+            paths,
+            sp_state["scheme"],
+            allow_unmanaged_check=_can_write_managed,
+            update_manifest=False,
+        ):
             cp_double_sha = _sha256_regular_file(paths.rime_user_dir / "custom_phrase_double.txt")
             if cp_double_sha:
                 managed_hashes["custom_phrase_double.txt"] = cp_double_sha
@@ -1100,43 +1311,26 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                 base_dict,
                 addon_dict_names,
                 allow_write_fn=_can_write_managed,
+                user=paths.user,
             ):
                 bd_sha = _sha256_regular_file(paths.rime_user_dir / base_dict_rel)
                 if bd_sha:
                     managed_hashes[base_dict_rel] = bd_sha
 
-        base_patch_lines = [
-            "patch:",
-            "  menu/page_size: 5",
-            f"  translator/prism: {base_default_schema}",
-            f"  translator/dictionary: {base_dict}",
-        ]
-        _write_managed_text(f"{base_default_schema}.custom.yaml", "\n".join(base_patch_lines) + "\n")
+        _write_managed_text(
+            f"{base_default_schema}.custom.yaml",
+            render_base_custom_patch(base_default_schema, base_dict),
+        )
 
         for sp_key, sp_sid in SHUANGPIN_RIME_SCHEMA_IDS.items():
-            alg_lines = RIME_ALGEBRA_LINES.get(sp_key) or RIME_ALGEBRA_LINES["flypy"]
-            alphabet = (
-                "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA;`"
-                if sp_key in ("ms", "sogou")
-                else "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA`"
+            _write_managed_text(
+                f"{sp_sid}.custom.yaml",
+                render_shuangpin_custom_patch(sp_key, sp_sid, base_dict),
             )
-            sp_patch = [
-                "patch:",
-                "  menu/page_size: 5",
-                f"  translator/prism: {sp_sid}",
-                f"  translator/dictionary: {base_dict}",
-                f'  speller/alphabet: "{alphabet}"',
-                '  speller/initials: "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA"',
-                "  speller/algebra:",
-                *(f"    - {rule}" for rule in alg_lines),
-            ]
-            _write_managed_text(f"{sp_sid}.custom.yaml", "\n".join(sp_patch) + "\n")
 
-        all_sids = all_workspace_schema_ids(base_default_schema, schema_id)
-        schema_list_yaml = "\n".join(f"    - schema: {sid}" for sid in all_sids)
         _write_managed_text(
             "default.custom.yaml",
-            f"patch:\n  schema_list:\n{schema_list_yaml}\n  menu/page_size: 5\n",
+            render_default_custom_yaml(base_default_schema, schema_id),
         )
         _write_managed_rime_manifest(paths, managed_hashes)
         invalidate_tree_bytes_cache(paths.rime_user_dir)
@@ -1149,14 +1343,33 @@ def run_rime_deploy_subprocess(plugin_dir: Path, paths: KBPaths, timeout: float 
     if not paths.librime_so.is_file():
         raise RuntimeError("librime.so 运行时未安装，无法执行 Rime 部署编译")
 
-    code = (
-        "import sys; from pathlib import Path; "
-        f"sys.path.insert(0, {str(plugin_dir / 'py_modules')!r}); "
-        "from keyboard_buddy.rime_api import RimeLibrary; "
-        f"ok = RimeLibrary(Path({str(paths.librime_so)!r})).deploy("
-        f"Path({str(paths.shared_data_dir)!r}), Path({str(paths.rime_user_dir)!r})); "
-        "raise SystemExit(0 if ok else 2)"
-    )
+    st_pre = load_state(paths)
+    expected_schema = str(st_pre.get("activeSchema") or "rime_ice").strip() or "rime_ice"
+
+    code = "\n".join([
+        "import sys",
+        "from pathlib import Path",
+        f"sys.path.insert(0, {str(plugin_dir / 'py_modules')!r})",
+        "from keyboard_buddy.rime_api import RimeLibrary",
+        f"shared = Path({str(paths.shared_data_dir)!r})",
+        f"user_d = Path({str(paths.rime_user_dir)!r})",
+        f"lib = RimeLibrary(Path({str(paths.librime_so)!r}))",
+        "ok = lib.deploy(shared, user_d)",
+        "if not ok:",
+        "    raise SystemExit(2)",
+        f"exp = {expected_schema!r}",
+        "lib.initialize(shared, user_d, app_name='rime.keyboard-buddy-verify')",
+        "try:",
+        "    sid = lib.create_session(exp)",
+        "    sel = lib.select_schema(sid, exp)",
+        "    cur = lib.current_schema(sid)",
+        "    lib.destroy_session(sid)",
+        "finally:",
+        "    lib.finalize()",
+        "if not sel or cur != exp:",
+        "    sys.stderr.write(f'Schema verification failed after deploy: expected {exp!r}, got {cur!r}')",
+        "    raise SystemExit(3)",
+    ])
     py_bin = shutil.which("python3") or "/usr/bin/python3"
     res = run_as_target_user([py_bin, "-c", code], paths.user, timeout=timeout)
     if res.returncode != 0:
@@ -1164,8 +1377,12 @@ def run_rime_deploy_subprocess(plugin_dir: Path, paths: KBPaths, timeout: float 
         raise RuntimeError(f"Rime 部署失败：{detail[-400:]}")
     invalidate_tree_bytes_cache(paths.rime_user_dir)
     ensure_owned_by_target_user(paths.rime_user_dir, paths.user)
-    st = load_state(paths)
-    save_state(paths, {"reloadEpoch": int(st.get("reloadEpoch") or 0) + 1, "rimeNeedsRedeploy": False})
+    from .paths import update_state_atomic
+
+    update_state_atomic(
+        paths,
+        lambda cur: {"reloadEpoch": int(cur.get("reloadEpoch") or 0) + 1, "rimeNeedsRedeploy": False},
+    )
 
 
 def remove_repo(plugin_dir: Path, paths: KBPaths, repo_id: str, allow_active_schema: bool = False) -> None:
@@ -1177,12 +1394,14 @@ def remove_repo(plugin_dir: Path, paths: KBPaths, repo_id: str, allow_active_sch
     if not allow_active_schema and state.get("activeRepoId") == safe_id and state.get("enabled"):
         raise ValueError("当前方案正在启用中，请先切换其他方案或关闭增强后再卸载")
 
-    purge_entry_no_follow(target)
-    if not paths.repos_dir.is_symlink() and paths.repos_dir.is_dir():
+    if paths.repos_dir.exists() or paths.repos_dir.is_symlink():
+        if paths.repos_dir.is_symlink():
+            raise ValueError("Unsafe repos root: symbolic links are not allowed")
+        purge_entry_no_follow(target, anchor_root=paths.repos_dir)
         root = paths.repos_dir.resolve()
         for sp in _list_repo_stage_residues(paths.repos_dir, safe_id):
-            if sp.parent.resolve() == root:
-                purge_entry_no_follow(sp)
+            if sp.parent.resolve() == root and is_orphan_stage_dir_safe_to_clean(sp):
+                purge_entry_no_follow(sp, anchor_root=paths.repos_dir)
     invalidate_tree_bytes_cache(paths.repos_dir)
 
     installed = load_installed_repos(paths)

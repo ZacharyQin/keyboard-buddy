@@ -485,6 +485,7 @@ export const zhCn: Record<MessageKey, string> = {
   storageSubReposToggleHide: "收起单独词库列表",
   storageRepoPrimaryRemoveTitleFmt: "卸载主方案词库「{name}」？",
   storageRepoPrimaryRemoveDescFmt: "将删除 repos/{id} 并清理插件受管编译词表，保留其他已下载仓库、custom_phrase.txt 与用户自定义文件。",
+  storageRepoPrimaryInactiveRemoveDescFmt: "将从本地存储删除未激活的主方案仓库 repos/{id}（不影响当前正在使用的方案与工作区文件）。",
   storageRepoPrimaryCascadeBase: "将清空当前主方案选择并同步关闭：替换 Rime 输入引擎、双拼输入、双拼键帽助记（保留其他已下载词库仓库与 librime 运行时）",
   storageRepoAddonRemoveTitleFmt: "卸载扩展词典「{name}」？",
   storageRepoAddonRemoveDescFmt: "将从本地存储删除 repos/{id} 目录。",
@@ -504,4 +505,5 @@ export const zhCn: Record<MessageKey, string> = {
   storageConfirmAllSafeItemTracesFmt: "traces/ 目录下的全部滑行、语音及其他调试文件（{size}）",
   storageBusyActionError: "当前已有另一项安装或卸载任务正在执行，请稍候再试。",
   repoAddonUninstallCascadeFmt: "将同步停用扩展词典「{name}」并重新编译 Rime 词表工作区",
+  repoAddonUninstallOfflineCascadeFmt: "将同步停用扩展词典「{name}」并清理旧编译缓存（当前未安装 librime 运行时，将在重装运行时并启用引擎时自动重编译生效）",
 };

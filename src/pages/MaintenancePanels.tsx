@@ -279,12 +279,10 @@ export function StorageUsagePanel({
   state,
   actionBusy = false,
   runAction,
-  isActionBusy,
 }: {
   state?: PluginState | null;
   actionBusy?: boolean;
   runAction?: (action: () => Promise<PluginState | void>) => Promise<void>;
-  isActionBusy?: () => boolean;
 } = {}) {
   const [usage, setUsage] = useState<StorageUsagePayload | null>(null);
   const [busy, setBusy] = useState(false);
@@ -324,7 +322,6 @@ export function StorageUsagePanel({
 
   const isLiveBusyNow = () =>
     anyBusy ||
-    Boolean(isActionBusy?.()) ||
     kbApp.isActionInFlight() ||
     kbApp.getStore().serverState?.task?.status === "running";
 
@@ -464,9 +461,9 @@ export function StorageUsagePanel({
     const hasRepos = removableRepos.length > 0 || Boolean(state?.deployed);
     if (hasRepos) {
       const combinedBytes =
-        rtUsageBytes + rimeDataUsageBytes > 0
-          ? rtUsageBytes + rimeDataUsageBytes
-          : rimeCorePlan.displayBytes;
+        rimeCorePlan.displayBytes > 0
+          ? rimeCorePlan.displayBytes
+          : rtUsageBytes + rimeDataUsageBytes;
       installedItems.push({
         key: "asset:rime-core",
         target: { kind: "asset", assetId: "rime-core" },
@@ -533,10 +530,13 @@ export function StorageUsagePanel({
         : isRepoResidue
           ? 0
           : repo.estimatedSize || 0;
+    const addonCascadeKey = state?.runtime?.installed
+      ? "repoAddonUninstallCascadeFmt"
+      : "repoAddonUninstallOfflineCascadeFmt";
     const cascades = isSelectedPrimary
       ? computePrimaryRepoUninstallCascadeKeys(state).map((k) => t(k))
-      : !isPrimary && repo.active
-        ? [t("repoAddonUninstallCascadeFmt", { name: repo.name })]
+      : !isPrimary && (repo.active || (state?.enabledAddons || []).includes(repo.id))
+        ? [t(addonCascadeKey, { name: repo.name })]
         : [];
     return {
       key: `repo:${repo.id}`,
@@ -555,7 +555,12 @@ export function StorageUsagePanel({
         ? t("storageRepoPrimaryRemoveTitleFmt", { name: repo.name })
         : t("storageRepoAddonRemoveTitleFmt", { name: repo.name }),
       confirmDesc: isPrimary
-        ? t("storageRepoPrimaryRemoveDescFmt", { id: repo.id })
+        ? t(
+            isSelectedPrimary
+              ? "storageRepoPrimaryRemoveDescFmt"
+              : "storageRepoPrimaryInactiveRemoveDescFmt",
+            { id: repo.id },
+          )
         : t("storageRepoAddonRemoveDescFmt", { id: repo.id }),
       cascadeLines: cascades,
     };
@@ -743,16 +748,10 @@ export function StorageUsagePanel({
             variant="primary"
             disabled={anyBusy}
             onClick={() => {
-              const allItems: string[] = [];
-              if (dlBytes > 0) {
-                allItems.push(t("storageConfirmAllSafeItemCacheFmt", { size: formatBytes(dlBytes) }));
-              }
-              if (traceBytes > 0) {
-                allItems.push(t("storageConfirmAllSafeItemTracesFmt", { size: formatBytes(traceBytes) }));
-              }
-              if (allItems.length === 0 && reclaimable > 0) {
-                allItems.push(t("storageConfirmAllSafeItemCacheFmt", { size: formatBytes(reclaimable) }));
-              }
+              const allItems: string[] = [
+                t("storageConfirmAllSafeItemCacheFmt", { size: formatBytes(dlBytes) }),
+                t("storageConfirmAllSafeItemTracesFmt", { size: formatBytes(traceBytes) }),
+              ];
               confirmDestructive({
                 title: t("storageConfirmAllSafeTitle"),
                 description: t("storageConfirmAllSafeDescFmt", { size: formatBytes(reclaimable) }),

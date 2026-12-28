@@ -35,7 +35,26 @@ fn walk_size_and_files(path: &Path) -> (u64, u64) {
     (bytes, files)
 }
 
+fn is_real_non_symlink_dir(dir: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                Err(format!("Refusing to traverse symlinked storage directory: {}", dir.display()))
+            } else if meta.file_type().is_dir() {
+                Ok(true)
+            } else {
+                Err(format!("Expected directory but found non-directory entry: {}", dir.display()))
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("Failed to inspect {}: {e}", dir.display())),
+    }
+}
+
 fn inspect_cache_split(cache_dir: &Path) -> ((u64, u64), (u64, u64)) {
+    if !matches!(is_real_non_symlink_dir(cache_dir), Ok(true)) {
+        return ((0, 0), (0, 0));
+    }
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return ((0, 0), (0, 0));
     };
@@ -69,7 +88,9 @@ pub fn compute_storage_usage(paths: &KBPaths) -> Value {
 
     let mut swipe_bundle_bytes = 0u64;
     let mut swipe_bundle_files = 0u64;
-    if let Ok(entries) = fs::read_dir(paths.bundles_dir()) {
+    if matches!(is_real_non_symlink_dir(&paths.bundles_dir()), Ok(true))
+        && let Ok(entries) = fs::read_dir(paths.bundles_dir())
+    {
         for entry in entries.flatten() {
             let fname = entry.file_name();
             if fname.to_string_lossy() == "voice-zh-offline" {
@@ -156,45 +177,71 @@ pub fn compute_storage_usage(paths: &KBPaths) -> Value {
     })
 }
 
-fn remove_entry_safely(path: &Path) -> u64 {
+fn remove_entry_safely(path: &Path) -> Result<u64, String> {
     let (bytes, _) = walk_size_and_files(path);
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-            let _ = fs::remove_dir_all(path);
-        } else {
-            let _ = fs::remove_file(path);
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                fs::remove_dir_all(path)
+                    .map_err(|e| format!("Failed to remove directory {}: {e}", path.display()))?;
+            } else {
+                fs::remove_file(path)
+                    .map_err(|e| format!("Failed to remove file {}: {e}", path.display()))?;
+            }
+            Ok(bytes)
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(format!("Failed to inspect {}: {e}", path.display())),
     }
-    bytes
 }
 
 pub fn clear_storage_category(paths: &KBPaths, category: &str) -> Result<Value, String> {
+    if let Ok(dm) = fs::symlink_metadata(&paths.data_dir)
+        && dm.file_type().is_symlink()
+    {
+        return Err(format!(
+            "Refusing to clean inside symlinked data root: {}",
+            paths.data_dir.display()
+        ));
+    }
     let mut freed = 0u64;
     match category {
         "downloadCache" => {
-            if let Ok(entries) = fs::read_dir(paths.cache_dir()) {
-                for entry in entries.flatten() {
+            let cdir = paths.cache_dir();
+            if is_real_non_symlink_dir(&cdir)? {
+                let entries = fs::read_dir(&cdir)
+                    .map_err(|e| format!("Failed to read cache directory {}: {e}", cdir.display()))?;
+                for entry in entries {
+                    let entry = entry.map_err(|e| format!("Failed reading cache entry: {e}"))?;
                     let name = entry.file_name().to_string_lossy().to_string();
                     if is_active_swipe_cache_name(&name) {
                         continue;
                     }
-                    freed = freed.saturating_add(remove_entry_safely(&entry.path()));
+                    freed = freed.saturating_add(remove_entry_safely(&entry.path())?);
                 }
             }
         }
         "devTraces" => {
-            if let Ok(entries) = fs::read_dir(paths.traces_dir()) {
-                for entry in entries.flatten() {
-                    freed = freed.saturating_add(remove_entry_safely(&entry.path()));
+            let tdir = paths.traces_dir();
+            if is_real_non_symlink_dir(&tdir)? {
+                let entries = fs::read_dir(&tdir)
+                    .map_err(|e| format!("Failed to read traces directory {}: {e}", tdir.display()))?;
+                for entry in entries {
+                    let entry = entry.map_err(|e| format!("Failed reading traces entry: {e}"))?;
+                    freed = freed.saturating_add(remove_entry_safely(&entry.path())?);
                 }
             }
         }
         "swipeAssets" | "compiledCaches" => {
-            if let Ok(entries) = fs::read_dir(paths.cache_dir()) {
-                for entry in entries.flatten() {
+            let cdir = paths.cache_dir();
+            if is_real_non_symlink_dir(&cdir)? {
+                let entries = fs::read_dir(&cdir)
+                    .map_err(|e| format!("Failed to read cache directory {}: {e}", cdir.display()))?;
+                for entry in entries {
+                    let entry = entry.map_err(|e| format!("Failed reading cache entry: {e}"))?;
                     let name = entry.file_name().to_string_lossy().to_string();
                     if is_active_swipe_cache_name(&name) {
-                        freed = freed.saturating_add(remove_entry_safely(&entry.path()));
+                        freed = freed.saturating_add(remove_entry_safely(&entry.path())?);
                     }
                 }
             }
@@ -253,6 +300,44 @@ mod tests {
         // Active swipe P-Trie and custom_phrase.txt MUST remain intact!
         assert!(paths.ptrie_cache_file().is_file());
         assert!(paths.custom_phrase_file().is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clear_storage_category_rejects_symlinked_cache_and_traces_roots_without_touching_external_victim() {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!("kb-storage-symlink-test-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&tmp);
+        let data_dir = tmp.join("data");
+        let outside_cache = tmp.join("outside-cache");
+        let outside_traces = tmp.join("outside-traces");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&outside_cache).unwrap();
+        fs::create_dir_all(&outside_traces).unwrap();
+        fs::write(outside_cache.join("precious-archive.tar.gz"), b"keep-cache").unwrap();
+        fs::write(outside_traces.join("precious-trace.jsonl"), b"keep-trace").unwrap();
+
+        symlink(&outside_cache, data_dir.join("cache")).unwrap();
+        symlink(&outside_traces, data_dir.join("traces")).unwrap();
+
+        let paths = KBPaths::resolve(Some(&data_dir));
+        let usage = compute_storage_usage(&paths);
+        assert_eq!(usage["reclaimableBytes"].as_u64().unwrap(), 0);
+
+        assert!(clear_storage_category(&paths, "downloadCache").is_err());
+        assert!(clear_storage_category(&paths, "devTraces").is_err());
+        assert!(clear_storage_category(&paths, "allSafe").is_err());
+        assert!(outside_cache.join("precious-archive.tar.gz").is_file());
+        assert!(outside_traces.join("precious-trace.jsonl").is_file());
+
+        // Dangling symlink inside real traces/ dir is unlinked cleanly without error
+        fs::remove_file(data_dir.join("traces")).unwrap();
+        fs::create_dir_all(data_dir.join("traces")).unwrap();
+        symlink(tmp.join("non-existent-target"), data_dir.join("traces/dangling.wav")).unwrap();
+        let res = clear_storage_category(&paths, "devTraces").unwrap();
+        assert_eq!(res["ok"].as_bool(), Some(true));
+        assert!(fs::symlink_metadata(data_dir.join("traces/dangling.wav")).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

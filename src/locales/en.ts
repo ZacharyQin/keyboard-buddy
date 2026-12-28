@@ -643,6 +643,7 @@ export const en = {
   storageSubReposToggleHide: "Hide Individual Lexicon Repos",
   storageRepoPrimaryRemoveTitleFmt: "Uninstall Primary Schema \"{name}\"?",
   storageRepoPrimaryRemoveDescFmt: "Deletes repos/{id} and cleans plugin-managed workspace tables while keeping other downloaded repositories, custom_phrase.txt, and user-authored files.",
+  storageRepoPrimaryInactiveRemoveDescFmt: "Deletes unselected schema repository repos/{id} from local storage (your active Rime workspace and user files remain untouched).",
   storageRepoPrimaryCascadeBase: "Clears active primary schema selection and synchronously turns off: Replace Rime Input Engine, Shuangpin Input, and Shuangpin Keycap Mnemonics (keeps other downloaded repositories and librime runtime)",
   storageRepoAddonRemoveTitleFmt: "Uninstall Dictionary Add-on \"{name}\"?",
   storageRepoAddonRemoveDescFmt: "Deletes repos/{id} from local storage.",
@@ -662,6 +663,7 @@ export const en = {
   storageConfirmAllSafeItemTracesFmt: "All swipe, voice, and debug files under traces/ ({size})",
   storageBusyActionError: "Another installation or uninstallation task is currently running. Please wait and try again.",
   repoAddonUninstallCascadeFmt: "Synchronously turns off dictionary add-on \"{name}\" and recompiles the Rime workspace",
+  repoAddonUninstallOfflineCascadeFmt: "Synchronously turns off dictionary add-on \"{name}\" and invalidates stale build cache (librime runtime is currently uninstalled; workspace will recompile automatically once runtime is reinstalled)",
 } as const;
 
 export type MessageKey = keyof typeof en;

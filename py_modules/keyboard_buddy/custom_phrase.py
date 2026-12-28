@@ -55,23 +55,19 @@ def list_phrases(paths: KBPaths) -> list[dict[str, Any]]:
 
 
 def save_phrases(paths: KBPaths, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    import os
-    from .paths import _get_state_mutation_lock
+    from .paths import _get_state_mutation_lock, atomic_write_text_no_follow, ensure_real_directory_chain
 
     with _get_state_mutation_lock():
-        if paths.rime_user_dir.is_symlink():
-            raise ValueError("Unsafe rime-user directory: symbolic links are not allowed")
-        paths.rime_user_dir.mkdir(parents=True, exist_ok=True)
-        if paths.custom_phrase_file.is_symlink():
-            raise ValueError("Unsafe custom_phrase.txt: symbolic links are not allowed")
-        tmp_fp = paths.rime_user_dir / f".custom_phrase.txt.{os.getpid()}.tmp"
-        try:
-            tmp_fp.write_text(serialize_custom_phrases(items), encoding="utf-8")
-            os.replace(tmp_fp, paths.custom_phrase_file)
-        finally:
-            if tmp_fp.exists():
-                tmp_fp.unlink(missing_ok=True)
-        ensure_owned_by_target_user(paths.rime_user_dir, paths.user)
+        if paths.data_dir.is_symlink():
+            raise ValueError("Unsafe data_dir: symbolic links are not allowed")
+        ensure_real_directory_chain(paths.data_dir, paths.rime_user_dir, create=True)
+        atomic_write_text_no_follow(
+            paths.custom_phrase_file,
+            serialize_custom_phrases(items),
+            user=paths.user,
+            anchor_root=paths.rime_user_dir,
+            skip_if_unchanged=True,
+        )
         return items
 
 

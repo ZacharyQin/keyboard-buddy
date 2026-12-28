@@ -16,10 +16,14 @@ from .paths import (
     cached_tree_bytes,
     create_ssl_context,
     ensure_owned_by_target_user,
+    ensure_real_directory_chain,
     invalidate_tree_bytes_cache,
+    is_orphan_stage_dir_safe_to_clean,
     load_state,
     purge_entry_no_follow,
+    register_active_stage_path,
     save_state,
+    unregister_active_stage_path,
 )
 
 
@@ -148,7 +152,9 @@ def _list_bundle_stage_residues(bundles_dir: Path, bundle_id: str) -> list[Path]
         with os.scandir(bundles_dir) as it:
             for ent in it:
                 if ent.name.startswith(prefixes):
-                    found.append(Path(ent.path))
+                    cand = Path(ent.path)
+                    if is_orphan_stage_dir_safe_to_clean(cand):
+                        found.append(cand)
     except OSError:
         pass
     return found
@@ -276,7 +282,8 @@ def install_bundle_archive(
 
     bundle_root = paths.bundles_dir
     bundle_root.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{safe_id}.stage-", dir=str(bundle_root)))
+    staging = Path(tempfile.mkdtemp(prefix=f".{safe_id}.stage-.pid{os.getpid()}.", dir=str(bundle_root)))
+    register_active_stage_path(staging)
     backup: Path | None = None
     target = _bundle_path(paths, safe_id)
     try:
@@ -305,6 +312,7 @@ def install_bundle_archive(
             backup.rename(target)
         raise
     finally:
+        unregister_active_stage_path(staging)
         if backup and backup.exists():
             shutil.rmtree(backup, ignore_errors=True)
 
@@ -409,10 +417,12 @@ def remove_bundle(paths: KBPaths, bundle_id: str) -> None:
     root = paths.bundles_dir.resolve()
     if target == root or target.parent != root:
         raise ValueError(f"Unsafe bundle path: {bundle_id!r}")
-    removed_any = purge_entry_no_follow(target)
+    if paths.bundles_dir.is_symlink():
+        raise ValueError("Unsafe bundles root: symbolic links are not allowed")
+    removed_any = purge_entry_no_follow(target, anchor_root=paths.bundles_dir)
     for sp in _list_bundle_stage_residues(paths.bundles_dir, safe_id):
-        if sp.parent.resolve() == root:
-            removed_any = purge_entry_no_follow(sp) or removed_any
+        if sp.parent.resolve() == root and is_orphan_stage_dir_safe_to_clean(sp):
+            removed_any = purge_entry_no_follow(sp, anchor_root=paths.bundles_dir) or removed_any
     invalidate_tree_bytes_cache(paths.bundles_dir)
     if removed_any:
         state = load_state(paths)

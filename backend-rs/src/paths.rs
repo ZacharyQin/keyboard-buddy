@@ -144,38 +144,94 @@ pub fn load_state(paths: &KBPaths) -> Map<String, Value> {
     base
 }
 
+pub fn with_state_flock<T, F: FnOnce() -> Result<T, String>>(paths: &KBPaths, f: F) -> Result<T, String> {
+    use std::os::unix::io::AsRawFd;
+    fs::create_dir_all(&paths.data_dir).map_err(|e| format!("Failed creating data_dir: {e}"))?;
+    let lock_path = paths.data_dir.join(".state.lock");
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err("Refusing to open symlinked .state.lock".to_string());
+    }
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("Failed opening .state.lock: {e}"))?;
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err("Failed acquiring flock on .state.lock".to_string());
+    }
+    let out = f();
+    unsafe {
+        let _ = libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+    }
+    out
+}
+
 pub fn atomic_write_bytes(path: &Path, payload: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     if let Some(parent) = path.parent() {
+        if let Ok(pm) = fs::symlink_metadata(parent)
+            && pm.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing atomic_write_bytes inside symlinked parent directory",
+            ));
+        }
         fs::create_dir_all(parent)?;
     }
-    let pid = unsafe { libc::getpid() };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let tmp = path.with_file_name(format!(
-        ".{}.{}.{}.tmp",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp"),
-        pid,
-        nanos
-    ));
-    let res = (|| -> std::io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.set_permissions(fs::Permissions::from_mode(mode))?;
-        f.write_all(payload)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+    if let Ok(tm) = fs::symlink_metadata(path)
+        && tm.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing atomic_write_bytes onto symlinked target file",
+        ));
     }
-    res
+    let pid = unsafe { libc::getpid() };
+    for attempt in 0..16u32 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_file_name(format!(
+            ".{}.{}.{}.{}.tmp",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp"),
+            pid,
+            nanos,
+            attempt
+        ));
+        let opened = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(mode)
+            .open(&tmp);
+        let mut f = match opened {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let res = (|| -> std::io::Result<()> {
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+            f.write_all(payload)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        return res;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Unable to allocate unique atomic temporary file",
+    ))
 }
 
 pub fn check_modes(paths: &KBPaths) -> (bool, bool) {

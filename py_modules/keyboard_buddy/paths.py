@@ -243,35 +243,203 @@ def ensure_owned_by_target_user(path: Path, user: UserIdentity) -> None:
                     os.chown(fp, user.uid, user.gid)
 
 
-_ATOMIC_SEQ = 0
+def ensure_real_directory_chain(
+    anchor_root: Path,
+    target_dir: Path,
+    create: bool = False,
+) -> Path:
+    """Verify anchor_root and every directory component down to target_dir are real non-symlink directories."""
+    import stat as _stat
 
+    if anchor_root.is_symlink():
+        raise ValueError(f"Unsafe symlinked root directory: {anchor_root}")
+    if anchor_root.exists():
+        st_a = os.lstat(anchor_root)
+        if _stat.S_ISLNK(st_a.st_mode) or not _stat.S_ISDIR(st_a.st_mode):
+            raise ValueError(f"Root path is not a real directory: {anchor_root}")
+    elif create:
+        anchor_root.mkdir(parents=True, exist_ok=True)
 
-def atomic_write_json(path: Path, payload: dict[str, Any], user: UserIdentity | None = None, mode: int = 0o644) -> None:
-    global _ATOMIC_SEQ
-    _ATOMIC_SEQ += 1
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_name = str(path.parent / f".{path.name}.{os.getpid()}.{_ATOMIC_SEQ}.tmp")
-    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-        os.chmod(tmp_name, mode)
-        os.replace(tmp_name, path)
+        rel_parts = target_dir.relative_to(anchor_root).parts
+    except ValueError:
+        if target_dir.is_symlink():
+            raise ValueError(f"Unsafe symlinked directory: {target_dir}")
+        if target_dir.exists():
+            st_t = os.lstat(target_dir)
+            if _stat.S_ISLNK(st_t.st_mode) or not _stat.S_ISDIR(st_t.st_mode):
+                raise ValueError(f"Target path is not a real directory: {target_dir}")
+        elif create:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        return target_dir
+
+    cur = anchor_root
+    resolved_anchor = anchor_root.resolve() if anchor_root.exists() else None
+    for seg in rel_parts:
+        if seg in ("", ".", ".."):
+            raise ValueError(f"Invalid directory segment {seg!r} in {target_dir}")
+        cur = cur / seg
+        if cur.is_symlink():
+            raise ValueError(f"Unsafe symlinked directory component: {cur}")
+        if cur.exists():
+            st_c = os.lstat(cur)
+            if _stat.S_ISLNK(st_c.st_mode) or not _stat.S_ISDIR(st_c.st_mode):
+                raise ValueError(f"Non-directory or symlink component: {cur}")
+            if resolved_anchor is not None:
+                res_c = cur.resolve()
+                if res_c != resolved_anchor and resolved_anchor not in res_c.parents:
+                    raise ValueError(f"Directory escapes root boundary: {cur}")
+        elif create:
+            cur.mkdir(parents=False, exist_ok=True)
+            if resolved_anchor is None and anchor_root.exists():
+                resolved_anchor = anchor_root.resolve()
+    return cur
+
+
+def _chown_fd_or_path_before_replace(fd: int, tmp_path: str, user: UserIdentity | None) -> None:
+    if user is None or os.geteuid() != 0 or user.uid <= 0:
+        return
+    try:
+        os.fchown(fd, user.uid, user.gid)
+    except (AttributeError, OSError):
+        try:
+            os.lchown(tmp_path, user.uid, user.gid)
+        except OSError:
+            pass
+
+
+def atomic_write_bytes_no_follow(
+    path: Path,
+    payload: bytes,
+    user: UserIdentity | None = None,
+    mode: int = 0o644,
+    anchor_root: Path | None = None,
+) -> None:
+    """Exclusive O_CREAT|O_EXCL|O_NOFOLLOW atomic writer with pre-replace ownership & fsync."""
+    import stat as _stat
+
+    parent = path.parent
+    root_chk = anchor_root if anchor_root is not None else parent
+    ensure_real_directory_chain(root_chk, parent, create=True)
+    if user is not None and os.geteuid() == 0 and user.uid > 0:
+        try:
+            os.chown(parent, user.uid, user.gid)
+        except OSError:
+            pass
+
+    try:
+        st_dst = os.lstat(path)
+        if _stat.S_ISLNK(st_dst.st_mode):
+            raise ValueError(f"Refusing to overwrite symlinked file: {path}")
+        if _stat.S_ISDIR(st_dst.st_mode):
+            raise ValueError(f"Refusing to overwrite directory with file: {path}")
+    except FileNotFoundError:
+        pass
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    created_tmp: str | None = None
+    fd = -1
+    for _ in range(16):
+        rnd = os.urandom(8).hex()
+        cand = str(parent / f".{path.name}.{os.getpid()}.{rnd}.tmp")
+        try:
+            fd = os.open(cand, flags, mode)
+            created_tmp = cand
+            break
+        except FileExistsError:
+            continue
+    if created_tmp is None or fd < 0:
+        raise RuntimeError(f"Failed to allocate exclusive temporary file for {path}")
+
+    replaced = False
+    try:
+        try:
+            os.fchmod(fd, mode)
+        except (AttributeError, OSError):
+            os.chmod(created_tmp, mode)
+        _chown_fd_or_path_before_replace(fd, created_tmp, user)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        # Re-verify destination was not swapped into a symlink right before os.replace
+        try:
+            st_pre = os.lstat(path)
+            if _stat.S_ISLNK(st_pre.st_mode) or _stat.S_ISDIR(st_pre.st_mode):
+                raise ValueError(f"Unsafe target detected before atomic replace: {path}")
+        except FileNotFoundError:
+            pass
+        os.replace(created_tmp, path)
+        replaced = True
+        invalidate_tree_bytes_cache(parent)
     finally:
-        if os.path.exists(tmp_name):
+        if fd >= 0:
             try:
-                os.unlink(tmp_name)
+                os.close(fd)
             except OSError:
                 pass
-    if user is not None:
-        ensure_owned_by_target_user(path.parent, user)
+        if not replaced and created_tmp is not None:
+            try:
+                st_tmp = os.lstat(created_tmp)
+                if _stat.S_ISREG(st_tmp.st_mode):
+                    os.unlink(created_tmp)
+            except OSError:
+                pass
+
+
+def atomic_write_text_no_follow(
+    path: Path,
+    content: str,
+    user: UserIdentity | None = None,
+    mode: int = 0o644,
+    anchor_root: Path | None = None,
+    skip_if_unchanged: bool = False,
+) -> bool:
+    """Atomically write UTF-8 text via exclusive non-symlink temp file. Returns True if written."""
+    import stat as _stat
+
+    raw = content.encode("utf-8")
+    if skip_if_unchanged:
+        try:
+            st_cur = os.lstat(path)
+            if _stat.S_ISLNK(st_cur.st_mode):
+                raise ValueError(f"Refusing to access symlinked file: {path}")
+            if _stat.S_ISREG(st_cur.st_mode) and st_cur.st_size == len(raw):
+                if path.read_bytes() == raw:
+                    return False
+        except FileNotFoundError:
+            pass
+    atomic_write_bytes_no_follow(path, raw, user=user, mode=mode, anchor_root=anchor_root)
+    return True
+
+
+def atomic_copy_file_no_follow(
+    src: Path,
+    dst: Path,
+    user: UserIdentity | None = None,
+    anchor_root: Path | None = None,
+) -> None:
+    """Copy a regular non-symlink source file to dst via exclusive O_CREAT|O_EXCL|O_NOFOLLOW temp file."""
+    import stat as _stat
+
+    st_src = os.lstat(src)
+    if _stat.S_ISLNK(st_src.st_mode) or not _stat.S_ISREG(st_src.st_mode):
+        raise ValueError(f"Refusing to copy non-regular or symlinked source file: {src}")
+    mode = _stat.S_IMODE(st_src.st_mode) or 0o644
+    data = src.read_bytes()
+    atomic_write_bytes_no_follow(dst, data, user=user, mode=mode, anchor_root=anchor_root)
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any] | list[Any], user: UserIdentity | None = None, mode: int = 0o644) -> None:
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    atomic_write_bytes_no_follow(path, serialized.encode("utf-8"), user=user, mode=mode)
 
 
 def load_state(paths: KBPaths) -> dict[str, Any]:
     state = dict(DEFAULT_STATE)
     state["enabledBundles"] = list(DEFAULT_STATE["enabledBundles"])
-    if paths.state_file.is_file():
+    if paths.state_file.is_file() and not paths.state_file.is_symlink():
         try:
             raw = json.loads(paths.state_file.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
@@ -282,7 +450,51 @@ def load_state(paths: KBPaths) -> dict[str, Any]:
 
 
 _STATE_MUTATION_LOCK: Any = None
-_TREE_SIZE_CACHE: dict[str, tuple[tuple[int, int, int], int]] = {}
+_TREE_SIZE_CACHE: dict[str, tuple[tuple[int, int, int, int], int]] = {}
+_ACTIVE_STAGE_PATHS: set[str] = set()
+
+
+def register_active_stage_path(stage_path: Path) -> None:
+    _ACTIVE_STAGE_PATHS.add(str(stage_path))
+
+
+def unregister_active_stage_path(stage_path: Path) -> None:
+    _ACTIVE_STAGE_PATHS.discard(str(stage_path))
+
+
+def is_orphan_stage_dir_safe_to_clean(stage_path: Path, min_stale_age_sec: float = 0.0) -> bool:
+    """Verify a staging directory is NOT owned by an active in-process transaction or a live external PID."""
+    import re
+    import time
+
+    s_str = str(stage_path)
+    if s_str in _ACTIVE_STAGE_PATHS:
+        return False
+    name = stage_path.name
+    # Never auto-purge `.removing-*` or `.rime-user-tx-*` recovery backups via generic residue sweeps!
+    if name.startswith((".removing-", ".rime-user-tx-", ".rime-user-failed-")):
+        return False
+    m_pid = re.search(r"\.pid(\d+)\.", name)
+    if m_pid:
+        pid = int(m_pid.group(1))
+        if pid == os.getpid():
+            return False
+        if pid > 1:
+            try:
+                os.kill(pid, 0)
+                return False
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                return False
+    if min_stale_age_sec > 0:
+        try:
+            age = time.time() - os.lstat(stage_path).st_mtime
+            if age < min_stale_age_sec:
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def _get_state_mutation_lock() -> Any:
@@ -294,8 +506,56 @@ def _get_state_mutation_lock() -> Any:
     return _STATE_MUTATION_LOCK
 
 
+class _CrossProcessStateLock:
+    def __init__(self, paths: KBPaths) -> None:
+        self._paths = paths
+        self._rlock = _get_state_mutation_lock()
+        self._fd: int = -1
+
+    def __enter__(self) -> None:
+        import fcntl
+        import stat as _stat
+
+        self._rlock.acquire()
+        try:
+            if not self._paths.data_dir.is_symlink():
+                self._paths.data_dir.mkdir(parents=True, exist_ok=True)
+                lock_fp = self._paths.data_dir / ".state.lock"
+                try:
+                    st = os.lstat(lock_fp)
+                    if _stat.S_ISLNK(st.st_mode):
+                        raise ValueError("Refusing to open symlinked .state.lock")
+                except FileNotFoundError:
+                    pass
+                flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                self._fd = os.open(str(lock_fp), flags, 0o644)
+                fcntl.flock(self._fd, fcntl.LOCK_EX)
+        except Exception:
+            if self._fd >= 0:
+                try:
+                    os.close(self._fd)
+                except OSError:
+                    pass
+                self._fd = -1
+            self._rlock.release()
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        import fcntl
+
+        try:
+            if self._fd >= 0:
+                try:
+                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(self._fd)
+                    self._fd = -1
+        finally:
+            self._rlock.release()
+
+
 def save_state(paths: KBPaths, updates: dict[str, Any]) -> dict[str, Any]:
-    with _get_state_mutation_lock():
+    with _CrossProcessStateLock(paths):
         state = load_state(paths)
         state.update(updates)
         atomic_write_json(paths.state_file, state, paths.user)
@@ -303,7 +563,7 @@ def save_state(paths: KBPaths, updates: dict[str, Any]) -> dict[str, Any]:
 
 
 def update_state_atomic(paths: KBPaths, mutator: Any) -> dict[str, Any]:
-    with _get_state_mutation_lock():
+    with _CrossProcessStateLock(paths):
         state = load_state(paths)
         updates = mutator(dict(state))
         if isinstance(updates, dict) and updates:
@@ -312,17 +572,45 @@ def update_state_atomic(paths: KBPaths, mutator: Any) -> dict[str, Any]:
         return state
 
 
+def replace_state_fields_atomic(
+    paths: KBPaths,
+    present_fields: dict[str, Any],
+    absent_keys: tuple[str, ...] | list[str] = (),
+    bump_reload_epoch: bool = False,
+) -> dict[str, Any]:
+    """Atomically restore/update specific domain keys under cross-process flock while preserving concurrent domains & monotonic reloadEpoch."""
+    with _CrossProcessStateLock(paths):
+        state = load_state(paths)
+        prev_epoch = int(state.get("reloadEpoch") or 0)
+        for k in absent_keys:
+            if k != "reloadEpoch":
+                state.pop(k, None)
+        for k, v in present_fields.items():
+            if k == "reloadEpoch":
+                state["reloadEpoch"] = max(prev_epoch, int(v or 0))
+            else:
+                state[k] = v
+        if bump_reload_epoch:
+            state["reloadEpoch"] = max(prev_epoch, int(state.get("reloadEpoch") or 0)) + 1
+        atomic_write_json(paths.state_file, state, paths.user)
+        return state
+
+
 def invalidate_tree_bytes_cache(prefix: Path | None = None) -> None:
     if prefix is None:
         _TREE_SIZE_CACHE.clear()
         return
     p_str = str(prefix)
-    for k in [key for key in _TREE_SIZE_CACHE if key == p_str or key.startswith(p_str + os.sep)]:
+    for k in [
+        key
+        for key in list(_TREE_SIZE_CACHE.keys())
+        if key == p_str or key.startswith(p_str + os.sep) or p_str.startswith(key + os.sep)
+    ]:
         _TREE_SIZE_CACHE.pop(k, None)
 
 
 def cached_tree_bytes(path: Path) -> int:
-    """O(1) stat-guarded directory size helper safe for 350ms polling hot paths."""
+    """Stat-guarded directory size helper checking root + immediate/nested directory mtimes & top-level files."""
     key = str(path)
     try:
         st = os.lstat(path)
@@ -339,6 +627,28 @@ def cached_tree_bytes(path: Path) -> int:
     if not _stat.S_ISDIR(st.st_mode):
         return 0
 
+    max_mtime_ns = int(st.st_mtime_ns)
+    top_count = 0
+    try:
+        with os.scandir(path) as it:
+            for ent in it:
+                top_count += 1
+                try:
+                    est = ent.stat(follow_symlinks=False)
+                    if int(est.st_mtime_ns) > max_mtime_ns:
+                        max_mtime_ns = int(est.st_mtime_ns)
+                    if _stat.S_ISDIR(est.st_mode):
+                        with os.scandir(ent.path) as sub_it:
+                            for sub_ent in sub_it:
+                                top_count += 1
+                                sst = sub_ent.stat(follow_symlinks=False)
+                                if int(sst.st_mtime_ns) > max_mtime_ns:
+                                    max_mtime_ns = int(sst.st_mtime_ns)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
     receipt_ns = 0
     for marker in (".installed.json", ".kb-managed-files.json"):
         try:
@@ -347,7 +657,8 @@ def cached_tree_bytes(path: Path) -> int:
                 receipt_ns = max(receipt_ns, int(mst.st_mtime_ns))
         except OSError:
             pass
-    stamp = (int(st.st_ino), int(st.st_mtime_ns), receipt_ns)
+
+    stamp = (int(st.st_ino), max_mtime_ns, top_count, receipt_ns)
     hit = _TREE_SIZE_CACHE.get(key)
     if hit is not None and hit[0] == stamp:
         return hit[1]
@@ -374,10 +685,21 @@ def cached_tree_bytes(path: Path) -> int:
     return total
 
 
-def purge_entry_no_follow(target: Path) -> bool:
-    """Safely remove a file, symlink (including broken symlink), or directory without ever following a top-level symlink."""
+def purge_entry_no_follow(target: Path, anchor_root: Path | None = None) -> bool:
+    """Safely remove a file, symlink (including broken symlink), or directory after verifying ancestor chain has ZERO symlinks."""
     import shutil
     import stat as _stat
+
+    if anchor_root is not None:
+        if target == anchor_root:
+            if anchor_root.is_symlink():
+                anchor_root.unlink(missing_ok=True)
+                invalidate_tree_bytes_cache(anchor_root)
+                return True
+        else:
+            ensure_real_directory_chain(anchor_root, target.parent, create=False)
+    elif target.parent.is_symlink():
+        raise ValueError(f"Refusing to delete inside symlinked parent directory: {target.parent}")
 
     try:
         st = os.lstat(target)

@@ -16,7 +16,7 @@ from .cdn_fetch import (
     fetch_verified_asset,
     sha256_file,
 )
-from .paths import KBPaths, atomic_write_json, cached_tree_bytes, ensure_owned_by_target_user, invalidate_tree_bytes_cache, load_state, purge_entry_no_follow, save_state
+from .paths import KBPaths, atomic_write_json, cached_tree_bytes, ensure_owned_by_target_user, ensure_real_directory_chain, invalidate_tree_bytes_cache, is_orphan_stage_dir_safe_to_clean, load_state, purge_entry_no_follow, register_active_stage_path, save_state, unregister_active_stage_path
 
 
 def current_arch_key() -> str:
@@ -39,7 +39,9 @@ def _list_runtime_stage_residues(data_dir: Path) -> list[Path]:
         with os.scandir(data_dir) as it:
             for ent in it:
                 if ent.name.startswith((".runtime-stage-", ".runtime-old-")):
-                    found.append(Path(ent.path))
+                    cand = Path(ent.path)
+                    if is_orphan_stage_dir_safe_to_clean(cand):
+                        found.append(cand)
     except OSError:
         pass
     return found
@@ -139,7 +141,8 @@ def install_runtime_archive(
         )
 
     paths.data_dir.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".runtime-stage-", dir=str(paths.data_dir)))
+    staging = Path(tempfile.mkdtemp(prefix=f".runtime-stage-.pid{os.getpid()}.", dir=str(paths.data_dir)))
+    register_active_stage_path(staging)
     backup: Path | None = None
     try:
         extract_tar_any(archive_path, staging)
@@ -169,6 +172,7 @@ def install_runtime_archive(
             backup.rename(paths.runtime_dir)
         raise
     finally:
+        unregister_active_stage_path(staging)
         if backup and backup.exists():
             shutil.rmtree(backup, ignore_errors=True)
 
@@ -236,23 +240,27 @@ def download_and_install_runtime(
 
 
 def remove_runtime(paths: KBPaths) -> None:
-    purge_entry_no_follow(paths.runtime_dir)
+    if paths.data_dir.is_symlink():
+        raise ValueError("Unsafe data_dir: symbolic links are not allowed")
+    purge_entry_no_follow(paths.runtime_dir, anchor_root=paths.data_dir)
     for sp in _list_runtime_stage_residues(paths.data_dir):
-        purge_entry_no_follow(sp)
+        if is_orphan_stage_dir_safe_to_clean(sp):
+            purge_entry_no_follow(sp, anchor_root=paths.data_dir)
     invalidate_tree_bytes_cache(paths.data_dir)
 
 
 def remove_rime_core_and_repos(paths: KBPaths) -> None:
     """Uninstall librime runtime, installed Rime repositories, and verified plugin-managed rime-user files while preserving all user files."""
-    from .repos import clean_managed_rime_user_entries
+    from .repos import clean_managed_rime_user_entries, preflight_rime_workspace_safety
 
+    preflight_rime_workspace_safety(paths, check_repos_root=True)
     # CRITICAL ORDER: clean rime-user BEFORE deleting repos/ so pre-manifest legacy workspaces
     # can still verify exact byte-for-byte SHA-256 provenance against repos/ files!
     clean_managed_rime_user_entries(paths, remove_manifest=True)
 
     remove_runtime(paths)
-    purge_entry_no_follow(paths.repos_dir)
-    purge_entry_no_follow(paths.repos_state_file)
+    purge_entry_no_follow(paths.repos_dir, anchor_root=paths.data_dir)
+    purge_entry_no_follow(paths.repos_state_file, anchor_root=paths.data_dir)
     invalidate_tree_bytes_cache(paths.data_dir)
 
     if paths.cache_dir.is_dir() and not paths.cache_dir.is_symlink():
@@ -264,4 +272,4 @@ def remove_rime_core_and_repos(paths: KBPaths) -> None:
                 or (name.startswith("pinyin-swipe-skeletons-") and name.endswith(".json"))
                 or name == "pinyin-swipe-lexicon.json"
             ):
-                purge_entry_no_follow(entry)
+                purge_entry_no_follow(entry, anchor_root=paths.cache_dir)

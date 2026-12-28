@@ -222,6 +222,7 @@ def reconcile_ibus_deployment(
         return remove_dropin(paths, restart_service=True)
     return {
         "daemonReloaded": True,
+        "restartAttempted": False,
         "serviceRestarted": False,
         "dropinInstalled": False,
         "error": "",
@@ -253,6 +254,7 @@ def reload_and_maybe_restart(paths: KBPaths, restart_service: bool = True) -> di
             run_as_target_user(["ibus", "engine", prev_engine], paths.user, timeout=3.0)
     return {
         "daemonReloaded": dr.returncode == 0,
+        "restartAttempted": bool(restart_service),
         "serviceRestarted": restarted,
         "dropinInstalled": paths.systemd_dropin_file.is_file(),
         "error": err,
@@ -298,6 +300,7 @@ async def async_reload_and_maybe_restart(paths: KBPaths, restart_service: bool =
             await async_run_as_target_user(["ibus", "engine", prev_engine], paths.user, timeout=3.0)
     return {
         "daemonReloaded": rc_dr == 0,
+        "restartAttempted": bool(restart_service),
         "serviceRestarted": restarted,
         "dropinInstalled": paths.systemd_dropin_file.is_file(),
         "error": err,
@@ -330,6 +333,7 @@ async def async_reconcile_ibus_deployment(
         if not should_restart:
             return {
                 "daemonReloaded": True,
+                "restartAttempted": False,
                 "serviceRestarted": False,
                 "dropinInstalled": True,
                 "error": "",
@@ -349,6 +353,7 @@ async def async_reconcile_ibus_deployment(
 
     return {
         "daemonReloaded": True,
+        "restartAttempted": False,
         "serviceRestarted": False,
         "dropinInstalled": False,
         "error": "",

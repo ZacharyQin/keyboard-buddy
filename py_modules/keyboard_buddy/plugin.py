@@ -73,6 +73,7 @@ class Plugin:
             "enabledAddons": st.get("enabledAddons") or [],
             "cdnBaseUrl": rt["cdnBaseUrl"],
             "mirrorPrefix": str(st.get("mirrorPrefix") or "").strip(),
+            "reloadEpoch": int(st.get("reloadEpoch") or 0),
             "deployed": deployed,
             "runtime": rt,
             "ibus": ibus_st,

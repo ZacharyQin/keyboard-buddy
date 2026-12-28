@@ -349,85 +349,101 @@ def _collect_upstream_demo_phrase_pairs(paths: KBPaths) -> set[tuple[str, str]]:
     return pairs
 
 
-def sync_custom_phrase_double(paths: KBPaths, scheme: str, allow_unmanaged_check: Any = None) -> bool:
-    """Project user-saved custom_phrase.txt entries into custom_phrase_double.txt without upstream full-Pinyin shortcut collisions.
-
-    Returns True if custom_phrase_double.txt was written by Keyboard Buddy, or False if skipped because an unmanaged user file exists.
-    """
-    import os
+def render_custom_phrase_double_text(paths: KBPaths, scheme: str) -> str:
+    """Pure deterministic renderer for `custom_phrase_double.txt` shared by live sync & legacy SHA-256 provenance."""
     from .custom_phrase import HEADER as CUSTOM_PHRASE_HEADER
-    from .paths import _get_state_mutation_lock, ensure_owned_by_target_user
+
+    double_hdr = CUSTOM_PHRASE_HEADER.replace("custom_phrase.txt", "custom_phrase_double.txt")
+    if not paths.custom_phrase_file.is_file() or paths.custom_phrase_file.is_symlink():
+        return double_hdr
+
+    upstream_demos = _collect_upstream_demo_phrase_pairs(paths)
+    try:
+        src_lines = paths.custom_phrase_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return double_hdr
+
+    out_lines: list[str] = [double_hdr.rstrip("\n")]
+    seen_pairs: set[tuple[str, str]] = set()
+    in_yaml_frontmatter = False
+    for raw in src_lines:
+        stripped = raw.strip()
+        if stripped == "---" and len(out_lines) <= 1:
+            in_yaml_frontmatter = True
+            continue
+        if in_yaml_frontmatter:
+            if stripped == "...":
+                in_yaml_frontmatter = False
+            continue
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = raw.split("\t")
+        if len(parts) < 2:
+            continue
+        word, code = parts[0].strip(), parts[1].strip().lower()
+        weight = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else ""
+        if not word or not code or (word, code) in upstream_demos:
+            continue
+
+        syls = _segment_full_pinyin(code)
+        if syls:
+            sp_codes_std = [syllable_to_shuangpin(sy, scheme, False) for sy in syls]
+            if all(sp_codes_std):
+                proj_std = "".join(c for c in sp_codes_std if c)
+                if proj_std and (word, proj_std) not in seen_pairs:
+                    seen_pairs.add((word, proj_std))
+                    out_lines.append(f"{word}\t{proj_std}\t{weight}".rstrip("\t"))
+        else:
+            if (word, code) not in seen_pairs:
+                seen_pairs.add((word, code))
+                out_lines.append(f"{word}\t{code}\t{weight}".rstrip("\t"))
+
+    return "\n".join(out_lines) + "\n"
+
+
+def sync_custom_phrase_double(
+    paths: KBPaths,
+    scheme: str,
+    allow_unmanaged_check: Any = None,
+    update_manifest: bool = True,
+) -> bool:
+    """Project user-saved custom_phrase.txt into custom_phrase_double.txt while enforcing SHA-256 ownership across ALL callers.
+
+    - Never overwrites a user-authored or user-modified `custom_phrase_double.txt`.
+    - Uses exclusive O_CREAT|O_EXCL|O_NOFOLLOW atomic writing.
+    - Refreshes `.kb-managed-files.json` SHA-256 whenever updated outside full workspace assembly.
+    """
+    from .paths import _get_state_mutation_lock, atomic_write_text_no_follow, ensure_real_directory_chain
+    from .repos import is_managed_rime_user_file, record_managed_rime_user_file
 
     with _get_state_mutation_lock():
-        if paths.rime_user_dir.is_symlink():
-            raise ValueError("Unsafe rime-user directory: symbolic links are not allowed")
-        paths.rime_user_dir.mkdir(parents=True, exist_ok=True)
+        if paths.data_dir.is_symlink():
+            raise ValueError("Unsafe data_dir: symbolic links are not allowed")
+        ensure_real_directory_chain(paths.data_dir, paths.rime_user_dir, create=True)
         dst = paths.rime_user_dir / "custom_phrase_double.txt"
         if dst.is_symlink():
             raise ValueError("Unsafe custom_phrase_double.txt: symbolic links are not allowed")
-        if callable(allow_unmanaged_check) and not allow_unmanaged_check("custom_phrase_double.txt", dst):
-            return False
-        double_hdr = CUSTOM_PHRASE_HEADER.replace("custom_phrase.txt", "custom_phrase_double.txt")
-        if not paths.custom_phrase_file.is_file() or paths.custom_phrase_file.is_symlink():
-            tmp_dst = paths.rime_user_dir / f".custom_phrase_double.txt.{os.getpid()}.tmp"
-            try:
-                tmp_dst.write_text(double_hdr, encoding="utf-8")
-                os.replace(tmp_dst, dst)
-            finally:
-                if tmp_dst.exists():
-                    tmp_dst.unlink(missing_ok=True)
-            ensure_owned_by_target_user(dst, paths.user)
-            return True
+        if dst.exists():
+            if dst.is_dir():
+                raise ValueError("Expected file for custom_phrase_double.txt, found directory")
+            if callable(allow_unmanaged_check):
+                if not allow_unmanaged_check("custom_phrase_double.txt", dst):
+                    return False
+            elif not is_managed_rime_user_file(paths, "custom_phrase_double.txt"):
+                return False
 
-
-        upstream_demos = _collect_upstream_demo_phrase_pairs(paths)
-        src_lines = paths.custom_phrase_file.read_text(encoding="utf-8", errors="replace").splitlines()
-        out_lines: list[str] = [double_hdr.rstrip("\n")]
-        seen_pairs: set[tuple[str, str]] = set()
-        in_yaml_frontmatter = False
-        for raw in src_lines:
-            stripped = raw.strip()
-            if stripped == "---" and len(out_lines) <= 1:
-                in_yaml_frontmatter = True
-                continue
-            if in_yaml_frontmatter:
-                if stripped == "...":
-                    in_yaml_frontmatter = False
-                continue
-            if not stripped or stripped.startswith("#"):
-                continue
-            parts = raw.split("\t")
-            if len(parts) < 2:
-                continue
-            word, code = parts[0].strip(), parts[1].strip().lower()
-            weight = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else ""
-            if not word or not code:
-                continue
-            if (word, code) in upstream_demos:
-                continue
-
-            syls = _segment_full_pinyin(code)
-            if syls:
-                sp_codes_std = [syllable_to_shuangpin(sy, scheme, False) for sy in syls]
-                if all(sp_codes_std):
-                    proj_std = "".join(c for c in sp_codes_std if c)
-                    if proj_std and (word, proj_std) not in seen_pairs:
-                        seen_pairs.add((word, proj_std))
-                        out_lines.append(f"{word}\t{proj_std}\t{weight}".rstrip("\t"))
-            else:
-                if (word, code) not in seen_pairs:
-                    seen_pairs.add((word, code))
-                    out_lines.append(f"{word}\t{code}\t{weight}".rstrip("\t"))
-
-        tmp_dst = paths.rime_user_dir / f".custom_phrase_double.txt.{os.getpid()}.tmp"
-        try:
-            tmp_dst.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-            os.replace(tmp_dst, dst)
-        finally:
-            if tmp_dst.exists():
-                tmp_dst.unlink(missing_ok=True)
-        ensure_owned_by_target_user(dst, paths.user)
+        rendered = render_custom_phrase_double_text(paths, scheme)
+        atomic_write_text_no_follow(
+            dst,
+            rendered,
+            user=paths.user,
+            anchor_root=paths.rime_user_dir,
+            skip_if_unchanged=True,
+        )
+        if update_manifest:
+            record_managed_rime_user_file(paths, "custom_phrase_double.txt")
         return True
+
 
 def synthesize_fallback_shuangpin_schema(
     base_schema_yaml: str,

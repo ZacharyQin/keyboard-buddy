@@ -19,6 +19,7 @@ import type {
   LanInputSessionState,
   VoiceStateEvent,
 } from "../types.ts";
+import { t } from "../i18n.ts";
 import { formatKbError, KbRpcError } from "./errors.ts";
 import {
   KbEvents,
@@ -335,6 +336,8 @@ export function createKeyboardBuddyApp(
     const entries = Object.entries(snap);
     if (entries.length === 0) return;
 
+    // Bump mutationEpoch so any get_state poll launched before this appearance write is invalidated!
+    mutationEpoch += 1;
     const epochAtFlushStart = mutationEpoch;
     const sentVersions = new Map<string, number>();
     for (const [k] of entries) {
@@ -346,8 +349,20 @@ export function createKeyboardBuddyApp(
       .setAppearanceConfig(snap)
       .pipe(Effect.catch(() => Effect.succeed<PluginState | null>(null)));
 
+    if (savedState) {
+      mutationEpoch += 1;
+    }
+
     updateStore((prev) => {
       const remaining: Record<string, unknown> = {};
+      const committedKeys: string[] = [];
+      for (const [k] of entries) {
+        const curVer = keyVersions.get(k) ?? 0;
+        const flushedVer = sentVersions.get(k) ?? 0;
+        if (curVer <= flushedVer) {
+          committedKeys.push(k);
+        }
+      }
       for (const [k, v] of Object.entries(prev.pendingAppearancePatch)) {
         const curVer = keyVersions.get(k) ?? 0;
         const flushedVer = sentVersions.get(k);
@@ -356,26 +371,31 @@ export function createKeyboardBuddyApp(
         }
       }
       const nextPatch = remaining as Partial<AppearanceConfig>;
-      // Field-scoped merge: if another action mutated non-appearance domains (e.g. uninstalling Rime/voice/wallpaper)
-      // while setAppearanceConfig was in flight, NEVER overwrite prev.serverState with a stale full snapshot!
       let baseServer = prev.serverState;
       if (savedState) {
-        if (!prev.serverState || mutationEpoch === epochAtFlushStart) {
-          baseServer = savedState;
+        if (!prev.serverState) {
+          // Only adopt initial full snapshot if circuit breaker is NOT open and no intervening mutation invalidated it
+          if (!rpcCircuitOpen && mutationEpoch === epochAtFlushStart + 1) {
+            baseServer = savedState;
+          }
         } else if (savedState.appearance && prev.serverState.appearance) {
+          // Strictly merge ONLY the exact appearance keys flushed in this call (preserving live wallpapers & other domains!)
           const savedApp = savedState.appearance;
-          const liveWallpapers = prev.serverState.appearance.wallpapers;
-          const liveWpId = prev.serverState.appearance.wallpaperId;
-          const wpStillValid =
-            !savedApp.wallpaperId ||
-            liveWallpapers.some((w) => w.id === savedApp.wallpaperId);
+          const liveApp = prev.serverState.appearance;
+          const mergedApp: Record<string, unknown> = { ...liveApp };
+          for (const k of committedKeys) {
+            if (k === "wallpaperId") {
+              const candWp = savedApp.wallpaperId;
+              const valid = !candWp || liveApp.wallpapers.some((w) => w.id === candWp);
+              if (valid) mergedApp.wallpaperId = candWp;
+            } else if (k in savedApp) {
+              mergedApp[k] = (savedApp as unknown as Record<string, unknown>)[k];
+            }
+          }
           baseServer = {
             ...prev.serverState,
-            appearance: {
-              ...savedApp,
-              wallpapers: liveWallpapers,
-              wallpaperId: wpStillValid ? savedApp.wallpaperId : liveWpId,
-            },
+            reloadEpoch: Math.max(prev.serverState.reloadEpoch ?? 0, savedState.reloadEpoch ?? 0),
+            appearance: mergedApp as unknown as typeof liveApp,
           };
         }
       }
@@ -443,7 +463,13 @@ export function createKeyboardBuddyApp(
   const runAction = async <A>(
     action: () => Promise<A> | Effect.Effect<A, KbRpcError, KbRpc>,
   ): Promise<A | undefined> => {
-    if (disposed || actionInFlight) return undefined;
+    if (disposed) return undefined;
+    const curSnap = SubscriptionRef.getUnsafe(storeRef);
+    if (actionInFlight || curSnap.busy || curSnap.serverState?.task?.status === "running") {
+      hasStickyActionError = true;
+      updateStore((prev) => ({ ...prev, error: t("storageBusyActionError") }));
+      return undefined;
+    }
     actionInFlight = true;
     hasStickyActionError = false;
     mutationEpoch += 1;
@@ -753,19 +779,65 @@ export function createKeyboardBuddyApp(
 
   const ingestServerState = (nextState: PluginState): void => {
     if (disposed || !nextState) return;
-    hasStickyActionError = false;
+    const prevSnap = SubscriptionRef.getUnsafe(storeRef);
+    const prevServer = prevSnap.serverState;
+    if (
+      prevServer &&
+      typeof prevServer.reloadEpoch === "number" &&
+      typeof nextState.reloadEpoch === "number" &&
+      nextState.reloadEpoch < prevServer.reloadEpoch
+    ) {
+      // Stale LAN config snapshot generated before a newer mutation committed: drop!
+      return;
+    }
     mutationEpoch += 1;
-    runtime.runSync(FiberHandle.clear(appearanceDebounceHandle));
-    keyVersions = new Map();
     updateStore(
-      (prev) => ({
-        ...prev,
-        serverState: nextState,
-        pendingAppearancePatch: {},
-        effectiveState: nextState,
-        loading: false,
-        error: "",
-      }),
+      (prev) => {
+        if (!prev.serverState) {
+          return {
+            ...prev,
+            serverState: nextState,
+            effectiveState: mergeEffectiveState(nextState, prev.pendingAppearancePatch),
+            loading: false,
+            error: hasStickyActionError ? prev.error : "",
+          };
+        }
+        const cur = prev.serverState;
+        const nextApp = nextState.appearance && cur.appearance
+          ? {
+              ...cur.appearance,
+              ...nextState.appearance,
+              wallpapers: cur.appearance.wallpapers,
+              wallpaperId:
+                !nextState.appearance.wallpaperId ||
+                cur.appearance.wallpapers.some((w) => w.id === nextState.appearance!.wallpaperId)
+                  ? nextState.appearance.wallpaperId
+                  : cur.appearance.wallpaperId,
+            }
+          : cur.appearance;
+        const nextSwipe = nextState.swipe && cur.swipe
+          ? { ...cur.swipe, enabled: nextState.swipe.enabled }
+          : cur.swipe;
+        const nextVoice = nextState.voice && cur.voice
+          ? { ...cur.voice, enabled: nextState.voice.enabled }
+          : cur.voice;
+        const nextCursor = nextState.cursor ?? cur.cursor;
+        const mergedServer: PluginState = {
+          ...cur,
+          reloadEpoch: Math.max(cur.reloadEpoch ?? 0, nextState.reloadEpoch ?? 0),
+          appearance: nextApp,
+          swipe: nextSwipe,
+          voice: nextVoice,
+          cursor: nextCursor,
+        };
+        return {
+          ...prev,
+          serverState: mergedServer,
+          effectiveState: mergeEffectiveState(mergedServer, prev.pendingAppearancePatch),
+          loading: false,
+          error: hasStickyActionError ? prev.error : "",
+        };
+      },
       true,
     );
   };
