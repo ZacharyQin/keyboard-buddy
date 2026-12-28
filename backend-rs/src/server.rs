@@ -1,4 +1,5 @@
-use crate::diagnostics::DiagnosticShareManager;
+use std::time::Instant;
+use crate::diagnostics::{DaemonLiveSnapshot, DiagnosticShareManager};
 use crate::engine_state::{EnglishEngineInstance, PinyinEngineInstance, UiAction};
 use crate::updater::{LoopbackHandoffServer, start_loopback_handoff};
 use crate::lan_input::{LanInputEngine, LanInputWorkerEvent};
@@ -7,7 +8,7 @@ use crate::ibus_dbus::{
     IBUS_FACTORY_IFACE, IBUS_FACTORY_PATH, IBUS_SERVICE_IFACE, build_ui_signal, connect_ibus_channel,
     extract_content_type_tuple, resolve_ibus_address,
 };
-use crate::paths::{KBPaths, VERSION, load_state};
+use crate::paths::{KBPaths, PROTOCOL_VERSION, VERSION, current_binary_identity, load_state};
 use crate::rime_ffi::{
     RimeLibrary, RimeSessionId, merge_bilingual_pinyin_candidates, rerank_pinyin_paths_with_rime,
 };
@@ -28,6 +29,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,7 +51,7 @@ pub struct CoreDaemon {
     pub trigger: NeptuneTriggerMonitor,
     pub voice: VoiceEngine,
     pub lan_input: LanInputEngine,
-    pub diag_share: DiagnosticShareManager,
+    pub diag_share: Arc<DiagnosticShareManager>,
     updater_handoff: Option<LoopbackHandoffServer>,
     pinyin_engines: Vec<PinyinEngineInstance>,
     english_engines: Vec<EnglishEngineInstance>,
@@ -111,7 +113,7 @@ impl CoreDaemon {
             trigger: NeptuneTriggerMonitor::new(soft_pull),
             voice: VoiceEngine::new(),
             lan_input: LanInputEngine::new(),
-            diag_share: DiagnosticShareManager::new(),
+            diag_share: Arc::new(DiagnosticShareManager::new()),
             updater_handoff: None,
             pinyin_engines: Vec::new(),
             english_engines: Vec::new(),
@@ -176,6 +178,38 @@ impl CoreDaemon {
         let chan = connect_ibus_channel(&addr, claim_bus_name)?;
         self.dbus_chan = Some(chan);
         Ok(())
+    }
+
+    /// Zero-I/O, zero-syscall in-memory snapshot for diagnostic collection without ever
+    /// self-connecting to `ibus.sock` or blocking the input event loop.
+    pub fn capture_live_snapshot(&self) -> DaemonLiveSnapshot {
+        let focused_str = match self.focused {
+            FocusedKind::Pinyin(id) if self.pinyin_engines.iter().any(|e| e.id == id) => "pinyin",
+            FocusedKind::English(id) if self.english_engines.iter().any(|e| e.id == id) => "en",
+            _ => "none",
+        };
+        let py_idx = self.active_pinyin_idx();
+        let py_enabled = py_idx.map(|i| self.pinyin_engines[i].enabled_flag).unwrap_or(false);
+        let schema = py_idx
+            .map(|i| self.pinyin_engines[i].schema_id.clone())
+            .unwrap_or_else(|| self.active_schema.clone());
+        let (bin_size, bin_fp) = current_binary_identity();
+        DaemonLiveSnapshot {
+            reachable: true,
+            source: "in_process",
+            version: VERSION.to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            binary_size: bin_size,
+            build_fingerprint: bin_fp.to_string(),
+            ibus_mode: self.ibus_mode,
+            ibus_connected: self.dbus_chan.is_some(),
+            enabled: py_enabled || !self.english_engines.is_empty(),
+            schema,
+            focused_engine: focused_str.to_string(),
+            english_engine_active: !self.english_engines.is_empty(),
+            encoder: self.swipe.encoder_name_in_memory().to_string(),
+            trigger_open: self.trigger.is_open(),
+        }
     }
 
     fn emit_ui_actions(&self, engine_path: &str, actions: &[UiAction]) {
@@ -865,30 +899,29 @@ impl CoreDaemon {
 
         match action {
             "ping" => {
-                if let Some(idx) = self.active_pinyin_idx() {
-                    let mut acts = Vec::new();
-                    self.pinyin_engines[idx].sync_state_if_changed(
-                        &self.paths,
-                        &mut self.rime,
-                        &mut self.probe_sid,
-                        &mut acts,
-                    );
-                }
+                // M-02: Pure in-memory handshake snapshot (0 disk reads, 0 state reloads, 0 dlopen)
                 let focused_str = match self.focused {
                     FocusedKind::Pinyin(id) if self.pinyin_engines.iter().any(|e| e.id == id) => "pinyin",
                     FocusedKind::English(id) if self.english_engines.iter().any(|e| e.id == id) => "en",
                     _ => "none",
                 };
                 let py_idx = self.active_pinyin_idx();
-                let py_enabled = py_idx.map(|i| self.pinyin_engines[i].enabled_flag).unwrap_or(false);
+                let py_enabled = py_idx
+                    .map(|i| self.pinyin_engines[i].enabled_flag)
+                    .unwrap_or(!self.pinyin_engines.is_empty());
                 let schema = py_idx
                     .map(|i| self.pinyin_engines[i].schema_id.clone())
                     .unwrap_or_else(|| self.active_schema.clone());
-                let enc = self.swipe.encoder_name(&self.paths);
+                let enc = self.swipe.encoder_name_in_memory();
+                let (bin_size, bin_fp) = current_binary_identity();
                 json!({
                     "ok": true,
                     "backend": "rust",
                     "version": VERSION,
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "binarySize": bin_size,
+                    "buildFingerprint": bin_fp,
+                    "ibusMode": self.ibus_mode,
                     "ibusConnected": self.dbus_chan.is_some(),
                     "enabled": py_enabled || !self.english_engines.is_empty(),
                     "schema": schema,
@@ -896,6 +929,7 @@ impl CoreDaemon {
                     "hasFocusedEngine": focused_str != "none",
                     "englishEngineActive": !self.english_engines.is_empty(),
                     "encoder": enc,
+                    "triggerOpen": self.trigger.is_open(),
                 })
             }
 
@@ -1616,10 +1650,25 @@ impl CoreDaemon {
                     .and_then(Value::as_array)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                self.diag_share.start(&self.paths, &plugin_dir, fe, locale, local_only, ttl)
+                let fe_probe = req.get("frontendProbe");
+                let snap = self.capture_live_snapshot();
+                self.diag_share.start_with_context(
+                    &self.paths,
+                    &plugin_dir,
+                    fe,
+                    fe_probe,
+                    Some(&snap),
+                    locale,
+                    local_only,
+                    ttl,
+                )
             }
 
-            "diag_share_stop" => self.diag_share.stop(),
+            "diag_share_stop" => {
+                let target_sid = req.get("sessionId").and_then(Value::as_u64);
+                let target_tok = req.get("clientToken").and_then(Value::as_str);
+                self.diag_share.stop_session(target_sid, target_tok)
+            }
 
             "diag_share_status" => self.diag_share.status(),
 
@@ -1630,6 +1679,8 @@ impl CoreDaemon {
                 let version = req.get("version").and_then(Value::as_str).unwrap_or("");
                 let size = req.get("size").and_then(Value::as_u64).unwrap_or(0);
                 let source = req.get("source").and_then(Value::as_str).unwrap_or("");
+                let local_zip_display = req.get("localZipDisplayPath").and_then(Value::as_str).unwrap_or("");
+                let release_url = req.get("releaseUrl").and_then(Value::as_str).unwrap_or("");
                 match start_loopback_handoff(Path::new(zip_path), asset_name, sha256) {
                     Ok((url, srv_handle)) => {
                         self.updater_handoff = Some(srv_handle);
@@ -1641,6 +1692,8 @@ impl CoreDaemon {
                             "sha256": sha256,
                             "size": size,
                             "source": source,
+                            "localZipDisplayPath": local_zip_display,
+                            "releaseUrl": release_url,
                             "ttlSeconds": 180,
                         })
                     }
@@ -1687,16 +1740,67 @@ impl CoreDaemon {
                         self.emit_ui_actions(&ep, &acts);
                     }
                 }
-                let _ = self.ensure_rime_ready();
-                let _ = self.swipe.sync_mandarin(&self.paths);
-                let _ = self.swipe.sync_bilingual_english(&self.paths);
-                json!({"ok": true})
+                let rime_wanted = st.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                let swipe_wanted = st.get("swipeEnabled").and_then(Value::as_bool).unwrap_or(false);
+                let en_bundle_wanted = swipe_wanted
+                    && st
+                        .get("enabledBundles")
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().any(|x| x.as_str() == Some("swipe-en-lexicon")))
+                        .unwrap_or(false);
+
+                let has_librime = self.paths.librime_so().is_file();
+                let has_build_yaml = self.paths.rime_user_dir().join("build/default.yaml").is_file();
+                if !rime_wanted || !has_librime || !has_build_yaml {
+                    self.rime = None;
+                    self.probe_sid = 0;
+                    self.rime_state_stamp = None;
+                }
+
+                let rime_ready = if rime_wanted {
+                    self.ensure_rime_ready()
+                } else {
+                    false
+                };
+                let mandarin_synced = self.swipe.sync_mandarin(&self.paths);
+                let en_bundle_ready = self.swipe.sync_english_bundle(&self.paths);
+                let english_synced = self.swipe.sync_bilingual_english(&self.paths);
+
+                let mut reload_errors: Vec<&'static str> = Vec::new();
+                if rime_wanted && !rime_ready {
+                    if !has_librime {
+                        reload_errors.push("librime.so runtime is missing");
+                    } else if !has_build_yaml {
+                        reload_errors.push("Rime build/default.yaml is missing");
+                    } else {
+                        reload_errors.push("Failed to open librime.so or initialize Rime session");
+                    }
+                }
+                if rime_wanted && swipe_wanted && !mandarin_synced {
+                    reload_errors.push("Failed to synchronize Mandarin swipe P-Trie");
+                }
+                if en_bundle_wanted && !en_bundle_ready {
+                    reload_errors.push("Failed to load enabled English swipe lexicon bundle");
+                }
+
+                json!({
+                    "ok": reload_errors.is_empty(),
+                    "rimeWanted": rime_wanted,
+                    "rimeReady": rime_ready,
+                    "mandarinSynced": mandarin_synced,
+                    "englishWanted": en_bundle_wanted,
+                    "englishBundleReady": en_bundle_ready,
+                    "englishSynced": english_synced,
+                    "ibusMode": self.ibus_mode,
+                    "ibusConnected": self.dbus_chan.is_some(),
+                    "error": reload_errors.join("; "),
+                })
             }
 
             "yield_socket" | "shutdown" => {
                 self.recorder.flush();
                 self.should_quit = true;
-                json!({"ok": true})
+                json!({"ok": true, "yielded": true, "backend": "rust"})
             }
 
             _ => json!({"ok": false, "error": format!("Unknown IPC action: {action}")}),
@@ -1716,13 +1820,77 @@ impl CoreDaemon {
             let _ = stream.write_all(b"{\"ok\":false,\"error\":\"Malformed JSON\"}\n");
             return;
         };
-        if req.get("action").and_then(Value::as_str) == Some("subscribe_events") {
+        let action_name = req.get("action").and_then(Value::as_str).unwrap_or("");
+        if action_name == "subscribe_events" {
             let _ = stream.set_read_timeout(None);
             let _ = stream.set_nonblocking(true);
-            let ack = format!("{}\n", json!({"ok": true, "subscribed": true, "version": VERSION}));
+            let (_, bin_fp) = current_binary_identity();
+            let ack = format!(
+                "{}\n",
+                json!({
+                    "ok": true,
+                    "subscribed": true,
+                    "version": VERSION,
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "buildFingerprint": bin_fp,
+                })
+            );
             if stream.write_all(ack.as_bytes()).is_ok() {
                 self.subscribers.push(stream);
             }
+            return;
+        }
+        if action_name == "diag_share_start" {
+            // B-01 / D3 / H-03: Allocate the monotonic share generation ticket SYNCHRONOUSLY at
+            // IPC request reception time (preserving strict arrival ordering against subsequent
+            // `diag_share_stop` or `diag_share_start` calls), snapshot in-memory state (< 5 us),
+            // and move heavy collection + disk persistence onto a detached worker thread!
+            let ttl = req.get("ttlSeconds").and_then(Value::as_u64).unwrap_or(600);
+            let preserve_exp_ms = req.get("preserveExpiresAtMs").and_then(Value::as_u64);
+            let client_tok = req.get("clientToken").and_then(Value::as_str).unwrap_or("");
+            let locale_str = req
+                .get("locale")
+                .and_then(Value::as_str)
+                .unwrap_or("zh-cn")
+                .to_string();
+            let local_only = req.get("bindLocalOnly").and_then(Value::as_bool).unwrap_or(false);
+            let ticket = self.diag_share.begin_start_ticket_with(
+                &locale_str,
+                local_only,
+                ttl,
+                preserve_exp_ms,
+                client_tok,
+            );
+            let snap = self.capture_live_snapshot();
+            let paths_bg = self.paths.clone();
+            let diag_mgr = Arc::clone(&self.diag_share);
+            let req_bg = req;
+            let _ = std::thread::spawn(move || {
+                let plugin_dir = req_bg
+                    .get("pluginDir")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| paths_bg.home.join("homebrew/plugins/keyboard-buddy"));
+                let fe = req_bg
+                    .get("frontendErrors")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let fe_probe = req_bg.get("frontendProbe");
+                let resp = diag_mgr.finish_start_with_ticket(
+                    ticket,
+                    &paths_bg,
+                    &plugin_dir,
+                    fe,
+                    fe_probe,
+                    Some(&snap),
+                );
+                if let Ok(mut bytes) = serde_json::to_vec(&resp) {
+                    bytes.push(b'\n');
+                    let _ = stream.write_all(&bytes);
+                }
+            });
             return;
         }
         let resp = self.handle_ipc_request(&req);
@@ -1733,29 +1901,129 @@ impl CoreDaemon {
     }
 
     pub fn bind_ipc_socket(sock_path: &Path, take_over_existing: bool) -> std::io::Result<UnixListener> {
+        use std::os::unix::fs::FileTypeExt as _;
+
         if let Some(parent) = sock_path.parent() {
             fs::create_dir_all(parent)?;
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
-        if sock_path.exists() {
-            if let Ok(mut existing) = UnixStream::connect(sock_path) {
-                if take_over_existing {
-                    let _ = existing.set_write_timeout(Some(Duration::from_millis(400)));
-                    let _ = existing.set_read_timeout(Some(Duration::from_millis(400)));
-                    let _ = existing.write_all(b"{\"action\":\"yield_socket\"}\n");
-                    let mut buf = [0u8; 128];
-                    let _ = std::io::Read::read(&mut existing, &mut buf);
+
+        for _attempt in 0..3 {
+            let meta = match fs::symlink_metadata(sock_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+            };
+            if !meta.file_type().is_socket() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    "IPC path exists and is not a Unix domain socket",
+                ));
+            }
+            let orig_id = (meta.dev(), meta.ino());
+            let deadline = Instant::now() + Duration::from_millis(500);
+            match crate::diagnostics::connect_unix_nonblocking_result(sock_path, deadline) {
+                Ok(mut existing) => {
+                    if !take_over_existing {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::AddrInUse,
+                            "Active keyboard-buddy-core daemon already listening",
+                        ));
+                    }
+                    // H-01: Verify positive `yield_socket` acknowledgment before takeover;
+                    // NEVER blindly unlink an unknown or unresponsive live socket!
+                    let reply_line = crate::diagnostics::unix_roundtrip_line_deadline(
+                        &mut existing,
+                        b"{\"action\":\"yield_socket\"}\n",
+                        Instant::now() + Duration::from_millis(600),
+                        4096,
+                    )
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::AddrInUse,
+                            "Existing IPC listener timed out or dropped yield_socket",
+                        )
+                    })?;
                     drop(existing);
-                    std::thread::sleep(Duration::from_millis(35));
-                } else {
+                    let parsed: Value = serde_json::from_str(reply_line.trim()).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::AddrInUse,
+                            "Existing IPC listener returned non-JSON yield_socket reply",
+                        )
+                    })?;
+                    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::AddrInUse,
+                            "Existing IPC listener refused yield_socket",
+                        ));
+                    }
+
+                    // Wait for the old process to actually close its listener (ENOENT or ECONNREFUSED on orig_id)
+                    let wait_exit = Instant::now() + Duration::from_millis(900);
+                    let mut released = false;
+                    while Instant::now() < wait_exit {
+                        match fs::symlink_metadata(sock_path) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                released = true;
+                                break;
+                            }
+                            Ok(cur_m) if (cur_m.dev(), cur_m.ino()) != orig_id => {
+                                // Another newer process already bound a fresh socket inode
+                                break;
+                            }
+                            Ok(_) => match UnixStream::connect(sock_path) {
+                                Err(ce) if ce.kind() == std::io::ErrorKind::ConnectionRefused => {
+                                    if let Ok(re_m) = fs::symlink_metadata(sock_path)
+                                        && re_m.file_type().is_socket()
+                                        && (re_m.dev(), re_m.ino()) == orig_id
+                                    {
+                                        let _ = fs::remove_file(sock_path);
+                                    }
+                                    released = true;
+                                    break;
+                                }
+                                Err(ce) if ce.kind() == std::io::ErrorKind::NotFound => {
+                                    released = true;
+                                    break;
+                                }
+                                _ => std::thread::sleep(Duration::from_millis(15)),
+                            },
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if released {
+                        break;
+                    }
+                    // Check if inode changed (retry loop) vs same old process hung alive
+                    if let Ok(cur_m) = fs::symlink_metadata(sock_path)
+                        && (cur_m.dev(), cur_m.ino()) == orig_id
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::AddrInUse,
+                            "Existing daemon acknowledged yield_socket but did not release socket within timeout",
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    // Positively dead socket (`ECONNREFUSED`): remove ONLY if inode still matches `orig_id`!
+                    if let Ok(re_m) = fs::symlink_metadata(sock_path)
+                        && re_m.file_type().is_socket()
+                        && (re_m.dev(), re_m.ino()) == orig_id
+                    {
+                        let _ = fs::remove_file(sock_path);
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::AddrInUse,
-                        "Active keyboard-buddy-core daemon already listening",
+                        format!("Existing IPC socket is busy or unreachable ({e})"),
                     ));
                 }
             }
-            let _ = fs::remove_file(sock_path);
         }
+
         let listener = UnixListener::bind(sock_path)?;
         fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
@@ -1934,8 +2202,9 @@ impl CoreDaemon {
         }
 
         self.recorder.flush();
+        drop(listener);
         if let Some(b_id) = bound_ino
-            && fs::metadata(&sock_watch_path)
+            && fs::symlink_metadata(&sock_watch_path)
                 .map(|m| (m.dev(), m.ino()))
                 .ok()
                 == Some(b_id)

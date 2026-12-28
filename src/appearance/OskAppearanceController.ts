@@ -47,6 +47,7 @@ import {
   type ShuangpinStampOptions,
   shouldUseCompactModifierIcons,
   stampKeyButton,
+  inspectOskDomRows,
   stampKeyboardStructure,
   toggleAttr,
   unregisterTrackpadSub,
@@ -117,6 +118,35 @@ export function notifyAppearanceStateChanged(state?: PluginState): void {
  * 0ms synchronous in-memory appearance patch broadcast from AppearancePage / QuickPanel.
  * Eliminates 2.4s polling delay when toggling Style Engine ON/OFF or scrubbing sliders.
  */
+export interface AppearanceDiagnosticSnapshot {
+  steamUiWindowCount: number;
+  vkmReachable: boolean;
+  vkmShowing: boolean;
+  oskDomPresent: boolean;
+  oskStandardRowsFound: boolean;
+  oskRowCount: number;
+  passiveFocusContract: { tested: boolean; ok: boolean; missing: string[] };
+  trackpadPipelineContract: { tested: boolean; ok: boolean; missing: string[] };
+  safetyFuse: { tripped: boolean; reason: string };
+}
+
+export function getAppearanceDiagnosticSnapshot(): AppearanceDiagnosticSnapshot {
+  if (activeAppearanceController) {
+    return activeAppearanceController.getDiagnosticSnapshot();
+  }
+  return {
+    steamUiWindowCount: 0,
+    vkmReachable: false,
+    vkmShowing: false,
+    oskDomPresent: false,
+    oskStandardRowsFound: false,
+    oskRowCount: 0,
+    passiveFocusContract: { tested: false, ok: false, missing: [] },
+    trackpadPipelineContract: { tested: false, ok: false, missing: [] },
+    safetyFuse: { tripped: false, reason: "" },
+  };
+}
+
 export function notifyAppearancePatchLive(patch: Partial<AppearanceConfig>): void {
   activeAppearanceController?.applyLivePatch(patch);
 }
@@ -257,6 +287,84 @@ export class OskAppearanceController {
 
   private resolveWindowWallpaperUrl(doc: Document, wallpaperId: string): string {
     return this.wallpaperCache.resolveWindowUrl(doc, wallpaperId, this.cfg.enabled, () => this.reconcileAll());
+  }
+
+  getDiagnosticSnapshot(): AppearanceDiagnosticSnapshot {
+    let windows: Array<{ instance?: Record<string, any>; doc: Document }> = [];
+    try {
+      windows = this.discoverSteamWindows();
+    } catch {
+      windows = [];
+    }
+    let vkmReachable = false;
+    let vkmShowing = false;
+    let oskDomPresent = false;
+    let oskStandardRowsFound = false;
+    let oskRowCount = 0;
+    let passiveFocusContract: { tested: boolean; ok: boolean; missing: string[] } = {
+      tested: false,
+      ok: false,
+      missing: [],
+    };
+    let trackpadPipelineContract: { tested: boolean; ok: boolean; missing: string[] } = {
+      tested: false,
+      ok: false,
+      missing: [],
+    };
+
+    for (const entry of windows) {
+      const vkm = asRec(entry.instance?.VirtualKeyboardManager);
+      if (vkm) {
+        vkmReachable = true;
+        if (isSteamVkmShowing(vkm)) {
+          vkmShowing = true;
+        }
+      }
+      try {
+        const kbRoot = entry.doc.querySelector<HTMLElement>('[id="virtual keyboard"]');
+        if (kbRoot) {
+          oskDomPresent = true;
+          const panel =
+            kbRoot.querySelector<HTMLElement>('[data-kb-osk-panel="1"]') ||
+            this.findPanel(kbRoot) ||
+            kbRoot;
+          const rowInfo = inspectOskDomRows(panel);
+          if (rowInfo.rowCount > oskRowCount) {
+            oskRowCount = rowInfo.rowCount;
+          }
+          if (rowInfo.standardRowsFound) {
+            oskStandardRowsFound = true;
+          }
+          if (!passiveFocusContract.tested) {
+            const kbNode = this.findKeyboardStateNode(kbRoot);
+            if (kbNode) {
+              const navTree = asRec(kbNode?.m_keyboardNavRef?.current?.NavTree?.());
+              const pf = probePassiveFocusContract(kbNode, navTree);
+              const tp = probeTrackpadPipelineContract(kbNode);
+              passiveFocusContract = { tested: true, ok: pf.ok, missing: pf.missing.slice(0, 12) };
+              trackpadPipelineContract = { tested: true, ok: tp.ok, missing: tp.missing.slice(0, 12) };
+            }
+          }
+        }
+      } catch {
+        /* read-only DOM/Fiber inspection never throws outward */
+      }
+    }
+
+    return {
+      steamUiWindowCount: windows.length,
+      vkmReachable,
+      vkmShowing,
+      oskDomPresent,
+      oskStandardRowsFound,
+      oskRowCount,
+      passiveFocusContract,
+      trackpadPipelineContract,
+      safetyFuse: {
+        tripped: this.safetyFuse.isTripped(),
+        reason: this.safetyFuse.diagnosticReason(),
+      },
+    };
   }
 
   private discoverSteamWindows(): Array<{ instance?: Record<string, any>; doc: Document }> {
@@ -2782,7 +2890,7 @@ export class OskAppearanceController {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (!this.safetyFuse.isTripped()) {
-        this.safetyFuse.trip(`reconcileAll: ${msg}`);
+        this.safetyFuse.trip(`reconcileAll: ${msg}`, { scope: "reconcileAll", err });
       } else {
         this.emergencyRestoreStock();
       }
@@ -3102,17 +3210,21 @@ export class OskAppearanceController {
     this.wallpaperCache.dispose();
     closeScopeSync(this.scope);
 
-    for (const { instance, doc } of this.discoverSteamWindows()) {
-      this.reconcileAdaptiveQamLift(instance, doc, undefined, false);
-      const vkm = asRec(instance?.VirtualKeyboardManager);
-      if (vkm) {
-        const rec = this.patchedVkms.get(vkm);
-        if (rec) this.restoreVkm(vkm, rec);
+    try {
+      for (const { instance, doc } of this.discoverSteamWindows()) {
+        this.reconcileAdaptiveQamLift(instance, doc, undefined, false);
+        const vkm = asRec(instance?.VirtualKeyboardManager);
+        if (vkm) {
+          const rec = this.patchedVkms.get(vkm);
+          if (rec) this.restoreVkm(vkm, rec);
+        }
+        this.ensureDocStyle(doc, false);
+        for (const kbRoot of Array.from(doc.querySelectorAll<HTMLElement>('[id="virtual keyboard"]'))) {
+          this.cleanupKeyboardDom(instance, doc, kbRoot);
+        }
       }
-      this.ensureDocStyle(doc, false);
-      for (const kbRoot of Array.from(doc.querySelectorAll<HTMLElement>('[id="virtual keyboard"]'))) {
-        this.cleanupKeyboardDom(instance, doc, kbRoot);
-      }
+    } catch {
+      /* never fail plugin teardown on broken host window store */
     }
   }
 }

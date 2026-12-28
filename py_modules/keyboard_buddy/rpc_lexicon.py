@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 from .feature_gates import is_core_assets_configurable
 from .ibus_ipc import async_send_ibus_command
 from .paths import async_run_as_target_user, load_state, save_state
-from .rpc_host import run_ephemeral_worker
+from .rpc_host import assert_ibus_reconciled, run_ephemeral_worker
 from .version import __version__ as PLUGIN_VERSION
 
 
@@ -34,7 +34,7 @@ async def set_enabled(host: HostContext, enabled: bool) -> None:
         if not (paths.rime_user_dir / "build" / "default.yaml").is_file():
             raise ValueError("请先安装并部署至少一个 Rime 词库方案（推荐雾凇拼音）")
         save_state(paths, {"enabled": True})
-        await host.reconcile_ibus(paths, force_restart=True)
+        assert_ibus_reconciled(await host.reconcile_ibus(paths, force_restart=True))
     else:
         st = load_state(paths)
         bundles = {str(x) for x in (st.get("enabledBundles") or []) if isinstance(x, str)}
@@ -43,7 +43,7 @@ async def set_enabled(host: HostContext, enabled: bool) -> None:
         if not en_on and st.get("swipeEnabled"):
             off_updates["swipeEnabled"] = False
         save_state(paths, off_updates)
-        await host.reconcile_ibus(paths, force_restart=True)
+        assert_ibus_reconciled(await host.reconcile_ibus(paths, force_restart=True))
 
 
 async def install_runtime(host: HostContext, custom_url: str = "", custom_sha256: str = "") -> None:
@@ -128,7 +128,7 @@ async def remove_runtime_bundle(host: HostContext) -> None:
         await run_ephemeral_worker(remove_runtime, paths)
         save_state(paths, _build_rime_disable_cascade(paths, st, clear_repos=False))
         await host.notify_core_reload(paths)
-        await host.reconcile_ibus(paths, force_restart=True)
+        assert_ibus_reconciled(await host.reconcile_ibus(paths, force_restart=True))
         await host.notify_core_reload(paths)
 
 
@@ -142,7 +142,7 @@ async def remove_rime_core_assets(host: HostContext) -> None:
         await run_ephemeral_worker(remove_rime_core_and_repos, paths)
         save_state(paths, _build_rime_disable_cascade(paths, st, clear_repos=True))
         await host.notify_core_reload(paths)
-        await host.reconcile_ibus(paths, force_restart=True)
+        assert_ibus_reconciled(await host.reconcile_ibus(paths, force_restart=True))
         await host.notify_core_reload(paths)
 
 
@@ -206,7 +206,7 @@ async def bootstrap_core_engine(host: HostContext, repo_id: str = "rime-ice") ->
             await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
             await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
             save_state(paths, {"enabled": True})
-            await host.reconcile_ibus(paths, force_restart=True)
+            assert_ibus_reconciled(await host.reconcile_ibus(paths, force_restart=True))
             host.set_task("idle", "done", f"{meta['name']} 已就绪并自动启用", 100)
         except Exception as e:
             host.set_task("error", "error", str(e), 0)
@@ -270,7 +270,7 @@ async def install_and_activate_repo(host: HostContext, repo_id: str) -> None:
                 await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
                 if was_uninitialized and meta["kind"] == "schema-pack":
                     save_state(paths, {"enabled": True})
-                await host.reconcile_ibus(paths, force_restart=True)
+                assert_ibus_reconciled(await host.reconcile_ibus(paths, force_restart=True))
             host.set_task("idle", "done", f"{meta['name']} 已就绪", 100)
         except Exception as e:
             host.set_task("error", "error", str(e), 0)
@@ -309,7 +309,7 @@ async def activate_repo(host: HostContext, repo_id: str, enabled: bool = True) -
                 await host.pause_core_before_rime_deploy(paths)
                 await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
                 await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
-                await host.reconcile_ibus(paths, force_restart=True)
+                assert_ibus_reconciled(await host.reconcile_ibus(paths, force_restart=True))
                 host.set_task("idle", "done", "Rime 方案已切换生效", 100)
             except Exception as e:
                 host.set_task("error", "error", str(e), 0)
@@ -357,7 +357,7 @@ async def update_repo(host: HostContext, repo_id: str) -> None:
                 await host.pause_core_before_rime_deploy(paths)
                 await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
                 await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
-                await host.reconcile_ibus(paths, force_restart=True)
+                assert_ibus_reconciled(await host.reconcile_ibus(paths, force_restart=True))
             host.set_task("idle", "done", f"{meta['name']} 更新完成", 100)
         except Exception as e:
             host.set_task("error", "error", str(e), 0)
@@ -390,7 +390,7 @@ async def uninstall_repo(host: HostContext, repo_id: str) -> None:
                 await host.pause_core_before_rime_deploy(paths)
                 await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
                 await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
-                await host.reconcile_ibus(paths, force_restart=True)
+                assert_ibus_reconciled(await host.reconcile_ibus(paths, force_restart=True))
                 host.set_task("idle", "done", f"{label} 已卸载并完成重编译", 100)
             except Exception as e:
                 host.set_task("error", "error", str(e), 0)
@@ -407,7 +407,7 @@ async def redeploy_rime(host: HostContext) -> None:
             await host.pause_core_before_rime_deploy(paths)
             await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
             await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
-            await host.reconcile_ibus(paths, force_restart=True)
+            assert_ibus_reconciled(await host.reconcile_ibus(paths, force_restart=True))
             host.set_task("idle", "done", "Rime 重新部署完成", 100)
         except Exception as e:
             host.set_task("error", "error", str(e), 0)
@@ -616,7 +616,7 @@ async def set_shuangpin_config(host: HostContext, patch: dict[str, Any]) -> None
                 await host.pause_core_before_rime_deploy(paths)
                 await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
                 await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
-                await host.reconcile_ibus(paths, force_restart=True)
+                assert_ibus_reconciled(await host.reconcile_ibus(paths, force_restart=True))
                 host.set_task("idle", "done", f"已完成预编译并切换至{label}模式", 100)
             except Exception as e:
                 host.set_task("error", "error", str(e), 0)

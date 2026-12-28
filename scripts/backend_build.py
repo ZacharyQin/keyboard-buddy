@@ -446,5 +446,20 @@ def build() -> None:
     print(json.dumps(metadata))
 
 
-if __name__ == "__main__":
+def build_if_needed() -> None:
+    bin_p = ROOT / "bin/keyboard-buddy-core"
+    meta_p = ROOT / "bin/backend.json"
+    if bin_p.is_file() and os.access(bin_p, os.X_OK) and meta_p.is_file():
+        try:
+            if json.loads(meta_p.read_text(encoding="utf-8")).get("source_sha256") == fingerprint():
+                return
+        except Exception:
+            pass
     build()
+
+
+if __name__ == "__main__":
+    if "--if-needed" in sys.argv[1:]:
+        build_if_needed()
+    else:
+        build()

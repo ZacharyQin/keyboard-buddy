@@ -1,3 +1,4 @@
+use std::os::unix::ffi::OsStrExt;
 use std::ffi::CString;
 use std::fs;
 use std::path::Path;
@@ -105,6 +106,179 @@ impl TriggerSchmittState {
     }
 }
 
+/// Parses `/sys/class/hidraw/hidrawN/device/uevent` strictly inspecting ONLY `HID_ID=` and
+/// `HID_PHYS=` / `DEVPATH=` lines while explicitly skipping `HID_UNIQ=` (serial numbers).
+fn parse_neptune_uevent_file_score(uevent_path: &Path) -> Option<i32> {
+    use std::io::BufRead as _;
+
+    let file = fs::File::open(uevent_path).ok()?;
+    let reader = std::io::BufReader::new(file);
+    let mut is_neptune = false;
+    let mut score = 0i32;
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        // M-07 Privacy invariant: skip `HID_UNIQ=` lines immediately without splitting or storing serials
+        if trimmed.len() >= 9 && trimmed.as_bytes()[..9].eq_ignore_ascii_case(b"HID_UNIQ=") {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let k = key.trim();
+        if k.eq_ignore_ascii_case("HID_ID") {
+            let up = val.to_ascii_uppercase();
+            if up.contains("000028DE") && up.contains("00001205") {
+                is_neptune = true;
+            }
+        } else if k.eq_ignore_ascii_case("HID_PHYS") || k.eq_ignore_ascii_case("DEVPATH") {
+            let up = val.to_ascii_uppercase();
+            if up.contains("G0103") {
+                score += 4;
+            }
+            if up.contains("/INPUT2") {
+                score += 2;
+            }
+        }
+    }
+    if is_neptune { Some(score) } else { None }
+}
+
+fn has_neptune_vendor_report_descriptor(hidraw_sys_entry: &Path) -> bool {
+    let desc_path = hidraw_sys_entry.join("device/report_descriptor");
+    let Ok(bytes) = fs::read(&desc_path) else {
+        return false;
+    };
+    // Valve Neptune 0x09 controller HID interface uses Vendor Usage Page 0xFFFF (0x06, 0xFF, 0xFF)
+    bytes.windows(3).any(|w| w == [0x06, 0xFF, 0xFF])
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NeptuneHidrawProbe {
+    pub status: &'static str, // "ready" | "permission_denied" | "not_present"
+    pub matched_nodes: usize,
+    pub readable_nodes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HidrawNodeOpenState {
+    Ready,
+    PermissionDenied,
+    Missing,
+}
+
+fn open_hidraw_node_readonly(dev_path: &Path) -> HidrawNodeOpenState {
+    let Ok(c_dev) = CString::new(dev_path.as_os_str().as_bytes()) else {
+        return HidrawNodeOpenState::Missing;
+    };
+    let fd = unsafe {
+        libc::open(
+            c_dev.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        unsafe {
+            libc::close(fd);
+        }
+        HidrawNodeOpenState::Ready
+    } else {
+        match std::io::Error::last_os_error().raw_os_error().unwrap_or(0) {
+            libc::EACCES | libc::EPERM => HidrawNodeOpenState::PermissionDenied,
+            _ => HidrawNodeOpenState::Missing,
+        }
+    }
+}
+
+pub fn probe_neptune_hidraw_at(sys_hidraw: &Path, dev_dir: &Path) -> NeptuneHidrawProbe {
+    probe_neptune_hidraw_with_opener(sys_hidraw, dev_dir, open_hidraw_node_readonly)
+}
+
+pub fn probe_neptune_hidraw_with_opener<F>(
+    sys_hidraw: &Path,
+    dev_dir: &Path,
+    mut opener: F,
+) -> NeptuneHidrawProbe
+where
+    F: FnMut(&Path) -> HidrawNodeOpenState,
+{
+    let Ok(entries) = fs::read_dir(sys_hidraw) else {
+        return NeptuneHidrawProbe {
+            status: "not_present",
+            matched_nodes: 0,
+            readable_nodes: 0,
+        };
+    };
+
+    let mut target_nodes: Vec<(i32, HidrawNodeOpenState)> = Vec::new();
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if !name_str.starts_with("hidraw") {
+            continue;
+        }
+        let sys_entry = ent.path();
+        let uevent_path = sys_entry.join("device/uevent");
+        let Some(mut score) = parse_neptune_uevent_file_score(&uevent_path) else {
+            continue;
+        };
+        if has_neptune_vendor_report_descriptor(&sys_entry) {
+            score += 8;
+        }
+        // M-07: Require positive target `0x09` controller endpoint identification (`score > 0` via
+        // `0xFFFF` Vendor Usage Page, `G0103`, or `/input2`). NEVER fall back to `score == 0`
+        // boot-keyboard (`input0`) or boot-mouse (`input1`) nodes!
+        if score <= 0 {
+            continue;
+        }
+        let dev_path = dev_dir.join(name_str);
+        target_nodes.push((score, opener(&dev_path)));
+    }
+
+    let Some(max_score) = target_nodes.iter().map(|(sc, _)| *sc).max() else {
+        return NeptuneHidrawProbe {
+            status: "not_present",
+            matched_nodes: 0,
+            readable_nodes: 0,
+        };
+    };
+
+    // Select strictly the highest-confidence target `0x09` endpoint(s) (`score == max_score`)
+    let best_slice: Vec<HidrawNodeOpenState> = target_nodes
+        .into_iter()
+        .filter(|(sc, _)| *sc == max_score)
+        .map(|(_, st)| st)
+        .collect();
+
+    let matched_nodes = best_slice.len();
+    let readable_nodes = best_slice
+        .iter()
+        .filter(|&&st| st == HidrawNodeOpenState::Ready)
+        .count();
+    let any_perm_denied = best_slice
+        .iter()
+        .any(|&st| st == HidrawNodeOpenState::PermissionDenied);
+
+    let status = if readable_nodes > 0 {
+        "ready"
+    } else if any_perm_denied {
+        "permission_denied"
+    } else {
+        "not_present"
+    };
+
+    NeptuneHidrawProbe {
+        status,
+        matched_nodes,
+        readable_nodes,
+    }
+}
+
+pub fn probe_neptune_hidraw() -> NeptuneHidrawProbe {
+    probe_neptune_hidraw_at(Path::new("/sys/class/hidraw"), Path::new("/dev"))
+}
+
 pub fn discover_neptune_hidraw() -> Option<String> {
     let sys_hidraw = Path::new("/sys/class/hidraw");
     let entries = fs::read_dir(sys_hidraw).ok()?;
@@ -117,9 +291,8 @@ pub fn discover_neptune_hidraw() -> Option<String> {
             continue;
         }
         let uevent_path = ent.path().join("device/uevent");
-        let Ok(uev) = fs::read_to_string(&uevent_path) else { continue };
-        let upper = uev.to_ascii_uppercase();
-        if !upper.contains("000028DE") || !upper.contains("00001205") {
+        let Some(score) = parse_neptune_uevent_file_score(&uevent_path) else { continue };
+        if score <= 0 {
             continue;
         }
         let dev_path = format!("/dev/{name_str}");
@@ -127,13 +300,6 @@ pub fn discover_neptune_hidraw() -> Option<String> {
         let can_read = unsafe { libc::access(c_dev.as_ptr(), libc::R_OK) == 0 };
         if !can_read {
             continue;
-        }
-        let mut score = 0;
-        if upper.contains("G0103") {
-            score += 4;
-        }
-        if upper.contains("/INPUT2") {
-            score += 2;
         }
         candidates.push((score, dev_path));
     }
@@ -309,5 +475,102 @@ impl NeptuneTriggerMonitor {
 impl Drop for NeptuneTriggerMonitor {
     fn drop(&mut self) {
         self.detach_fd();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn neptune_hidraw_probe_classifies_ready_permission_denied_and_not_present_without_serials() {
+        let tmp = std::env::temp_dir().join(format!("kb-hidraw-probe-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&tmp);
+        let sys_dir = tmp.join("sys");
+        let dev_dir = tmp.join("dev");
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::create_dir_all(&dev_dir).unwrap();
+
+        // 1) Empty -> not_present
+        assert_eq!(probe_neptune_hidraw_at(&sys_dir, &dev_dir).status, "not_present");
+
+        // 2) Matching VID:PID 28DE:1205 in sysfs while /dev/hidraw* node is absent (ENOENT) -> not_present!
+        let h0 = sys_dir.join("hidraw0/device");
+        fs::create_dir_all(&h0).unwrap();
+        fs::write(
+            h0.join("uevent"),
+            "DRIVER=hid-steam\nHID_ID=0003:000028DE:00001205\nHID_PHYS=usb-0000/input0\nHID_UNIQ=DECK-SERIAL-9999\n",
+        )
+        .unwrap();
+        let h2 = sys_dir.join("hidraw2/device");
+        fs::create_dir_all(&h2).unwrap();
+        fs::write(
+            h2.join("uevent"),
+            "DRIVER=hid-steam\nHID_ID=0003:000028DE:00001205\nHID_PHYS=usb-0000:04:00.3-3/input2\nHID_UNIQ=DECK-SERIAL-9999\n",
+        )
+        .unwrap();
+        fs::write(h2.join("report_descriptor"), [0x06u8, 0xFF, 0xFF, 0x09, 0x01]).unwrap();
+        assert_eq!(
+            probe_neptune_hidraw_at(&sys_dir, &dev_dir).status,
+            "not_present",
+            "Missing /dev/hidraw node (ENOENT) must classify as not_present, not permission_denied"
+        );
+
+        // 2b) M-07: Only boot-keyboard hidraw0 (input0, score=0) present and readable, with NO target
+        //     0x09 endpoint -> MUST report not_present (never false ready)!
+        let boot_only_sys = tmp.join("sys_boot_only");
+        let hb0 = boot_only_sys.join("hidraw0/device");
+        fs::create_dir_all(&hb0).unwrap();
+        fs::write(
+            hb0.join("uevent"),
+            "DRIVER=hid-steam\nHID_ID=0003:000028DE:00001205\nHID_PHYS=usb-0000/input0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            probe_neptune_hidraw_with_opener(&boot_only_sys, &dev_dir, |_| HidrawNodeOpenState::Ready).status,
+            "not_present",
+            "Boot-only input0 without 0x09 controller endpoint must NOT report ready"
+        );
+
+        // 2c) Deterministic euid-independent opener test: input0 Ready + input2 PermissionDenied -> permission_denied
+        assert_eq!(
+            probe_neptune_hidraw_with_opener(&sys_dir, &dev_dir, |p| {
+                if p.ends_with("hidraw0") {
+                    HidrawNodeOpenState::Ready
+                } else {
+                    HidrawNodeOpenState::PermissionDenied
+                }
+            })
+            .status,
+            "permission_denied"
+        );
+
+        if unsafe { libc::geteuid() } != 0 {
+            // 3) Real non-root kernel open(O_RDONLY) EACCES test on UID!=0:
+            // Boot interface hidraw0 (input0) is readable (0o600), while target 0x09 interface
+            // hidraw2 (input2 + 0xFFFF vendor page) is 0o000 (EACCES) -> MUST report permission_denied!
+            println!("[NON_ROOT_PERM_VERIFIED] trigger.rs chmod_000_eacces euid={}", unsafe { libc::geteuid() });
+            let dev0 = dev_dir.join("hidraw0");
+            let dev2 = dev_dir.join("hidraw2");
+            fs::write(&dev0, b"").unwrap();
+            fs::set_permissions(&dev0, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&dev2, b"").unwrap();
+            fs::set_permissions(&dev2, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(
+                probe_neptune_hidraw_at(&sys_dir, &dev_dir).status,
+                "permission_denied",
+                "Readable input0 must NOT mask EACCES on target input2 0x09 interface"
+            );
+
+            // 4) Once target 0x09 interface hidraw2 is readable -> ready!
+            fs::set_permissions(&dev2, fs::Permissions::from_mode(0o600)).unwrap();
+            let p_ready = probe_neptune_hidraw_at(&sys_dir, &dev_dir);
+            assert_eq!(p_ready.status, "ready");
+            assert_eq!(p_ready.matched_nodes, 1);
+            assert_eq!(p_ready.readable_nodes, 1);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FaChevronDown, FaChevronUp, FaFileContract } from "react-icons/fa";
+import { FaChevronDown, FaChevronUp, FaExternalLinkAlt, FaFileContract } from "react-icons/fa";
 import { getLicenseDocument, getLicenses, setMirrorPrefix } from "../backend";
 import { ActionButton, Card, EmptyState, FocusGrid, TextInputField } from "../components";
-import { t } from "../i18n";
+import { computeRescueScrollTop } from "../diagnosticsProbe";
+import { t, useLocale } from "../i18n";
+import { canNavigateExternalWeb, openExternalWeb } from "../navigation";
 import type {
   LicenseDocumentPage,
   LicenseInfo,
@@ -13,6 +15,10 @@ import { DiagnosticsPanel, StorageUsagePanel, UpdatePanel } from "./MaintenanceP
 
 const LICENSE_PAGE_CHARS = 32768;
 const MAX_INLINE_APPEND_CHARS = 196608;
+
+function isHttpUrl(raw: string | undefined): boolean {
+  return typeof raw === "string" && /^https?:\/\//i.test(raw.trim());
+}
 
 interface SelectedReaderTarget {
   docId: string;
@@ -67,6 +73,7 @@ export function LicensesPage({
   state?: PluginState | null;
   runAction?: (action: () => Promise<PluginState | void>) => Promise<void>;
 } = {}) {
+  const locale = useLocale();
   const [info, setInfo] = useState<LicenseInfo | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -98,6 +105,80 @@ export function LicensesPage({
   const loadedCatalogKeyRef = useRef<string | null>(null);
 
   const prevSignatureRef = useRef(installedAssetsSignature);
+
+  const rescueBoxRef = useRef<HTMLDivElement | null>(null);
+  const liftTimersRef = useRef<number[]>([]);
+
+  const clearLiftTimers = () => {
+    for (const id of liftTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    liftTimersRef.current = [];
+  };
+
+  const liftRescueAboveKeyboard = (behavior: ScrollBehavior = "smooth") => {
+    const box = rescueBoxRef.current;
+    const scroller = (box?.closest(".kb-content") ??
+      document.querySelector(".kb-fullpage .kb-content")) as HTMLElement | null;
+    if (!box || !scroller) return;
+    const boxRect = box.getBoundingClientRect();
+    const scrollerRect = scroller.getBoundingClientRect();
+    const inputEl =
+      (typeof box.querySelector === "function" ? (box.querySelector("input") as HTMLElement | null) : null) ?? box;
+    const inputRect = inputEl.getBoundingClientRect();
+    const vv = typeof window !== "undefined" ? window.visualViewport : null;
+    const vvBottom = vv ? (vv.offsetTop || 0) + vv.height : scrollerRect.bottom;
+    const winH = typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : scrollerRect.bottom;
+    // Account for BOTH docked OSK (visualViewport shrinks) AND floating SteamOS OSK (~340px overlay at bottom)
+    const floatingSafeTop = Math.max(scrollerRect.top + 96, winH - 350);
+    const visibleBottomLimit = Math.min(scrollerRect.bottom, vvBottom, floatingSafeTop);
+    const targetTop = computeRescueScrollTop(
+      scroller.scrollTop,
+      boxRect.top,
+      scrollerRect.top,
+      18,
+      inputRect.bottom,
+      visibleBottomLimit,
+      16,
+    );
+    if (typeof scroller.scrollTo === "function") {
+      scroller.scrollTo({ top: targetTop, behavior });
+    } else {
+      scroller.scrollTop = targetTop;
+    }
+  };
+
+  const scheduleRescueLift = () => {
+    clearLiftTimers();
+    liftRescueAboveKeyboard("smooth");
+    liftTimersRef.current = [
+      window.setTimeout(() => liftRescueAboveKeyboard("smooth"), 120),
+      window.setTimeout(() => liftRescueAboveKeyboard("smooth"), 360),
+    ];
+  };
+
+  useEffect(() => {
+    const box = rescueBoxRef.current;
+    const scroller = (box?.closest(".kb-content") ??
+      (typeof document !== "undefined" ? document.querySelector(".kb-fullpage .kb-content") : null)) as HTMLElement | null;
+    if (!showRescue) {
+      clearLiftTimers();
+      scroller?.classList.remove("kb-rescue-kb-lift");
+      return;
+    }
+    scroller?.classList.add("kb-rescue-kb-lift");
+    scheduleRescueLift();
+    const onViewportResize = () => liftRescueAboveKeyboard("auto");
+    window.addEventListener("resize", onViewportResize);
+    window.visualViewport?.addEventListener("resize", onViewportResize);
+    return () => {
+      clearLiftTimers();
+      window.removeEventListener("resize", onViewportResize);
+      window.visualViewport?.removeEventListener("resize", onViewportResize);
+      scroller?.classList.remove("kb-rescue-kb-lift");
+    };
+  }, [showRescue, locale]);
+
   useEffect(() => {
     if (prevSignatureRef.current !== installedAssetsSignature) {
       prevSignatureRef.current = installedAssetsSignature;
@@ -363,6 +444,7 @@ export function LicensesPage({
   }
 
   const activeMirror = (state?.mirrorPrefix || "").trim();
+  const externalWebReady = canNavigateExternalWeb();
 
   return (
     <>
@@ -388,40 +470,51 @@ export function LicensesPage({
           </FocusGrid>
 
           {showRescue && (
-            <Card title={t("mirrorRescueToggle")}>
-              <div className="kb-list-desc" style={{ marginBottom: 6 }}>
-                {t("mirrorRescueHint")}
-              </div>
-              <div className="kb-muted" style={{ marginBottom: 8 }}>
-                {activeMirror ? t("mirrorRescueActive", { url: activeMirror }) : t("mirrorRescueDefault")}
-              </div>
-              <TextInputField
-                label={t("mirrorRescueLabel")}
-                prefix="HTTPS"
-                mono
-                value={prefixInput}
-                placeholder={t("mirrorRescuePlaceholder")}
-                onChange={setPrefixInput}
-              />
-              <FocusGrid style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
-                {activeMirror && (
+            <div
+              ref={rescueBoxRef}
+              data-kb-mirror-rescue="1"
+              onFocusCapture={() => scheduleRescueLift()}
+              onClick={() => liftRescueAboveKeyboard("smooth")}
+            >
+              <Card title={t("mirrorRescueToggle")}>
+                <div className="kb-list-desc" style={{ marginBottom: 6 }}>
+                  {t("mirrorRescueHint")}
+                </div>
+                <div className="kb-muted" style={{ marginBottom: 8 }}>
+                  {activeMirror ? t("mirrorRescueActive", { url: activeMirror }) : t("mirrorRescueDefault")}
+                </div>
+                <TextInputField
+                  label={t("mirrorRescueLabel")}
+                  prefix="HTTPS"
+                  mono
+                  value={prefixInput}
+                  placeholder={t("mirrorRescuePlaceholder")}
+                  onChange={(next) => {
+                    setPrefixInput(next);
+                    liftRescueAboveKeyboard("auto");
+                  }}
+                  onEnter={() => void runAction(() => setMirrorPrefix(prefixInput.trim()))}
+                />
+                <FocusGrid style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
+                  {activeMirror && (
+                    <ActionButton
+                      onClick={() => {
+                        setPrefixInput("");
+                        void runAction(() => setMirrorPrefix(""));
+                      }}
+                    >
+                      {t("mirrorRescueClear")}
+                    </ActionButton>
+                  )}
                   <ActionButton
-                    onClick={() => {
-                      setPrefixInput("");
-                      void runAction(() => setMirrorPrefix(""));
-                    }}
+                    variant="primary"
+                    onClick={() => void runAction(() => setMirrorPrefix(prefixInput.trim()))}
                   >
-                    {t("mirrorRescueClear")}
+                    {t("mirrorRescueSave")}
                   </ActionButton>
-                )}
-                <ActionButton
-                  variant="primary"
-                  onClick={() => void runAction(() => setMirrorPrefix(prefixInput.trim()))}
-                >
-                  {t("mirrorRescueSave")}
-                </ActionButton>
-              </FocusGrid>
-            </Card>
+                </FocusGrid>
+              </Card>
+            </div>
           )}
         </div>
       )}
@@ -465,7 +558,11 @@ export function LicensesPage({
             ) : info?.pluginNotices?.length ? (
               <FocusGrid
                 className="kb-studio-grid-2"
-                focusable={Boolean(info.pluginNotices.some((item) => Boolean(item.docId)))}
+                focusable={Boolean(
+                  info.pluginNotices.some(
+                    (item) => Boolean(item.docId) || (externalWebReady && isHttpUrl(item.source)),
+                  ),
+                )}
               >
                 {info.pluginNotices.map((item) => {
                   const firstAttrLine = (item.attribution || "").split("\n")[0];
@@ -489,19 +586,28 @@ export function LicensesPage({
                         <span className="kb-muted" style={{ fontSize: "9px" }}>
                           {t("licensesCharsFmt", { count: (item.totalChars || 0).toLocaleString() })}
                         </span>
-                        {item.docId && (
-                          <ActionButton
-                            onClick={() =>
-                              openDocument({
-                                docId: item.docId,
-                                rootDocId: item.docId,
-                                title: `${item.name} (${item.license})`,
-                                subDocs: item.documents,
-                              })
-                            }
-                          >
-                            {t("licensesRead")}
-                          </ActionButton>
+                        {(item.docId || (externalWebReady && isHttpUrl(item.source))) && (
+                          <FocusGrid style={{ display: "flex", justifyContent: "flex-end", gap: 6, flexWrap: "wrap" }}>
+                            {externalWebReady && isHttpUrl(item.source) && (
+                              <ActionButton onClick={() => void openExternalWeb(item.source)}>
+                                <FaExternalLinkAlt aria-hidden="true" /> {t("licensesOpenLink")}
+                              </ActionButton>
+                            )}
+                            {item.docId && (
+                              <ActionButton
+                                onClick={() =>
+                                  openDocument({
+                                    docId: item.docId,
+                                    rootDocId: item.docId,
+                                    title: `${item.name} (${item.license})`,
+                                    subDocs: item.documents,
+                                  })
+                                }
+                              >
+                                {t("licensesRead")}
+                              </ActionButton>
+                            )}
+                          </FocusGrid>
                         )}
                       </div>
                     </div>
@@ -521,13 +627,23 @@ export function LicensesPage({
                 <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px", marginTop: 2 }}>
                   {info.sourceArchive.url}
                 </div>
+                {externalWebReady && isHttpUrl(info.sourceArchive.url) && (
+                  <FocusGrid style={{ display: "flex", justifyContent: "flex-end", marginTop: 4 }}>
+                    <ActionButton onClick={() => void openExternalWeb(info.sourceArchive?.url || "")}>
+                      <FaExternalLinkAlt aria-hidden="true" /> {t("licensesOpenLink")}
+                    </ActionButton>
+                  </FocusGrid>
+                )}
               </div>
             )}
           </Card>
 
           <Card title={t("licensesOptionalAssets")}>
             {info?.optionalAssets?.length ? (
-              <div className="kb-studio-grid-2">
+              <FocusGrid
+                className="kb-studio-grid-2"
+                focusable={Boolean(externalWebReady && info.optionalAssets.some((a) => isHttpUrl(a.source)))}
+              >
                 {info.optionalAssets.map((asset) => (
                   <div className="kb-bento-tile" key={asset.id}>
                     <div className="kb-lic-meta-row">
@@ -545,9 +661,16 @@ export function LicensesPage({
                     <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px" }}>
                       {asset.source}
                     </div>
+                    {externalWebReady && isHttpUrl(asset.source) && (
+                      <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 4 }}>
+                        <ActionButton onClick={() => void openExternalWeb(asset.source)}>
+                          <FaExternalLinkAlt aria-hidden="true" /> {t("licensesOpenLink")}
+                        </ActionButton>
+                      </div>
+                    )}
                   </div>
                 ))}
-              </div>
+              </FocusGrid>
             ) : (
               <EmptyState>{loading ? t("licensesLoading") : t("commonNone")}</EmptyState>
             )}
@@ -557,7 +680,11 @@ export function LicensesPage({
             {info?.repositories.length ? (
               <FocusGrid
                 className="kb-studio-grid-2"
-                focusable={Boolean(info.repositories.some((r) => Boolean(r.documents?.length)))}
+                focusable={Boolean(
+                  info.repositories.some(
+                    (r) => Boolean(r.documents?.length) || (externalWebReady && isHttpUrl(r.url)),
+                  ),
+                )}
               >
                 {info.repositories.map((item) => (
                   <div className="kb-bento-tile" key={item.id}>
@@ -573,9 +700,14 @@ export function LicensesPage({
                     <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", fontSize: "8.8px" }}>
                       {item.url}
                     </div>
-                    {item.documents && item.documents.length > 0 && (
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end", marginTop: 4 }}>
-                        {item.documents.map((doc) => (
+                    {(Boolean(item.documents?.length) || (externalWebReady && isHttpUrl(item.url))) && (
+                      <FocusGrid style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end", marginTop: 4 }}>
+                        {externalWebReady && isHttpUrl(item.url) && (
+                          <ActionButton onClick={() => void openExternalWeb(item.url)}>
+                            <FaExternalLinkAlt aria-hidden="true" /> {t("licensesOpenLink")}
+                          </ActionButton>
+                        )}
+                        {item.documents?.map((doc) => (
                           <ActionButton
                             key={doc.docId}
                             onClick={() =>
@@ -589,7 +721,7 @@ export function LicensesPage({
                             {t("licensesReadFileFmt", { name: doc.name })} ({doc.totalChars.toLocaleString()})
                           </ActionButton>
                         ))}
-                      </div>
+                      </FocusGrid>
                     )}
                   </div>
                 ))}

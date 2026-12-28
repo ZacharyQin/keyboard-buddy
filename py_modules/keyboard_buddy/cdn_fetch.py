@@ -278,6 +278,62 @@ def _extract_stream_or_file_tar(tf: Any, dest: Path) -> None:
         tf.extract(member, dest)
 
 
+
+def inspect_tar_unpacked_bytes(archive_path: Path) -> int:
+    """Inspect actual uncompressed payload byte sum from a .tar/.tar.gz/.tar.xz/.tar.bz2/.tar.zst archive."""
+    import shutil
+    import subprocess
+    import tarfile
+
+    if not archive_path.is_file():
+        return 0
+    with archive_path.open("rb") as fh:
+        magic = fh.read(6)
+
+    total = 0
+    if magic[:4] == bytes.fromhex("28b52ffd"):
+        try:
+            from compression import zstd as stdlib_zstd  # type: ignore[import-not-found]
+        except ImportError:
+            stdlib_zstd = None  # type: ignore[assignment]
+        if stdlib_zstd is not None:
+            with stdlib_zstd.open(archive_path, "rb") as zfh:
+                with tarfile.open(fileobj=zfh, mode="r|") as tf:
+                    for m in tf:
+                        if m.isfile():
+                            total += max(0, int(m.size))
+            return total
+        zstd_bin = shutil.which("zstd")
+        if not zstd_bin:
+            raise RuntimeError("zstd decompression requires Python 3.14+ compression.zstd or zstd CLI")
+        proc = subprocess.Popen(
+            [zstd_bin, "-dc", "--", str(archive_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdout is not None
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+                for m in tf:
+                    if m.isfile():
+                        total += max(0, int(m.size))
+            rc = proc.wait(timeout=30)
+            if rc != 0:
+                stderr_b = proc.stderr.read() if proc.stderr else b""
+                raise ValueError(f"zstd header scan failed (rc={rc}): {stderr_b.decode('utf-8', 'ignore').strip()}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        return total
+
+    with tarfile.open(archive_path, mode="r:*") as tf:
+        for m in tf:
+            if m.isfile():
+                total += max(0, int(m.size))
+    return total
+
+
 def extract_tar_any(archive_path: Path, dest: Path) -> None:
     """Extract .tar.zst, .tar.xz, .tar.bz2, .tar.gz, or .tar safely with minimal terminal CPU overhead."""
     import shutil
@@ -411,6 +467,30 @@ def _download_single_with_fallback(
     raise RuntimeError("所有内置 CDN 与备用下载源均未能完成下载（" + "；".join(errors[:3]) + "）")
 
 
+def is_verified_cache_reusable(
+    cache_dir: Path | None,
+    filename: str,
+    expected_sha256: str,
+    custom_url: str = "",
+) -> bool:
+    """Return True ONLY when fetch_verified_asset will reuse `cache_dir / filename` without downloading."""
+    expected = str(expected_sha256 or "").strip().lower()
+    if (
+        cache_dir is None
+        or bool(str(custom_url or "").strip())
+        or not filename
+        or not _SHA256_RE.fullmatch(expected)
+    ):
+        return False
+    cached = cache_dir / filename
+    if not cached.is_file() or cached.is_symlink():
+        return False
+    try:
+        return sha256_file(cached).lower() == expected
+    except OSError:
+        return False
+
+
 def fetch_verified_asset(
     *,
     asset_id: str,
@@ -439,14 +519,13 @@ def fetch_verified_asset(
         raise ValueError(f"Invalid expected SHA-256 for {asset_id}")
 
     work_dir.mkdir(parents=True, exist_ok=True)
-    if cache_dir is not None and not str(custom_url or "").strip() and filename:
+    if is_verified_cache_reusable(cache_dir, filename, expected, custom_url):
+        assert cache_dir is not None
         cached = cache_dir / filename
-        if cached.is_file() and not cached.is_symlink():
-            if sha256_file(cached).lower() == expected:
-                sz = cached.stat().st_size
-                if on_progress:
-                    on_progress(sz, sz)
-                return cached
+        sz = cached.stat().st_size
+        if on_progress:
+            on_progress(sz, sz)
+        return cached
 
     dest_archive = work_dir / f".dl-{asset_id}-{os.getpid()}-{filename or 'archive.tar'}"
 

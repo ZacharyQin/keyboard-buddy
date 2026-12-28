@@ -454,6 +454,38 @@ export function syncImeChromeOverlay(panel: HTMLElement, hasIme: boolean, auxTex
   }
 }
 
+export function inspectOskDomRows(panel: HTMLElement | null | undefined): {
+  rowCount: number;
+  standardRowsFound: boolean;
+} {
+  if (!panel || !panel.children) {
+    return { rowCount: 0, standardRowsFound: false };
+  }
+  let rowCount = 0;
+  let standardRowsFound = false;
+  for (const raw of Array.from(panel.children)) {
+    if (!raw || raw.nodeType !== 1) continue;
+    const child = raw as HTMLElement;
+    if (child.hasAttribute("data-kb-injected") || child.classList.contains("Row_IME")) {
+      continue;
+    }
+    let matchedRow = -1;
+    for (let r = 0; r <= 4; r++) {
+      if (child.classList.contains(`Row_${r}`)) {
+        matchedRow = r;
+        break;
+      }
+    }
+    if (matchedRow >= 0) {
+      rowCount += 1;
+      if (matchedRow === 1) {
+        standardRowsFound = true;
+      }
+    }
+  }
+  return { rowCount, standardRowsFound };
+}
+
 export function stampKeyboardStructure(panel: HTMLElement, spOpts?: ShuangpinStampOptions): void {
   let hasStandardRows = false;
   let foundIme = false;

@@ -13,7 +13,9 @@ if TYPE_CHECKING:
 from .paths import (
     KBPaths,
     atomic_write_json,
+    compute_install_space_needed,
     create_ssl_context,
+    ensure_disk_space,
     ensure_owned_by_target_user,
     load_state,
     save_state,
@@ -220,12 +222,31 @@ def _validate_archive_contents(staging: Path, bundle_id: str) -> tuple[int, dict
     return len(payload["entries"]), payload
 
 
+_KNOWN_BUNDLE_UNPACKED_SIZES: dict[str, int] = {
+    "voice-zh-offline": 488_626_535,
+}
+
+
+def _estimate_bundle_unpacked_bytes(
+    bundle_id: str,
+    archive_bytes: int,
+    manifest_unpacked: int | None = None,
+) -> int:
+    if manifest_unpacked is not None and int(manifest_unpacked) > 0:
+        return int(manifest_unpacked)
+    known = _KNOWN_BUNDLE_UNPACKED_SIZES.get(bundle_id)
+    if known is not None:
+        return known
+    return max(max(0, int(archive_bytes)) * 3, 4 * 1024 * 1024)
+
+
 def install_bundle_archive(
     archive_path: Path | str,
     paths: KBPaths,
     bundle_id: str = "swipe-en-lexicon",
     expected_sha256: str = "",
     version: str = "",
+    unpacked_size: int | None = None,
 ) -> dict[str, Any]:
     """Verify, validate, and atomically install one bundle archive."""
     import shutil
@@ -246,6 +267,14 @@ def install_bundle_archive(
         raise ValueError(f"Bundle SHA-256 mismatch: expected {expected}, got {actual}")
 
     bundle_root = paths.bundles_dir
+    arch_size = archive.stat().st_size
+    unpacked_est = _estimate_bundle_unpacked_bytes(safe_id, arch_size, unpacked_size)
+    unpacked_peak = compute_install_space_needed(
+        arch_size,
+        unpacked_est,
+        archive_already_on_disk=True,
+    )
+    ensure_disk_space(bundle_root, unpacked_peak, label=f"bundle {safe_id}")
     bundle_root.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{safe_id}.stage-", dir=str(bundle_root)))
     backup: Path | None = None
@@ -293,12 +322,14 @@ def import_local_bundle(
     """Import a local archive after checking against the shipped manifest."""
     entry = _bundle_entry(Path(plugin_dir), bundle_id)
     expected = _validate_sha256(str(entry.get("sha256") or ""), "Bundle manifest SHA-256")
+    raw_unpacked = int(entry.get("unpackedSize") or 0) or None
     return install_bundle_archive(
         archive_path,
         paths,
         bundle_id,
         expected_sha256=expected,
         version=str(entry.get("version") or "local"),
+        unpacked_size=raw_unpacked,
     )
 
 
@@ -311,7 +342,7 @@ def download_and_install_bundle(
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Download a manifest bundle across the built-in multi-CDN chain (supporting <=19 MiB chunks & .tar.zst) and install it."""
-    from .cdn_fetch import fetch_verified_asset
+    from .cdn_fetch import fetch_verified_asset, is_verified_cache_reusable
 
     entry = _bundle_entry(Path(plugin_dir), bundle_id)
     requested_custom_url = bool(str(custom_url or "").strip())
@@ -329,6 +360,20 @@ def download_and_install_bundle(
     expected_size = int(entry.get("size") or 0)
     chunks = entry.get("chunks") if isinstance(entry.get("chunks"), list) else None
 
+    raw_unpacked = int(entry.get("unpackedSize") or 0) or None
+    unpacked_est = _estimate_bundle_unpacked_bytes(bundle_id, expected_size, raw_unpacked)
+    already_cached = is_verified_cache_reusable(
+        paths.cache_dir,
+        filename,
+        expected,
+        str(custom_url or "").strip(),
+    )
+    peak_needed = compute_install_space_needed(
+        expected_size,
+        unpacked_est,
+        archive_already_on_disk=already_cached,
+    )
+    ensure_disk_space(paths.data_dir, peak_needed, label=f"bundle {bundle_id}")
     dl_path = fetch_verified_asset(
         asset_id=f"bundle-{bundle_id}",
         filename=filename,
@@ -355,6 +400,7 @@ def download_and_install_bundle(
             bundle_id,
             expected_sha256=expected,
             version=str(entry.get("version") or "custom"),
+            unpacked_size=unpacked_est,
         )
     finally:
         if not is_cached and dl_path.exists():

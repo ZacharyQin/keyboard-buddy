@@ -5,6 +5,7 @@ import type {
   LanInputSessionState,
   DiagnosticExportPayload,
   DiagnosticShareState,
+  FrontendDiagnosticProbe,
   FrontendErrorEntry,
   LicenseDocumentPage,
   LicenseInfo,
@@ -114,16 +115,30 @@ export const lanInputStatus = callable<[], LanInputSessionState>("lan_input_stat
 
 export const getUpdateStatus = callable<[], UpdateStatusPayload>("get_update_status");
 export const checkForUpdates = callable<[force?: boolean], UpdateStatusPayload>("check_for_updates");
-export const prepareNativeInstall = callable<[], NativeInstallHandoff>("prepare_native_install");
+export const prepareNativeInstall = callable<[start_handoff?: boolean], NativeInstallHandoff>("prepare_native_install");
 export const installUpdate = callable<[], UpdateStatusPayload>("install_update");
 export const restartPluginLoader = callable<[], { ok: boolean; restarting?: boolean; error?: string }>("restart_plugin_loader");
 
-export const exportDiagnostics = callable<[frontend_errors?: FrontendErrorEntry[]], DiagnosticExportPayload>("export_diagnostics");
+export const exportDiagnostics = callable<
+  [frontend_errors?: FrontendErrorEntry[], frontend_probe?: FrontendDiagnosticProbe],
+  DiagnosticExportPayload
+>("export_diagnostics");
 export const startDiagnosticShare = callable<
-  [frontend_errors?: FrontendErrorEntry[], locale?: string, ttl_seconds?: number, bind_local_only?: boolean],
+  [
+    frontend_errors?: FrontendErrorEntry[],
+    locale?: string,
+    ttl_seconds?: number,
+    bind_local_only?: boolean,
+    frontend_probe?: FrontendDiagnosticProbe,
+    preserve_expires_at_ms?: number | null,
+    client_token?: string,
+  ],
   DiagnosticShareState
 >("start_diagnostic_share");
-export const stopDiagnosticShare = callable<[], DiagnosticShareState>("stop_diagnostic_share");
+export const stopDiagnosticShare = callable<
+  [session_id?: number | null, client_token?: string],
+  DiagnosticShareState
+>("stop_diagnostic_share");
 export const getDiagnosticShareStatus = callable<[], DiagnosticShareState>("get_diagnostic_share_status");
 
 export const getStorageUsage = callable<[], StorageUsagePayload>("get_storage_usage");

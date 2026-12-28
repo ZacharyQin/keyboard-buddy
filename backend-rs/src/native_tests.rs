@@ -85,7 +85,7 @@ fn test_neptune_trigger_schmitt_and_packet_parser() {
 #[test]
 fn test_mmap_ptrie_zero_dirty_cache_and_dual_pad_kinematic_decode() {
     let td = make_temp_dir("ptrie-mmap");
-    let paths = KBPaths::resolve(Some(&td));
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, td.join("_home"), td.clone());
     let mut eng = SwipeEngine::new();
     assert!(eng.sync_mandarin(&paths), "baseline Mandarin PTrie should build & mmap");
     assert!(paths.ptrie_cache_file().is_file(), "pinyin-ptrie-v5.bin must exist on disk");
@@ -177,7 +177,7 @@ fn test_bilingual_arbitration_and_english_row_ime_session() {
 #[test]
 fn test_async_trace_recorder_privacy_fuse_and_backfill() {
     let td = make_temp_dir("traces");
-    let paths = KBPaths::resolve(Some(&td));
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, td.join("_home"), td.clone());
     atomic_write_bytes(
         &paths.state_file(),
         serde_json::to_vec(&json!({"swipeTraceRecordingEnabled": true})).unwrap().as_slice(),
@@ -235,7 +235,7 @@ fn test_ibus_dbus_variant_marshaling_and_ipc_ping() {
     let _ = KEY_SPACE;
 
     let td = make_temp_dir("daemon-ipc");
-    let paths = KBPaths::resolve(Some(&td));
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, td.join("_home"), td.clone());
     let mut daemon = CoreDaemon::new(paths, false);
     let pong = daemon.handle_ipc_request(&json!({"action": "ping"}));
     assert_eq!(pong["ok"], json!(true));
@@ -393,7 +393,7 @@ fn test_voice_spectrum_wav_and_gateway_compat_openai_multipart_pipeline() {
     let tmp_dir = std::env::temp_dir().join(format!("kb-voice-test-{}", unsafe { libc::getpid() }));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
-    let paths = KBPaths::resolve(Some(&tmp_dir));
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, tmp_dir.join("_home"), tmp_dir.clone());
 
     atomic_write_bytes(
         &paths.state_file(),
@@ -440,7 +440,7 @@ fn test_offline_voice_dual_mode_guard_and_live_bundle_if_present() {
     let tmp_dir = std::env::temp_dir().join(format!("kb-offline-voice-test-{}", unsafe { libc::getpid() }));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
-    let paths = KBPaths::resolve(Some(&tmp_dir));
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, tmp_dir.join("_home"), tmp_dir.clone());
 
     // Without bundle or API key, mode defaults to "local" and blocks start_session cleanly
     let cfg_def = ResolvedVoiceConfig::load(&paths, None);
@@ -518,7 +518,7 @@ fn test_dev_voice_raw_wav_recording_and_prerelease_cleanup() {
     let tmp_dir = std::env::temp_dir().join(format!("kb-voice-dev-rec-{}", unsafe { libc::getpid() }));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
-    let paths = KBPaths::resolve(Some(&tmp_dir));
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, tmp_dir.join("_home"), tmp_dir.clone());
 
     let default_cfg = ResolvedVoiceConfig::load(&paths, None);
     assert!(!default_cfg.dev_recording_enabled, "devRecordingEnabled defaults to false for production privacy");
@@ -675,7 +675,7 @@ fn test_lan_input_ephemeral_http_keepalive_delta_and_keys() {
     let tmp = std::env::temp_dir().join(format!("kb-lan-test-{}", unsafe { libc::getpid() }));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
-    let paths = KBPaths::resolve(Some(&tmp));
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, tmp.join("_home"), tmp.clone());
     let mut daemon = CoreDaemon::new(paths, false);
 
     // 1. Initially 0 active session / 0 listening port
@@ -815,7 +815,7 @@ fn lan_input_v2_pin_pairing_lockdown_and_safe_config_isolation() {
         .as_nanos();
     let tmp = std::env::temp_dir().join(format!("kb-lan-v2-test-{uniq}"));
     std::fs::create_dir_all(&tmp).unwrap();
-    let paths = KBPaths::resolve(Some(&tmp));
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, tmp.join("_home"), tmp.clone());
 
     // Seed a real voice-secret.json and voice baseUrl to prove 100% physical secret isolation
     atomic_write_bytes(
@@ -993,7 +993,7 @@ fn lan_input_fixed_port_and_bookmark_persistence_across_sessions() {
     let tmp = std::env::temp_dir().join(format!("kb-lan-bm-test-{}", unsafe { libc::getpid() }));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
-    let paths = KBPaths::resolve(Some(&tmp));
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, tmp.join("_home"), tmp.clone());
     let mut daemon = CoreDaemon::new(paths.clone(), false);
 
     // Pick a free loopback port >= 1024 to test deterministic fixed-port + bookmark reuse
@@ -1332,7 +1332,7 @@ fn test_dynamic_lexicon_overlay_stage3_and_online_hotword_prompt() {
     std::fs::create_dir_all(tmp_dir.join("rime-user")).unwrap();
     std::fs::create_dir_all(tmp_dir.join("repos/steam-local-library")).unwrap();
     std::fs::create_dir_all(tmp_dir.join("repos/deck-tech-gaming")).unwrap();
-    let paths = KBPaths::resolve(Some(&tmp_dir));
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, tmp_dir.join("_home"), tmp_dir.clone());
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock asr");
     let port = listener.local_addr().unwrap().port();

@@ -860,6 +860,7 @@ pub struct SwipeEngine {
     bilingual_en_sig: (String, usize),
     bilingual_en_mtime_guard: Option<(i64, i64)>,
     weights_checked_mtime: i64,
+    ctc_enabled_cached: bool,
 }
 
 impl SwipeEngine {
@@ -875,6 +876,7 @@ impl SwipeEngine {
             bilingual_en_sig: (String::new(), 0),
             bilingual_en_mtime_guard: None,
             weights_checked_mtime: -1,
+            ctc_enabled_cached: true,
         }
     }
 
@@ -926,7 +928,17 @@ impl SwipeEngine {
     }
 
     pub fn encoder_name(&mut self, paths: &KBPaths) -> &'static str {
-        if Self::is_ctc_bundle_enabled(paths) && self.ensure_neural_weights(paths) {
+        let en = Self::is_ctc_bundle_enabled(paths);
+        self.ctc_enabled_cached = en;
+        if en && self.ensure_neural_weights(paths) {
+            "native-so-ctc-d-v1"
+        } else {
+            "native-kinematic-c-v2"
+        }
+    }
+
+    pub fn encoder_name_in_memory(&self) -> &'static str {
+        if self.ctc_enabled_cached && unsafe { kb_swipe_ctc_is_model_loaded() } != 0 {
             "native-so-ctc-d-v1"
         } else {
             "native-kinematic-c-v2"
@@ -934,6 +946,7 @@ impl SwipeEngine {
     }
 
     pub fn sync_mandarin(&mut self, paths: &KBPaths) -> bool {
+        self.ctc_enabled_cached = Self::is_ctc_bundle_enabled(paths);
         let _ = self.ensure_neural_weights(paths);
         let guard_now = (
             file_mtime_stamp(&paths.state_file()),

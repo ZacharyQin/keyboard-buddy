@@ -466,10 +466,20 @@ export interface UpdateManifestInfo {
   };
 }
 
+export interface UpdateAttemptEntry {
+  source: string;
+  stage: string;
+  ok: boolean;
+  version?: string;
+  mirrorCount?: number;
+  error?: string;
+}
+
 export interface UpdateStatusPayload {
   ok: boolean;
   currentVersion: string;
   updateAvailable: boolean;
+  latestStale?: boolean;
   restartRequired: boolean;
   installedVersion: string | null;
   highestSeenVersion: string;
@@ -477,19 +487,29 @@ export interface UpdateStatusPayload {
   lastSource: string | null;
   lastError: string | null;
   mirrorPrefix: string;
+  canDirectInstall?: boolean;
+  directInstallReason?: string;
+  releaseUrl?: string;
+  lastAttempts?: UpdateAttemptEntry[];
   latest: UpdateManifestInfo | null;
   error?: string;
 }
 
 export interface NativeInstallHandoff {
   ok: boolean;
-  url: string;
-  name: string;
+  url?: string;
+  name?: string;
   version: string;
   sha256: string;
   size: number;
   source: string;
-  ttlSeconds: number;
+  ttlSeconds?: number;
+  zipVerified?: boolean;
+  zipSaved?: boolean;
+  handoffStarted?: boolean;
+  localZipDisplayPath?: string;
+  localZipSaveError?: string;
+  releaseUrl?: string;
   error?: string;
 }
 
@@ -497,6 +517,41 @@ export interface FrontendErrorEntry {
   at: number;
   source: string;
   message: string;
+}
+
+export interface ContractProbeDiag {
+  tested: boolean;
+  ok: boolean;
+  missing: string[];
+}
+
+export interface FrontendDiagnosticProbe {
+  deckyVersion: string;
+  steamUiWindowCount: number;
+  vkmReachable: boolean;
+  vkmShowing: boolean;
+  oskDomPresent: boolean;
+  oskStandardRowsFound: boolean;
+  oskRowCount: number;
+  passiveFocusContract: ContractProbeDiag;
+  trackpadPipelineContract: ContractProbeDiag;
+  safetyFuse: {
+    tripped: boolean;
+    reason: string;
+  };
+  softTriggerListeners: number;
+  softTriggerActiveLeases: number;
+  activeSwipeBindings: number;
+  knownOskBindings: number;
+  nativeInstallerAvailable: boolean;
+}
+
+export interface DiagnosticLanCandidate {
+  iface: string;
+  ip: string;
+  score: number;
+  kind: string;
+  url: string;
 }
 
 export interface DiagnosticExportPayload {
@@ -514,10 +569,26 @@ export interface DiagnosticExportPayload {
 export interface DiagnosticShareState {
   ok: boolean;
   active: boolean;
+  sessionId?: number;
+  clientToken?: string;
+  starting?: boolean;
+  stopping?: boolean;
+  cancelled?: boolean;
+  expired?: boolean;
+  ignoredStaleStop?: boolean;
+  reconciledAfterTimeout?: boolean;
+  bindLocalOnly?: boolean;
+  inFlightConnections?: number;
+  status?: string;
+  lanIp?: string;
+  locale?: string;
+  candidates?: DiagnosticLanCandidate[];
   url: string;
   port: number;
   fileName: string;
   ttlSeconds?: number;
+  expiresAtEpochMs?: number;
+  remainingMs?: number;
   remainingSeconds: number;
   displayPath?: string;
   summaryText?: string;
@@ -531,6 +602,8 @@ export type StorageCategoryId =
   | "rimeData"
   | "swipeAssets"
   | "runtime"
+  | "ibus"
+  | "wallpapers"
   | "downloadCache"
   | "devTraces";
 
@@ -547,6 +620,8 @@ export interface StorageUsagePayload {
   totalBytes: number;
   reclaimableBytes: number;
   compiledSwipeCacheBytes: number;
+  availableBytes?: number;
+  filesystemTotalBytes?: number;
   categories: StorageCategoryEntry[];
   freedBytes?: number;
   clearedCategory?: string;

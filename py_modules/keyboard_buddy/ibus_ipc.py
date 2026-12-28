@@ -1,6 +1,7 @@
 """Small, local JSON-lines control channel for the Keyboard Buddy IBus engine."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -12,8 +13,39 @@ if TYPE_CHECKING:
     Handler = Callable[[dict[str, Any]], dict[str, Any]]
 
 
+PROTOCOL_VERSION = 2
 MAX_MESSAGE_BYTES = 256 * 1024
 _BACKLOG = 8
+_BINARY_FP_CACHE: dict[tuple[int, int, int, int], str] = {}
+
+
+def compute_binary_fingerprint(binary_path: Path | str) -> str:
+    """Compute `<size>:<crc32_hex8>` matching Rust `current_binary_identity()` without importing `hashlib`."""
+    import zlib
+
+    try:
+        p = Path(binary_path)
+        st = p.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return ""
+        cache_key = (int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+        cached = _BINARY_FP_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        crc = 0
+        with p.open("rb") as fh:
+            while True:
+                chunk = fh.read(256 * 1024)
+                if not chunk:
+                    break
+                crc = zlib.crc32(chunk, crc)
+        fp = f"{st.st_size}:{crc & 0xFFFFFFFF:08x}"
+        if len(_BINARY_FP_CACHE) >= 8:
+            _BINARY_FP_CACHE.clear()
+        _BINARY_FP_CACHE[cache_key] = fp
+        return fp
+    except OSError:
+        return ""
 
 
 class IbusControlServer:
@@ -148,6 +180,8 @@ class IbusControlServer:
 
 def send_ibus_command(socket_path: Path | str, payload: dict[str, Any], timeout: float = 4.5) -> dict[str, Any]:
     """Send one command, returning a structured error when the service is unavailable."""
+    phase = "connect"
+    connected = False
     try:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(body) > MAX_MESSAGE_BYTES:
@@ -155,7 +189,10 @@ def send_ibus_command(socket_path: Path | str, payload: dict[str, Any], timeout:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(timeout)
             conn.connect(str(socket_path))
+            connected = True
+            phase = "write"
             conn.sendall(body + b"\n")
+            phase = "read"
             response = bytearray()
             while len(response) <= MAX_MESSAGE_BYTES:
                 chunk = conn.recv(min(4096, MAX_MESSAGE_BYTES + 1 - len(response)))
@@ -171,19 +208,78 @@ def send_ibus_command(socket_path: Path | str, payload: dict[str, Any], timeout:
                     if isinstance(value, dict):
                         return value
                     return {"ok": False, "error": "IPC response must be an object"}
-            return {"ok": False, "error": "IPC response was incomplete"}
+            return {
+                "ok": False,
+                "transportError": True,
+                "timedOut": False,
+                "connected": True,
+                "phase": "read",
+                "eof": True,
+                "errno": None,
+                "error": "IPC response was incomplete",
+            }
     except OSError as exc:
-        return {"ok": False, "transportError": True, "error": str(exc) or exc.__class__.__name__}
+        return {
+            "ok": False,
+            "transportError": True,
+            "timedOut": isinstance(exc, (TimeoutError, socket.timeout)),
+            "connected": connected,
+            "phase": phase,
+            "errno": getattr(exc, "errno", None),
+            "error": str(exc) or exc.__class__.__name__,
+        }
     except Exception as exc:
         return {"ok": False, "error": str(exc) or exc.__class__.__name__}
 
 
-def is_ibus_socket_ready(socket_path: Path | str) -> bool:
+def socket_inode_identity(socket_path: Path | str) -> tuple[int, int] | None:
     try:
-        path = Path(socket_path)
-        return path.exists() and stat.S_ISSOCK(path.stat().st_mode)
+        st = Path(socket_path).lstat()
+        if stat.S_ISSOCK(st.st_mode):
+            return (int(st.st_dev), int(st.st_ino))
+        return None
     except OSError:
+        return None
+
+
+def is_ibus_socket_file(socket_path: Path | str) -> bool:
+    return socket_inode_identity(socket_path) is not None
+
+
+def is_ibus_socket_ready(
+    socket_path: Path | str,
+    *,
+    timeout: float = 0.35,
+    expected_version: str | None = None,
+    expected_fingerprint: str | None = None,
+    expected_protocol: int | None = None,
+) -> bool:
+    """Perform a live `{"action": "ping"}` handshake (not merely `S_ISSOCK`!) and optionally verify version/build."""
+    if not is_ibus_socket_file(socket_path):
         return False
+    reply = send_ibus_command(socket_path, {"action": "ping"}, timeout=timeout)
+    if reply.get("ok") is not True:
+        return False
+    if expected_version is not None or expected_fingerprint is not None or expected_protocol is not None:
+        backend_tag = str(reply.get("backend") or "")
+        ver_str = str(reply.get("version") or "")
+        if backend_tag not in ("rust", "python") and not (
+            ver_str and ("ibusMode" in reply or "protocolVersion" in reply or "buildFingerprint" in reply)
+        ):
+            return False
+    if expected_version is not None and str(reply.get("version") or "") != expected_version:
+        return False
+    proto_req = expected_protocol if expected_protocol is not None else (PROTOCOL_VERSION if expected_fingerprint is not None else None)
+    if proto_req is not None:
+        raw_proto = reply.get("protocolVersion")
+        proto = int(raw_proto) if isinstance(raw_proto, int) else 0
+        if proto != proto_req:
+            return False
+    if expected_fingerprint is not None:
+        fp = str(reply.get("buildFingerprint") or "")
+        if not expected_fingerprint or not fp or fp != expected_fingerprint:
+            return False
+    return True
 
 
 async def async_send_ibus_command(
@@ -195,6 +291,8 @@ async def async_send_ibus_command(
     import asyncio
 
     writer: asyncio.StreamWriter | None = None
+    phase = "connect"
+    connected = False
     try:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(body) > MAX_MESSAGE_BYTES:
@@ -203,11 +301,23 @@ async def async_send_ibus_command(
             asyncio.open_unix_connection(str(socket_path), limit=MAX_MESSAGE_BYTES + 64),
             timeout=timeout,
         )
+        connected = True
+        phase = "write"
         writer.write(body + b"\n")
         await asyncio.wait_for(writer.drain(), timeout=timeout)
+        phase = "read"
         line = await asyncio.wait_for(reader.readline(), timeout=timeout)
         if not line:
-            return {"ok": False, "error": "IPC response was incomplete"}
+            return {
+                "ok": False,
+                "transportError": True,
+                "timedOut": False,
+                "connected": True,
+                "phase": "read",
+                "eof": True,
+                "errno": None,
+                "error": "IPC response was incomplete",
+            }
         if len(line) > MAX_MESSAGE_BYTES + 1:
             return {"ok": False, "error": "IPC response exceeds 256 KiB"}
         value = json.loads(line.decode("utf-8"))
@@ -215,7 +325,15 @@ async def async_send_ibus_command(
             return value
         return {"ok": False, "error": "IPC response must be an object"}
     except (OSError, asyncio.TimeoutError) as exc:
-        return {"ok": False, "transportError": True, "error": str(exc) or exc.__class__.__name__}
+        return {
+            "ok": False,
+            "transportError": True,
+            "timedOut": isinstance(exc, (TimeoutError, socket.timeout, asyncio.TimeoutError)),
+            "connected": connected,
+            "phase": phase,
+            "errno": getattr(exc, "errno", None),
+            "error": str(exc) or exc.__class__.__name__,
+        }
     except Exception as exc:
         return {"ok": False, "error": str(exc) or exc.__class__.__name__}
     finally:
@@ -225,3 +343,102 @@ async def async_send_ibus_command(
                 await writer.wait_closed()
             except Exception:
                 pass
+
+
+async def async_probe_core_daemon(
+    socket_path: Path | str,
+    *,
+    timeout: float = 0.45,
+    expected_version: str | None = None,
+    expected_fingerprint: str | None = None,
+    expected_protocol: int | None = None,
+) -> dict[str, Any]:
+    """Non-blocking asyncio `ping` handshake distinguishing ready, mismatch, busy_timeout, dead_socket, and missing."""
+    path_obj = Path(socket_path)
+    inode = socket_inode_identity(path_obj)
+    if inode is None:
+        raw_exists = False
+        try:
+            path_obj.lstat()
+            raw_exists = True
+        except OSError:
+            raw_exists = False
+        return {
+            "status": "non_socket" if raw_exists else "missing",
+            "socketExists": raw_exists,
+            "socketInode": None,
+            "alive": False,
+            "busyTimeout": False,
+            "inSync": False,
+            "ibusMode": False,
+            "ibusConnected": False,
+            "version": "",
+            "protocolVersion": 0,
+            "buildFingerprint": "",
+            "binarySize": 0,
+            "ping": {},
+        }
+
+    reply = await async_send_ibus_command(path_obj, {"action": "ping"}, timeout=timeout)
+    ver = str(reply.get("version") or "")
+    fp = str(reply.get("buildFingerprint") or "")
+    backend_tag = str(reply.get("backend") or "")
+    raw_proto = reply.get("protocolVersion")
+    proto = int(raw_proto) if isinstance(raw_proto, int) else 0
+    # H-01: Positively confirm the peer is a Keyboard Buddy daemon (never classify {"ok": false}
+    # or an arbitrary foreign JSON responder as "mismatch" eligible for `shutdown`!).
+    has_kb_signature = bool(
+        reply.get("ok") is True
+        and (
+            backend_tag in ("rust", "python")
+            or (bool(ver) and ("ibusMode" in reply or "protocolVersion" in reply or "buildFingerprint" in reply))
+        )
+    )
+    alive = has_kb_signature
+
+    if has_kb_signature:
+        ver_ok = (expected_version is None) or (ver == expected_version)
+        proto_req = (
+            expected_protocol
+            if expected_protocol is not None
+            else (PROTOCOL_VERSION if expected_fingerprint is not None else None)
+        )
+        proto_ok = (proto_req is None) or (proto == proto_req)
+        fp_ok = (expected_fingerprint is None) or (
+            bool(expected_fingerprint) and bool(fp) and (fp == expected_fingerprint)
+        )
+        in_sync = bool(ver_ok and proto_ok and fp_ok)
+        status = "ready" if in_sync else "mismatch"
+        busy_timeout = False
+    else:
+        in_sync = False
+        err_no = reply.get("errno")
+        if err_no == errno.ENOENT:
+            status = "missing"
+            busy_timeout = False
+        elif err_no == errno.ECONNREFUSED:
+            status = "dead_socket"
+            busy_timeout = False
+        elif reply.get("timedOut") or reply.get("transportError"):
+            status = "busy_timeout"
+            busy_timeout = True
+        else:
+            status = "invalid_response"
+            busy_timeout = False
+
+    return {
+        "status": status,
+        "socketExists": status != "missing",
+        "socketInode": inode if status != "missing" else None,
+        "alive": alive,
+        "confirmedKbDaemon": has_kb_signature,
+        "busyTimeout": busy_timeout,
+        "inSync": in_sync,
+        "ibusMode": bool(reply.get("ibusMode", False)),
+        "ibusConnected": bool(reply.get("ibusConnected", False)),
+        "version": ver,
+        "protocolVersion": proto,
+        "buildFingerprint": fp,
+        "binarySize": int(reply.get("binarySize") or 0),
+        "ping": reply,
+    }
