@@ -14,14 +14,33 @@ export type SimIconKind =
   | "caps"
   | "paste";
 
+export type CompactSymbolPageId = "123" | "sym2";
+
+export type CompactSymbolActionKind =
+  | "literal"
+  | "open-123"
+  | "page-123"
+  | "page-sym2"
+  | "close-abc"
+  | "backspace"
+  | "enter"
+  | "space"
+  | "arrow-left"
+  | "arrow-right"
+  | "paste"
+  | "dismiss";
+
 export interface SimKeyDef {
   id: string;
   label: string;
   subLabel?: string;
   meta?: boolean;
+  accent?: boolean;
   icon?: SimIconKind;
   widthPct?: string;
   grow?: number;
+  symAction?: CompactSymbolActionKind;
+  symValue?: string;
 }
 
 export const SHIFT_SYMBOL_MAP: Record<string, string> = {
@@ -51,6 +70,154 @@ export const SHIFT_SYMBOL_MAP: Record<string, string> = {
   ".": ">",
   "/": "?",
 };
+
+function lit(ch: string): SimKeyDef {
+  return { id: ch, label: ch, symAction: "literal", symValue: ch };
+}
+
+export function buildCompactSymbolRows(page: CompactSymbolPageId, pasteLabel = "Paste"): SimKeyDef[][] {
+  const bottomRow: SimKeyDef[] = [
+    {
+      id: "CompactSymABC",
+      label: "ABC",
+      meta: true,
+      accent: true,
+      widthPct: "14%",
+      symAction: "close-abc",
+    },
+    {
+      id: "Paste",
+      label: pasteLabel,
+      meta: true,
+      icon: "paste",
+      widthPct: "9.5%",
+      symAction: "paste",
+    },
+    {
+      id: " ",
+      label: "",
+      grow: 1,
+      symAction: "space",
+      symValue: " ",
+    },
+    {
+      id: "Left",
+      label: "",
+      meta: true,
+      icon: "arrow-left",
+      widthPct: "9.2%",
+      symAction: "arrow-left",
+    },
+    {
+      id: "Right",
+      label: "",
+      meta: true,
+      icon: "arrow-right",
+      widthPct: "9.2%",
+      symAction: "arrow-right",
+    },
+    {
+      id: "Close",
+      label: "",
+      meta: true,
+      icon: "dismiss",
+      widthPct: "9.2%",
+      symAction: "dismiss",
+    },
+  ];
+
+  if (page === "sym2") {
+    // Layer 2 (#+=): 38 extended symbols with ZERO overlap against Layer 1 (?123)
+    return [
+      [
+        lit("{"), lit("}"), lit("<"), lit(">"), lit("\u300a"),
+        lit("\u300b"), lit("\u3010"), lit("\u3011"), lit("\u300c"), lit("\u300d"),
+        {
+          id: "Backspace",
+          label: "Backspace",
+          meta: true,
+          icon: "backspace",
+          widthPct: "14.5%",
+          symAction: "backspace",
+        },
+      ],
+      [
+        lit("\u00b1"), lit("\u00d7"), lit("\u00f7"), lit("\u2260"), lit("\u2248"),
+        lit("\u2264"), lit("\u2265"), lit("\u00b0"), lit("\u221e"), lit("\u221a"),
+      ],
+      [
+        lit("\u00a5"), lit("\u20ac"), lit("\u00a3"), lit("\u00a2"), lit("\u20a9"),
+        lit("\u00a7"), lit("\u00a9"), lit("\u00ae"), lit("\u2122"),
+        {
+          id: "Enter",
+          label: "Enter",
+          meta: true,
+          icon: "enter",
+          widthPct: "10%",
+          symAction: "enter",
+        },
+      ],
+      [
+        {
+          id: "CompactSym123",
+          label: "?123",
+          meta: true,
+          accent: true,
+          widthPct: "11.8%",
+          symAction: "page-123",
+        },
+        lit("\u3001"), lit("\u00b7"), lit("\u2022"), lit("\u2014"), lit("\u2026"),
+        lit("\u2190"), lit("\u2192"), lit("\u2191"), lit("\u2193"),
+      ],
+      bottomRow,
+    ];
+  }
+
+  // Layer 1 (?123): Mainstream mobile muscle-memory layout (10 digits + 28 high-frequency mobile/URL/CLI ASCII symbols)
+  return [
+    [
+      lit("1"), lit("2"), lit("3"), lit("4"), lit("5"),
+      lit("6"), lit("7"), lit("8"), lit("9"), lit("0"),
+      {
+        id: "Backspace",
+        label: "Backspace",
+        meta: true,
+        icon: "backspace",
+        widthPct: "14.5%",
+        symAction: "backspace",
+      },
+    ],
+    [
+      lit("@"), lit("#"), lit("$"), lit("%"), lit("&"),
+      lit("-"), lit("+"), lit("("), lit(")"), lit("/"),
+    ],
+    [
+      lit("*"), lit("\""), lit("'"), lit(":"), lit(";"),
+      lit("!"), lit("?"), lit(","), lit("."),
+      {
+        id: "Enter",
+        label: "Enter",
+        meta: true,
+        icon: "enter",
+        widthPct: "10%",
+        symAction: "enter",
+      },
+    ],
+    [
+      {
+        id: "CompactSymMore",
+        label: "#+=",
+        meta: true,
+        accent: true,
+        widthPct: "11.8%",
+        symAction: "page-sym2",
+      },
+      lit("_"), lit("="), lit("~"), lit("`"), lit("\\"),
+      lit("|"), lit("["), lit("]"), lit("^"),
+    ],
+    bottomRow,
+  ];
+}
 
 export function buildCompactRows(lang: "zh" | "en", includeSemicolon = false): SimKeyDef[][] {
   const isZh = lang === "zh";
@@ -93,12 +260,13 @@ export function buildCompactRows(lang: "zh" | "en", includeSemicolon = false): S
       isZh ? { id: ".", label: "。" } : { id: ".", label: ".", subLabel: ">" },
     ],
     [
-      { id: "Sym", label: "", meta: true, icon: "smiley", widthPct: "8.2%" },
-      { id: "Globe", label: "", meta: true, icon: "globe", widthPct: "8.2%" },
+      { id: "CompactSym123", label: "?123", meta: true, accent: true, widthPct: "12.2%", symAction: "open-123" },
+      { id: "Sym", label: "", meta: true, icon: "smiley", widthPct: "7.8%" },
+      { id: "Globe", label: "", meta: true, icon: "globe", widthPct: "7.8%" },
       { id: " ", label: "", grow: 1 },
-      { id: "Left", label: "", meta: true, icon: "arrow-left", widthPct: "8.2%" },
-      { id: "Right", label: "", meta: true, icon: "arrow-right", widthPct: "8.2%" },
-      { id: "Close", label: "", meta: true, icon: "dismiss", widthPct: "8.2%" },
+      { id: "Left", label: "", meta: true, icon: "arrow-left", widthPct: "7.8%" },
+      { id: "Right", label: "", meta: true, icon: "arrow-right", widthPct: "7.8%" },
+      { id: "Close", label: "", meta: true, icon: "dismiss", widthPct: "7.8%" },
     ],
   ];
 }
@@ -185,4 +353,3 @@ export function appendCommittedWord(base: string, word: string): string {
   const needSpace = /[A-Za-z0-9]$/.test(base) && /^[A-Za-z0-9]/.test(word);
   return ((needSpace ? `${base} ${word}` : `${base}${word}`)).slice(-36);
 }
-

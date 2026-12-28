@@ -1,4 +1,4 @@
-import { kbApp } from "../effect/live.ts";
+import type { KeyboardBuddyApp } from "../effect/runtime.ts";
 import { closeScopeSync, makeCloseableScope, registerScopeFinalizer } from "../effect/services.ts";
 import {
   computeCornerResizeStep,
@@ -43,7 +43,9 @@ import {
   PAD_BTN_SECONDARY,
   PAD_BTN_TRIGGER_LEFT,
   PAD_BTN_TRIGGER_RIGHT,
+  removeStylePropIfPresent,
   REPEATABLE_PAD_KEYS,
+  setStylePropIfChanged,
   type ShuangpinStampOptions,
   shouldUseCompactModifierIcons,
   stampKeyButton,
@@ -53,14 +55,18 @@ import {
   unregisterTrackpadSub,
   unstampKeyboardStructure,
 } from "./dom-stamper.ts";
+import { mountCompactSymbolPanel, type CompactSymbolPanelInstance } from "./compact-symbol-panel.ts";
 import { measureOskImeExtraHeight, mountOskImeChrome } from "./ime-chrome.ts";
 import { buildOskStyleSheetText } from "./osk-stylesheet.ts";
 import { computeQamFloatingOverlayPlan, type ApertureBox } from "./qam-aperture.ts";
 import {
+  bindAppearanceRuntimeApp,
+  getAppearanceRuntimeApp,
   setSoftTriggerLease,
   subscribeSoftTrigger,
   syncSoftTriggerThreshold,
   teardownSoftTriggerBridge,
+  unbindAppearanceRuntimeApp,
 } from "./softTriggerBridge.ts";
 import {
   computeFloatingPlacement,
@@ -101,6 +107,12 @@ interface CachedQamHostInfo {
   qamBrowser?: Record<string, any>;
   qamWin?: Window;
   embedded?: boolean;
+}
+
+interface CachedQamApertureState {
+  clipPathCss: string;
+  passthroughSig: string;
+  passthroughCount: number;
 }
 
 
@@ -163,6 +175,8 @@ export class OskAppearanceController {
   private patchedNavTrees = new WeakMap<object, PatchedNavTreeRecord>();
   private patchedKbNodes = new WeakMap<object, PatchedKbNodeRecord>();
   private qamHostCache = new WeakMap<Document, CachedQamHostInfo>();
+  private qamApertureCache = new WeakMap<Document, CachedQamApertureState>();
+  private qamBoundsCache = new WeakMap<object, string>();
   private wasFloatingModeByDoc = new WeakMap<Document, boolean>();
   private taggedQamHosts = new Set<HTMLElement>();
   private menuStoreCleanups = new Map<object, () => void>();
@@ -171,9 +185,11 @@ export class OskAppearanceController {
   private panelResizers = new Map<HTMLElement, ResizeObserver>();
   private dragCleanups = new Map<HTMLElement, () => void>();
   private imeCleanups = new Map<HTMLElement, () => void>();
+  private symPanels = new Map<HTMLElement, CompactSymbolPanelInstance>();
   private focusGuardCleanups = new Map<HTMLElement, () => void>();
   private focusGuardTrackpadInputs = new WeakMap<HTMLElement, object>();
-  private readonly wallpaperCache = new OskWallpaperCache();
+  private readonly app?: KeyboardBuddyApp;
+  private readonly wallpaperCache: OskWallpaperCache;
   private readonly scope = makeCloseableScope();
   private liveCustomPos: { x: number; y: number } | undefined;
   private livePatchHoldUntil = 0;
@@ -182,7 +198,12 @@ export class OskAppearanceController {
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly safetyFuse = new OskSafetyFuse();
 
-  constructor() {
+  constructor(app?: KeyboardBuddyApp) {
+    this.app = app;
+    if (app) {
+      bindAppearanceRuntimeApp(app, this);
+    }
+    this.wallpaperCache = new OskWallpaperCache(app);
     this.safetyFuse.onTrip(() => {
       if (!this.disposed) {
         this.reconcileAll();
@@ -211,7 +232,7 @@ export class OskAppearanceController {
       this.safetyFuse.reset();
     }
     if (patch.trackpadTriggerSoftPullPct !== undefined) {
-      syncSoftTriggerThreshold(patch.trackpadTriggerSoftPullPct);
+      syncSoftTriggerThreshold(patch.trackpadTriggerSoftPullPct, this);
     }
     if (this.cfg.wallpaperId && (this.cfg.wallpaperId !== prevWp || !this.wallpaperCache.has(this.cfg.wallpaperId))) {
       void this.wallpaperCache.ensureLoaded(this.cfg.wallpaperId, () => this.cfg.wallpaperId, () => this.reconcileAll());
@@ -575,7 +596,7 @@ export class OskAppearanceController {
         this.qamOpenedAt = 0;
         const qamDoc = this.resolveQamHostInfo(doc).qamWin?.document;
         if (qamDoc) this.clearQamApertureDom(qamDoc);
-        doc.documentElement?.style?.setProperty("--kb-qam-lift", "0px");
+        setStylePropIfChanged(doc.documentElement, "--kb-qam-lift", "0px");
       }
 
       queueMicrotask(() => {
@@ -621,8 +642,9 @@ export class OskAppearanceController {
   }
 
   private clearQamApertureDom(qamDoc: Document): void {
-    qamDoc.documentElement?.style?.removeProperty("--kb-qam-lift");
-    qamDoc.documentElement?.style?.removeProperty("--kb-qam-aperture-clip");
+    this.qamApertureCache.delete(qamDoc);
+    removeStylePropIfPresent(qamDoc.documentElement, "--kb-qam-lift");
+    removeStylePropIfPresent(qamDoc.documentElement, "--kb-qam-aperture-clip");
     this.syncQamPassthroughNodes(qamDoc, []);
   }
 
@@ -642,9 +664,10 @@ export class OskAppearanceController {
   private ensureQamDocLiftStyle(qamDoc: Document, active: boolean): boolean {
     const existing = qamDoc.querySelector<HTMLStyleElement>('style[data-kb-qam-lift-style="1"]');
     if (!active) {
+      this.qamApertureCache.delete(qamDoc);
       existing?.remove();
-      qamDoc.documentElement?.style?.removeProperty("--kb-qam-lift");
-      qamDoc.documentElement?.style?.removeProperty("--kb-qam-aperture-clip");
+      removeStylePropIfPresent(qamDoc.documentElement, "--kb-qam-lift");
+      removeStylePropIfPresent(qamDoc.documentElement, "--kb-qam-aperture-clip");
       for (const el of Array.from(qamDoc.querySelectorAll<HTMLElement>('[data-kb-qam-clip-root="1"]'))) {
         el.removeAttribute("data-kb-qam-clip-root");
       }
@@ -685,14 +708,44 @@ export class OskAppearanceController {
 
   private isPanelActuallyVisible(doc: Document, panel: HTMLElement | undefined): boolean {
     if (!panel || !panel.isConnected) return false;
+    if (doc.visibilityState === "hidden") return false;
+    if (panel.style?.display === "none" || panel.style?.visibility === "hidden") return false;
     const kbRoot = panel.closest<HTMLElement>('[id="virtual keyboard"]');
+    if (kbRoot && (kbRoot.style?.display === "none" || kbRoot.style?.visibility === "hidden")) {
+      return false;
+    }
     const win = doc.defaultView;
-    if (kbRoot && win && typeof win.getComputedStyle === "function") {
-      const cs = win.getComputedStyle(kbRoot);
-      if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") <= 0.05) {
+    if (win && typeof win.getComputedStyle === "function") {
+      const pcs = win.getComputedStyle(panel);
+      if (pcs.display === "none" || pcs.visibility === "hidden" || parseFloat(pcs.opacity || "1") <= 0.05) {
         return false;
       }
+      if (kbRoot) {
+        const rcs = win.getComputedStyle(kbRoot);
+        if (rcs.display === "none" || rcs.visibility === "hidden" || parseFloat(rcs.opacity || "1") <= 0.05) {
+          return false;
+        }
+      }
     }
+    if (typeof panel.getBoundingClientRect === "function") {
+      const pr = panel.getBoundingClientRect();
+      if (pr.width <= 0 || pr.height <= 0) return false;
+    }
+    return true;
+  }
+
+  private isKeyboardLiveVisible(
+    inst: Record<string, any> | undefined,
+    doc: Document | undefined,
+    kbRoot: HTMLElement,
+    panel: HTMLElement | undefined,
+  ): boolean {
+    if (this.disposed || !panel || !panel.isConnected || !kbRoot.isConnected) return false;
+    const liveKb = this.findKeyboardStateNode(kbRoot);
+    const liveVkm = asRec(inst?.VirtualKeyboardManager) ?? asRec(liveKb?.props?.VirtualKeyboardManager);
+    if (liveVkm && !isSteamVkmShowing(liveVkm)) return false;
+    const ownerDoc = doc ?? panel.ownerDocument;
+    if (ownerDoc && !this.isPanelActuallyVisible(ownerDoc, panel)) return false;
     return true;
   }
 
@@ -701,6 +754,7 @@ export class OskAppearanceController {
     doc: Document,
     panel: HTMLElement | undefined,
     floatingHere: boolean,
+    precheckedPanelVisible?: boolean,
   ): void {
     try {
       // Resolve before untagging so transitioning floating -> docked can sync Valve's shrunk docked QAM bounds!
@@ -721,11 +775,11 @@ export class OskAppearanceController {
       this.wasFloatingModeByDoc.set(doc, effectiveFloatingQam);
 
       if (doc.body) {
-        if (effectiveFloatingQam) doc.body.setAttribute("data-kb-floating-mode", "1");
-        else doc.body.removeAttribute("data-kb-floating-mode");
+        toggleAttr(doc.body, "data-kb-floating-mode", effectiveFloatingQam);
       }
 
       if (!effectiveFloatingQam) {
+        if (qamBrowser) this.qamBoundsCache.delete(qamBrowser);
         // Regime 1 (DockedFullWidth): restore native SteamOS shrunk/lifted QAM bounds (255px / 227px with IME)
         // immediately when hot-switching out of floating mode while QAM is open (Valve's qL lacks a ResizeObserver).
         if (wasFloating && qamOpen && host && qamBrowser && typeof qamBrowser.SetBounds === "function") {
@@ -739,10 +793,10 @@ export class OskAppearanceController {
             );
           }
         }
-        doc.body?.removeAttribute("data-kb-floating-osk-open");
+        if (doc.body) toggleAttr(doc.body, "data-kb-floating-osk-open", false);
         this.syncQamHostTags(doc, info, false);
         if (qamDoc && qamDoc !== doc) this.ensureQamDocLiftStyle(qamDoc, false);
-        doc.documentElement?.style?.removeProperty("--kb-qam-lift");
+        removeStylePropIfPresent(doc.documentElement, "--kb-qam-lift");
         if (qamOpen && qamBrowser && typeof qamBrowser.SetWindowStackingOrder === "function") {
           qamBrowser.SetWindowStackingOrder(1);
         }
@@ -756,10 +810,14 @@ export class OskAppearanceController {
 
       if (qamOpen && this.qamOpenedAt === 0) {
         this.qamOpenedAt = nowMs();
+      } else if (!qamOpen && qamBrowser) {
+        this.qamBoundsCache.delete(qamBrowser);
       }
       const vkm = asRec(inst?.VirtualKeyboardManager);
       const vkmShowing = isSteamVkmShowing(vkm);
-      const domVisible = vkmShowing && this.isPanelActuallyVisible(doc, panel);
+      const panelVis =
+        precheckedPanelVisible !== undefined ? precheckedPanelVisible : this.isPanelActuallyVisible(doc, panel);
+      const domVisible = vkmShowing && panelVis;
       const kbRect = domVisible && panel ? panel.getBoundingClientRect() : undefined;
       const kbVisible = Boolean(kbRect && kbRect.width > 40 && kbRect.height > 40);
       const kbOwnedByQam = Boolean(qamOpen && kbVisible && this.isKeyboardOwnedByQam(vkm, doc, qamDoc, false));
@@ -767,22 +825,29 @@ export class OskAppearanceController {
       const dragging = kbRoot?.getAttribute("data-kb-dragging") === "1";
 
       if (doc.body) {
-        if (kbVisible) doc.body.setAttribute("data-kb-floating-osk-open", "1");
-        else doc.body.removeAttribute("data-kb-floating-osk-open");
+        toggleAttr(doc.body, "data-kb-floating-osk-open", kbVisible);
       }
 
       const hr = qamOpen && host ? host.getBoundingClientRect() : undefined;
       if (qamOpen && qamBrowser && !dragging) {
         if (hr && hr.width > 40 && hr.height > 40 && typeof qamBrowser.SetBounds === "function") {
-          qamBrowser.SetBounds(Math.round(hr.left), Math.round(hr.top), Math.round(hr.width), Math.round(hr.height));
+          const bx = Math.round(hr.left);
+          const by = Math.round(hr.top);
+          const bw = Math.round(hr.width);
+          const bh = Math.round(hr.height);
+          const bKey = `${bx},${by},${bw},${bh}`;
+          if (this.qamBoundsCache.get(qamBrowser) !== bKey) {
+            this.qamBoundsCache.set(qamBrowser, bKey);
+            qamBrowser.SetBounds(bx, by, bw, bh);
+          }
         }
         if (typeof qamBrowser.SetWindowStackingOrder === "function") {
           qamBrowser.SetWindowStackingOrder(1);
         }
       }
 
-      qamDoc?.documentElement?.style?.removeProperty("--kb-qam-lift");
-      doc.documentElement?.style?.setProperty("--kb-qam-lift", "0px");
+      if (qamDoc) removeStylePropIfPresent(qamDoc.documentElement, "--kb-qam-lift");
+      setStylePropIfChanged(doc.documentElement, "--kb-qam-lift", "0px");
 
       if (kbOwnedByQam && kbRect && panel) {
         const qamBounds =
@@ -814,7 +879,7 @@ export class OskAppearanceController {
             });
           }
         }
-        if (panel.closest('[id="virtual keyboard"]')?.getAttribute("data-kb-resize-mode") === "1") {
+        if (kbRoot?.getAttribute("data-kb-resize-mode") === "1") {
           for (const rh of Array.from(panel.querySelectorAll<HTMLElement>(".kb-osk-resize-handle"))) {
             const rr = rh.getBoundingClientRect();
             if (rr.width > 8 && rr.height > 8) {
@@ -850,15 +915,34 @@ export class OskAppearanceController {
         });
 
         if (qamDoc && qamDoc !== doc) {
-          if (plan.clipPathCss !== "none") {
-            qamDoc.documentElement?.style?.setProperty("--kb-qam-aperture-clip", plan.clipPathCss);
-          } else {
-            qamDoc.documentElement?.style?.removeProperty("--kb-qam-aperture-clip");
+          const ptSig = plan.passthroughBoxesInQam
+            .map((b) => `${b.left},${b.top},${Math.max(0, b.right - b.left)},${Math.max(0, b.bottom - b.top)}`)
+            .join("|");
+          const prevAp = this.qamApertureCache.get(qamDoc);
+          const ptDomIntact =
+            prevAp !== undefined &&
+            prevAp.clipPathCss === plan.clipPathCss &&
+            prevAp.passthroughSig === ptSig &&
+            qamDoc.querySelectorAll('[data-kb-qam-passthrough="1"]').length === plan.passthroughBoxesInQam.length;
+          if (!ptDomIntact) {
+            if (plan.clipPathCss !== "none") {
+              setStylePropIfChanged(qamDoc.documentElement, "--kb-qam-aperture-clip", plan.clipPathCss);
+            } else {
+              removeStylePropIfPresent(qamDoc.documentElement, "--kb-qam-aperture-clip");
+            }
+            this.syncQamPassthroughNodes(qamDoc, plan.passthroughBoxesInQam);
+            this.qamApertureCache.set(qamDoc, {
+              clipPathCss: plan.clipPathCss,
+              passthroughSig: ptSig,
+              passthroughCount: plan.passthroughBoxesInQam.length,
+            });
           }
-          this.syncQamPassthroughNodes(qamDoc, plan.passthroughBoxesInQam);
         }
       } else if (qamDoc && qamDoc !== doc) {
-        this.clearQamApertureDom(qamDoc);
+        const prevAp = this.qamApertureCache.get(qamDoc);
+        if (prevAp !== undefined || qamDoc.documentElement?.style?.getPropertyValue("--kb-qam-aperture-clip")) {
+          this.clearQamApertureDom(qamDoc);
+        }
       }
     } catch {
       /* resilient across SteamUI updates */
@@ -892,12 +976,15 @@ export class OskAppearanceController {
     kbRoot: HTMLElement,
     panel: HTMLElement,
     passiveActive: boolean,
+    precheckedPanelVisible?: boolean,
   ): void {
     const kbNode = this.findKeyboardStateNode(kbRoot);
     const navTree = asRec(kbNode?.m_keyboardNavRef?.current?.NavTree?.());
     const vkm = asRec(inst?.VirtualKeyboardManager);
     const vkmShowing = isSteamVkmShowing(vkm);
-    const kbVisible = vkmShowing && this.isPanelActuallyVisible(doc, panel);
+    const panelVis =
+      precheckedPanelVisible !== undefined ? precheckedPanelVisible : this.isPanelActuallyVisible(doc, panel);
+    const kbVisible = vkmShowing && panelVis;
 
     // Keep Steam Input's OSK Trackpad Actionset & analog stream alive whenever the keyboard is visible!
     if (kbVisible && kbNode) {
@@ -915,7 +1002,7 @@ export class OskAppearanceController {
     const effectivePassive = Boolean(passiveActive && !this.safetyFuse.isTripped() && contractCheck.ok);
 
     if (!effectivePassive) {
-      kbRoot.removeAttribute("data-kb-no-focus");
+      toggleAttr(kbRoot, "data-kb-no-focus", false);
       this.focusGuardCleanups.get(panel)?.();
       this.focusGuardCleanups.delete(panel);
       if (navTree) {
@@ -934,7 +1021,7 @@ export class OskAppearanceController {
       return;
     }
 
-    kbRoot.setAttribute("data-kb-no-focus", "1");
+    toggleAttr(kbRoot, "data-kb-no-focus", true);
 
     if (navTree) {
       if (!this.patchedNavTrees.has(navTree)) {
@@ -1043,10 +1130,18 @@ export class OskAppearanceController {
       // Prevent dedicated OSK shortcut buttons (X=Backspace, Y=Space, L1/R1=IME page when candidates exist)
       // from leaking into the background Steam Search / Library NavTree while the floating keyboard is visible!
       const onDocVgpCapture = (ev: Event) => {
-        if (!isKeyboardCurrentlyShowing()) return;
+        const isUp = ev.type === "vgp_onbuttonup";
+        const showingNow = isKeyboardCurrentlyShowing();
+        const symCtrl = this.symPanels.get(panel);
+        if (symCtrl && (showingNow || isUp) && symCtrl.handleDocVgpEvent(ev)) {
+          return;
+        }
+        if (!showingNow) return;
         const target = ev.target as Node | null;
         if (target && panel.contains(target)) return;
         const detail = asRec((ev as CustomEvent).detail);
+        const rawSrc = typeof detail?.source === "number" ? detail.source : undefined;
+        if (rawSrc === 5 || rawSrc === 6) return;
         const b = Number(detail?.button);
         if (
           b === PAD_BTN_SECONDARY ||
@@ -1099,6 +1194,15 @@ export class OskAppearanceController {
           //    - Y (OPTIONS=4): Space!
           //    - L1/R1 (5/6): Candidate Page Up / Down when .Row_IME has candidates!
           if (!curNav?.BIsEnabled?.()) {
+            const symCtrl = this.symPanels.get(panel);
+            if (
+              symCtrl &&
+              (isKeyboardCurrentlyShowing() || !isDown) &&
+              symCtrl.handleGamepadButton(btn, isDown, isRepeat, norm.sourceType, norm.controllerIndex)
+            ) {
+              return;
+            }
+            if (norm.sourceType !== 5 && norm.sourceType !== 6) {
             if (btn === PAD_BTN_SECONDARY) {
               if (isDown) {
                 if (!isRepeat && isKeyboardCurrentlyShowing()) {
@@ -1141,6 +1245,7 @@ export class OskAppearanceController {
                 });
               }
               return;
+            }
             }
           }
 
@@ -1314,6 +1419,8 @@ export class OskAppearanceController {
       this.panelObservers.delete(panel);
       unstampKeyboardStructure(panel);
       panel.removeAttribute("data-kb-osk-panel");
+      panel.removeAttribute("data-kb-sym-open");
+      panel.removeAttribute("data-kb-sym-page");
     } else {
       stampKeyboardStructure(panel, this.getSpStampOptions(kbRoot));
     }
@@ -1382,6 +1489,9 @@ export class OskAppearanceController {
         }
         if (needFullPanelPass) {
           stampKeyboardStructure(panel, this.getSpStampOptions(kbRoot));
+          const liveInstForSym = inst ?? asRec(this.findKeyboardStateNode(kbRoot)?.props?.VirtualKeyboardManager)?.m_Instance;
+          const liveVisibleNow = this.isKeyboardLiveVisible(liveInstForSym, doc ?? panel.ownerDocument, kbRoot, panel);
+          this.symPanels.get(panel)?.syncHostState(liveVisibleNow, panel.getAttribute("data-kb-std-layout") === "1");
           const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
           if (imeRow) imeRow.scrollLeft = 0;
           const liveKb = this.findKeyboardStateNode(kbRoot);
@@ -1718,9 +1828,12 @@ export class OskAppearanceController {
               }
             }),
         });
-        unsubSoftTrigger = subscribeSoftTrigger((side, down) => {
-          softTriggerArb?.handleSoftTrigger(side, down);
-        });
+        unsubSoftTrigger = subscribeSoftTrigger(
+          (side, down) => {
+            softTriggerArb?.handleSoftTrigger(side, down);
+          },
+          this,
+        );
       }
 
       this.patchedKbNodes.set(kbNode, {
@@ -1926,6 +2039,85 @@ export class OskAppearanceController {
     }
   }
 
+
+  private ensureCompactSymbolPanel(
+    inst: Record<string, any> | undefined,
+    doc: Document,
+    kbRoot: HTMLElement,
+    panel: HTMLElement,
+    wantCompactSym: boolean,
+    keyboardVisible: boolean,
+  ): void {
+    const existing = this.symPanels.get(panel);
+    if (!wantCompactSym) {
+      if (existing) {
+        existing.dispose();
+        this.symPanels.delete(panel);
+      }
+      kbRoot.removeAttribute("data-kb-sym-open");
+      panel.removeAttribute("data-kb-sym-open");
+      panel.removeAttribute("data-kb-sym-page");
+      return;
+    }
+    let sym = existing;
+    if (!sym) {
+      sym = mountCompactSymbolPanel({
+        doc,
+        kbRoot,
+        panel,
+        getCommitContext: () => {
+          const liveKb = this.findKeyboardStateNode(kbRoot);
+          const liveVkm = asRec(inst?.VirtualKeyboardManager) ?? asRec(liveKb?.props?.VirtualKeyboardManager);
+          const win = doc.defaultView as Record<string, any> | null;
+          return {
+            panel,
+            doc,
+            vkm: liveVkm,
+            kbNode: liveKb,
+            clearComposition: async (expectedToken?: string | import("../backend.ts").IbusClearCompositionOptions) => {
+              const liveApp = this.app ?? getAppearanceRuntimeApp(this);
+              if (!liveApp) return { ok: false, delivery: "not_executed" as const };
+              try {
+                return await liveApp.runRpc((rpc) => rpc.ibusClearComposition(expectedToken));
+              } catch (err) {
+                return {
+                  ok: false,
+                  delivery: "unknown_after_send" as const,
+                  error: err instanceof Error ? err.message : String(err),
+                };
+              }
+            },
+            commitViaIbus: async (text: string) => {
+              const liveApp = this.app ?? getAppearanceRuntimeApp(this);
+              if (!liveApp) return { ok: false, delivery: "not_executed" as const };
+              try {
+                return await liveApp.runRpc((rpc) => rpc.ibusCommitText(text));
+              } catch (err) {
+                return {
+                  ok: false,
+                  delivery: "unknown_after_send" as const,
+                  error: err instanceof Error ? err.message : String(err),
+                };
+              }
+            },
+            getSteamInput: () =>
+              win?.SteamClient?.Input ??
+              (typeof window !== "undefined" ? (window as any).SteamClient?.Input : undefined),
+          };
+        },
+        isHostLiveVisible: () => this.isKeyboardLiveVisible(inst, doc, kbRoot, panel),
+        onLayoutChanged: () => {
+          const liveKb = this.findKeyboardStateNode(kbRoot);
+          if (liveKb) {
+            this.patchedKbNodes.get(liveKb)?.invalidateAndReprojectPads?.();
+          }
+        },
+      });
+      this.symPanels.set(panel, sym);
+    }
+    sym.syncHostState(keyboardVisible, panel.getAttribute("data-kb-std-layout") === "1");
+  }
+
   private ensureDragBar(
     inst: Record<string, any> | undefined,
     doc: Document,
@@ -1938,8 +2130,6 @@ export class OskAppearanceController {
       kbRoot.removeAttribute("data-kb-resize-mode");
       this.dragCleanups.get(panel)?.();
       this.dragCleanups.delete(panel);
-      this.imeCleanups.get(panel)?.();
-      this.imeCleanups.delete(panel);
       existing?.remove();
       for (const rn of Array.from(panel.querySelectorAll('[data-kb-injected="resize"]'))) rn.remove();
       return;
@@ -2378,17 +2568,21 @@ export class OskAppearanceController {
       const step = computeCurrentCornerStep(st);
       const margin = 8;
       let effKeyH = step.keyHeightPx;
-      kbRoot.style.setProperty("--kb-key-height", `${effKeyH}px`);
-      panel.style.setProperty("width", `${step.targetWidth}px`, "important");
-      panel.style.setProperty("transform", "none", "important");
+      const calcResizeStdBodyH = (kh: number) =>
+        `${Number(((this.cfg.compactLayout ? kh * 0.96 : kh) + 4 * kh + 5 * this.cfg.keyGapPx + 11).toFixed(2))}px`;
+      setStylePropIfChanged(kbRoot, "--kb-key-height", `${effKeyH}px`);
+      setStylePropIfChanged(kbRoot, "--kb-std-body-height", calcResizeStdBodyH(effKeyH));
+      setStylePropIfChanged(panel, "width", `${step.targetWidth}px`, "important");
+      setStylePropIfChanged(panel, "transform", "none", "important");
       const spanRatio = computeTrackpadSpanRatio(step.targetWidth, st.vw);
-      kbRoot.style.setProperty("--kb-pad-span-pct", `${Number((spanRatio * 100).toFixed(2))}%`);
+      setStylePropIfChanged(kbRoot, "--kb-pad-span-pct", `${Number((spanRatio * 100).toFixed(2))}%`);
 
       let actualHeight = panel.offsetHeight || step.keysBodyHeight + st.imeExtraH;
       let liveImeExtraH = measureOskImeExtraHeight(panel, this.cfg);
       while (effKeyH > 30 && st.startBodyTop + Math.max(120, actualHeight - liveImeExtraH) > st.vh - margin) {
         effKeyH -= 1;
-        kbRoot.style.setProperty("--kb-key-height", `${effKeyH}px`);
+        setStylePropIfChanged(kbRoot, "--kb-key-height", `${effKeyH}px`);
+        setStylePropIfChanged(kbRoot, "--kb-std-body-height", calcResizeStdBodyH(effKeyH));
         actualHeight = panel.offsetHeight || step.keysBodyHeight + st.imeExtraH;
         liveImeExtraH = measureOskImeExtraHeight(panel, this.cfg);
       }
@@ -2773,7 +2967,7 @@ export class OskAppearanceController {
   private schedulePersist(patch: Partial<AppearanceConfig>): void {
     this.livePatchHoldUntil = nowMs() + 1800;
     if (!this.disposed) {
-      kbApp.patchAppearanceLive(patch);
+      (this.app ?? getAppearanceRuntimeApp())?.patchAppearanceLive(patch);
     }
   }
 
@@ -2786,11 +2980,11 @@ export class OskAppearanceController {
       return;
     }
     if (!floatingActive) {
-      panel.style.removeProperty("width");
-      panel.style.removeProperty("left");
-      panel.style.removeProperty("top");
-      panel.style.removeProperty("transform");
-      kbRoot.style.setProperty("--kb-pad-span-pct", "55%");
+      removeStylePropIfPresent(panel, "width");
+      removeStylePropIfPresent(panel, "left");
+      removeStylePropIfPresent(panel, "top");
+      removeStylePropIfPresent(panel, "transform");
+      setStylePropIfChanged(kbRoot, "--kb-pad-span-pct", "55%");
       return;
     }
     const vw = win.innerWidth || 854;
@@ -2805,9 +2999,9 @@ export class OskAppearanceController {
       customX: this.cfg.customX,
       customY: this.cfg.customY,
     });
-    panel.style.setProperty("width", `${prelim.targetWidth}px`, "important");
+    setStylePropIfChanged(panel, "width", `${prelim.targetWidth}px`, "important");
     const spanRatio = computeTrackpadSpanRatio(prelim.targetWidth, vw);
-    kbRoot.style.setProperty("--kb-pad-span-pct", `${Number((spanRatio * 100).toFixed(2))}%`);
+    setStylePropIfChanged(kbRoot, "--kb-pad-span-pct", `${Number((spanRatio * 100).toFixed(2))}%`);
     const actualHeight = panel.offsetHeight || 214;
     const imeExtraH = measureOskImeExtraHeight(panel, this.cfg);
     const keysBodyHeight = Math.max(120, actualHeight - imeExtraH);
@@ -2825,15 +3019,16 @@ export class OskAppearanceController {
 
     const topFloor = this.cfg.dragBarEnabled ? 22 : 4;
     const stableTop = Math.max(topFloor, Math.min(Math.max(topFloor, vh - actualHeight - 4), placedBody.top - imeExtraH));
-    panel.style.setProperty("left", `${placedBody.left}px`, "important");
-    panel.style.setProperty("top", `${stableTop}px`, "important");
-    panel.style.removeProperty("transform");
+    setStylePropIfChanged(panel, "left", `${placedBody.left}px`, "important");
+    setStylePropIfChanged(panel, "top", `${stableTop}px`, "important");
+    removeStylePropIfPresent(panel, "transform");
   }
 
   private cleanupKeyboardDom(inst: Record<string, any> | undefined, doc: Document, kbRoot: HTMLElement): void {
     kbRoot.removeAttribute("data-kb-styled");
     kbRoot.removeAttribute("data-kb-floating");
     kbRoot.removeAttribute("data-kb-compact");
+    kbRoot.removeAttribute("data-kb-sym-open");
     kbRoot.removeAttribute("data-kb-sp-semi");
     kbRoot.removeAttribute("data-kb-sp-hints");
     kbRoot.removeAttribute("data-kb-sp-compact");
@@ -2849,6 +3044,10 @@ export class OskAppearanceController {
     const panel = kbRoot.querySelector<HTMLElement>('[data-kb-osk-panel="1"]') || this.findPanel(kbRoot);
     if (panel) {
       this.reconcilePassiveTouchFocus(inst, doc, kbRoot, panel, false);
+      this.symPanels.get(panel)?.dispose();
+      this.symPanels.delete(panel);
+      this.imeCleanups.get(panel)?.();
+      this.imeCleanups.delete(panel);
       this.dragCleanups.get(panel)?.();
       this.dragCleanups.delete(panel);
       this.focusGuardCleanups.get(panel)?.();
@@ -2899,7 +3098,7 @@ export class OskAppearanceController {
 
   private emergencyRestoreStock(): void {
     try {
-      setSoftTriggerLease("real-osk", false);
+      setSoftTriggerLease("real-osk", false, undefined, this);
       for (const { instance, doc } of this.discoverSteamWindows()) {
         this.reconcileAdaptiveQamLift(instance, doc, undefined, false);
         const vkm = asRec(instance?.VirtualKeyboardManager);
@@ -2945,6 +3144,18 @@ export class OskAppearanceController {
       const hasWallpaper = wpCssUrl !== "none";
 
       let activePanel: HTMLElement | undefined;
+      let activePanelVisible: boolean | undefined;
+      const panelVisCache = new Map<HTMLElement, boolean>();
+      const getPanelVisibleCached = (p: HTMLElement | undefined): boolean => {
+        if (!p) return false;
+        let v = panelVisCache.get(p);
+        if (v === undefined) {
+          v = this.isPanelActuallyVisible(doc, p);
+          panelVisCache.set(p, v);
+        }
+        return v;
+      };
+
       const roots = Array.from(doc.querySelectorAll<HTMLElement>('[id="virtual keyboard"]'));
       const wantInputHooksOnly = Boolean(
         this.stateReady &&
@@ -2954,14 +3165,14 @@ export class OskAppearanceController {
       );
       for (const kbRoot of roots) {
         const panelForCheck = this.findPanel(kbRoot);
-        if (!anyRealOskShowing && panelForCheck && this.isPanelActuallyVisible(doc, panelForCheck)) {
+        if (!anyRealOskShowing && panelForCheck && getPanelVisibleCached(panelForCheck)) {
           const r = panelForCheck.getBoundingClientRect();
           if (r.width > 40 && r.height > 40) anyRealOskShowing = true;
         }
         if (!styleActive) {
           if (!this.shuangpinHintsActive) {
-            kbRoot.removeAttribute("data-kb-sp-hints");
-            kbRoot.removeAttribute("data-kb-sp-compact");
+            toggleAttr(kbRoot, "data-kb-sp-hints", false);
+            toggleAttr(kbRoot, "data-kb-sp-compact", false);
             if (wantInputHooksOnly && !kbRoot.hasAttribute("data-kb-styled") && panelForCheck) {
               this.reconcileKeyboardStructureAndHooks(kbRoot, panelForCheck, instance, doc, false);
             } else {
@@ -2976,30 +3187,27 @@ export class OskAppearanceController {
             this.cleanupKeyboardDom(instance, doc, kbRoot);
           }
           if (panelForCheck) {
-            kbRoot.setAttribute("data-kb-sp-hints", "1");
-            kbRoot.removeAttribute("data-kb-sp-compact");
-            panelForCheck.setAttribute("data-kb-osk-panel", "1");
+            toggleAttr(kbRoot, "data-kb-sp-hints", true);
+            toggleAttr(kbRoot, "data-kb-sp-compact", false);
+            toggleAttr(panelForCheck, "data-kb-osk-panel", true);
             this.reconcileKeyboardStructureAndHooks(kbRoot, panelForCheck, instance, doc, true, wantInputHooksOnly);
           }
           continue;
         }
-        const panel = this.findPanel(kbRoot);
+        const panel = panelForCheck;
         if (!panel) continue;
         activePanel = panel;
         if (!isSteamVkmShowing(winVkm)) {
-          if (kbRoot.getAttribute("data-kb-dragging") === "1") kbRoot.removeAttribute("data-kb-dragging");
-          if (kbRoot.getAttribute("data-kb-resize-mode") === "1") kbRoot.removeAttribute("data-kb-resize-mode");
+          toggleAttr(kbRoot, "data-kb-dragging", false);
+          toggleAttr(kbRoot, "data-kb-resize-mode", false);
         }
 
-        kbRoot.setAttribute("data-kb-styled", "1");
-        if (floatingHere) kbRoot.setAttribute("data-kb-floating", "1");
-        else kbRoot.removeAttribute("data-kb-floating");
-        if (compactHere) kbRoot.setAttribute("data-kb-compact", "1");
-        else kbRoot.removeAttribute("data-kb-compact");
-        if (compactHere && this.shuangpinSemiActive) kbRoot.setAttribute("data-kb-sp-semi", "1");
-        else kbRoot.removeAttribute("data-kb-sp-semi");
-        kbRoot.setAttribute("data-kb-custom-colors", theme.respectNativeColors ? "0" : "1");
-        panel.setAttribute("data-kb-osk-panel", "1");
+        toggleAttr(kbRoot, "data-kb-styled", true);
+        toggleAttr(kbRoot, "data-kb-floating", floatingHere);
+        toggleAttr(kbRoot, "data-kb-compact", compactHere);
+        toggleAttr(kbRoot, "data-kb-sp-semi", compactHere && this.shuangpinSemiActive);
+        toggleAttr(kbRoot, "data-kb-custom-colors", true, theme.respectNativeColors ? "0" : "1");
+        toggleAttr(panel, "data-kb-osk-panel", true);
 
         const scrimAlpha = hasWallpaper ? this.cfg.wallpaperScrim : this.cfg.bgOpacity;
         const scrimRgb: [number, number, number] = hasWallpaper ? [10, 14, 20] : theme.backplateRgb;
@@ -3007,21 +3215,14 @@ export class OskAppearanceController {
         const effWidthPct = floatingHere ? this.cfg.widthPct : 100;
         const effKeyH = floatingHere ? this.cfg.keyHeightPx : 44;
         const modIconsHere = shouldUseCompactModifierIcons(floatingHere, effWidthPct, effKeyH, compactHere);
-        if (modIconsHere) kbRoot.setAttribute("data-kb-mod-icons", "1");
-        else kbRoot.removeAttribute("data-kb-mod-icons");
+        toggleAttr(kbRoot, "data-kb-mod-icons", modIconsHere);
         const spCompactHere = shouldUseCompactShuangpinHints(
           effWidthPct,
           compactHere,
           compactHere && this.shuangpinSemiActive,
         );
-        if (this.shuangpinHintsActive) {
-          kbRoot.setAttribute("data-kb-sp-hints", "1");
-          if (spCompactHere) kbRoot.setAttribute("data-kb-sp-compact", "1");
-          else kbRoot.removeAttribute("data-kb-sp-compact");
-        } else {
-          kbRoot.removeAttribute("data-kb-sp-hints");
-          kbRoot.removeAttribute("data-kb-sp-compact");
-        }
+        toggleAttr(kbRoot, "data-kb-sp-hints", this.shuangpinHintsActive);
+        toggleAttr(kbRoot, "data-kb-sp-compact", this.shuangpinHintsActive && spCompactHere);
 
         // Proportional keycap & IME typography scaled smoothly by widthPct & keyHeightPx
         const mainKeyFontPx = Number(
@@ -3041,7 +3242,16 @@ export class OskAppearanceController {
         const imeRowHeightPx = Math.max(25, Math.min(33, Math.round(effKeyH * 0.66)));
         const imeBottomGap = floatingHere ? "5px" : "3px";
         const imeRightGuard = "28px";
-        const panelPadCss = floatingHere ? "5px" : "2px";
+        const panelPadNum = floatingHere ? 5 : 2;
+        const panelPadBottomNum = floatingHere ? 6 : 2;
+        const panelPadCss = `${panelPadNum}px`;
+        const panelPadBottomCss = `${panelPadBottomNum}px`;
+        // Exact 5-row standard floating body height (`Row_0 + 4 * Row_N + padTop + padBottom`, e.g. 239.32px -> 239px at 42px/4px compact)
+        // Locks Emoji/non-standard subpanels (`:not([data-kb-std-layout="1"])`) to 0px height delta!
+        const row0KeyH = compactHere ? this.cfg.keyHeightPx * 0.96 : this.cfg.keyHeightPx;
+        const stdBodyHeightPx = Number(
+          (row0KeyH + 4 * this.cfg.keyHeightPx + 5 * this.cfg.keyGapPx + panelPadNum + panelPadBottomNum).toFixed(2),
+        );
 
         const imeBaseRgb: [number, number, number] = theme.respectNativeColors ? [14, 20, 27] : theme.keyRgb;
         const imePillAlpha = Number(
@@ -3062,55 +3272,79 @@ export class OskAppearanceController {
           ? "none"
           : "inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 3px rgba(0, 0, 0, 0.34)";
 
-        kbRoot.style.setProperty("--kb-key-height", `${this.cfg.keyHeightPx}px`);
-        kbRoot.style.setProperty("--kb-key-gap", `${this.cfg.keyGapPx}px`);
-        kbRoot.style.setProperty("--kb-backdrop-blur", `${this.cfg.backdropBlurPx}px`);
-        kbRoot.style.setProperty("--kb-key-radius", `${this.cfg.keyRadiusPx}px`);
-        kbRoot.style.setProperty("--kb-key-pad", `${Number((this.cfg.keyGapPx * 0.5).toFixed(2))}px`);
-        kbRoot.style.setProperty("--kb-key-border", keyBorderCss);
-        kbRoot.style.setProperty("--kb-key-shadow", keyShadowCss);
-        kbRoot.style.setProperty("--kb-key-font-size", `${mainKeyFontPx}px`);
-        kbRoot.style.setProperty("--kb-key-num-font-size", `${numKeyFontPx}px`);
-        kbRoot.style.setProperty("--kb-key-sub-font-size", `${subKeyFontPx}px`);
-        kbRoot.style.setProperty("--kb-sp-sub-font-size", `${spSubFontPx}px`);
-        kbRoot.style.setProperty("--kb-sp-init-font-size", `${spInitFontPx}px`);
-        kbRoot.style.setProperty("--kb-key-mod-font-size", `${modKeyFontPx}px`);
-        kbRoot.style.setProperty("--kb-key-icon-size", `${keyIconPx}px`);
-        kbRoot.style.setProperty("--kb-ime-font-size", `${imeFontPx}px`);
-        kbRoot.style.setProperty("--kb-ime-preedit-size", `${imePreeditPx}px`);
-        kbRoot.style.setProperty("--kb-ime-row-height", `${imeRowHeightPx}px`);
-        kbRoot.style.setProperty("--kb-ime-preedit-band", "15px");
-        kbRoot.style.setProperty("--kb-ime-bottom-gap", imeBottomGap);
-        kbRoot.style.setProperty("--kb-ime-right-guard", imeRightGuard);
-        kbRoot.style.setProperty("--kb-panel-pad", panelPadCss);
-        kbRoot.style.setProperty("--kb-ime-pill-bg", rgbaString(imeBaseRgb, imePillAlpha));
-        kbRoot.style.setProperty("--kb-ime-primary-border", rgbaString(theme.accentRgb, Math.max(0.28, imePillAlpha * 0.75)));
-        kbRoot.style.setProperty("--kb-wallpaper-url", wpCssUrl);
-        kbRoot.style.setProperty("--kb-wallpaper-fit", this.cfg.wallpaperFit);
-        kbRoot.style.setProperty("--kb-wallpaper-posy", `${this.cfg.wallpaperPosY}%`);
-        kbRoot.style.setProperty("--kb-wallpaper-blur", hasWallpaper ? `${this.cfg.wallpaperBlurPx}px` : "0px");
-        kbRoot.style.setProperty("--kb-wallpaper-overscan", hasWallpaper && this.cfg.wallpaperBlurPx > 0 ? "1.06" : "1");
-        kbRoot.style.setProperty("--kb-scrim-fill", rgbaString(scrimRgb, scrimAlpha));
-        kbRoot.style.setProperty("--kb-key-bg", rgbaString(theme.keyRgb, this.cfg.keyOpacity));
-        kbRoot.style.setProperty("--kb-meta-key-bg", rgbaString(theme.metaKeyRgb, Math.min(1, this.cfg.keyOpacity + 0.04)));
-        kbRoot.style.setProperty("--kb-key-fg", theme.keyTextHex);
-        kbRoot.style.setProperty("--kb-native-key-opacity", String(this.cfg.keyOpacity));
-        kbRoot.style.setProperty("--kb-accent-color", theme.accentHex);
-        kbRoot.style.setProperty("--kb-trail-touch", theme.trailTouchHex);
-        kbRoot.style.setProperty("--kb-trail-left", theme.trailLeftHex);
-        kbRoot.style.setProperty("--kb-trail-right", theme.trailRightHex);
-        kbRoot.style.setProperty("--kb-voice-wave-color", theme.waveformHex);
-        const initSpanRatio = floatingHere ? computeTrackpadSpanRatio(effWidthPct, 100) : 0.55;
-        kbRoot.style.setProperty("--kb-pad-span-pct", `${Number((initSpanRatio * 100).toFixed(2))}%`);
-        panel.style.setProperty("--key-pointer-background-color", rgbaString(theme.accentRgb, this.cfg.pointerOpacity));
+        setStylePropIfChanged(kbRoot, "--kb-key-height", `${this.cfg.keyHeightPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-key-gap", `${this.cfg.keyGapPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-backdrop-blur", `${this.cfg.backdropBlurPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-key-radius", `${this.cfg.keyRadiusPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-key-pad", `${Number((this.cfg.keyGapPx * 0.5).toFixed(2))}px`);
+        setStylePropIfChanged(kbRoot, "--kb-key-border", keyBorderCss);
+        setStylePropIfChanged(kbRoot, "--kb-key-shadow", keyShadowCss);
+        setStylePropIfChanged(kbRoot, "--kb-key-font-size", `${mainKeyFontPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-key-num-font-size", `${numKeyFontPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-key-sub-font-size", `${subKeyFontPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-sp-sub-font-size", `${spSubFontPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-sp-init-font-size", `${spInitFontPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-key-mod-font-size", `${modKeyFontPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-key-icon-size", `${keyIconPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-ime-font-size", `${imeFontPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-ime-preedit-size", `${imePreeditPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-ime-row-height", `${imeRowHeightPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-ime-preedit-band", "15px");
+        setStylePropIfChanged(kbRoot, "--kb-ime-bottom-gap", imeBottomGap);
+        setStylePropIfChanged(kbRoot, "--kb-ime-right-guard", imeRightGuard);
+        setStylePropIfChanged(kbRoot, "--kb-panel-pad", panelPadCss);
+        setStylePropIfChanged(kbRoot, "--kb-panel-pad-bottom", panelPadBottomCss);
+        setStylePropIfChanged(kbRoot, "--kb-std-body-height", `${stdBodyHeightPx}px`);
+        setStylePropIfChanged(kbRoot, "--kb-ime-pill-bg", rgbaString(imeBaseRgb, imePillAlpha));
+        setStylePropIfChanged(
+          kbRoot,
+          "--kb-ime-primary-border",
+          rgbaString(theme.accentRgb, Math.max(0.28, imePillAlpha * 0.75)),
+        );
+        setStylePropIfChanged(kbRoot, "--kb-wallpaper-url", wpCssUrl);
+        setStylePropIfChanged(kbRoot, "--kb-wallpaper-fit", this.cfg.wallpaperFit);
+        setStylePropIfChanged(kbRoot, "--kb-wallpaper-posy", `${this.cfg.wallpaperPosY}%`);
+        setStylePropIfChanged(kbRoot, "--kb-wallpaper-blur", hasWallpaper ? `${this.cfg.wallpaperBlurPx}px` : "0px");
+        setStylePropIfChanged(
+          kbRoot,
+          "--kb-wallpaper-overscan",
+          hasWallpaper && this.cfg.wallpaperBlurPx > 0 ? "1.06" : "1",
+        );
+        setStylePropIfChanged(kbRoot, "--kb-scrim-fill", rgbaString(scrimRgb, scrimAlpha));
+        setStylePropIfChanged(kbRoot, "--kb-key-bg", rgbaString(theme.keyRgb, this.cfg.keyOpacity));
+        setStylePropIfChanged(
+          kbRoot,
+          "--kb-meta-key-bg",
+          rgbaString(theme.metaKeyRgb, Math.min(1, this.cfg.keyOpacity + 0.04)),
+        );
+        setStylePropIfChanged(kbRoot, "--kb-key-fg", theme.keyTextHex);
+        setStylePropIfChanged(kbRoot, "--kb-native-key-opacity", String(this.cfg.keyOpacity));
+        setStylePropIfChanged(kbRoot, "--kb-accent-color", theme.accentHex);
+        setStylePropIfChanged(kbRoot, "--kb-trail-touch", theme.trailTouchHex);
+        setStylePropIfChanged(kbRoot, "--kb-trail-left", theme.trailLeftHex);
+        setStylePropIfChanged(kbRoot, "--kb-trail-right", theme.trailRightHex);
+        setStylePropIfChanged(kbRoot, "--kb-voice-wave-color", theme.waveformHex);
+        const win = doc.defaultView;
+        if (!win) {
+          const initSpanRatio = floatingHere ? computeTrackpadSpanRatio(effWidthPct, 100) : 0.55;
+          setStylePropIfChanged(kbRoot, "--kb-pad-span-pct", `${Number((initSpanRatio * 100).toFixed(2))}%`);
+        }
+        setStylePropIfChanged(
+          panel,
+          "--key-pointer-background-color",
+          rgbaString(theme.accentRgb, this.cfg.pointerOpacity),
+        );
 
         mountOskImeChrome(doc, panel, this.imeCleanups);
         this.reconcileKeyboardStructureAndHooks(kbRoot, panel, instance, doc);
+        const panelVisibleNow = getPanelVisibleCached(panel);
+        activePanelVisible = panelVisibleNow;
+        const kbVisibleNow = (!winVkm || isSteamVkmShowing(winVkm)) && panelVisibleNow;
+        this.ensureCompactSymbolPanel(instance, doc, kbRoot, panel, compactHere, kbVisibleNow);
         this.ensureUnderlayStack(doc, panel);
         this.ensureDragBar(instance, doc, kbRoot, panel, floatingHere && this.cfg.dragBarEnabled);
-        this.reconcilePassiveTouchFocus(instance, doc, kbRoot, panel, passiveFocusHere);
+        this.reconcilePassiveTouchFocus(instance, doc, kbRoot, panel, passiveFocusHere, panelVisibleNow);
 
-        const win = doc.defaultView;
         if (win) {
           this.applyPanelFloatingGeometry(win, kbRoot, panel, floatingHere);
           if (!this.panelResizers.has(panel) && typeof win.ResizeObserver === "function") {
@@ -3130,13 +3364,14 @@ export class OskAppearanceController {
           }
         }
       }
-      this.reconcileAdaptiveQamLift(instance, doc, activePanel, floatingHere);
+      this.reconcileAdaptiveQamLift(instance, doc, activePanel, floatingHere, activePanelVisible);
     }
     const pullPct = this.cfg.trackpadTriggerSoftPullPct ?? 35;
     setSoftTriggerLease(
       "real-osk",
       Boolean(this.stateReady && this.cfg.enabled && !this.safetyFuse.isTripped() && anyRealOskShowing && pullPct < 92),
       pullPct,
+      this,
     );
     for (const [p, cleanup] of Array.from(this.focusGuardCleanups.entries())) {
       if (!p.isConnected) {
@@ -3154,6 +3389,12 @@ export class OskAppearanceController {
       if (!p.isConnected) {
         cleanup();
         this.imeCleanups.delete(p);
+      }
+    }
+    for (const [p, sym] of Array.from(this.symPanels.entries())) {
+      if (!p.isConnected) {
+        sym.dispose();
+        this.symPanels.delete(p);
       }
     }
     for (const [p, obs] of Array.from(this.panelObservers.entries())) {
@@ -3174,7 +3415,8 @@ export class OskAppearanceController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    teardownSoftTriggerBridge();
+    teardownSoftTriggerBridge(false, this);
+    unbindAppearanceRuntimeApp(this, this.app);
     if (this.scanTimer !== undefined) clearInterval(this.scanTimer);
     if (this.saveTimer !== undefined) clearTimeout(this.saveTimer);
 
@@ -3203,6 +3445,9 @@ export class OskAppearanceController {
 
     for (const fn of this.imeCleanups.values()) fn();
     this.imeCleanups.clear();
+
+    for (const sym of this.symPanels.values()) sym.dispose();
+    this.symPanels.clear();
 
     for (const fn of this.focusGuardCleanups.values()) fn();
     this.focusGuardCleanups.clear();

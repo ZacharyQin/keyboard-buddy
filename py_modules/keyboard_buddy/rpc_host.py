@@ -869,6 +869,23 @@ class HostContext:
     async def require_reconcile_ibus(self, paths: KBPaths, force_restart: bool = False) -> None:
         await check_reconcile_ibus(self, paths, force_restart=force_restart)
 
+    @staticmethod
+    def _is_idempotent_read_ipc_payload(payload: dict[str, Any]) -> bool:
+        action = str(payload.get("action") or "").strip()
+        if action in _IDEMPOTENT_IPC_READ_ACTIONS:
+            return True
+        if action == "decode_swipe":
+            tr = payload.get("trace")
+            phase = str(tr.get("phase") or "").strip() if isinstance(tr, dict) else ""
+            return phase in ("decode_only", "fence")
+        if action == "clear_composition":
+            return bool(payload.get("snapshot_only", False))
+        return False
+
+    @classmethod
+    def _is_side_effecting_ipc_payload(cls, payload: dict[str, Any]) -> bool:
+        return not cls._is_idempotent_read_ipc_payload(payload)
+
     async def call_core_ipc(
         self,
         paths: KBPaths,
@@ -876,20 +893,24 @@ class HostContext:
         timeout: float = 2.0,
     ) -> dict[str, Any]:
         if self._deploy_suspended:
-            return {"ok": False, "error": "Rime workspace deployment in progress"}
+            return {"ok": False, "delivery": "not_executed", "error": "Rime workspace deployment in progress"}
         if not await self.ensure_core_daemon(paths):
-            return {"ok": False, "error": "Native core daemon is not running"}
+            return {"ok": False, "delivery": "not_executed", "error": "Native core daemon is not running"}
         res = await async_send_ibus_command(paths.ibus_socket_file, payload, timeout)
-        action = str(payload.get("action") or "")
-        if (
-            res.get("transportError")
-            and not res.get("timedOut")
-            and not res.get("connected")
-            and res.get("errno") in (errno.ECONNREFUSED, errno.ENOENT)
-            and action in _IDEMPOTENT_IPC_READ_ACTIONS
-        ):
-            if self._daemon_proc is not None and self._daemon_proc.returncode is not None:
+        if res.get("transportError"):
+            delivery = str(res.get("delivery") or ("not_executed" if not res.get("connected") else "unknown_after_send"))
+            has_side_effects = self._is_side_effecting_ipc_payload(payload)
+            daemon_dead = self._daemon_proc is not None and self._daemon_proc.returncode is not None
+            if daemon_dead:
                 self._daemon_proc = None
+            # Only unlink a verified dead socket (ECONNREFUSED) before send — NEVER unlink a busy/live --ibus socket!
+            if (daemon_dead or delivery == "not_executed") and is_ibus_socket_file(paths.ibus_socket_file):
+                dead_probe = await async_probe_core_daemon(paths.ibus_socket_file, timeout=0.35)
+                if dead_probe["status"] == "dead_socket":
+                    self._unlink_verified_dead_socket(paths.ibus_socket_file, dead_probe.get("socketInode"))
+            # NEVER resend a side-effecting IPC command whose bytes already crossed the socket (unknown_after_send)!
+            if has_side_effects and delivery != "not_executed":
+                return res
             if await self.ensure_core_daemon(paths):
                 res = await async_send_ibus_command(paths.ibus_socket_file, payload, timeout)
         return res

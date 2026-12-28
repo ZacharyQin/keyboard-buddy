@@ -51,7 +51,7 @@ export default definePlugin(() => {
   const removeErrCollector = installPluginScopedErrorCollector();
   registerScopeFinalizer(pluginScope, removeErrCollector);
 
-  const inputCoordinator = new InputCoordinator();
+  const inputCoordinator = new InputCoordinator(kbApp);
   registerInputCoordinator(inputCoordinator);
   registerScopeFinalizer(pluginScope, () => {
     registerInputCoordinator(undefined);
@@ -73,7 +73,7 @@ export default definePlugin(() => {
     lanInputController.dispose();
   });
 
-  const appearanceController = new OskAppearanceController();
+  const appearanceController = new OskAppearanceController(kbApp);
   registerAppearanceController(appearanceController);
   registerScopeFinalizer(pluginScope, () => {
     registerAppearanceController(undefined);

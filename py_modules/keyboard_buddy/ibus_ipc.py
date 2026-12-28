@@ -179,18 +179,20 @@ class IbusControlServer:
 
 
 def send_ibus_command(socket_path: Path | str, payload: dict[str, Any], timeout: float = 4.5) -> dict[str, Any]:
-    """Send one command, returning a structured error when the service is unavailable."""
+    """Send one command, returning structured transport diagnostics and pre/post-send delivery classification."""
     phase = "connect"
     connected = False
+    request_sent = False
     try:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(body) > MAX_MESSAGE_BYTES:
-            return {"ok": False, "error": "IPC request exceeds 256 KiB"}
+            return {"ok": False, "delivery": "not_executed", "error": "IPC request exceeds 256 KiB"}
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(timeout)
             conn.connect(str(socket_path))
             connected = True
             phase = "write"
+            request_sent = True
             conn.sendall(body + b"\n")
             phase = "read"
             response = bytearray()
@@ -203,11 +205,11 @@ def send_ibus_command(socket_path: Path | str, payload: dict[str, Any], timeout:
                 if newline >= 0:
                     line = bytes(response[:newline])
                     if len(line) > MAX_MESSAGE_BYTES:
-                        return {"ok": False, "error": "IPC response exceeds 256 KiB"}
+                        return {"ok": False, "delivery": "unknown_after_send", "error": "IPC response exceeds 256 KiB"}
                     value = json.loads(line.decode("utf-8"))
                     if isinstance(value, dict):
                         return value
-                    return {"ok": False, "error": "IPC response must be an object"}
+                    return {"ok": False, "delivery": "unknown_after_send", "error": "IPC response must be an object"}
             return {
                 "ok": False,
                 "transportError": True,
@@ -216,6 +218,7 @@ def send_ibus_command(socket_path: Path | str, payload: dict[str, Any], timeout:
                 "phase": "read",
                 "eof": True,
                 "errno": None,
+                "delivery": "unknown_after_send",
                 "error": "IPC response was incomplete",
             }
     except OSError as exc:
@@ -226,10 +229,15 @@ def send_ibus_command(socket_path: Path | str, payload: dict[str, Any], timeout:
             "connected": connected,
             "phase": phase,
             "errno": getattr(exc, "errno", None),
+            "delivery": "unknown_after_send" if request_sent else "not_executed",
             "error": str(exc) or exc.__class__.__name__,
         }
     except Exception as exc:
-        return {"ok": False, "error": str(exc) or exc.__class__.__name__}
+        return {
+            "ok": False,
+            "delivery": "unknown_after_send" if request_sent else "not_executed",
+            "error": str(exc) or exc.__class__.__name__,
+        }
 
 
 def socket_inode_identity(socket_path: Path | str) -> tuple[int, int] | None:
@@ -293,16 +301,18 @@ async def async_send_ibus_command(
     writer: asyncio.StreamWriter | None = None
     phase = "connect"
     connected = False
+    request_sent = False
     try:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(body) > MAX_MESSAGE_BYTES:
-            return {"ok": False, "error": "IPC request exceeds 256 KiB"}
+            return {"ok": False, "delivery": "not_executed", "error": "IPC request exceeds 256 KiB"}
         reader, writer = await asyncio.wait_for(
             asyncio.open_unix_connection(str(socket_path), limit=MAX_MESSAGE_BYTES + 64),
             timeout=timeout,
         )
         connected = True
         phase = "write"
+        request_sent = True
         writer.write(body + b"\n")
         await asyncio.wait_for(writer.drain(), timeout=timeout)
         phase = "read"
@@ -316,14 +326,15 @@ async def async_send_ibus_command(
                 "phase": "read",
                 "eof": True,
                 "errno": None,
+                "delivery": "unknown_after_send",
                 "error": "IPC response was incomplete",
             }
         if len(line) > MAX_MESSAGE_BYTES + 1:
-            return {"ok": False, "error": "IPC response exceeds 256 KiB"}
+            return {"ok": False, "delivery": "unknown_after_send", "error": "IPC response exceeds 256 KiB"}
         value = json.loads(line.decode("utf-8"))
         if isinstance(value, dict):
             return value
-        return {"ok": False, "error": "IPC response must be an object"}
+        return {"ok": False, "delivery": "unknown_after_send", "error": "IPC response must be an object"}
     except (OSError, asyncio.TimeoutError) as exc:
         return {
             "ok": False,
@@ -332,10 +343,15 @@ async def async_send_ibus_command(
             "connected": connected,
             "phase": phase,
             "errno": getattr(exc, "errno", None),
+            "delivery": "unknown_after_send" if request_sent else "not_executed",
             "error": str(exc) or exc.__class__.__name__,
         }
     except Exception as exc:
-        return {"ok": False, "error": str(exc) or exc.__class__.__name__}
+        return {
+            "ok": False,
+            "delivery": "unknown_after_send" if request_sent else "not_executed",
+            "error": str(exc) or exc.__class__.__name__,
+        }
     finally:
         if writer is not None:
             try:

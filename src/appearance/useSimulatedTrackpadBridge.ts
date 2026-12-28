@@ -21,6 +21,9 @@ import { setSoftTriggerLease, subscribeSoftTrigger } from "./softTriggerBridge.t
 export type SimSwipePt = { x: number; y: number; t: number; seg: number };
 
 export interface SimTrackpadBridgeState {
+  simSymPage: "123" | "sym2" | null;
+  simSwipeEpoch: number;
+  simBridgeOwner?: object;
   simLang: "zh" | "en";
   stagedWord: string;
   tapPinyin: string;
@@ -53,6 +56,7 @@ export interface SimTrackpadBridgeState {
       left: Array<{ x: number; y: number; t: number; seg: number }>;
       right: Array<{ x: number; y: number; t: number; seg: number }>;
     },
+    startedAtEpoch?: number,
   ) => void;
 }
 
@@ -158,6 +162,7 @@ export function useSimulatedTrackpadBridge(params: {
       | {
           kind: "alpha";
           keyId: string;
+          startEpoch: number;
           keyRect: { left: number; top: number; right: number; bottom: number; width: number; height: number };
           startX: number;
           startY: number;
@@ -216,6 +221,7 @@ export function useSimulatedTrackpadBridge(params: {
 
     let padSwipeSess: {
       claimed: boolean;
+      startEpoch: number;
       segIds: Record<PadHand, number>;
       points: Record<PadHand, SimSwipePt[]>;
       feedback?: KeyboardFeedback;
@@ -457,14 +463,23 @@ export function useSimulatedTrackpadBridge(params: {
       const sess = padSwipeSess;
       padSwipeSess = null;
       if (!sess) return;
+      const curBr = latestSimBridgeRef.current;
+      if (curBr.simSymPage !== null || sess.startEpoch !== curBr.simSwipeEpoch) {
+        sess.feedback?.finish("canceled");
+        return;
+      }
       sess.feedback?.finish("completed");
       const totalPts = sess.points.left.length + sess.points.right.length;
       if (sess.claimed && totalPts >= 3) {
-        latestSimBridgeRef.current.runSimSwipeDecode("pads", {
-          touch: [],
-          left: sess.points.left,
-          right: sess.points.right,
-        });
+        curBr.runSimSwipeDecode(
+          "pads",
+          {
+            touch: [],
+            left: sess.points.left,
+            right: sess.points.right,
+          },
+          sess.startEpoch,
+        );
       }
     };
 
@@ -725,6 +740,7 @@ export function useSimulatedTrackpadBridge(params: {
         if (!padSwipeSess) {
           padSwipeSess = {
             claimed: false,
+            startEpoch: br.simSwipeEpoch,
             segIds: { left: -1, right: -1 },
             points: { left: [], right: [] },
           };
@@ -736,6 +752,7 @@ export function useSimulatedTrackpadBridge(params: {
         pressed[pHand] = {
           kind: "alpha",
           keyId,
+          startEpoch: br.simSwipeEpoch,
           keyRect: {
             left: kr.left,
             top: kr.top,
@@ -786,6 +803,11 @@ export function useSimulatedTrackpadBridge(params: {
 
         if (curPress.kind === "alpha" && padSwipeSess) {
           padSwipeSess.feedback?.release(pHand);
+          if (br.simSymPage !== null || curPress.startEpoch !== br.simSwipeEpoch) {
+            padSwipeSess.feedback?.finish("canceled");
+            padSwipeSess = null;
+            return;
+          }
           if (!padSwipeSess.claimed) {
             padSwipeSess.feedback?.finish("canceled");
             padSwipeSess = null;
@@ -841,7 +863,7 @@ export function useSimulatedTrackpadBridge(params: {
         releaseAllStagePresses();
       }
       const pullPct = latestSimBridgeRef.current.triggerSoftPullPct ?? 35;
-      setSoftTriggerLease("hero-sim", shouldOwn && pullPct < 92, pullPct);
+      setSoftTriggerLease("hero-sim", shouldOwn && pullPct < 92, pullPct, latestSimBridgeRef.current.simBridgeOwner);
       try {
         if (shouldOwn) {
           tpInput?.EnableAnalogInputMessages?.(true);
@@ -884,9 +906,12 @@ export function useSimulatedTrackpadBridge(params: {
           (latestSimBridgeRef.current.triggerSoftPullPct ?? 35) < 92,
         isPadTouched: (side) => Boolean(touching[side] || padActive[side]),
       });
-      unsubSoftTrigger = subscribeSoftTrigger((side, down) => {
-        softArb?.handleSoftTrigger(side, down);
-      });
+      unsubSoftTrigger = subscribeSoftTrigger(
+        (side, down) => {
+          softArb?.handleSoftTrigger(side, down);
+        },
+        latestSimBridgeRef.current.simBridgeOwner,
+      );
     }
 
     const reprojectActivePads = () => {
@@ -925,6 +950,7 @@ export function useSimulatedTrackpadBridge(params: {
       onPadButton,
       syncActionset,
       reprojectActivePads,
+      releaseAllStagePresses,
       hasNativeTpInput: Boolean(tpInput),
       hasSteamClientInput: Boolean(steamClientInput),
     };
@@ -1015,7 +1041,7 @@ export function useSimulatedTrackpadBridge(params: {
       hidePadCursor("left");
       hidePadCursor("right");
       delete (panelEl as any).__kbSimTrackpad;
-      setSoftTriggerLease("hero-sim", false);
+      setSoftTriggerLease("hero-sim", false, undefined, latestSimBridgeRef.current.simBridgeOwner);
       unsubSoftTrigger?.();
       softArb?.detach();
       unreg(subAnalog);

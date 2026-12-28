@@ -537,4 +537,10 @@ export const zhCn: Record<MessageKey, string> = {
   updaterManualZipSaveFailedHint: "已验签的 v{version} 安装包未能写入本地目录。请通过下方 GitHub Release 链接在桌面模式或其他设备下载 ZIP 包，再前往 Decky 设置 -> 开发者 -> 从 ZIP 安装插件。",
   updaterLatestStaleHint: "当前为历史缓存版本信息，最近一次在线检查未成功。",
   repoAddonUninstallOfflineCascadeFmt: "将同步停用扩展词典「{name}」并清理旧编译缓存（当前未安装 librime 运行时，将在重装运行时并启用引擎时自动重编译生效）",
+  compactSymOpenAria: "打开数字与常用符号面板 (?123)",
+  compactSymPanelAria: "十列精简二级符号面板",
+  compactSymPage123Aria: "常用数字与网络路径符号页 (?123)",
+  compactSymPageMoreAria: "进阶编程与括号符号页 (#+=)",
+  compactSymBackAbcAria: "返回字母主键盘 (ABC)",
+  compactSymPasteAria: "粘贴",
 };

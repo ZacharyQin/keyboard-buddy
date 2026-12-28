@@ -24,6 +24,7 @@ import {
 import { refreshSwipeGeometryIfMoved, type KeyGeometry, type SwipeGeometry } from "../osk-core/geometry-extractor.ts";
 import { SoftTriggerArbitrator } from "../osk-core/soft-trigger-arbitrator.ts";
 import { measureKeyboardPanelAndSpan, projectTrackpadAnalog } from "../osk-core/trackpad-mapper.ts";
+import { isCompactSymbolPanelOpen, subscribeCompactSymbolPanelState } from "../osk-core/watcher.ts";
 import {
   acquireLongPressDelayHook,
   findExtendedPopupElement,
@@ -76,6 +77,7 @@ interface ActiveHandPress {
 export class DualPadSwipeCapture {
   private disposed = false;
   private releaseHook: () => void;
+  private unsubSymState: () => void;
   private touching: { left: boolean; right: boolean } = { left: false, right: false };
   private lastHoverCoords: { left?: { x: number; y: number }; right?: { x: number; y: number } } = {};
   private lastRawAnalog: { left: { x: number; y: number }; right: { x: number; y: number } } = {
@@ -180,6 +182,17 @@ export class DualPadSwipeCapture {
       binding.keyboard,
       () => this.options.longPressDelayMs ?? EXTENDED_LONG_PRESS_MS,
     );
+
+    this.unsubSymState = subscribeCompactSymbolPanelState((kbRoot, panel, isOpen) => {
+      if (
+        isOpen &&
+        (kbRoot === this.binding.root ||
+          panel === this.binding.keyboard?.m_keyboardDiv ||
+          panel === this.binding.root)
+      ) {
+        this.cancelActive("symbol panel open");
+      }
+    });
 
     try {
       binding.root.setAttribute?.("data-kb-pad-swipe-active", "1");
@@ -394,6 +407,11 @@ export class DualPadSwipeCapture {
     if (!press) return;
     this.clearHoldTimer(hand);
     delete this.handPressed[hand];
+    if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
+      this.handPressed = {};
+      this.finish("canceled", "symbol panel open");
+      return;
+    }
     this.suppressVgpUpUntil[hand] = performance.now() + 120;
 
     try {
@@ -445,6 +463,13 @@ export class DualPadSwipeCapture {
 
   private onVgpButtonDown = (event: Event): void => {
     if (this.disposed) return;
+    if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
+      if (this.trace || this.handPressed.left || this.handPressed.right) {
+        this.handPressed = {};
+        this.finish("canceled", "symbol panel open");
+      }
+      return;
+    }
     if (this.options.isLayoutActive && !this.options.isLayoutActive()) return;
     const detail = asRecord((event as CustomEvent).detail);
     const source = detail?.source;
@@ -565,6 +590,13 @@ export class DualPadSwipeCapture {
     const pHand = this.pressHand(normalized.button);
     if (pHand) {
       if (down) {
+        if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
+          if (this.trace || this.handPressed.left || this.handPressed.right) {
+            this.handPressed = {};
+            this.finish("canceled", "symbol panel open");
+          }
+          return;
+        }
         if (this.options.isLayoutActive && !this.options.isLayoutActive()) return;
         if (!this.handPressed[pHand]) {
           const padState = pHand === "left" ? this.binding.keyboard.m_leftTrackpad : this.binding.keyboard.m_rightTrackpad;
@@ -691,6 +723,14 @@ export class DualPadSwipeCapture {
     if (!coords) return;
     this.lastHoverCoords[hand] = coords;
 
+    if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
+      if (this.trace || this.handPressed.left || this.handPressed.right) {
+        this.handPressed = {};
+        this.finish("canceled", "symbol panel open");
+      }
+      return;
+    }
+
     if (!press || !this.trace) return;
 
     // Route 2 locked top-bar handling (>=900ms):
@@ -767,9 +807,24 @@ export class DualPadSwipeCapture {
     }
   }
 
+  cancelActive(reason = "symbol panel open"): void {
+    this.clearHoldTimer("left");
+    this.clearHoldTimer("right");
+    this.handPressed = {};
+    purgeLongPressSlots(this.binding, [VZ_TOUCH, VZ_LPAD, VZ_RPAD]);
+    if (this.trace || this.handoffTimer !== undefined || this.swipeClaimed) {
+      this.finish("canceled", reason);
+    }
+  }
+
   private completeIfValid(): void {
     const trace = this.trace;
     if (!trace) return;
+    if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
+      this.handPressed = {};
+      this.finish("canceled", "symbol panel open");
+      return;
+    }
     const maxStream = Math.max(this.streamLengths.left, this.streamLengths.right);
     const bothHandsParticipated = trace.points.left.length > 0 && trace.points.right.length > 0;
     const validBimanualWord =
@@ -817,6 +872,7 @@ export class DualPadSwipeCapture {
     } catch {
       /* mock DOM without removeAttribute */
     }
+    this.unsubSymState();
     this.releaseHook();
     this.finish("canceled", "capture disposed");
     this.handPressed = {};

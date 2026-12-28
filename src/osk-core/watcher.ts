@@ -226,3 +226,59 @@ export function isPinyinKeyboardLayout(
   }
   return fallbackLanguage === "pinyin";
 }
+
+export const COMPACT_SYM_OPEN_ATTR = "data-kb-sym-open";
+
+export function isCompactSymbolPanelOpen(rootOrPanel: unknown, secondaryPanel?: unknown): boolean {
+  for (const candidate of [rootOrPanel, secondaryPanel]) {
+    const el = asRecord(candidate);
+    if (!el) continue;
+    if (typeof el.getAttribute === "function" && el.getAttribute(COMPACT_SYM_OPEN_ATTR) === "1") {
+      return true;
+    }
+    if (typeof el.closest === "function") {
+      const anc = asRecord(el.closest(`[${COMPACT_SYM_OPEN_ATTR}="1"]`));
+      if (anc && typeof anc.getAttribute === "function" && anc.getAttribute(COMPACT_SYM_OPEN_ATTR) === "1") {
+        return true;
+      }
+    }
+    if (typeof el.querySelector === "function") {
+      const found = asRecord(el.querySelector(`[${COMPACT_SYM_OPEN_ATTR}="1"]`));
+      if (found && typeof found.getAttribute === "function" && found.getAttribute(COMPACT_SYM_OPEN_ATTR) === "1") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export type CompactSymbolPanelStateListener = (
+  kbRoot: HTMLElement,
+  panel: HTMLElement,
+  isOpen: boolean,
+) => void;
+
+const compactSymStateListeners = new Set<CompactSymbolPanelStateListener>();
+
+export function subscribeCompactSymbolPanelState(
+  listener: CompactSymbolPanelStateListener,
+): () => void {
+  compactSymStateListeners.add(listener);
+  return () => {
+    compactSymStateListeners.delete(listener);
+  };
+}
+
+export function notifyCompactSymbolPanelState(
+  kbRoot: HTMLElement,
+  panel: HTMLElement,
+  isOpen: boolean,
+): void {
+  for (const fn of Array.from(compactSymStateListeners)) {
+    try {
+      fn(kbRoot, panel, isOpen);
+    } catch {
+      /* isolate subscriber */
+    }
+  }
+}

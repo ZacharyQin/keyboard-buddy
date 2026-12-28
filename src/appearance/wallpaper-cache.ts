@@ -1,5 +1,6 @@
-import { kbApp } from "../effect/live.ts";
+import type { KeyboardBuddyApp } from "../effect/runtime.ts";
 import { base64ToBytes } from "./dom-stamper.ts";
+import { getAppearanceRuntimeApp } from "./softTriggerBridge.ts";
 
 interface WindowWallpaperSlot {
   wallpaperId: string;
@@ -8,6 +9,12 @@ interface WindowWallpaperSlot {
 }
 
 export class OskWallpaperCache {
+  private readonly app?: KeyboardBuddyApp;
+
+  constructor(app?: KeyboardBuddyApp) {
+    this.app = app;
+  }
+
   private readonly bytesCache = new Map<string, { mime: string; bytes: Uint8Array }>();
   private readonly inflight = new Map<string, Promise<void>>();
   private readonly windowObjectUrls = new Map<Document, WindowWallpaperSlot>();
@@ -27,7 +34,9 @@ export class OskWallpaperCache {
     }
     const task = (async () => {
       try {
-        const res = await kbApp.runRpc((rpc) => rpc.getKeyboardWallpaperData(wallpaperId));
+        const app = this.app ?? getAppearanceRuntimeApp();
+        if (!app) return;
+        const res = await app.runRpc((rpc) => rpc.getKeyboardWallpaperData(wallpaperId));
         if (this.disposed || !res?.ok || !res.base64 || !res.mime) return;
         this.bytesCache.set(wallpaperId, {
           mime: res.mime,

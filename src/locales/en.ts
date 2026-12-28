@@ -695,6 +695,12 @@ export const en = {
   updaterManualZipSaveFailedHint: "Verified v{version} package could not be saved locally. Open the GitHub Release page below in Desktop Mode or on another device to download the release ZIP, then install via Decky Settings -> Developer -> Install Plugin from ZIP.",
   updaterLatestStaleHint: "Cached release record shown; latest online update check did not complete.",
   repoAddonUninstallOfflineCascadeFmt: "Synchronously turns off dictionary add-on \"{name}\" and invalidates stale build cache (librime runtime is currently uninstalled; workspace will recompile automatically once runtime is reinstalled)",
+  compactSymOpenAria: "Open symbols and numbers (?123)",
+  compactSymPanelAria: "Compact symbol keyboard",
+  compactSymPage123Aria: "Numbers and network symbols (?123)",
+  compactSymPageMoreAria: "Programming and bracket symbols (#+=)",
+  compactSymBackAbcAria: "Return to alphabet keyboard (ABC)",
+  compactSymPasteAria: "Paste",
 } as const;
 
 export type MessageKey = keyof typeof en;

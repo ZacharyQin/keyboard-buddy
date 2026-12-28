@@ -1,5 +1,6 @@
 import type { CaptureFeedback, TracePoint } from "./feedback.ts";
 import { EXTENDED_LONG_PRESS_MS, VZ_TOUCH, type InputTrace, type KeyboardBinding } from "../osk-core/fiber-probe.ts";
+import { isCompactSymbolPanelOpen, subscribeCompactSymbolPanelState } from "../osk-core/watcher.ts";
 import { refreshSwipeGeometryIfMoved, type KeyGeometry, type SwipeGeometry } from "../osk-core/geometry-extractor.ts";
 import {
   acquireLongPressDelayHook,
@@ -33,6 +34,7 @@ export interface TouchCaptureOptions {
 export class NativeTouchCapture {
   private disposed = false;
   private releaseHook: () => void;
+  private unsubSymState: () => void;
   private sequence?: {
     id: number;
     startKey: KeyGeometry;
@@ -62,6 +64,16 @@ export class NativeTouchCapture {
       binding.keyboard,
       () => this.options.longPressDelayMs ?? EXTENDED_LONG_PRESS_MS,
     );
+    this.unsubSymState = subscribeCompactSymbolPanelState((kbRoot, panel, isOpen) => {
+      if (
+        isOpen &&
+        (kbRoot === this.binding.root ||
+          panel === this.binding.keyboard?.m_keyboardDiv ||
+          panel === this.binding.root)
+      ) {
+        this.cancelActive("symbol panel open");
+      }
+    });
     const doc = binding.root.ownerDocument;
     doc.addEventListener("touchstart", this.onTouchStart, { capture: true, passive: false });
     doc.addEventListener("touchmove", this.onTouchMove, { capture: true, passive: false });
@@ -94,21 +106,34 @@ export class NativeTouchCapture {
     }
   }
 
+  cancelActive(reason = "symbol panel open"): void {
+    if (this.sequence) {
+      this.finish("canceled", reason);
+    }
+  }
+
   private finish(status: "completed" | "canceled", reason?: string): void {
     const seq = this.sequence;
     if (!seq) return;
+    const effectiveStatus =
+      status === "completed" &&
+      isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)
+        ? "canceled"
+        : status;
+    const effectiveReason =
+      effectiveStatus !== status ? "symbol panel open" : reason;
     this.clearSeqTimer(seq);
     this.sequence = undefined;
-    seq.trace.status = status;
-    seq.trace.reason = reason;
+    seq.trace.status = effectiveStatus;
+    seq.trace.reason = effectiveReason;
     seq.trace.endedAt = performance.now();
     try {
-      seq.feedback?.finish(status);
+      seq.feedback?.finish(effectiveStatus);
     } catch {
       /* visual cleanup */
     }
     if (
-      status === "completed" &&
+      effectiveStatus === "completed" &&
       seq.claimed &&
       (seq.visitedKeys.size >= 2 || seq.pathLength >= this.geometry.medianWidth * 0.9)
     ) {
@@ -118,6 +143,10 @@ export class NativeTouchCapture {
 
   private onTouchStart = (event: TouchEvent): void => {
     if (this.disposed) return;
+    if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
+      if (this.sequence) this.finish("canceled", "symbol panel open");
+      return;
+    }
     if (this.options.isLayoutActive && !this.options.isLayoutActive()) return;
     if (this.sequence) {
       if (!this.sequence.claimed && event.touches.length > 1) {
@@ -186,6 +215,10 @@ export class NativeTouchCapture {
   private onTouchMove = (event: TouchEvent): void => {
     const seq = this.sequence;
     if (!seq) return;
+    if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
+      this.finish("canceled", "symbol panel open");
+      return;
+    }
     if (!seq.claimed && event.touches.length > 1) {
       this.clearSeqTimer(seq);
       this.sequence = undefined;
@@ -273,6 +306,10 @@ export class NativeTouchCapture {
   private endTouch(event: TouchEvent, status: "completed" | "canceled"): void {
     const seq = this.sequence;
     if (!seq) return;
+    if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
+      this.finish("canceled", "symbol panel open");
+      return;
+    }
     const touch = Array.from(event.changedTouches).find(item => item.identifier === seq.id);
     if (!touch) return;
     this.clearSeqTimer(seq);
@@ -292,6 +329,7 @@ export class NativeTouchCapture {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.unsubSymState();
     this.releaseHook();
     this.finish("canceled", "capture disposed");
     const doc = this.binding.root.ownerDocument;
