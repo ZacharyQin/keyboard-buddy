@@ -26,6 +26,7 @@ _IDEMPOTENT_IPC_READ_ACTIONS = frozenset(
         "ping",
         "diag_share_status",
         "lan_input_status",
+        "preview_swipe",
         "reload_state",
         "trigger_status",
     }
@@ -886,6 +887,24 @@ class HostContext:
     def _is_side_effecting_ipc_payload(cls, payload: dict[str, Any]) -> bool:
         return not cls._is_idempotent_read_ipc_payload(payload)
 
+    @staticmethod
+    def _classify_ipc_transport_delivery(res: dict[str, Any]) -> str:
+        """Fail-closed transport delivery classifier: defaults to `unknown_after_send` whenever
+        pre-connect non-execution is not explicitly and unambiguously established."""
+        if res.get("timedOut") or res.get("connected") is True:
+            return "unknown_after_send"
+        raw = res.get("delivery")
+        if raw == "not_executed":
+            return "not_executed"
+        if raw == "unknown_after_send":
+            return "unknown_after_send"
+        if (
+            res.get("connected") is False
+            and res.get("errno") in (errno.ECONNREFUSED, errno.ENOENT)
+        ):
+            return "not_executed"
+        return "unknown_after_send"
+
     async def call_core_ipc(
         self,
         paths: KBPaths,
@@ -898,8 +917,8 @@ class HostContext:
             return {"ok": False, "delivery": "not_executed", "error": "Native core daemon is not running"}
         res = await async_send_ibus_command(paths.ibus_socket_file, payload, timeout)
         if res.get("transportError"):
-            delivery = str(res.get("delivery") or ("not_executed" if not res.get("connected") else "unknown_after_send"))
-            has_side_effects = self._is_side_effecting_ipc_payload(payload)
+            delivery = self._classify_ipc_transport_delivery(res)
+            is_idempotent_read = self._is_idempotent_read_ipc_payload(payload)
             daemon_dead = self._daemon_proc is not None and self._daemon_proc.returncode is not None
             if daemon_dead:
                 self._daemon_proc = None
@@ -908,8 +927,9 @@ class HostContext:
                 dead_probe = await async_probe_core_daemon(paths.ibus_socket_file, timeout=0.35)
                 if dead_probe["status"] == "dead_socket":
                     self._unlink_verified_dead_socket(paths.ibus_socket_file, dead_probe.get("socketInode"))
-            # NEVER resend a side-effecting IPC command whose bytes already crossed the socket (unknown_after_send)!
-            if has_side_effects and delivery != "not_executed":
+            # Strict fail-closed retry whitelist: ONLY whitelisted idempotent read-only payloads that
+            # definitively failed pre-connect (`delivery == "not_executed"`, `not timedOut`) may respawn & retry!
+            if not (is_idempotent_read and delivery == "not_executed" and not res.get("timedOut")):
                 return res
             if await self.ensure_core_daemon(paths):
                 res = await async_send_ibus_command(paths.ibus_socket_file, payload, timeout)

@@ -187,15 +187,24 @@ class TestReleaseAndMaintenance(unittest.TestCase):
             self.assertNotEqual(downgrade.returncode, 0)
 
     def test_plugin_licenses_source_archive_and_maintenance_rpcs(self) -> None:
+        real_downloads = Path.home() / "Downloads"
+        before_real_downloads = (
+            set(os.listdir(real_downloads)) if real_downloads.is_dir() else set()
+        )
+
         async def scenario() -> None:
             with tempfile.TemporaryDirectory() as tmp:
-                plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=Path(tmp))
-                lic = await plugin.get_licenses()
-                self.assertIn("sourceArchive", lic)
-                self.assertTrue(lic["sourceArchive"]["url"].endswith("-sources.zip"))
+                with isolated_kb_env(Path(tmp)) as (fake_home, data_dir, _sock_dir):
+                    plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+                    lic = await plugin.get_licenses()
+                    self.assertIn("sourceArchive", lic)
+                    self.assertTrue(lic["sourceArchive"]["url"].endswith("-sources.zip"))
 
-                core_bin = plugin._host.core_binary_path()
-                if core_bin.is_file():
+                    core_bin = plugin._host.core_binary_path()
+                    self.assertTrue(
+                        core_bin.is_file() and os.access(core_bin, os.X_OK),
+                        f"Native keyboard-buddy-core binary must exist for maintenance RPC test: {core_bin}",
+                    )
                     upd = await plugin.get_update_status()
                     self.assertIn("currentVersion", upd)
 
@@ -203,12 +212,21 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                     cp.parent.mkdir(parents=True, exist_ok=True)
                     cp.write_text("绝密短语测试\tjuemi\t99999\n", encoding="utf-8")
                     await plugin.set_voice_config({"apiKey": "sk-UNITTEST-SECRET-7777", "baseUrl": "https://10.0.0.9:8443/v1"})
-                    diag = await plugin.export_diagnostics([{"at": 1, "source": "ui", "message": "err sk-ERR-999 /home/deck/foo"}])
+                    diag = await plugin.export_diagnostics(
+                        [{"at": 1, "source": "ui", "message": 'err API Key: sk-ERR-999 token="alpha beta" https://[2001:db8::1]/secret/path /home/deck/foo'}]
+                    )
                     self.assertTrue(diag.get("ok"), f"diag={diag}")
+                    fname = str(diag.get("fileName") or "")
+                    self.assertTrue(fname.startswith("keyboard-buddy-diag-") and fname.endswith(".json"), f"diag={diag}")
+                    saved_path = fake_home / "Downloads" / fname
+                    self.assertTrue(saved_path.is_file(), f"Expected diagnostic file in isolated fake_home, got {saved_path} (diag={diag})")
                     blob = json.dumps(diag, ensure_ascii=False)
                     self.assertNotIn("绝密短语测试", blob)
                     self.assertNotIn("sk-UNITTEST-SECRET", blob)
                     self.assertNotIn("sk-ERR-999", blob)
+                    self.assertNotIn("alpha beta", blob)
+                    self.assertNotIn("2001:db8::1", blob)
+                    self.assertNotIn("/secret/path", blob)
                     self.assertNotIn("10.0.0.9", blob)
 
                     st = await plugin.get_storage_usage()
@@ -216,8 +234,50 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                     cleared = await plugin.clear_storage_category("allSafe")
                     self.assertTrue(cleared.get("ok"))
 
-        asyncio.run(scenario())
+                    # T-10 & H-03: Real Python -> Rust CoreDaemon diagnostic share start / status / session-scoped stop!
+                    try:
+                        share_started = await plugin.start_diagnostic_share(
+                            [{"at": 2, "source": "plugin.bundle", "message": "[KB_ERR] TypeError:RUNTIME_FAULT (reconcileAll@12:4)"}],
+                            locale="zh-cn",
+                            ttl_seconds=90,
+                            bind_local_only=True,
+                            client_token="py-e2e-tok-1",
+                        )
+                        self.assertTrue(share_started.get("ok"), f"share_started={share_started}")
+                        self.assertTrue(share_started.get("active"))
+                        self.assertIsInstance(share_started.get("candidates"), list)
+                        self.assertGreaterEqual(len(share_started["candidates"]), 1)
+                        sid = int(share_started["sessionId"])
+                        self.assertGreater(sid, 0)
+                        self.assertEqual(share_started.get("clientToken"), "py-e2e-tok-1")
 
+                        share_st = await plugin.get_diagnostic_share_status()
+                        self.assertTrue(share_st.get("ok"))
+                        self.assertTrue(share_st.get("active"))
+                        self.assertEqual(share_st.get("sessionId"), sid)
+
+                        # Stale session stop MUST NOT close current session!
+                        stale_stop = await plugin.stop_diagnostic_share(session_id=sid + 999)
+                        self.assertTrue(stale_stop.get("ok"))
+                        self.assertTrue(stale_stop.get("ignoredStaleStop"))
+                        self.assertTrue(stale_stop.get("active"))
+
+                        # Owned session stop closes cleanly
+                        owned_stop = await plugin.stop_diagnostic_share(session_id=sid, client_token="py-e2e-tok-1")
+                        self.assertTrue(owned_stop.get("ok"))
+                        self.assertFalse(owned_stop.get("active"))
+                    finally:
+                        await plugin._unload()
+
+        asyncio.run(scenario())
+        after_real_downloads = (
+            set(os.listdir(real_downloads)) if real_downloads.is_dir() else set()
+        )
+        self.assertEqual(
+            after_real_downloads,
+            before_real_downloads,
+            "Isolated tests must NEVER pollute host ~/Downloads",
+        )
 
     def test_settings_asset_uninstaller_cascades_and_preserves_custom_phrases(self) -> None:
         from unittest.mock import AsyncMock, patch
