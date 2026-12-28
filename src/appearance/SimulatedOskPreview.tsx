@@ -2558,7 +2558,7 @@ export function SimulatedOskPreview({
                               ? rgbaString(theme.accentRgb, 0.52)
                               : keyBorder,
                           color: theme.keyTextHex,
-                          fontSize: `${k.meta ? simModFontPx : rIdx === 0 ? simNumFontPx : simKeyFontPx}px`,
+                          fontSize: `${k.meta ? simModFontPx : rIdx === 0 && !simSymPage ? simNumFontPx : simKeyFontPx}px`,
                           boxShadow: keyShadow,
                         }}
                       >
@@ -2575,7 +2575,13 @@ export function SimulatedOskPreview({
                         {(k.icon || (simModIcons ? SIM_MOD_ICON_MAP[k.id] : undefined)) ? (
                           <SimKeyIcon
                             kind={(k.icon || SIM_MOD_ICON_MAP[k.id])!}
-                            size={simIconPx}
+                            size={
+                              (k.icon || SIM_MOD_ICON_MAP[k.id]) === "backspace" ||
+                              (k.icon || SIM_MOD_ICON_MAP[k.id]) === "enter" ||
+                              (k.icon || SIM_MOD_ICON_MAP[k.id]) === "paste"
+                                ? Math.round(simIconPx * 1.08)
+                                : simIconPx
+                            }
                             filled={isShiftActive}
                             langBadge={k.icon === "globe" ? (simLang === "zh" ? "中" : "EN") : undefined}
                           />

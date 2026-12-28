@@ -3653,3 +3653,100 @@ test("14. [Astra Round-2 Final Matrix] Blank-gap zero-delete (P0-4), swipe FIFO/
     assert.equal(getAppearanceRuntimeApp(), undefined);
   }
 });
+
+
+test("15. [Steam Deck OLED Hardware Visual Parity] Keycap & symbol font-weight (600/650), centered Row-0 symbol typography (no data-kb-num-main 2px drop), and 1:1 Valve 36x36 solid bottom icons + 1.08x modifier SVG alignment", () => {
+  const css = buildOskStyleSheetText(DEFAULT_APPEARANCE_CONFIG);
+
+  // 1. Keycap & symbol font-weight parity (600 for main key labels, 650 for modifier/mode labels ?123/#+=/ABC, never fallback 400!)
+  assert.match(
+    css,
+    /\[data-kb-styled="1"\] \[data-kb-key-label="1"\] \{[^}]*font-weight:\s*600 !important;/,
+    "Main keycap & symbol labels must declare font-weight: 600 !important instead of falling back to Motiva Sans 400",
+  );
+  assert.match(
+    css,
+    /\[data-kb-styled="1"\] \[data-kb-mod-label="1"\] \{[^}]*font-weight:\s*650 !important;/,
+    "Modifier/mode labels (?123, #+=, ABC) must declare font-weight: 650 !important",
+  );
+  assert.match(
+    css,
+    /\[data-kb-styled="1"\] \.kb-osk-sym-key \[data-kb-key-svg="1"\]\[data-kb-sym-svg-mod="1"\] \{[^}]*width:\s*calc\(var\(--kb-key-icon-size,\s*15px\)\s*\*\s*1\.08\) !important;/,
+    "Symbol panel modifier SVGs (Backspace/Enter/Paste) must match main-keyboard 1.08x modifier icon scale",
+  );
+
+  // 2. Mount symbol panel across both '123' and 'sym2' pages and verify Row-0 centering & SVG icon parity
+  const env = createMockDomEnv();
+  const { doc } = env;
+  const { kbRoot, panel } = buildMockSteamKeyboardDom(env);
+  const sym = mountCompactSymbolPanel({
+    doc,
+    kbRoot,
+    panel,
+    getCommitContext: () => ({ panel, doc }),
+  });
+
+  for (const pageId of ["123", "sym2"]) {
+    sym.open(pageId);
+    const symPanel = panel.querySelector('[data-kb-injected="compact-sym-panel"]');
+    assert.ok(symPanel);
+
+    // Row 0 keys ('1'..'0' on 123, '~'..')' on sym2) MUST NOT stamp data-kb-num-main="1"!
+    const leakedNumMain = symPanel.querySelectorAll('[data-kb-num-main="1"]');
+    assert.equal(
+      leakedNumMain.length,
+      0,
+      `Symbol panel page "${pageId}" Row 0 keys have no top-right Shift sub-labels and must NEVER stamp data-kb-num-main="1"`,
+    );
+    const row0 = symPanel.querySelector('[data-kb-sym-row="0"]');
+    const row0Spans = row0.querySelectorAll('[data-kb-key-label="1"]');
+    assert.equal(row0Spans.length, 10, `Page "${pageId}" Row 0 must render 10 centered symbol/digit labels`);
+
+    // Bottom-row ArrowLeft, ArrowRight, Close MUST use Valve native 36x36 solid fill="currentColor" paths (zero stroke!)
+    const leftSvg = symPanel.querySelector('[data-kb-sym-icon="arrow-left"]');
+    const rightSvg = symPanel.querySelector('[data-kb-sym-icon="arrow-right"]');
+    const closeSvg = symPanel.querySelector('[data-kb-sym-icon="dismiss"]');
+    for (const [label, node, expectedPathSub] of [
+      ["ArrowLeft", leftSvg, "M21 10L13 18L21 26V10Z"],
+      ["ArrowRight", rightSvg, "M15 10L23 18L15 26L15 10Z"],
+      ["Close", closeSvg, "M12 26L18 32L24 26H12Z"],
+    ]) {
+      assert.ok(node, `${label} SVG must exist on page ${pageId}`);
+      assert.equal(node.getAttribute("viewBox"), "0 0 36 36", `${label} must use Valve 36x36 viewBox`);
+      assert.equal(node.getAttribute("fill"), "currentColor", `${label} must use solid fill="currentColor"`);
+      assert.equal(node.hasAttribute("data-kb-sym-svg-mod"), false, `${label} bottom icon must keep native icon size`);
+      const p = node.querySelector("path");
+      assert.ok(p);
+      assert.equal(p.getAttribute("fill"), "currentColor");
+      assert.equal(p.getAttribute("stroke"), null, `${label} solid icon must not use hollow stroke`);
+      assert.equal(String(p.getAttribute("d") || "").includes(expectedPathSub), true);
+    }
+
+    // Backspace, Enter, Paste MUST stamp data-kb-sym-svg-mod="1" (1.08x scale) with crisp >=1.85 stroke-width
+    for (const [keyId, expectedStroke] of [
+      ["Backspace", "1.9"],
+      ["Enter", "1.95"],
+      ["Paste", "1.85"],
+    ]) {
+      const modKeyEl = symPanel.querySelector(`[data-kb-sym-key="${keyId}"]`);
+      const modSvg = modKeyEl.querySelector('svg');
+      assert.ok(modSvg, `${keyId} SVG must exist on page ${pageId}`);
+      assert.equal(modSvg.getAttribute("viewBox"), "0 0 20 20");
+      assert.equal(modSvg.getAttribute("data-kb-sym-svg-mod"), "1", `${keyId} must opt into 1.08x modifier icon scale`);
+      const p = modSvg.querySelector("path");
+      assert.ok(p);
+      assert.equal(p.getAttribute("stroke"), "currentColor");
+      assert.equal(p.getAttribute("stroke-width"), expectedStroke);
+    }
+  }
+
+  // 3. SimulatedOskPreview source parity check: Row 0 uses simNumFontPx ONLY when !simSymPage
+  const simPreviewSrc = fs.readFileSync(new URL("../src/appearance/SimulatedOskPreview.tsx", import.meta.url), "utf8");
+  assert.equal(
+    simPreviewSrc.includes("rIdx === 0 && !simSymPage ? simNumFontPx : simKeyFontPx"),
+    true,
+    "SimulatedOskPreview must keep Row 0 symbol font size equal to Rows 1-3 (simKeyFontPx) when simSymPage is active",
+  );
+
+  sym.dispose();
+});

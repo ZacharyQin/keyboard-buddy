@@ -17,10 +17,10 @@ export function SimKeyIcon({
         <path
           d="M7.3 4.8 L2.4 10 L7.3 15.2 H16.2 A1.5 1.5 0 0 0 17.7 13.7 V6.3 A1.5 1.5 0 0 0 16.2 4.8 Z M10.1 7.9 L14.1 12.1 M14.1 7.9 L10.1 12.1"
           stroke="currentColor"
-          strokeWidth="1.75"
+          strokeWidth="1.9"
           strokeLinecap="round"
           strokeLinejoin="round"
-          opacity="0.92"
+          opacity="0.94"
         />
       </svg>
     );
@@ -31,10 +31,10 @@ export function SimKeyIcon({
         <path
           d="M15.8 5.2 V10.2 A1.8 1.8 0 0 1 14 12 H4.4 M7.8 8.7 L4.2 12 L7.8 15.3"
           stroke="currentColor"
-          strokeWidth="1.8"
+          strokeWidth="1.95"
           strokeLinecap="round"
           strokeLinejoin="round"
-          opacity="0.92"
+          opacity="0.94"
         />
       </svg>
     );
@@ -89,10 +89,10 @@ export function SimKeyIcon({
         <path
           d="M7.2 4.8 H5.6 A1.4 1.4 0 0 0 4.2 6.2 V15.6 A1.4 1.4 0 0 0 5.6 17 H14.4 A1.4 1.4 0 0 0 15.8 15.6 V6.2 A1.4 1.4 0 0 0 14.4 4.8 H12.8 M7.6 3.4 H12.4 V5.8 H7.6 Z"
           stroke="currentColor"
-          strokeWidth="1.65"
+          strokeWidth="1.85"
           strokeLinecap="round"
           strokeLinejoin="round"
-          opacity="0.92"
+          opacity="0.94"
         />
       </svg>
     );
@@ -139,27 +139,26 @@ export function SimKeyIcon({
   }
   if (kind === "arrow-left") {
     return (
-      <svg width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true" style={{ pointerEvents: "none" }}>
-        <path d="M12.5 5.2L7.5 10L12.5 14.8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+      <svg width={size} height={size} viewBox="0 0 36 36" fill="currentColor" aria-hidden="true" style={{ pointerEvents: "none" }}>
+        <path d="M21 10L13 18L21 26V10Z" fill="currentColor" />
       </svg>
     );
   }
   if (kind === "arrow-right") {
     return (
-      <svg width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true" style={{ pointerEvents: "none" }}>
-        <path d="M7.5 5.2L12.5 10L7.5 14.8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+      <svg width={size} height={size} viewBox="0 0 36 36" fill="currentColor" aria-hidden="true" style={{ pointerEvents: "none" }}>
+        <path d="M15 10L23 18L15 26L15 10Z" fill="currentColor" />
       </svg>
     );
   }
   return (
-    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true" style={{ pointerEvents: "none" }}>
-      <rect x="2.5" y="3.5" width="15" height="9" rx="1.8" stroke="currentColor" strokeWidth="1.5" opacity="0.88" />
-      <rect x="5" y="5.8" width="1.8" height="1.6" rx="0.4" fill="currentColor" />
-      <rect x="8" y="5.8" width="1.8" height="1.6" rx="0.4" fill="currentColor" />
-      <rect x="11" y="5.8" width="1.8" height="1.6" rx="0.4" fill="currentColor" />
-      <rect x="13.8" y="5.8" width="1.5" height="1.6" rx="0.4" fill="currentColor" />
-      <rect x="6.2" y="8.9" width="7.6" height="1.5" rx="0.5" fill="currentColor" />
-      <path d="M6.8 15L10 17.6L13.2 15" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+    <svg width={size} height={size} viewBox="0 0 36 36" fill="currentColor" aria-hidden="true" style={{ pointerEvents: "none" }}>
+      <path
+        fillRule="evenodd"
+        clipRule="evenodd"
+        d="M4 6H32V23H4V6ZM8 10H11V13H8V10ZM13 10H16V13H13V10ZM18 10H21V13H18V10ZM23 10H28V13H23V10ZM8 15H12V18H8V15ZM14 15H22V18H14V15ZM24 15H28V18H24V15ZM12 26L18 32L24 26H12Z"
+        fill="currentColor"
+      />
     </svg>
   );
 }

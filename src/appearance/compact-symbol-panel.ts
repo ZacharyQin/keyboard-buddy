@@ -51,15 +51,55 @@ const GAMESCOPE_CTRL_BYTES: Readonly<Record<string, string>> = {
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
-const ICON_SVG_PATHS: Readonly<Record<string, string>> = {
-  backspace:
-    "M7.3 4.8 L2.4 10 L7.3 15.2 H16.2 A1.5 1.5 0 0 0 17.7 13.7 V6.3 A1.5 1.5 0 0 0 16.2 4.8 Z M10.1 7.9 L14.1 12.1 M14.1 7.9 L10.1 12.1",
-  enter: "M15.8 5.2 V10.2 A1.8 1.8 0 0 1 14 12 H4.4 M7.8 8.7 L4.2 12 L7.8 15.3",
-  paste:
-    "M7.2 4.8 H5.6 A1.4 1.4 0 0 0 4.2 6.2 V15.6 A1.4 1.4 0 0 0 5.6 17 H14.4 A1.4 1.4 0 0 0 15.8 15.6 V6.2 A1.4 1.4 0 0 0 14.4 4.8 H12.8 M7.6 3.4 H12.4 V5.8 H7.6 Z",
-  "arrow-left": "M12.5 5.2L7.5 10L12.5 14.8",
-  "arrow-right": "M7.5 5.2L12.5 10L7.5 14.8",
-  dismiss: "M3.5 4.2 H16.5 V12.2 H3.5 Z M6.8 15.0 L10 17.6 L13.2 15.0",
+interface SymSvgSpec {
+  readonly viewBox: string;
+  readonly mode: "fill" | "stroke";
+  readonly path: string;
+  readonly fillRule?: "evenodd";
+  readonly strokeWidth?: string;
+  readonly isModScale?: boolean;
+}
+
+const SYM_ICON_SPECS: Readonly<Record<string, SymSvgSpec>> = {
+  // 1:1 Valve native 36x36 solid filled bottom-row icons (zero jump across ABC <-> ?123 <-> #+=!)
+  "arrow-left": {
+    viewBox: "0 0 36 36",
+    mode: "fill",
+    path: "M21 10L13 18L21 26V10Z",
+  },
+  "arrow-right": {
+    viewBox: "0 0 36 36",
+    mode: "fill",
+    path: "M15 10L23 18L15 26L15 10Z",
+  },
+  dismiss: {
+    viewBox: "0 0 36 36",
+    mode: "fill",
+    fillRule: "evenodd",
+    path: "M4 6H32V23H4V6ZM8 10H11V13H8V10ZM13 10H16V13H13V10ZM18 10H21V13H18V10ZM23 10H28V13H23V10ZM8 15H12V18H8V15ZM14 15H22V18H14V15ZM24 15H28V18H24V15ZM12 26L18 32L24 26H12Z",
+  },
+  // 1:1 main-keyboard [data-kb-mod-icon] modifier vector icons (1.08x icon scale & crisp 1.85-1.95 stroke weight)
+  backspace: {
+    viewBox: "0 0 20 20",
+    mode: "stroke",
+    strokeWidth: "1.9",
+    isModScale: true,
+    path: "M7.3 4.8 L2.4 10 L7.3 15.2 H16.2 A1.5 1.5 0 0 0 17.7 13.7 V6.3 A1.5 1.5 0 0 0 16.2 4.8 Z M10.1 7.9 L14.1 12.1 M14.1 7.9 L10.1 12.1",
+  },
+  enter: {
+    viewBox: "0 0 20 20",
+    mode: "stroke",
+    strokeWidth: "1.95",
+    isModScale: true,
+    path: "M15.8 5.2 V10.2 A1.8 1.8 0 0 1 14 12 H4.4 M7.8 8.7 L4.2 12 L7.8 15.3",
+  },
+  paste: {
+    viewBox: "0 0 20 20",
+    mode: "stroke",
+    strokeWidth: "1.85",
+    isModScale: true,
+    path: "M7.2 4.8 H5.6 A1.4 1.4 0 0 0 4.2 6.2 V15.6 A1.4 1.4 0 0 0 5.6 17 H14.4 A1.4 1.4 0 0 0 15.8 15.6 V6.2 A1.4 1.4 0 0 0 14.4 4.8 H12.8 M7.6 3.4 H12.4 V5.8 H7.6 Z",
+  },
 };
 
 export interface IbusActionReply extends IbusClearCompositionReply {
@@ -824,25 +864,37 @@ export async function commitCompactSymbolAction(
 }
 
 function createIconSvgNode(doc: Document, kind: SimIconKind): Element | undefined {
-  const pathData = ICON_SVG_PATHS[kind];
-  if (!pathData) return undefined;
+  const spec = SYM_ICON_SPECS[kind];
+  if (!spec) return undefined;
   const svg =
     typeof doc.createElementNS === "function"
       ? doc.createElementNS(SVG_NS, "svg")
       : doc.createElement("svg");
   svg.setAttribute("data-kb-key-svg", "1");
-  svg.setAttribute("viewBox", "0 0 20 20");
-  svg.setAttribute("fill", "none");
+  svg.setAttribute("data-kb-sym-icon", kind);
+  if (spec.isModScale) {
+    svg.setAttribute("data-kb-sym-svg-mod", "1");
+  }
+  svg.setAttribute("viewBox", spec.viewBox);
+  svg.setAttribute("fill", spec.mode === "fill" ? "currentColor" : "none");
   svg.setAttribute("aria-hidden", "true");
   const pathEl =
     typeof doc.createElementNS === "function"
       ? doc.createElementNS(SVG_NS, "path")
       : doc.createElement("path");
-  pathEl.setAttribute("d", pathData);
-  pathEl.setAttribute("stroke", "currentColor");
-  pathEl.setAttribute("stroke-width", "1.75");
-  pathEl.setAttribute("stroke-linecap", "round");
-  pathEl.setAttribute("stroke-linejoin", "round");
+  pathEl.setAttribute("d", spec.path);
+  if (spec.mode === "fill") {
+    pathEl.setAttribute("fill", "currentColor");
+    if (spec.fillRule) {
+      pathEl.setAttribute("fill-rule", spec.fillRule);
+      pathEl.setAttribute("clip-rule", spec.fillRule);
+    }
+  } else {
+    pathEl.setAttribute("stroke", "currentColor");
+    pathEl.setAttribute("stroke-width", spec.strokeWidth ?? "1.9");
+    pathEl.setAttribute("stroke-linecap", "round");
+    pathEl.setAttribute("stroke-linejoin", "round");
+  }
   svg.appendChild(pathEl);
   return svg;
 }
@@ -1250,10 +1302,10 @@ export function mountCompactSymbolPanel(
         } else {
           const span = doc.createElement("span");
           span.setAttribute("data-kb-key-label", "1");
+          // Symbol panel Row 0 keys ('1'..'0' & '~'..')') have NO top-right Shift sub-labels,
+          // so NEVER stamp `data-kb-num-main="1"` (which shrinks font & shifts 2px downward)!
           if (spec.meta) {
             span.setAttribute("data-kb-mod-label", "1");
-          } else if (r === 0) {
-            span.setAttribute("data-kb-num-main", "1");
           }
           span.textContent = spec.label;
           face.appendChild(span);
