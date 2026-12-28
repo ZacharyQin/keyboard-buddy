@@ -150,6 +150,10 @@ export function UpdatePanel() {
           releaseUrl: outcome.releaseUrl || status?.releaseUrl || DEFAULT_RELEASE_URL,
           saveFailed: false,
         });
+      } else if (outcome.kind === "host_rejected") {
+        // H-05: Host or user explicitly declined/rejected native installation — show rejection error
+        // without calling `installUpdate()` and without faking a successful installation.
+        setError(outcome.error);
       } else if (outcome.kind === "manual_zip_save_failed") {
         setError(outcome.error);
         setManualZip({
@@ -605,6 +609,8 @@ export function StorageUsagePanel({
   );
 }
 
+let nextDiagPanelInstanceSeq = 0;
+
 export function DiagnosticsPanel() {
   const locale = useLocale();
   const [exported, setExported] = useState<DiagnosticExportPayload | null>(null);
@@ -616,17 +622,74 @@ export function DiagnosticsPanel() {
   const [localeSyncTick, setLocaleSyncTick] = useState(0);
 
   const mountedRef = useRef(true);
+  const mountInstanceIdRef = useRef<string>(`ui-m${++nextDiagPanelInstanceSeq}`);
+  const tokenSeqRef = useRef(0);
+  // H-03: Unified operation generation counter shared across initial query, polling, start, stop, and locale refresh!
+  const opGenRef = useRef(0);
+  const highestSessionIdRef = useRef(0);
+  const ownedSessionRef = useRef<{ sessionId: number | null; clientToken: string }>({
+    sessionId: null,
+    clientToken: "",
+  });
   const shareLifecycleRef = useRef<"stopped" | "starting" | "active" | "stopping">("stopped");
-  const startReqSeqRef = useRef(0);
   const appliedLocaleRef = useRef<string>(locale);
   const desiredLocaleRef = useRef<string>(locale);
+  const failedRefreshLocaleRef = useRef<string | null>(null);
+  const prevLocalePropRef = useRef<string>(locale);
   const localeRefreshInFlightRef = useRef(false);
-  const sessionParamsRef = useRef<{ bindLocalOnly: boolean; remainingSeconds: number }>({
+  const sessionParamsRef = useRef<{
+    bindLocalOnly: boolean;
+    ttlSeconds: number;
+    expiresAtEpochMs: number;
+  }>({
     bindLocalOnly: false,
-    remainingSeconds: 600,
+    ttlSeconds: 600,
+    expiresAtEpochMs: 0,
   });
 
+  if (prevLocalePropRef.current !== locale) {
+    prevLocalePropRef.current = locale;
+    // Allow a fresh attempt when the user intentionally changes locale to a different target
+    if (failedRefreshLocaleRef.current && failedRefreshLocaleRef.current !== locale) {
+      failedRefreshLocaleRef.current = null;
+    }
+  }
   desiredLocaleRef.current = locale;
+
+  const allocClientToken = () => `${mountInstanceIdRef.current}-t${++tokenSeqRef.current}`;
+
+  const adoptShareState = (st: DiagnosticShareState, fallbackToken = "") => {
+    if (typeof st.sessionId === "number" && st.sessionId > 0) {
+      if (st.sessionId < highestSessionIdRef.current) {
+        return false;
+      }
+      highestSessionIdRef.current = st.sessionId;
+    }
+    if (st.active || st.starting) {
+      ownedSessionRef.current = {
+        sessionId: typeof st.sessionId === "number" && st.sessionId > 0 ? st.sessionId : ownedSessionRef.current.sessionId,
+        clientToken: st.clientToken || fallbackToken || ownedSessionRef.current.clientToken,
+      };
+      const computedExpiry =
+        typeof st.expiresAtEpochMs === "number" && st.expiresAtEpochMs > 0
+          ? st.expiresAtEpochMs
+          : typeof st.remainingMs === "number" && st.remainingMs >= 0
+            ? Date.now() + st.remainingMs
+            : typeof st.remainingSeconds === "number" && st.remainingSeconds >= 0
+              ? Date.now() + st.remainingSeconds * 1000
+              : sessionParamsRef.current.expiresAtEpochMs;
+      sessionParamsRef.current = {
+        bindLocalOnly: Boolean(st.bindLocalOnly ?? sessionParamsRef.current.bindLocalOnly),
+        ttlSeconds: Number(st.ttlSeconds || sessionParamsRef.current.ttlSeconds || 600),
+        expiresAtEpochMs: computedExpiry,
+      };
+    } else if (!st.stopping && st.status !== "stopping") {
+      ownedSessionRef.current = { sessionId: null, clientToken: "" };
+      sessionParamsRef.current.expiresAtEpochMs = 0;
+    }
+    setShare(st);
+    return true;
+  };
 
   const isStopping = Boolean(share?.stopping || share?.status === "stopping");
   const isStarting = busy === "qr-start" || Boolean(share?.starting || share?.status === "starting");
@@ -642,21 +705,14 @@ export function DiagnosticsPanel() {
     shareLifecycleRef.current = "stopped";
   }
 
-  if (share?.active) {
-    sessionParamsRef.current = {
-      bindLocalOnly: Boolean(share.bindLocalOnly),
-      remainingSeconds: Math.max(30, Number(share.remainingSeconds || share.ttlSeconds || 600)),
-    };
-  }
-
   useEffect(() => {
     mountedRef.current = true;
+    const initGen = opGenRef.current;
     void getDiagnosticShareStatus()
       .then((st) => {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || initGen !== opGenRef.current) return;
         if (st.ok) {
-          setShare(st);
-          if (st.active && st.locale) {
+          if (adoptShareState(st) && st.active && st.locale) {
             appliedLocaleRef.current = st.locale;
           }
         }
@@ -664,10 +720,15 @@ export function DiagnosticsPanel() {
       .catch(() => undefined);
     return () => {
       mountedRef.current = false;
-      startReqSeqRef.current += 1;
-      if (shareLifecycleRef.current !== "stopped") {
+      opGenRef.current += 1;
+      const snapSessionId = ownedSessionRef.current.sessionId;
+      const snapClientToken = ownedSessionRef.current.clientToken;
+      if (
+        shareLifecycleRef.current !== "stopped" &&
+        (snapSessionId !== null || Boolean(snapClientToken))
+      ) {
         shareLifecycleRef.current = "stopped";
-        void stopDiagnosticShare().catch(() => undefined);
+        void stopDiagnosticShare(snapSessionId, snapClientToken).catch(() => undefined);
       }
     };
   }, []);
@@ -676,12 +737,12 @@ export function DiagnosticsPanel() {
     if (!isActive && !isStopping) return;
     const pollMs = isStopping ? 800 : 3000;
     const id = window.setInterval(() => {
+      const pollGen = opGenRef.current;
       void getDiagnosticShareStatus()
         .then((st) => {
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || pollGen !== opGenRef.current) return;
           if (st.ok) {
-            setShare(st);
-            if (!st.active && !st.stopping && st.status !== "stopping") {
+            if (adoptShareState(st) && !st.active && !st.stopping && st.status !== "stopping") {
               setSelectedIp(null);
             }
           } else if (isStopping) {
@@ -697,14 +758,32 @@ export function DiagnosticsPanel() {
     if (!isActive || busy !== null || localeRefreshInFlightRef.current) return;
     const targetLocale = desiredLocaleRef.current;
     if (appliedLocaleRef.current === targetLocale) return;
+    // H-03 #3: Never auto-retry a locale refresh that already failed for `targetLocale`!
+    if (failedRefreshLocaleRef.current === targetLocale) return;
+
+    const preserveExpMs =
+      typeof share?.expiresAtEpochMs === "number" && share.expiresAtEpochMs > 0
+        ? share.expiresAtEpochMs
+        : sessionParamsRef.current.expiresAtEpochMs;
+    // H-03 #4: Never extend or revive a share whose absolute expiration has already passed!
+    if (preserveExpMs > 0 && preserveExpMs <= Date.now()) {
+      opGenRef.current += 1;
+      ownedSessionRef.current = { sessionId: null, clientToken: "" };
+      setShare((prev) =>
+        prev
+          ? { ...prev, active: false, starting: false, stopping: false, status: "stopped", remainingSeconds: 0 }
+          : prev,
+      );
+      setSelectedIp(null);
+      return;
+    }
 
     localeRefreshInFlightRef.current = true;
     shareLifecycleRef.current = "starting";
-    const reqSeq = ++startReqSeqRef.current;
-    const keepTtl = Math.max(
-      30,
-      Math.round(share?.remainingSeconds || sessionParamsRef.current.remainingSeconds || share?.ttlSeconds || 600),
-    );
+    const reqGen = ++opGenRef.current;
+    const refreshToken = allocClientToken();
+    ownedSessionRef.current = { sessionId: null, clientToken: refreshToken };
+    const keepTtl = Math.max(30, Math.round(share?.ttlSeconds || sessionParamsRef.current.ttlSeconds || 600));
     const keepBindLocal = Boolean(share?.bindLocalOnly ?? sessionParamsRef.current.bindLocalOnly);
 
     void startDiagnosticShare(
@@ -713,27 +792,58 @@ export function DiagnosticsPanel() {
       keepTtl,
       keepBindLocal,
       collectFrontendDiagnosticProbe(),
+      preserveExpMs > 0 ? preserveExpMs : null,
+      refreshToken,
     )
       .then((refreshed) => {
         localeRefreshInFlightRef.current = false;
         if (!mountedRef.current) {
           if (refreshed.ok && (refreshed.active || refreshed.starting)) {
-            void stopDiagnosticShare().catch(() => undefined);
+            void stopDiagnosticShare(
+              refreshed.sessionId ?? null,
+              refreshed.clientToken || refreshToken,
+            ).catch(() => undefined);
           }
           return;
         }
-        if (reqSeq === startReqSeqRef.current && refreshed.ok && !refreshed.cancelled) {
-          appliedLocaleRef.current = targetLocale;
-          setShare(refreshed);
+        if (reqGen !== opGenRef.current || refreshed.cancelled) {
+          return;
         }
-        setLocaleSyncTick((n) => n + 1);
+        if (refreshed.ok) {
+          failedRefreshLocaleRef.current = null;
+          if (refreshed.expired || !refreshed.active) {
+            adoptShareState(refreshed, refreshToken);
+            setSelectedIp(null);
+          } else {
+            appliedLocaleRef.current = refreshed.locale || targetLocale;
+            adoptShareState(refreshed, refreshToken);
+          }
+          if (desiredLocaleRef.current !== (refreshed.locale || targetLocale)) {
+            setLocaleSyncTick((n) => n + 1);
+          }
+        } else {
+          // H-03 #3: Record failure for `targetLocale` to halt automatic retry loops and display error!
+          failedRefreshLocaleRef.current = targetLocale;
+          setError(refreshed.error || "Failed to refresh diagnostic share locale");
+          if (refreshed.reconciledAfterTimeout || refreshed.status === "timeout" || refreshed.active === false) {
+            ownedSessionRef.current = { sessionId: null, clientToken: "" };
+            setShare((prev) =>
+              prev ? { ...prev, active: false, starting: false, status: "stopped", remainingSeconds: 0 } : prev,
+            );
+            setSelectedIp(null);
+          }
+        }
       })
       .catch((err) => {
         localeRefreshInFlightRef.current = false;
         if (!mountedRef.current) return;
         recordFrontendError("diag.localeRefresh", err);
+        if (reqGen === opGenRef.current) {
+          failedRefreshLocaleRef.current = targetLocale;
+          setError(err instanceof Error ? err.message : String(err));
+        }
       });
-  }, [locale, isActive, busy, localeSyncTick, share?.remainingSeconds, share?.ttlSeconds, share?.bindLocalOnly]);
+  }, [locale, isActive, busy, localeSyncTick, share?.expiresAtEpochMs, share?.ttlSeconds, share?.bindLocalOnly]);
 
   const activeUrl = useMemo(() => resolveActiveShareUrl(share, selectedIp), [share, selectedIp]);
 
@@ -773,14 +883,16 @@ export function DiagnosticsPanel() {
     setError(null);
     if (isActive) {
       setBusy("qr-stop");
-      startReqSeqRef.current += 1;
+      const stopGen = ++opGenRef.current;
+      const targetSid = share?.sessionId ?? ownedSessionRef.current.sessionId;
+      const targetTok = share?.clientToken || ownedSessionRef.current.clientToken;
       try {
-        const stopped = await stopDiagnosticShare();
-        if (!mountedRef.current) return;
+        const stopped = await stopDiagnosticShare(targetSid, targetTok);
+        if (!mountedRef.current || stopGen !== opGenRef.current) return;
         if (!stopped.ok) {
           setError(t("diagStopFailedFmt", { error: stopped.error || stopped.status || "unreachable" }));
         } else {
-          setShare(stopped);
+          adoptShareState(stopped);
           if (!stopped.stopping && stopped.status !== "stopping") {
             shareLifecycleRef.current = "stopped";
             setSelectedIp(null);
@@ -790,7 +902,7 @@ export function DiagnosticsPanel() {
         }
       } catch (err) {
         recordFrontendError("diag.qrStop", err);
-        if (mountedRef.current) {
+        if (mountedRef.current && stopGen === opGenRef.current) {
           setError(err instanceof Error ? err.message : String(err));
         }
       } finally {
@@ -802,8 +914,11 @@ export function DiagnosticsPanel() {
     }
 
     setBusy("qr-start");
+    failedRefreshLocaleRef.current = null;
     shareLifecycleRef.current = "starting";
-    const reqSeq = ++startReqSeqRef.current;
+    const reqGen = ++opGenRef.current;
+    const startToken = allocClientToken();
+    ownedSessionRef.current = { sessionId: null, clientToken: startToken };
     const reqLocale = getLocale();
     try {
       const started = await startDiagnosticShare(
@@ -812,23 +927,37 @@ export function DiagnosticsPanel() {
         600,
         false,
         collectFrontendDiagnosticProbe(),
+        null,
+        startToken,
       );
       if (!mountedRef.current) {
         if (started.ok && (started.active || started.starting)) {
-          void stopDiagnosticShare().catch(() => undefined);
+          void stopDiagnosticShare(
+            started.sessionId ?? null,
+            started.clientToken || startToken,
+          ).catch(() => undefined);
         }
         return;
       }
-      if (reqSeq !== startReqSeqRef.current || started.cancelled) {
+      if (reqGen !== opGenRef.current || started.cancelled) {
         return;
       }
-      appliedLocaleRef.current = started.locale || reqLocale;
-      setShare(started);
-      setSelectedIp(started.lanIp || null);
-      if (!started.ok && started.error) setError(started.error);
+      if (started.ok) {
+        appliedLocaleRef.current = started.locale || reqLocale;
+        adoptShareState(started, startToken);
+        setSelectedIp(started.lanIp || null);
+      } else {
+        ownedSessionRef.current = { sessionId: null, clientToken: "" };
+        shareLifecycleRef.current = "stopped";
+        setShare((prev) =>
+          prev ? { ...prev, active: false, starting: false, status: "stopped", remainingSeconds: 0 } : prev,
+        );
+        if (started.error) setError(started.error);
+      }
     } catch (err) {
       recordFrontendError("diag.qr", err);
-      if (mountedRef.current && reqSeq === startReqSeqRef.current) {
+      if (mountedRef.current && reqGen === opGenRef.current) {
+        ownedSessionRef.current = { sessionId: null, clientToken: "" };
         shareLifecycleRef.current = "stopped";
         setError(err instanceof Error ? err.message : String(err));
       }

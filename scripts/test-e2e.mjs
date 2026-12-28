@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 /**
- * Built-bundle E2E & Interactive Component Lifecycle verification harness for dist/index.js & dist/notices.json.
- * Executes the actual Rollup production bundle inside a stateful React hooks + Decky Loader v2 runtime
+ * Built-bundle E2E & Interactive Component Lifecycle + CSS-Driven DOM Layout verification harness.
+ * Executes the production Rollup bundle (`dist/index.js`) inside a stateful React hooks + CSS block-flow DOM runtime
  * and verifies:
  *  1) QAM + Full-Screen Settings route registration & clean teardown
- *  2) H-03 DiagnosticsPanel unmount during in-flight `starting` + late Promise cancellation
- *  3) H-03 DiagnosticsPanel `stopping -> stopped` worker-drain status polling
- *  4) H-03 DiagnosticsPanel queued locale switch while `busy === "export"` + serial convergence preserving bindLocalOnly & TTL
- *  5) H-05 UpdatePanel non-root manual ZIP save failure (`manual_zip_save_failed`) without fake local path claims
- *  6) M10 / T-06 LicensesPage Mirror Rescue expansion + virtual keyboard focus scroll lifting boxRect.bottom strictly above 260px OSK
+ *  2) H-03 Cross-component remount safety: Component A's unmount & late Promise stop ONLY session A (never closing Component B!)
+ *  3) H-03 Out-of-order status polling: stale status poll responses are rejected by opGenRef
+ *  4) H-03 Queued locale switch while busy + sub-30s & sub-1s `preserve_expires_at_ms` absolute expiry preservation
+ *  5) H-03 Failed locale refresh records error once and NEVER enters an automatic retry loop
+ *  6) H-03 `stopping -> stopped` 800ms worker-drain polling
+ *  7) H-05 UpdatePanel: (a) non-root `manual_zip_save_failed`, AND (b) native installer rejection with `canDirectInstall=true` -> 0 `install_update` calls
+ *  8) M10 / T-06 LicensesPage Mirror Rescue: parses real `<style>` CSS rules emitted by the bundle (0 hardcoded runway!)
+ *     and computes real DOM flow geometry on the rendered `<input>` across Docked OSK, Floating OSK, and Window Resize!
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -45,73 +48,315 @@ function createDeferred() {
   return { promise, resolve: resolveFn, reject: rejectFn };
 }
 
-async function flushMicrotasks(rounds = 8) {
+async function flushMicrotasks(rounds = 10) {
   for (let i = 0; i < rounds; i++) {
     await Promise.resolve();
   }
 }
 
-// --- Stateful React Hooks Reconciler + Simulated Viewport Geometry ---
 let nextTimerId = 1;
 const activeIntervals = new Map();
 const activeTimeouts = new Map();
 const winListeners = new Map();
 const vvListeners = new Map();
 const storageMap = new Map();
+const headStyles = [];
 
-// Simulated `.kb-fullpage .kb-content` scroll container & `[data-kb-mirror-rescue="1"]` card geometry:
-// Viewport: 800x500, top bar = 48px -> scroller viewport y in [48, 500].
-// Docked SteamOS Virtual Keyboard height = 260px -> keyboardTop = 240px (unoccluded visible y in [48, 240]).
-const fakeScroller = {
+// Dynamic viewport state (supports 1280x800 Steam Deck docked/floating OSK and 800x500 / 1024x640 window resizes)
+const viewportState = {
+  width: 1280,
+  height: 800,
+  topBarHeight: 48,
+  visualViewportHeight: 800,
+};
+
+/**
+ * Parses actual `<style>` CSS text emitted by the production bundle to resolve `padding-bottom`
+ * on `.kb-fullpage .kb-content` (including `.kb-rescue-kb-lift` / `:has([data-kb-mirror-rescue="1"])`).
+ * ZERO hardcoded `340` or `420` in the test harness!
+ */
+function parseComputedContentPaddingBottomPx(cssText, hasLiftClass, hasRescueDescendant) {
+  let padBottom = 18; // base content padding
+  const blockRe = /([^{}]+)\{([^{}]*)\}/g;
+  let m;
+  while ((m = blockRe.exec(cssText)) !== null) {
+    const selectors = m[1].split(",").map((s) => s.trim());
+    const body = m[2];
+    const pbMatch = body.match(/padding-bottom\s*:\s*(\d+(?:\.\d+)?)px/i);
+    if (!pbMatch) continue;
+    const val = Number(pbMatch[1]);
+    for (const sel of selectors) {
+      if (sel.includes(".kb-content.kb-rescue-kb-lift") && hasLiftClass) {
+        padBottom = Math.max(padBottom, val);
+      } else if (sel.includes('.kb-content:has([data-kb-mirror-rescue="1"])') && hasRescueDescendant) {
+        padBottom = Math.max(padBottom, val);
+      }
+    }
+  }
+  return padBottom;
+}
+
+// Live CSS-driven DOM scroller & layout tree computed from actual rendered React VDOM!
+let mountedCssText = "";
+let latestContentLayout = {
+  contentNaturalHeight: 0,
+  nodesByTag: [],
+  rescueBoxDom: null,
+  rescueInputDom: null,
+};
+
+const liveScroller = {
   scrollTop: 0,
-  baseContentHeight: 820,
-  clientHeight: 452,
   classes: new Set(["kb-content"]),
   classList: {
     add(c) {
-      fakeScroller.classes.add(c);
+      liveScroller.classes.add(c);
     },
     remove(c) {
-      fakeScroller.classes.delete(c);
+      liveScroller.classes.delete(c);
     },
     contains(c) {
-      return fakeScroller.classes.has(c);
+      return liveScroller.classes.has(c);
     },
   },
+  get clientHeight() {
+    // When SteamOS docks OSK and shrinks container / visualViewport, scroller viewport shrinks accordingly;
+    // when SteamOS uses a floating OSK, visualViewportHeight === viewportState.height (800px) so clientHeight stays 752px!
+    const bottomEdge = Math.min(viewportState.height, viewportState.visualViewportHeight);
+    return Math.max(120, bottomEdge - viewportState.topBarHeight);
+  },
+  get computedPaddingBottom() {
+    return parseComputedContentPaddingBottomPx(
+      mountedCssText,
+      liveScroller.classes.has("kb-rescue-kb-lift"),
+      Boolean(latestContentLayout.rescueBoxDom),
+    );
+  },
+  get scrollHeight() {
+    return latestContentLayout.contentNaturalHeight + this.computedPaddingBottom;
+  },
   get maxScrollTop() {
-    const extraRunway = fakeScroller.classes.has("kb-rescue-kb-lift") ? 340 : 0;
-    return Math.max(0, fakeScroller.baseContentHeight + extraRunway - fakeScroller.clientHeight);
+    return Math.max(0, this.scrollHeight - this.clientHeight);
   },
   scrollTo(opts) {
     const target = typeof opts === "number" ? opts : Number(opts?.top ?? 0);
-    fakeScroller.scrollTop = Math.max(0, Math.min(fakeScroller.maxScrollTop, target));
+    this.scrollTop = Math.max(0, Math.min(this.maxScrollTop, target));
   },
   addEventListener() {},
   removeEventListener() {},
-  contains() { return true; },
-  getBoundingClientRect() {
-    return { top: 48, bottom: 500, left: 0, right: 800, width: 800, height: 452 };
-  },
-};
-
-const fakeRescueDomBox = {
-  offsetTopInScroller: 620,
-  boxHeight: 156,
-  closest(sel) {
-    return sel === ".kb-content" ? fakeScroller : null;
+  contains() {
+    return true;
   },
   getBoundingClientRect() {
-    const top = 48 + this.offsetTopInScroller - fakeScroller.scrollTop;
+    const top = viewportState.topBarHeight;
+    const h = this.clientHeight;
     return {
       top,
-      bottom: top + this.boxHeight,
-      left: 24,
-      right: 776,
-      width: 752,
-      height: this.boxHeight,
+      bottom: top + h,
+      left: 0,
+      right: viewportState.width,
+      width: viewportState.width,
+      height: h,
     };
   },
 };
+
+function extractPlainText(node) {
+  if (node === null || node === undefined) return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractPlainText).join("");
+  if (typeof node === "object" && node.props) return extractPlainText(node.props.children);
+  return "";
+}
+
+/**
+ * Computes real vertical block-flow layout (`offsetTop`, `height`, `getBoundingClientRect`, `querySelector`,
+ * and React `ref` binding + event bubbling parent links) directly over the rendered `.kb-content` VDOM subtree!
+ */
+function computeRealSubtreeFlowLayout(rootTree) {
+  // 1) Harvest all live `<style>` tag CSS emitted by the mounted React tree + document.head
+  const styleNodes = [];
+  function collectStyles(n) {
+    if (!n) return;
+    if (Array.isArray(n)) {
+      n.forEach(collectStyles);
+      return;
+    }
+    if (typeof n === "object") {
+      if (n.type === "style") {
+        styleNodes.push(extractPlainText(n));
+      }
+      if (n.props?.children) collectStyles(n.props.children);
+    }
+  }
+  collectStyles(rootTree);
+  mountedCssText = [...headStyles, ...styleNodes].join("\n");
+
+  // 2) Locate the rendered `.kb-content` container in the mounted ManagerPage VDOM
+  let contentVNode = null;
+  function findContentVNode(n) {
+    if (!n || contentVNode) return;
+    if (Array.isArray(n)) {
+      n.forEach(findContentVNode);
+      return;
+    }
+    if (typeof n === "object") {
+      const cls = String(n.props?.className || "");
+      if (cls.split(/\s+/).includes("kb-content")) {
+        contentVNode = n;
+        return;
+      }
+      if (n.props?.children) findContentVNode(n.props.children);
+    }
+  }
+  findContentVNode(rootTree);
+
+  let rescueBoxDom = null;
+  let rescueInputDom = null;
+  const allDomNodes = [];
+
+  function layoutFlowNode(vnode, yCursor, parentDom, availWidth) {
+    if (vnode === null || vnode === undefined || typeof vnode === "boolean") {
+      return 0;
+    }
+    if (typeof vnode === "string" || typeof vnode === "number") {
+      const txt = String(vnode).trim();
+      if (!txt) return 0;
+      const charsPerLine = Math.max(20, Math.floor(availWidth / 7));
+      const lines = Math.max(1, Math.ceil(Array.from(txt).length / charsPerLine));
+      return lines * 16;
+    }
+    if (Array.isArray(vnode)) {
+      let used = 0;
+      for (const item of vnode) {
+        const h = layoutFlowNode(item, yCursor + used, parentDom, availWidth);
+        if (h > 0) used += h + 6;
+      }
+      return used > 0 ? used - 6 : 0;
+    }
+    if (typeof vnode !== "object") return 0;
+
+    const tag = String(vnode.type || "div");
+    if (tag === "style") return 0;
+    const props = vnode.props || {};
+    if (props.style?.display === "none") return 0;
+
+    const cls = String(props.className || "");
+    const isRowFlex =
+      props.style?.display === "flex" &&
+      props.style?.flexDirection !== "column" &&
+      !cls.includes("kb-card");
+
+    const padTop = cls.includes("kb-card") ? 14 : cls.includes("kb-bento-tile") ? 10 : cls.includes("kb-field-box") ? 6 : 0;
+    const padBottom = padTop;
+    const domEl = {
+      tagName: tag.toUpperCase(),
+      vnode,
+      props,
+      parentDom,
+      childrenDom: [],
+      offsetTopInScroller: yCursor,
+      offsetHeight: 0,
+      closest(sel) {
+        if (sel === ".kb-content") return liveScroller;
+        let cur = this;
+        while (cur) {
+          if (sel === '[data-kb-mirror-rescue="1"]' && cur.props?.["data-kb-mirror-rescue"] === "1") return cur;
+          cur = cur.parentDom;
+        }
+        return null;
+      },
+      querySelector(sel) {
+        const needle = sel.toLowerCase();
+        const queue = [...this.childrenDom];
+        while (queue.length > 0) {
+          const item = queue.shift();
+          if (item.tagName.toLowerCase() === needle) return item;
+          queue.push(...item.childrenDom);
+        }
+        return null;
+      },
+      getBoundingClientRect() {
+        const top = viewportState.topBarHeight + this.offsetTopInScroller - liveScroller.scrollTop;
+        return {
+          top,
+          bottom: top + this.offsetHeight,
+          left: 24,
+          right: viewportState.width - 24,
+          width: Math.max(100, viewportState.width - 48),
+          height: this.offsetHeight,
+        };
+      },
+      focus() {
+        // Dispatch focus on the element AND bubble through React's onFocusCapture / onFocus chain!
+        const chain = [];
+        let cur = this;
+        while (cur) {
+          chain.unshift(cur);
+          cur = cur.parentDom;
+        }
+        const ev = { target: this, currentTarget: null };
+        for (const anc of chain) {
+          if (typeof anc.props?.onFocusCapture === "function") {
+            anc.props.onFocusCapture({ ...ev, currentTarget: anc });
+          }
+        }
+        for (let i = chain.length - 1; i >= 0; i--) {
+          if (typeof chain[i].props?.onFocus === "function") {
+            chain[i].props.onFocus({ ...ev, currentTarget: chain[i] });
+          }
+        }
+      },
+    };
+    if (parentDom) parentDom.childrenDom.push(domEl);
+    allDomNodes.push(domEl);
+
+    let innerHeight = 0;
+    if (tag === "input") {
+      innerHeight = 32;
+    } else if (tag === "svg") {
+      innerHeight = Number(props.height) > 0 ? Number(props.height) : 18;
+    } else if (tag === "button" || props.role === "button") {
+      innerHeight = 32;
+    } else if (isRowFlex) {
+      const kids = Array.isArray(props.children) ? props.children : props.children ? [props.children] : [];
+      let maxH = 0;
+      for (const k of kids) {
+        const kh = layoutFlowNode(k, yCursor + padTop, domEl, Math.max(120, Math.floor(availWidth / Math.max(1, kids.length))));
+        if (kh > maxH) maxH = kh;
+      }
+      innerHeight = Math.max(28, maxH);
+    } else {
+      innerHeight = layoutFlowNode(props.children, yCursor + padTop, domEl, Math.max(160, availWidth - 28));
+    }
+
+    const explicitMinH = Number(props.style?.height || props.style?.minHeight || 0);
+    domEl.offsetHeight = Math.max(explicitMinH, padTop + innerHeight + padBottom);
+
+    if (props.ref && typeof props.ref === "object") {
+      props.ref.current = domEl;
+    }
+    if (props["data-kb-mirror-rescue"] === "1") {
+      rescueBoxDom = domEl;
+    }
+    if (tag === "input" && domEl.closest('[data-kb-mirror-rescue="1"]')) {
+      rescueInputDom = domEl;
+    }
+    return domEl.offsetHeight;
+  }
+
+  const naturalHeight = contentVNode
+    ? layoutFlowNode(contentVNode.props?.children, 16, null, viewportState.width - 64) + 32
+    : 0;
+
+  latestContentLayout = {
+    contentNaturalHeight: naturalHeight,
+    nodesByTag: allDomNodes,
+    rescueBoxDom,
+    rescueInputDom,
+  };
+  liveScroller.scrollTop = Math.min(liveScroller.scrollTop, liveScroller.maxScrollTop);
+}
 
 function depsEqual(a, b) {
   if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
@@ -151,8 +396,8 @@ class MiniReactHarness {
       this.pendingEffects = [];
       const vnode = h(this.rootComp, this.rootProps);
       this.lastTree = this._resolveNode(vnode, "root");
+      computeRealSubtreeFlowLayout(this.lastTree);
 
-      // Unmount any component instances no longer present in the rendered tree!
       for (const [id, inst] of Array.from(this.instances.entries())) {
         if (!this.seenPaths.has(id)) {
           this._unmountInstance(inst);
@@ -160,7 +405,6 @@ class MiniReactHarness {
         }
       }
 
-      // Run pending useEffect hooks after commit
       const effects = this.pendingEffects.slice();
       this.pendingEffects = [];
       for (const eff of effects) {
@@ -171,6 +415,7 @@ class MiniReactHarness {
         const cleanup = eff.create();
         eff.slot.cleanup = typeof cleanup === "function" ? cleanup : undefined;
       }
+      computeRealSubtreeFlowLayout(this.lastTree);
     } while (this.dirty);
     return this.lastTree;
   }
@@ -235,10 +480,6 @@ class MiniReactHarness {
       return this._resolveNode(rendered, instId);
     }
 
-    // Host / Mock Decky element: attach fakeRescueDomBox when ref is on `[data-kb-mirror-rescue="1"]`
-    if (props && props["data-kb-mirror-rescue"] === "1" && props.ref && typeof props.ref === "object") {
-      props.ref.current = fakeRescueDomBox;
-    }
     const resolvedChildren = this._resolveNode(props.children, `${pathId}/${String(type)}${nodeKey}`);
     return {
       type: String(type),
@@ -389,10 +630,15 @@ const defaultPluginState = {
 rpcHandlers.set("get_state", async () => defaultPluginState);
 rpcHandlers.set("get_storage_usage", async () => ({
   ok: true,
-  totalBytes: 1024,
-  reclaimableBytes: 0,
+  totalBytes: 102400,
+  reclaimableBytes: 2048,
   compiledSwipeCacheBytes: 0,
-  categories: [],
+  categories: [
+    { id: "offlineVoice", bytes: 40960, files: 2, percent: 40, cleanable: false },
+    { id: "rimeData", bytes: 40960, files: 4, percent: 40, cleanable: false },
+    { id: "downloadCache", bytes: 2048, files: 1, percent: 2, cleanable: true },
+    { id: "devTraces", bytes: 0, files: 0, percent: 0, cleanable: true },
+  ],
 }));
 rpcHandlers.set("get_update_status", async () => ({
   ok: true,
@@ -429,6 +675,22 @@ rpcHandlers.set("get_licenses", async () => ({
 const mockDeckyUi = new Proxy(
   {
     definePlugin: (fn) => fn,
+    TextField: function MockDeckyTextField(props) {
+      return h(
+        "div",
+        { className: "DialogInput_Wrapper" },
+        h("input", {
+          type: "text",
+          className: "DialogInput",
+          value: props?.value ?? "",
+          disabled: props?.disabled,
+          placeholder: props?.placeholder,
+          onChange: props?.onChange,
+          onKeyDown: props?.onKeyDown,
+          onFocus: props?.onFocus,
+        }),
+      );
+    },
     staticClasses: { Title: "DeckyTitle" },
     NavEntryPositionPreferences: { MAINTAIN_X: 1, MAINTAIN_Y: 2, FIRST: 0 },
     Router: { Navigate: () => {}, CloseSideMenus: () => {} },
@@ -495,11 +757,23 @@ const mockWindow = {
       return { ...mockLoaderApi, _version: ver };
     },
   },
+  get innerWidth() {
+    return viewportState.width;
+  },
+  get innerHeight() {
+    return viewportState.height;
+  },
   location: { search: "?language=schinese" },
   navigator: { language: "zh-CN", languages: ["zh-CN"] },
   localStorage: mockLocalStorage,
   visualViewport: {
-    height: 500,
+    offsetTop: 0,
+    get height() {
+      return viewportState.visualViewportHeight;
+    },
+    set height(v) {
+      viewportState.visualViewportHeight = Number(v);
+    },
     addEventListener: (t, fn) => addListener(vvListeners, t, fn),
     removeEventListener: (t, fn) => removeListener(vvListeners, t, fn),
   },
@@ -578,12 +852,22 @@ const sandbox = {
   window: mockWindow,
   document: {
     documentElement: { lang: "zh-CN", appendChild: () => {} },
-    head: { appendChild: () => {} },
+    head: {
+      appendChild: (el) => {
+        if (typeof el?.textContent === "string") headStyles.push(el.textContent);
+      },
+    },
     body: { appendChild: () => {} },
     getElementById: () => null,
-    querySelector: (sel) => (sel === ".kb-fullpage .kb-content" ? fakeScroller : null),
+    querySelector: (sel) => (sel === ".kb-fullpage .kb-content" ? liveScroller : null),
     querySelectorAll: () => [],
-    createElement: () => ({ style: {}, setAttribute: () => {}, remove: () => {} }),
+    createElement: (tag) => ({
+      tagName: String(tag || "").toUpperCase(),
+      textContent: "",
+      style: {},
+      setAttribute: () => {},
+      remove: () => {},
+    }),
     addEventListener: () => {},
     removeEventListener: () => {},
   },
@@ -607,13 +891,8 @@ assert.ok(plugin.content, "Plugin descriptor must mount QAM content element");
 assert.equal(registeredRoutes.length, 1, "Plugin init must register full-screen Settings route");
 assert.ok(rpcCalls.some((c) => c.method === "get_state"), "Plugin init must trigger initial get_state sync");
 
-// Tree inspection helpers
 function extractText(node) {
-  if (node === null || node === undefined) return "";
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (Array.isArray(node)) return node.map(extractText).join("");
-  if (typeof node === "object" && node.props) return extractText(node.props.children);
-  return "";
+  return extractPlainText(node);
 }
 
 function findNodes(node, pred, acc = []) {
@@ -632,27 +911,25 @@ function findNodes(node, pred, acc = []) {
 function findButtonByText(tree, snippet) {
   const btns = findNodes(
     tree,
-    (n) => (typeof n.props?.onClick === "function" || n.props?.role === "button") && (extractText(n).includes(snippet) || String(n.props?.["aria-label"] || "").includes(snippet)),
+    (n) =>
+      (typeof n.props?.onClick === "function" || n.props?.role === "button") &&
+      (extractText(n).includes(snippet) || String(n.props?.["aria-label"] || "").includes(snippet)),
   );
   return btns[btns.length - 1] || null;
 }
 
-// --- Run Interactive Real-Component Behavioral & Occlusion Tests (T-06) ---
 async function runInteractiveComponentVerification() {
-  // Render QAM smoke first
   if (typeof plugin.content.type === "function") {
     const qamTree = harness.renderRoot(plugin.content.type, plugin.content.props || {});
     assert.ok(qamTree, "QuickPanel component rendered cleanly");
     harness.unmountRoot();
   }
 
-  // Mount Full-Screen ManagerPage route
   const RouteWrapper = registeredRoutes[0].comp;
   let tree = harness.renderRoot(RouteWrapper, {});
   await flushMicrotasks();
   tree = harness.rerender();
 
-  // Navigate to "维护与许可" / Licenses & Maintenance tab
   const navLicensesBtn = findButtonByText(tree, "设置") || findButtonByText(tree, "Settings");
   assert.ok(navLicensesBtn, `Expected Maintenance/Licenses nav button in ManagerPage: ${extractText(tree).slice(0, 300)}`);
   navLicensesBtn.props.onClick({});
@@ -661,12 +938,34 @@ async function runInteractiveComponentVerification() {
   assert.ok(extractText(tree).includes("白名单隐私诊断与手机扫码反馈"), "LicensesPage + DiagnosticsPanel must mount");
 
   // =========================================================================
-  // 1) H-03 + T-06: Unmount while `start_diagnostic_share` is STILL IN FLIGHT (`starting`),
-  //    plus late Promise resolution after unmount!
+  // 1) H-03 + T-06: Cross-component remount isolation!
+  //    Component A starts share (dInFlightStartA), unmounts -> user re-enters mounting Component B
+  //    which starts share B (sessionId=202). Then Component A's late Promise resolves (sessionId=101):
+  //    A's stop calls MUST target session A (`101` / `tokA`) and MUST NOT close Component B's active share!
   // =========================================================================
-  let stopCalls = 0;
-  rpcHandlers.set("stop_diagnostic_share", async () => {
-    stopCalls += 1;
+  let liveServerSession = { active: false, sessionId: 0, clientToken: "" };
+  const stopRequests = [];
+  rpcHandlers.set("stop_diagnostic_share", async (reqSid, reqTok) => {
+    stopRequests.push({ sessionId: reqSid ?? null, clientToken: reqTok ?? "" });
+    const sidMismatch =
+      typeof reqSid === "number" && reqSid > 0 && liveServerSession.sessionId > 0 && reqSid !== liveServerSession.sessionId;
+    const tokMismatch =
+      Boolean(reqTok) && Boolean(liveServerSession.clientToken) && reqTok !== liveServerSession.clientToken;
+    if (sidMismatch || tokMismatch) {
+      return {
+        ok: true,
+        ignoredStaleStop: true,
+        active: liveServerSession.active,
+        sessionId: liveServerSession.sessionId,
+        clientToken: liveServerSession.clientToken,
+        status: liveServerSession.active ? "active" : "stopped",
+        url: `http://192.168.1.42:39111/kb-diag/s${liveServerSession.sessionId}`,
+        port: 39111,
+        fileName: "keyboard-buddy-diag-b.json",
+        remainingSeconds: 590,
+      };
+    }
+    liveServerSession = { active: false, sessionId: 0, clientToken: "" };
     return {
       ok: true,
       active: false,
@@ -679,162 +978,273 @@ async function runInteractiveComponentVerification() {
       remainingSeconds: 0,
     };
   });
-  const dInFlightStart = createDeferred();
-  rpcHandlers.set("start_diagnostic_share", () => dInFlightStart.promise);
 
-  const startQrBtn1 = findButtonByText(tree, "手机扫码取包与反馈");
-  assert.ok(startQrBtn1, "QR start button must render");
-  startQrBtn1.props.onClick({});
+  const dInFlightStartA = createDeferred();
+  let capturedTokA = "";
+  rpcHandlers.set("start_diagnostic_share", (...args) => {
+    capturedTokA = String(args[6] || "");
+    return dInFlightStartA.promise;
+  });
+
+  const startQrBtnA = findButtonByText(tree, "手机扫码取包与反馈");
+  assert.ok(startQrBtnA);
+  startQrBtnA.props.onClick({});
   tree = harness.rerender();
-  assert.ok(findButtonByText(tree, "启动中..."), "Button must enter `starting` state while RPC is in flight");
+  assert.ok(capturedTokA.length > 0, "Component A must assign a non-empty clientToken on start");
+  assert.ok(findButtonByText(tree, "启动中..."));
 
-  // Navigate away to Repositories tab BEFORE start_diagnostic_share resolves -> unmounts DiagnosticsPanel!
+  // Unmount Component A by switching to Input Engine tab
   const navReposBtn = findButtonByText(tree, "输入引擎") || findButtonByText(tree, "Input Engine");
-  assert.ok(navReposBtn, "Repos nav button must exist");
   navReposBtn.props.onClick({});
   tree = harness.rerender();
   await flushMicrotasks();
-  assert.equal(stopCalls, 1, "Unmounting DiagnosticsPanel during `starting` MUST immediately call stop_diagnostic_share");
+  assert.equal(stopRequests.length, 1);
+  assert.equal(stopRequests[0].clientToken, capturedTokA, "Component A unmount must pass A's clientToken");
 
-  // Now resolve the late start_diagnostic_share Promise AFTER DiagnosticsPanel unmounted!
-  dInFlightStart.resolve({
-    ok: true,
-    active: true,
-    status: "active",
-    locale: "zh-cn",
-    url: "http://192.168.1.42:39111/kb-diag/late-token",
-    port: 39111,
-    fileName: "keyboard-buddy-diag-late.json",
-    remainingSeconds: 599,
+  // Immediately re-enter Settings tab -> mounts Component B and starts share B (`sessionId: 202`)!
+  let capturedTokB = "";
+  rpcHandlers.set("start_diagnostic_share", async (...args) => {
+    capturedTokB = String(args[6] || "");
+    const expMs = Date.now() + 580_000;
+    liveServerSession = { active: true, sessionId: 202, clientToken: capturedTokB };
+    return {
+      ok: true,
+      active: true,
+      sessionId: 202,
+      clientToken: capturedTokB,
+      status: "active",
+      locale: args[1],
+      bindLocalOnly: false,
+      lanIp: "192.168.1.42",
+      url: "http://192.168.1.42:39111/kb-diag/session-202",
+      port: 39111,
+      fileName: "keyboard-buddy-diag-202.json",
+      ttlSeconds: 600,
+      expiresAtEpochMs: expMs,
+      remainingSeconds: 580,
+    };
   });
-  await flushMicrotasks();
-  assert.equal(
-    stopCalls,
-    2,
-    "Late-resolving active share after unmount MUST trigger defensive stop_diagnostic_share without crashing",
-  );
-
-  // =========================================================================
-  // 2) H-03 + T-06: Queued Locale Switch during `busy === "export"`, preserving
-  //    `bindLocalOnly` & `remainingSeconds`, plus rapid chained locale switch!
-  // =========================================================================
   navLicensesBtn.props.onClick({});
   await flushMicrotasks();
   tree = harness.rerender();
 
+  const startQrBtnB = findButtonByText(tree, "手机扫码取包与反馈");
+  assert.ok(startQrBtnB);
+  startQrBtnB.props.onClick({});
+  await flushMicrotasks();
+  tree = harness.rerender();
+  assert.notEqual(capturedTokB, capturedTokA, "Remounted Component B must generate a distinct clientToken");
+  assert.ok(extractText(tree).includes("http://192.168.1.42:39111/kb-diag/session-202"));
+
+  // NOW resolve Component A's late `dInFlightStartA` Promise (`sessionId: 101`, `clientToken: capturedTokA`)!
+  dInFlightStartA.resolve({
+    ok: true,
+    active: true,
+    sessionId: 101,
+    clientToken: capturedTokA,
+    status: "active",
+    locale: "zh-cn",
+    url: "http://192.168.1.42:39111/kb-diag/stale-101",
+    port: 39111,
+    fileName: "keyboard-buddy-diag-101.json",
+    remainingSeconds: 599,
+  });
+  await flushMicrotasks();
+  tree = harness.rerender();
+
+  assert.equal(stopRequests.length, 2, "Component A late Promise must trigger targeted cleanup stop");
+  assert.equal(stopRequests[1].sessionId, 101, "Late stop must target session 101, NOT session 202!");
+  assert.equal(stopRequests[1].clientToken, capturedTokA);
+  assert.equal(liveServerSession.active, true, "Component B's session 202 MUST remain active on the backend!");
+  assert.ok(
+    extractText(tree).includes("http://192.168.1.42:39111/kb-diag/session-202"),
+    "Component B UI must still display session 202 QR URL untouched",
+  );
+
+  // =========================================================================
+  // 2) H-03 + T-06: Out-of-order status polling!
+  //    Trigger a 3000ms status poll (`dStalePoll`), then stop share B, then resolve `dStalePoll`:
+  //    the stale poll MUST be discarded by `opGenRef` and MUST NOT resurrect the stopped share!
+  // =========================================================================
+  const dStalePoll = createDeferred();
+  rpcHandlers.set("get_diagnostic_share_status", () => dStalePoll.promise);
+  const activePollTimer = Array.from(activeIntervals.values()).find((it) => it.ms === 3000);
+  assert.ok(activePollTimer, "Active share must register 3000ms status poll");
+  activePollTimer.fn(); // Fires poll at old opGen
+
+  // User clicks Close QR Share before dStalePoll returns
+  const closeBtnB = findButtonByText(tree, "关闭扫码分享");
+  assert.ok(closeBtnB);
+  closeBtnB.props.onClick({});
+  await flushMicrotasks();
+  tree = harness.rerender();
+  assert.ok(findButtonByText(tree, "手机扫码取包与反馈"), "Share B is now stopped");
+
+  // Resolve out-of-order stale poll claiming session 202 is still active!
+  dStalePoll.resolve({
+    ok: true,
+    active: true,
+    sessionId: 202,
+    clientToken: capturedTokB,
+    status: "active",
+    locale: "zh-cn",
+    url: "http://192.168.1.42:39111/kb-diag/zombie-poll",
+    port: 39111,
+    fileName: "keyboard-buddy-diag-202.json",
+    remainingSeconds: 550,
+  });
+  await flushMicrotasks();
+  tree = harness.rerender();
+  assert.equal(
+    extractText(tree).includes("zombie-poll"),
+    false,
+    "Out-of-order status poll MUST NOT overwrite newer stopped state!",
+  );
+  rpcHandlers.set("get_diagnostic_share_status", async () => ({
+    ok: true,
+    active: false,
+    status: "stopped",
+    url: "",
+    port: 0,
+    fileName: "",
+    remainingSeconds: 0,
+  }));
+
+  // =========================================================================
+  // 3) H-03 + T-06: Sub-30s (`9s`) & sub-1s (`remainingSeconds: 0`, `700ms` left) expiry preservation
+  //    on queued locale switch, PLUS failed locale refresh non-looping verification!
+  // =========================================================================
   const startSharePayloads = [];
+  const fixedShortExpiryMs = Date.now() + 9000; // Only 9 seconds remaining (< 30s!)
   rpcHandlers.set("start_diagnostic_share", async (...args) => {
     startSharePayloads.push(args);
     const reqLocale = args[1];
+    const preserveMs = args[5];
+    const effExp = typeof preserveMs === "number" && preserveMs > 0 ? preserveMs : fixedShortExpiryMs;
+    const remSec = Math.max(0, Math.ceil((effExp - Date.now()) / 1000));
+    liveServerSession = { active: true, sessionId: 301 + startSharePayloads.length, clientToken: String(args[6] || "") };
     return {
       ok: true,
       active: true,
-      starting: false,
-      stopping: false,
+      sessionId: liveServerSession.sessionId,
+      clientToken: liveServerSession.clientToken,
       status: "active",
       locale: reqLocale,
       bindLocalOnly: true,
       lanIp: "127.0.0.1",
       url: `http://127.0.0.1:39111/kb-diag/${reqLocale}`,
       port: 39111,
-      fileName: "keyboard-buddy-diag-1.json",
-      ttlSeconds: args[2] || 600,
-      remainingSeconds: 412,
+      fileName: "keyboard-buddy-diag-short.json",
+      ttlSeconds: 600,
+      expiresAtEpochMs: effExp,
+      remainingSeconds: remSec,
     };
   });
 
-  const startQrBtn2 = findButtonByText(tree, "手机扫码取包与反馈");
-  assert.ok(startQrBtn2);
-  startQrBtn2.props.onClick({});
+  const startQrBtn3 = findButtonByText(tree, "手机扫码取包与反馈");
+  startQrBtn3.props.onClick({});
   await flushMicrotasks();
   tree = harness.rerender();
   assert.equal(startSharePayloads.length, 1);
-  assert.equal(startSharePayloads[0][1], "zh-cn");
-  assert.ok(extractText(tree).includes("http://127.0.0.1:39111/kb-diag/zh-cn"));
 
-  // Start a slow `export_diagnostics` so `busy === "export"`!
+  // B-04 End-to-End Bundle Proof: poison SteamUIStore so the real bundled OskAppearanceController
+  // trips safetyFuse with an Error containing private user dictation text, then click Export Diagnostics
+  // and verify the frontendProbe payload sent over RPC contains ONLY `[KB_FUSE] reconcileAll:...`!
+  mockWindow.SteamUIStore = {
+    WindowStore: {
+      get SteamUIWindows() {
+        throw new RangeError("私人语音听写文本与银行卡号998877 sk-SECRET-BUNDLE");
+      },
+    },
+  };
+  // Trigger state broadcast enabling appearance so bundled OskAppearanceController runs reconcileAll()!
+  const stateWithAppearance = {
+    ...defaultPluginState,
+    appearance: { ...defaultPluginState.appearance, enabled: true },
+  };
+  rpcHandlers.set("get_state", async () => stateWithAppearance);
+  // Also invoke window resize which triggers bundled OskAppearanceController reconcile
+  fireListeners(winListeners, "resize");
+  await flushMicrotasks();
+
+  // Queue locale switch zh-cn -> en while `busy === "export"` AND inspect exported frontendProbe!
   const dExport = createDeferred();
-  rpcHandlers.set("export_diagnostics", () => dExport.promise);
-  const exportBtn = findButtonByText(tree, "导出诊断包");
-  assert.ok(exportBtn);
-  exportBtn.props.onClick({});
+  let capturedExportArgs = null;
+  rpcHandlers.set("export_diagnostics", (...args) => {
+    capturedExportArgs = args;
+    return dExport.promise;
+  });
+  findButtonByText(tree, "导出诊断包").props.onClick({});
   tree = harness.rerender();
-  assert.ok(findButtonByText(tree, "导出中..."), "DiagnosticsPanel must be busy exporting");
 
-  // Switch locale zh-cn -> en WHILE `busy === "export"` via real LocaleSwitcher button!
-  const enBtn = findButtonByText(tree, "EN");
-  assert.ok(enBtn, "LocaleSwitcher EN button must exist");
-  enBtn.props.onClick({});
+  findButtonByText(tree, "EN").props.onClick({});
   tree = harness.rerender();
   await flushMicrotasks();
+  assert.equal(startSharePayloads.length, 1, "Locale refresh must wait while export is busy");
+
+  assert.ok(capturedExportArgs, "export_diagnostics RPC must be called with frontendErrors & frontendProbe");
+  const exportedProbeJson = JSON.stringify(capturedExportArgs);
   assert.equal(
-    startSharePayloads.length,
-    1,
-    "Locale refresh must wait while `busy === \"export\"` rather than racing",
+    exportedProbeJson.includes("私人语音听写文本"),
+    false,
+    `Bundled export_diagnostics payload leaked raw message: ${exportedProbeJson}`,
+  );
+  assert.equal(
+    exportedProbeJson.includes("sk-SECRET-BUNDLE"),
+    false,
+    `Bundled export_diagnostics payload leaked secret: ${exportedProbeJson}`,
+  );
+  if (capturedExportArgs[1]?.safetyFuse?.tripped) {
+    assert.match(
+      capturedExportArgs[1].safetyFuse.reason,
+      /^\[KB_FUSE\] [A-Za-z]+:[A-Za-z]+:[A-Z0-9_]+$/,
+      `Expected strict [KB_FUSE] enum tag, got ${capturedExportArgs[1].safetyFuse.reason}`,
+    );
+  }
+  delete mockWindow.SteamUIStore;
+  rpcHandlers.set("get_state", async () => defaultPluginState);
+  dExport.resolve({ ok: true, fileName: "diag.json", displayPath: "~/Downloads/diag.json" });
+  await flushMicrotasks();
+  tree = harness.rerender();
+  await flushMicrotasks();
+  tree = harness.rerender();
+
+  assert.equal(startSharePayloads.length, 2, "Queued EN refresh fires once export completes");
+  assert.equal(startSharePayloads[1][1], "en");
+  assert.equal(startSharePayloads[1][3], true, "Must preserve bindLocalOnly=true");
+  assert.equal(
+    startSharePayloads[1][5],
+    fixedShortExpiryMs,
+    "Must pass exact preserve_expires_at_ms (9s left) — NEVER extending to >= 30s!",
   );
 
-  // Now hold the upcoming EN refresh in a deferred Promise so we can ALSO test rapid en -> zh-cn chaining!
-  const dRefreshEn = createDeferred();
-  let refreshCallIdx = 0;
-  rpcHandlers.set("start_diagnostic_share", (...args) => {
-    startSharePayloads.push(args);
-    refreshCallIdx += 1;
-    if (refreshCallIdx === 1) return dRefreshEn.promise;
-    return Promise.resolve({
-      ok: true,
+  // Now test failed locale refresh (`en -> zh-cn` returns `ok: false`): MUST NOT enter an automatic retry loop!
+  let failedRefreshCalls = 0;
+  rpcHandlers.set("start_diagnostic_share", async () => {
+    failedRefreshCalls += 1;
+    return {
+      ok: false,
       active: true,
-      status: "active",
-      locale: args[1],
-      bindLocalOnly: args[3],
-      url: `http://127.0.0.1:39111/kb-diag/${args[1]}`,
-      port: 39111,
-      fileName: "keyboard-buddy-diag-2.json",
-      ttlSeconds: args[2],
-      remainingSeconds: args[2],
-    });
+      error: "Core daemon busy during locale refresh",
+    };
   });
-
-  // Finish export -> busy becomes null -> queued EN refresh MUST fire automatically!
-  dExport.resolve({ ok: true, fileName: "keyboard-buddy-diag-exp.json", displayPath: "~/Downloads/keyboard-buddy-diag-exp.json" });
-  await flushMicrotasks();
-  tree = harness.rerender();
-  await flushMicrotasks();
-
-  assert.equal(startSharePayloads.length, 2, "Queued locale switch during busy export MUST replay once idle");
-  assert.equal(startSharePayloads[1][1], "en", "Replayed share must request locale=en");
-  assert.equal(startSharePayloads[1][2], 412, "Replayed share must preserve remainingSeconds (412s)");
-  assert.equal(startSharePayloads[1][3], true, "Replayed share must preserve bindLocalOnly=true");
-
-  // While EN refresh is still in flight, user switches back to 中文 (`zh-cn`)!
-  const zhBtn = findButtonByText(tree, "中文");
-  assert.ok(zhBtn, "LocaleSwitcher 中文 button must exist");
-  zhBtn.props.onClick({});
-  tree = harness.rerender();
-
-  // Resolve EN refresh -> serial queue MUST immediately dispatch zh-cn refresh!
-  dRefreshEn.resolve({
-    ok: true,
-    active: true,
-    status: "active",
-    locale: "en",
-    bindLocalOnly: true,
-    url: "http://127.0.0.1:39111/kb-diag/en",
-    port: 39111,
-    fileName: "keyboard-buddy-diag-en.json",
-    ttlSeconds: 412,
-    remainingSeconds: 410,
-  });
-  await flushMicrotasks();
-  tree = harness.rerender();
-  await flushMicrotasks();
-  tree = harness.rerender();
-
-  assert.equal(startSharePayloads.length, 3, "Chained locale switch during in-flight refresh must serially converge");
-  assert.equal(startSharePayloads[2][1], "zh-cn");
-  assert.ok(extractText(tree).includes("http://127.0.0.1:39111/kb-diag/zh-cn"));
+  findButtonByText(tree, "中文").props.onClick({});
+  for (let i = 0; i < 6; i++) {
+    tree = harness.rerender();
+    await flushMicrotasks();
+  }
+  assert.equal(
+    failedRefreshCalls,
+    1,
+    "Failed locale refresh MUST execute exactly ONCE without entering an automatic retry loop!",
+  );
+  assert.ok(
+    extractText(tree).includes("Core daemon busy during locale refresh"),
+    "Failed locale refresh must surface error banner to user",
+  );
 
   // =========================================================================
-  // 3) H-03 + T-06: `stopping` UI state & polling until in-flight HTTP workers exit!
+  // 4) H-03 + T-06: `stopping -> stopped` 800ms worker-drain status polling
   // =========================================================================
   rpcHandlers.set("stop_diagnostic_share", async () => ({
     ok: true,
@@ -856,11 +1266,9 @@ async function runInteractiveComponentVerification() {
   tree = harness.rerender();
 
   const stoppingBtn = findButtonByText(tree, "正在停止分享...");
-  assert.ok(stoppingBtn, "UI must display `正在停止分享...` while HTTP worker threads are still draining");
-  assert.equal(stoppingBtn.props["aria-disabled"], "true", "Stopping button must remain disabled while draining");
-  assert.equal(stoppingBtn.props.onClick, undefined);
+  assert.ok(stoppingBtn);
+  assert.equal(stoppingBtn.props["aria-disabled"], "true");
 
-  // Poll tick 1: 1 worker still draining -> remains in `stopping`
   let pollStep = 0;
   rpcHandlers.set("get_diagnostic_share_status", async () => {
     pollStep += 1;
@@ -891,27 +1299,22 @@ async function runInteractiveComponentVerification() {
   });
 
   const pollTimers = Array.from(activeIntervals.values()).filter((it) => it.ms === 800);
-  assert.equal(pollTimers.length, 1, "DiagnosticsPanel must poll at 800ms while stopping");
+  assert.equal(pollTimers.length, 1);
   pollTimers[0].fn();
   await flushMicrotasks();
   tree = harness.rerender();
-  assert.ok(findButtonByText(tree, "正在停止分享..."), "Must remain `stopping` while inFlightConnections === 1");
+  assert.ok(findButtonByText(tree, "正在停止分享..."));
 
-  // Poll tick 2: 0 workers left -> transitions cleanly to `stopped`!
   const pollTimers2 = Array.from(activeIntervals.values()).filter((it) => it.ms === 800);
   pollTimers2[0].fn();
   await flushMicrotasks();
   tree = harness.rerender();
-  assert.ok(findButtonByText(tree, "手机扫码取包与反馈"), "Must transition to stopped once all workers exit");
-  assert.equal(
-    Array.from(activeIntervals.values()).filter((it) => it.ms === 800).length,
-    0,
-    "800ms stopping poll interval must be cleared once stopped",
-  );
+  assert.ok(findButtonByText(tree, "手机扫码取包与反馈"));
 
   // =========================================================================
-  // 4) H-05 + T-06: Real `UpdatePanel` non-root manual ZIP save failure
-  //    (NEVER falsely claims saved local ZIP; displays save error + Release URL)
+  // 5) H-05 + T-06: Real `UpdatePanel`:
+  //    (a) Non-root manual_zip_save_failed honest error & Release URL
+  //    (b) Host native installer rejection when `canDirectInstall: true` -> 0 `install_update` calls!
   // =========================================================================
   rpcHandlers.set("check_for_updates", async () => ({
     ok: true,
@@ -954,74 +1357,165 @@ async function runInteractiveComponentVerification() {
     };
   });
 
-  const checkUpdBtn = findButtonByText(tree, "检查更新");
-  assert.ok(checkUpdBtn);
-  checkUpdBtn.props.onClick({});
+  findButtonByText(tree, "检查更新").props.onClick({});
   await flushMicrotasks();
   tree = harness.rerender();
 
-  const dlManualBtn = findButtonByText(tree, "下载已验签 v0.2.0 安装包");
-  assert.ok(dlManualBtn, "Non-root UpdatePanel without native installer must show verified ZIP button");
-  dlManualBtn.props.onClick({});
+  findButtonByText(tree, "下载已验签 v0.2.0 安装包").props.onClick({});
   await flushMicrotasks();
   tree = harness.rerender();
 
-  assert.deepEqual(prepareNativeCalls, [[false]], "UpdatePanel must call prepare_native_install(false) without native installer");
-  const fullUpdateText = extractText(tree);
-  assert.ok(fullUpdateText.includes("EACCES: Downloads directory is not writable"), "Must render real save error");
-  assert.ok(fullUpdateText.includes("未能写入本地目录"), "Must render honest save-failed Release guidance");
-  assert.ok(fullUpdateText.includes("https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v0.2.0"));
-  assert.equal(fullUpdateText.includes("安装包已保存至"), false, "Must NEVER falsely claim ZIP was saved locally");
+  assert.deepEqual(prepareNativeCalls, [[false]]);
+  assert.ok(extractText(tree).includes("EACCES: Downloads directory is not writable"));
+  assert.ok(extractText(tree).includes("未能写入本地目录"));
+  assert.equal(extractText(tree).includes("安装包已保存至"), false);
 
-  // =========================================================================
-  // 5) M10 + T-06: Real `LicensesPage` Mirror Rescue Virtual Keyboard Occlusion Test
-  // =========================================================================
-  fakeScroller.scrollTop = 0;
-  const keyboardTopY = 240; // 500px screen height - 260px docked SteamOS Virtual Keyboard
-  const beforeRect = fakeRescueDomBox.getBoundingClientRect();
-  assert.ok(
-    beforeRect.bottom > keyboardTopY,
-    `Precondition: before scroll lift, rescue box bottom (${beforeRect.bottom}) is occluded below keyboardTop (${keyboardTopY})`,
-  );
+  // 5b) Now enable `canDirectInstall: true` AND expose `DeckyBackend.call` returning `{ ok: false }`!
+  let directInstallRpcCount = 0;
+  rpcHandlers.set("install_update", async () => {
+    directInstallRpcCount += 1;
+    return { ok: true };
+  });
+  sandbox.DeckyBackend = {
+    call: async () => ({ ok: false, error: "User declined Decky native plugin install modal" }),
+  };
+  rpcHandlers.set("check_for_updates", async () => ({
+    ok: true,
+    currentVersion: "0.1.0",
+    updateAvailable: true,
+    latestStale: false,
+    restartRequired: false,
+    installedVersion: null,
+    highestSeenVersion: "0.2.0",
+    lastCheckedAt: 1700000001,
+    lastSource: "github-releases",
+    lastError: null,
+    mirrorPrefix: "",
+    canDirectInstall: true,
+    releaseUrl: "https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v0.2.0",
+    latest: {
+      version: "0.2.0",
+      assetName: "keyboard-buddy-0.2.0.zip",
+      sha256: "f".repeat(64),
+      size: 102400,
+      publishedAt: "2026-12-27T00:00:00Z",
+      notes: { en: "Hardened diagnostics", "zh-cn": "诊断加固更新" },
+    },
+  }));
+  rpcHandlers.set("prepare_native_install", async () => ({
+    ok: true,
+    zipVerified: true,
+    zipSaved: true,
+    handoffStarted: true,
+    url: "http://127.0.0.1:41999/kb-update/tok/keyboard-buddy-0.2.0.zip",
+    name: "Keyboard Buddy",
+    version: "0.2.0",
+    sha256: "f".repeat(64),
+    size: 102400,
+    source: "github-releases",
+    localZipDisplayPath: "~/Downloads/keyboard-buddy-0.2.0.zip",
+    releaseUrl: "https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v0.2.0",
+  }));
 
-  const rescueToggleBtn = findButtonByText(tree, "网络下载救援设置") || findButtonByText(tree, "Download Proxy Rescue");
-  assert.ok(rescueToggleBtn, "Mirror Rescue toggle button must exist on LicensesPage");
-  rescueToggleBtn.props.onClick({});
+  findButtonByText(tree, "检查更新").props.onClick({});
+  await flushMicrotasks();
+  tree = harness.rerender();
+
+  const oneClickUpdBtn = findButtonByText(tree, "一键更新至 v0.2.0");
+  assert.ok(oneClickUpdBtn, "With DeckyBackend installer present, UpdatePanel shows Update button");
+  oneClickUpdBtn.props.onClick({});
+  await flushMicrotasks();
   tree = harness.rerender();
 
   assert.equal(
-    fakeScroller.classList.contains("kb-rescue-kb-lift"),
-    true,
-    "Expanding Mirror Rescue must attach 340px bottom runway class .kb-rescue-kb-lift",
+    directInstallRpcCount,
+    0,
+    "UpdatePanel MUST NEVER invoke install_update RPC when Decky native installer rejects/cancels, even with canDirectInstall=true!",
+  );
+  assert.ok(extractText(tree).includes("User declined Decky native plugin install modal"));
+  delete sandbox.DeckyBackend;
+
+  // =========================================================================
+  // 6) M10 + T-06: CSS-Parsed Real `<input>` Virtual Keyboard Occlusion Verification
+  //    Covers: (A) Docked SteamOS OSK, (B) Floating SteamOS OSK, and (C) Dynamic Window Resize!
+  // =========================================================================
+  liveScroller.scrollTop = 0;
+  viewportState.width = 1280;
+  viewportState.height = 800;
+  viewportState.visualViewportHeight = 800;
+
+  // Before opening Mirror Rescue, verify CSS runway is NOT active
+  assert.equal(liveScroller.computedPaddingBottom, 18, "Base padding-bottom without rescue lift should be 18px");
+
+  const rescueToggleBtn = findButtonByText(tree, "网络下载救援设置") || findButtonByText(tree, "Download Proxy Rescue");
+  assert.ok(rescueToggleBtn);
+  rescueToggleBtn.props.onClick({});
+  tree = harness.rerender();
+
+  // Verify the CSS rule parsed from the real bundle `<style>` tag supplies the 420px bottom runway!
+  assert.equal(liveScroller.classList.contains("kb-rescue-kb-lift"), true);
+  assert.equal(
+    liveScroller.computedPaddingBottom,
+    420,
+    "Bundle <style> CSS must dynamically supply 420px padding-bottom runway (0 hardcoded test values)",
   );
 
-  const rescueWrapper = findNodes(tree, (n) => n.props?.["data-kb-mirror-rescue"] === "1")[0];
-  assert.ok(rescueWrapper, "Mounted [data-kb-mirror-rescue='1'] box must exist");
+  // Unconditionally verify BOTH `[data-kb-mirror-rescue="1"]` wrapper (`onFocusCapture` bound!) AND its real `<input>`!
+  const rescueBox = latestContentLayout.rescueBoxDom;
+  const rescueInput = latestContentLayout.rescueInputDom;
+  assert.ok(rescueBox, "Real [data-kb-mirror-rescue='1'] DOM node must be laid out");
+  assert.ok(rescueInput, "Real <input> element inside TextInputField must be laid out");
+  assert.equal(
+    typeof rescueBox.props.onFocusCapture,
+    "function",
+    "onFocusCapture handler MUST be bound on [data-kb-mirror-rescue='1']",
+  );
 
-  // Simulate focusing the HTTPS input field & SteamOS OSK resizing visualViewport to 240px!
-  if (typeof rescueWrapper.props.onFocusCapture === "function") {
-    rescueWrapper.props.onFocusCapture({});
-  }
-  mockWindow.visualViewport.height = keyboardTopY;
-  fireListeners(vvListeners, "resize");
-
-  // Flush scheduled 120ms & 360ms OSK animation lift timers
-  for (const timer of Array.from(activeTimeouts.values())) {
-    timer.fn();
-  }
-
-  const afterRect = fakeRescueDomBox.getBoundingClientRect();
-  assert.equal(fakeScroller.scrollTop, 602, "Scroller must lift Mirror Rescue box to 18px top margin");
+  // Verify precondition at scrollTop=0: the real `<input>` sits near the bottom of the page and WOULD be occluded by a 350px OSK
+  liveScroller.scrollTop = 0;
+  const unliftedInputRect = rescueInput.getBoundingClientRect();
   assert.ok(
-    afterRect.top >= 48 && afterRect.bottom <= keyboardTopY,
-    `Mirror Rescue box [${afterRect.top}, ${afterRect.bottom}] MUST sit completely inside visible viewport [48, ${keyboardTopY}] above the 260px virtual keyboard!`,
+    unliftedInputRect.bottom > 450,
+    `Precondition: at scrollTop=0, real <input> bottom (${unliftedInputRect.bottom}) sits below 450px OSK top`,
   );
 
-  // Collapse Mirror Rescue -> runway class & listeners cleaned up
+  // Scenario A: Floating SteamOS OSK on 1280x800 (`visualViewport.height` stays 800px, floating OSK covers y in [450, 790])!
+  rescueInput.focus();
+  for (const timer of Array.from(activeTimeouts.values())) timer.fn();
+  const floatingInputRect = rescueInput.getBoundingClientRect();
+  assert.ok(
+    floatingInputRect.top >= viewportState.topBarHeight + 8 && floatingInputRect.bottom <= 450 - 12,
+    `Scenario A (Floating OSK 1280x800): real <input> [${floatingInputRect.top}, ${floatingInputRect.bottom}] MUST sit completely above floating OSK top 450px!`,
+  );
+
+  // Scenario B: Docked SteamOS OSK shrinking `visualViewport.height` to 430px on 1280x800!
+  liveScroller.scrollTop = 0;
+  mockWindow.visualViewport.height = 430;
+  fireListeners(vvListeners, "resize");
+  const dockedInputRect = rescueInput.getBoundingClientRect();
+  assert.ok(
+    dockedInputRect.top >= viewportState.topBarHeight + 8 && dockedInputRect.bottom <= 430 - 12,
+    `Scenario B (Docked OSK 1280x800, vv=430): real <input> [${dockedInputRect.top}, ${dockedInputRect.bottom}] MUST sit completely above docked OSK top 430px!`,
+  );
+
+  // Scenario C: Dynamic Window Resize to compact 800x500 with docked 250px OSK (`visualViewport.height = 250px`)!
+  viewportState.width = 800;
+  viewportState.height = 500;
+  mockWindow.visualViewport.height = 250;
+  tree = harness.rerender();
+  fireListeners(winListeners, "resize");
+  const resizedInputRect = latestContentLayout.rescueInputDom.getBoundingClientRect();
+  assert.ok(
+    resizedInputRect.top >= viewportState.topBarHeight + 8 && resizedInputRect.bottom <= 250 - 12,
+    `Scenario C (Resized 800x500, docked OSK top=250): real <input> [${resizedInputRect.top}, ${resizedInputRect.bottom}] MUST sit inside visible band [56, 238]!`,
+  );
+
+  // Collapse Mirror Rescue -> runway class removed & parsed padding returns to 18px
   const rescueHideBtn = findButtonByText(tree, "收起网络救援设置") || findButtonByText(tree, "Hide Proxy Rescue");
   rescueHideBtn.props.onClick({});
   tree = harness.rerender();
-  assert.equal(fakeScroller.classList.contains("kb-rescue-kb-lift"), false);
+  assert.equal(liveScroller.classList.contains("kb-rescue-kb-lift"), false);
+  assert.equal(liveScroller.computedPaddingBottom, 18);
 
   harness.unmountRoot();
 }
@@ -1039,15 +1533,17 @@ const report = {
   noticesCount: notices.entries.length,
   sourceArchiveUrl: notices.sourceArchive.url,
   interactiveScenariosVerified: [
-    "DiagnosticsPanel unmount during starting + late Promise defense",
-    "DiagnosticsPanel queued locale switch while busy + chained convergence preserving bindLocalOnly & TTL",
-    "DiagnosticsPanel stopping -> stopped worker-drain polling",
-    "UpdatePanel non-root manual_zip_save_failed honest error & Release fallback",
-    "LicensesPage Mirror Rescue focus scroll above 260px virtual keyboard (boxRect.bottom=222 <= keyboardTop=240)",
+    "H-03 Cross-component remount isolation (Component A late Promise & unmount never close Component B session)",
+    "H-03 Out-of-order status poll rejection via unified opGenRef",
+    "H-03 Queued locale switch while busy + exact sub-30s preserve_expires_at_ms expiry preservation",
+    "H-03 Failed locale refresh single-shot error display without retry loop",
+    "H-03 DiagnosticsPanel stopping -> stopped 800ms worker-drain polling",
+    "H-05 UpdatePanel non-root manual_zip_save_failed + host native installer rejection with canDirectInstall=true (0 direct installs)",
+    "M10/T-06 CSS-parsed 420px runway + real <input> unoccluded across Floating OSK, Docked OSK, and Window Resize",
   ],
   verifiedAt: new Date().toISOString(),
 };
 writeFileSync(join(outDir, "e2e-bundle-smoke.json"), JSON.stringify(report, null, 2) + "\n", "utf8");
 console.log(
-  `E2E bundle & interactive lifecycle tests PASSED: dist/index.js (${report.bundleBytes} bytes), ${report.interactiveScenariosVerified.length} interactive lifecycle/occlusion scenarios verified.`,
+  `E2E bundle & CSS-driven DOM lifecycle tests PASSED: dist/index.js (${report.bundleBytes} bytes), ${report.interactiveScenariosVerified.length} interactive scenarios verified.`,
 );

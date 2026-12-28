@@ -1747,8 +1747,8 @@ export const kbLayoutUtilityStyles = `
 /* Mirror Rescue bottom input scroll runway above docked / floating virtual keyboard (px-only) */
 .kb-fullpage .kb-content.kb-rescue-kb-lift,
 .kb-fullpage .kb-content:has([data-kb-mirror-rescue="1"]) {
-  padding-bottom: 340px !important;
-  scroll-padding-bottom: 340px !important;
+  padding-bottom: 420px !important;
+  scroll-padding-bottom: 420px !important;
 }
 .kb-diag-nic-strip {
   display: flex;

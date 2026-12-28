@@ -170,6 +170,9 @@ async def export_diagnostics(
     return await _run_maintenance_cli(host, req, timeout_sec=12.0)
 
 
+_SHARE_TOKEN_SEQ = 0
+
+
 async def start_diagnostic_share(
     host: HostContext,
     frontend_errors: list[dict[str, Any]] | None = None,
@@ -177,13 +180,18 @@ async def start_diagnostic_share(
     ttl_seconds: int = 600,
     bind_local_only: bool = False,
     frontend_probe: dict[str, Any] | None = None,
+    preserve_expires_at_ms: int | None = None,
+    client_token: str = "",
 ) -> dict[str, Any]:
+    global _SHARE_TOKEN_SEQ
+    _SHARE_TOKEN_SEQ += 1
     paths = host.paths()
     clean_errs = [e for e in (frontend_errors or []) if isinstance(e, dict)][:20]
     try:
         ttl = max(30, min(1800, int(ttl_seconds)))
     except (TypeError, ValueError):
         ttl = 600
+    eff_token = str(client_token or "").strip() or f"py-{os.getpid()}-{_SHARE_TOKEN_SEQ}"
     req: dict[str, Any] = {
         "action": "diag_share_start",
         "pluginDir": str(host.plugin_dir),
@@ -191,13 +199,46 @@ async def start_diagnostic_share(
         "locale": str(locale or "zh-cn"),
         "ttlSeconds": ttl,
         "bindLocalOnly": bool(bind_local_only),
+        "clientToken": eff_token,
     }
+    if preserve_expires_at_ms is not None:
+        try:
+            exp_ms = int(preserve_expires_at_ms)
+            if exp_ms > 0:
+                req["preserveExpiresAtMs"] = exp_ms
+        except (TypeError, ValueError):
+            pass
     if isinstance(frontend_probe, dict):
         req["frontendProbe"] = frontend_probe
-    return await host.call_core_ipc(paths, req, 8.0)
+    res = await host.call_core_ipc(paths, req, 8.0)
+    if res.get("ok") is True:
+        return res
+    # H-03 #6: Reconcile/cancel any background startup owned by `eff_token` after an RPC timeout
+    # so a slow collection never turns into an unmanaged orphaned HTTP share!
+    reconciled = False
+    if (res.get("timedOut") or res.get("transportError")) and is_ibus_socket_file(paths.ibus_socket_file):
+        stop_after_to = await async_send_ibus_command(
+            paths.ibus_socket_file,
+            {"action": "diag_share_stop", "clientToken": eff_token},
+            1.5,
+        )
+        reconciled = bool(stop_after_to.get("ok") is True)
+    return {
+        **res,
+        "ok": False,
+        "active": False,
+        "starting": False,
+        "status": "timeout" if res.get("timedOut") else str(res.get("status") or "error"),
+        "clientToken": eff_token,
+        "reconciledAfterTimeout": reconciled,
+    }
 
 
-async def stop_diagnostic_share(host: HostContext) -> dict[str, Any]:
+async def stop_diagnostic_share(
+    host: HostContext,
+    session_id: int | None = None,
+    client_token: str = "",
+) -> dict[str, Any]:
     paths = host.paths()
     sock = paths.ibus_socket_file
     if not sock.exists():
@@ -223,7 +264,18 @@ async def stop_diagnostic_share(host: HostContext) -> dict[str, Any]:
             "fileName": "",
             "remainingSeconds": 0,
         }
-    res = await async_send_ibus_command(sock, {"action": "diag_share_stop"}, 2.5)
+    stop_req: dict[str, Any] = {"action": "diag_share_stop"}
+    if session_id is not None:
+        try:
+            sid_int = int(session_id)
+            if sid_int > 0:
+                stop_req["sessionId"] = sid_int
+        except (TypeError, ValueError):
+            pass
+    clean_tok = str(client_token or "").strip()
+    if clean_tok:
+        stop_req["clientToken"] = clean_tok
+    res = await async_send_ibus_command(sock, stop_req, 2.5)
     if res.get("ok") is True:
         stopping = bool(res.get("stopping", False))
         res.setdefault("stopping", stopping)

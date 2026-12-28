@@ -248,6 +248,8 @@ def reload_and_maybe_restart(paths: KBPaths, restart_service: bool = True) -> di
         errors.append(f"systemctl --user daemon-reload failed: {dr_msg}")
 
     restarted = False
+    engine_restore_attempted = False
+    engine_restored = True
     if restart_service:
         rs = run_as_target_user(
             ["systemctl", "--user", "restart", IBUS_UNIT],
@@ -259,7 +261,24 @@ def reload_and_maybe_restart(paths: KBPaths, restart_service: bool = True) -> di
             rs_msg = (rs.stderr or rs.stdout or f"exit {rs.returncode}").strip()
             errors.append(f"systemctl --user restart {IBUS_UNIT} failed: {rs_msg}")
         elif prev_engine:
-            run_as_target_user(["ibus", "engine", prev_engine], paths.user, timeout=3.0)
+            engine_restore_attempted = True
+            engine_restored = False
+            last_eng_err = ""
+            import time as _time
+            for attempt in range(3):
+                eng_res = run_as_target_user(["ibus", "engine", prev_engine], paths.user, timeout=3.0)
+                if eng_res.returncode == 0:
+                    chk = run_as_target_user(["ibus", "engine"], paths.user, timeout=2.5)
+                    if chk.returncode != 0 or chk.stdout.strip() == prev_engine:
+                        engine_restored = True
+                        break
+                    last_eng_err = f"active engine remained {chk.stdout.strip()!r}"
+                else:
+                    last_eng_err = (eng_res.stderr or eng_res.stdout or f"exit {eng_res.returncode}").strip()
+                if attempt < 2:
+                    _time.sleep(0.15)
+            if not engine_restored:
+                errors.append(f"Failed to restore IBus engine {prev_engine}: {last_eng_err}")
 
     service_active = False
     if dropin_installed:
@@ -275,6 +294,9 @@ def reload_and_maybe_restart(paths: KBPaths, restart_service: bool = True) -> di
         "serviceRestarted": restarted,
         "serviceActive": service_active,
         "dropinInstalled": dropin_installed,
+        "previousEngine": prev_engine,
+        "engineRestoreAttempted": engine_restore_attempted,
+        "engineRestored": engine_restored,
         "error": "; ".join(errors),
     }
 
@@ -315,6 +337,8 @@ async def async_reload_and_maybe_restart(paths: KBPaths, restart_service: bool =
         errors.append(f"systemctl --user daemon-reload failed: {dr_msg}")
 
     restarted = False
+    engine_restore_attempted = False
+    engine_restored = True
     if restart_service:
         rc_rs, out_rs, err_rs = await async_run_as_target_user(
             ["systemctl", "--user", "restart", IBUS_UNIT],
@@ -326,7 +350,28 @@ async def async_reload_and_maybe_restart(paths: KBPaths, restart_service: bool =
             rs_msg = (err_rs or out_rs or f"exit {rc_rs}").strip()
             errors.append(f"systemctl --user restart {IBUS_UNIT} failed: {rs_msg}")
         elif prev_engine:
-            await async_run_as_target_user(["ibus", "engine", prev_engine], paths.user, timeout=3.0)
+            engine_restore_attempted = True
+            engine_restored = False
+            last_eng_err = ""
+            import asyncio as _asyncio
+            for attempt in range(3):
+                rc_eng, out_eng, err_eng = await async_run_as_target_user(
+                    ["ibus", "engine", prev_engine],
+                    paths.user,
+                    timeout=3.0,
+                )
+                if rc_eng == 0:
+                    rc_chk, out_chk, _ = await async_run_as_target_user(["ibus", "engine"], paths.user, timeout=2.5)
+                    if rc_chk != 0 or out_chk.strip() == prev_engine:
+                        engine_restored = True
+                        break
+                    last_eng_err = f"active engine remained {out_chk.strip()!r}"
+                else:
+                    last_eng_err = (err_eng or out_eng or f"exit {rc_eng}").strip()
+                if attempt < 2:
+                    await _asyncio.sleep(0.15)
+            if not engine_restored:
+                errors.append(f"Failed to restore IBus engine {prev_engine}: {last_eng_err}")
 
     service_active = False
     if dropin_installed:
@@ -346,6 +391,9 @@ async def async_reload_and_maybe_restart(paths: KBPaths, restart_service: bool =
         "serviceRestarted": restarted,
         "serviceActive": service_active,
         "dropinInstalled": dropin_installed,
+        "previousEngine": prev_engine,
+        "engineRestoreAttempted": engine_restore_attempted,
+        "engineRestored": engine_restored,
         "error": "; ".join(errors),
     }
 

@@ -278,6 +278,62 @@ def _extract_stream_or_file_tar(tf: Any, dest: Path) -> None:
         tf.extract(member, dest)
 
 
+
+def inspect_tar_unpacked_bytes(archive_path: Path) -> int:
+    """Inspect actual uncompressed payload byte sum from a .tar/.tar.gz/.tar.xz/.tar.bz2/.tar.zst archive."""
+    import shutil
+    import subprocess
+    import tarfile
+
+    if not archive_path.is_file():
+        return 0
+    with archive_path.open("rb") as fh:
+        magic = fh.read(6)
+
+    total = 0
+    if magic[:4] == bytes.fromhex("28b52ffd"):
+        try:
+            from compression import zstd as stdlib_zstd  # type: ignore[import-not-found]
+        except ImportError:
+            stdlib_zstd = None  # type: ignore[assignment]
+        if stdlib_zstd is not None:
+            with stdlib_zstd.open(archive_path, "rb") as zfh:
+                with tarfile.open(fileobj=zfh, mode="r|") as tf:
+                    for m in tf:
+                        if m.isfile():
+                            total += max(0, int(m.size))
+            return total
+        zstd_bin = shutil.which("zstd")
+        if not zstd_bin:
+            raise RuntimeError("zstd decompression requires Python 3.14+ compression.zstd or zstd CLI")
+        proc = subprocess.Popen(
+            [zstd_bin, "-dc", "--", str(archive_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdout is not None
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+                for m in tf:
+                    if m.isfile():
+                        total += max(0, int(m.size))
+            rc = proc.wait(timeout=30)
+            if rc != 0:
+                stderr_b = proc.stderr.read() if proc.stderr else b""
+                raise ValueError(f"zstd header scan failed (rc={rc}): {stderr_b.decode('utf-8', 'ignore').strip()}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        return total
+
+    with tarfile.open(archive_path, mode="r:*") as tf:
+        for m in tf:
+            if m.isfile():
+                total += max(0, int(m.size))
+    return total
+
+
 def extract_tar_any(archive_path: Path, dest: Path) -> None:
     """Extract .tar.zst, .tar.xz, .tar.bz2, .tar.gz, or .tar safely with minimal terminal CPU overhead."""
     import shutil

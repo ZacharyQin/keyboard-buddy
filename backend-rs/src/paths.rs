@@ -67,6 +67,8 @@ pub struct KBPaths {
     pub uid: u32,
     pub home: PathBuf,
     pub data_dir: PathBuf,
+    pub socket_file_override: Option<PathBuf>,
+    pub crash_file_override: Option<PathBuf>,
 }
 
 impl KBPaths {
@@ -86,7 +88,27 @@ impl KBPaths {
             home.join(".local/share/keyboard-buddy")
         };
 
-        Self { uid, home, data_dir }
+        Self {
+            uid,
+            home,
+            data_dir,
+            socket_file_override: None,
+            crash_file_override: None,
+        }
+    }
+
+    /// Creates a fully isolated `KBPaths` instance whose Unix IPC socket and crash counter file
+    /// reside strictly under `data_dir/run/`, never touching `/run/user/<uid>` or `XDG_RUNTIME_DIR`.
+    pub fn isolated_for_test(uid: u32, home: PathBuf, data_dir: PathBuf) -> Self {
+        let sock = data_dir.join("run/ibus.sock");
+        let crash = data_dir.join("run/crashes.json");
+        Self {
+            uid,
+            home,
+            data_dir,
+            socket_file_override: Some(sock),
+            crash_file_override: Some(crash),
+        }
     }
 
     pub fn state_file(&self) -> PathBuf {
@@ -147,6 +169,11 @@ impl KBPaths {
         self.cache_dir().join("rime-embedded-en-v1.json")
     }
     pub fn ibus_socket_dir(&self) -> PathBuf {
+        if let Some(ref sock) = self.socket_file_override
+            && let Some(parent) = sock.parent()
+        {
+            return parent.to_path_buf();
+        }
         if let Some(ov) = std::env::var_os("KB_RUNTIME_SOCK_DIR").or_else(|| std::env::var_os("KB_SOCKET_DIR")) {
             return PathBuf::from(ov);
         }
@@ -163,6 +190,9 @@ impl KBPaths {
         self.data_dir.join("run")
     }
     pub fn ibus_socket_file(&self) -> PathBuf {
+        if let Some(ref sock) = self.socket_file_override {
+            return sock.clone();
+        }
         if let Some(ov) = std::env::var_os("KB_IBUS_SOCKET") {
             return PathBuf::from(ov);
         }
@@ -229,6 +259,25 @@ pub fn write_bytes_anchored_in_dir(
     bytes: &[u8],
     mode: u32,
 ) -> std::io::Result<PathBuf> {
+    write_bytes_anchored_in_dir_opts(dir, filename, bytes, mode, false)
+}
+
+pub fn write_bytes_anchored_in_dir_no_overwrite(
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> std::io::Result<PathBuf> {
+    write_bytes_anchored_in_dir_opts(dir, filename, bytes, mode, true)
+}
+
+fn write_bytes_anchored_in_dir_opts(
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+    mode: u32,
+    no_overwrite: bool,
+) -> std::io::Result<PathBuf> {
     if filename.is_empty() || filename.contains('/') || filename == "." || filename == ".." {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -268,14 +317,54 @@ pub fn write_bytes_anchored_in_dir(
     let mut file = unsafe { fs::File::from_raw_fd(fd) };
     let write_res = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
-        unsafe {
-            libc::fchmod(file.as_raw_fd(), mode as libc::mode_t);
+        let chmod_rc = unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) };
+        if chmod_rc != 0 {
+            return Err(std::io::Error::last_os_error());
         }
         let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
         if euid == 0 && (owner.uid(), owner.gid()) != (euid, egid) {
             std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()))?;
         }
         file.sync_all()?;
+        if no_overwrite {
+            // M-10: Publish atomically via POSIX `linkat(..., 0)` so an existing file of the
+            // same name is NEVER overwritten (`EEXIST` returned instead).
+            let linked = unsafe {
+                libc::linkat(
+                    folder.as_raw_fd(),
+                    c_temp.as_ptr(),
+                    folder.as_raw_fd(),
+                    c_final.as_ptr(),
+                    0,
+                )
+            };
+            if linked == 0 {
+                unsafe {
+                    libc::unlinkat(folder.as_raw_fd(), c_temp.as_ptr(), 0);
+                }
+                return Ok(());
+            }
+            let link_err = std::io::Error::last_os_error();
+            if link_err.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(link_err);
+            }
+            // Fallback for filesystems without hardlink support: check non-existence via fstatat
+            let mut st_chk: libc::stat = unsafe { std::mem::zeroed() };
+            let exists_rc = unsafe {
+                libc::fstatat(
+                    folder.as_raw_fd(),
+                    c_final.as_ptr(),
+                    &mut st_chk,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if exists_rc == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "Target file already exists",
+                ));
+            }
+        }
         let renamed = unsafe {
             libc::renameat(
                 folder.as_raw_fd(),
@@ -383,6 +472,49 @@ pub fn save_user_download_anchored(
     save_user_download_anchored_with_euid(paths, fallback_subdir, filename, bytes, mode, euid)
 }
 
+pub fn save_user_download_anchored_no_overwrite_with_euid(
+    paths: &KBPaths,
+    fallback_subdir: &str,
+    filename: &str,
+    bytes: &[u8],
+    mode: u32,
+    euid: u32,
+) -> std::io::Result<PathBuf> {
+    let downloads = paths.home.join("Downloads");
+    if euid != 0 && fs::symlink_metadata(&downloads).is_err() {
+        if let Ok(c_home) = CString::new(paths.home.as_os_str().as_bytes()) {
+            let hfd = unsafe {
+                libc::open(
+                    c_home.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if hfd >= 0 {
+                if let Ok(c_dl) = CString::new("Downloads") {
+                    unsafe {
+                        libc::mkdirat(hfd, c_dl.as_ptr(), 0o755);
+                    }
+                }
+                unsafe {
+                    libc::close(hfd);
+                }
+            }
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&downloads)
+        && meta.file_type().is_dir()
+    {
+        match write_bytes_anchored_in_dir_no_overwrite(&downloads, filename, bytes, mode) {
+            Ok(saved) => return Ok(saved),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let fb_dir = paths.data_dir.join(fallback_subdir);
+    fs::create_dir_all(&fb_dir)?;
+    write_bytes_anchored_in_dir_no_overwrite(&fb_dir, filename, bytes, mode)
+}
+
 pub fn format_user_display_path(paths: &KBPaths, out_path: &Path) -> String {
     if let Ok(rel) = out_path.strip_prefix(&paths.home) {
         format!("~/{}", rel.to_string_lossy())
@@ -459,10 +591,20 @@ pub fn now_unix_secs_f64() -> f64 {
         .unwrap_or(0.0)
 }
 
+pub fn read_recent_crashes_for_paths(paths: &KBPaths) -> Vec<f64> {
+    if let Some(ref cf) = paths.crash_file_override {
+        return read_recent_crashes_at(cf);
+    }
+    read_recent_crashes(paths.uid)
+}
+
 pub fn read_recent_crashes(uid: u32) -> Vec<f64> {
-    let cf = crash_file_path(uid);
+    read_recent_crashes_at(&crash_file_path(uid))
+}
+
+fn read_recent_crashes_at(cf: &Path) -> Vec<f64> {
     let now = now_unix_secs_f64();
-    let Ok(raw) = fs::read_to_string(&cf) else {
+    let Ok(raw) = fs::read_to_string(cf) else {
         return Vec::new();
     };
     let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) else {

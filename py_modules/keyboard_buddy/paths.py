@@ -354,16 +354,14 @@ def _prepare_target_user_cmd(
     if extra_env:
         user_env.update(extra_env)
     env = clean_subprocess_env()
-    if not session_ok:
-        for k in _SESSION_ENV_KEYS:
-            env.pop(k, None)
+    for k in _SESSION_ENV_KEYS:
+        env.pop(k, None)
     env.update(user_env)
     if os.geteuid() == 0 and user.uid != 0:
         unset_args: list[str] = []
-        if not session_ok:
-            for k in _SESSION_ENV_KEYS:
-                if k not in user_env:
-                    unset_args.extend(["-u", k])
+        for k in _SESSION_ENV_KEYS:
+            if k not in user_env:
+                unset_args.extend(["-u", k])
         env_args = [f"{k}={v}" for k, v in user_env.items()]
         full_cmd = ["runuser", "-u", user.username, "--", "env", *unset_args, *env_args, *cmd]
     else:
@@ -454,9 +452,8 @@ def build_target_user_subprocess_env(
     if extra:
         user_env.update(extra)
     env = clean_subprocess_env()
-    if not session_ok:
-        for k in _SESSION_ENV_KEYS:
-            env.pop(k, None)
+    for k in _SESSION_ENV_KEYS:
+        env.pop(k, None)
     env.update(user_env)
     priv_kwargs: dict[str, Any] = {}
     if os.geteuid() == 0 and paths.user.uid > 0:

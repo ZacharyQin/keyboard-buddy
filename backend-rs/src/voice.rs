@@ -635,7 +635,33 @@ pub struct ResolvedVoiceConfig {
     pub hotword_prompt: String,
 }
 
-pub fn build_online_hotword_prompt(paths: &KBPaths, st: &serde_json::Map<String, Value>) -> String {
+#[cfg(test)]
+type VoiceFileReadHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(test)]
+static VOICE_FILE_READ_HOOK: std::sync::Mutex<Option<VoiceFileReadHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub fn set_voice_file_read_hook_for_test(hook: Option<VoiceFileReadHook>) {
+    if let Ok(mut g) = VOICE_FILE_READ_HOOK.lock() {
+        *g = hook;
+    }
+}
+
+#[inline]
+fn read_voice_regular_file_to_string(path: &Path) -> std::io::Result<String> {
+    #[cfg(test)]
+    {
+        if let Ok(g) = VOICE_FILE_READ_HOOK.lock()
+            && let Some(ref cb) = *g
+        {
+            cb(path);
+        }
+    }
+    fs::read_to_string(path)
+}
+
+fn build_online_hotword_prompt(paths: &KBPaths, st: &serde_json::Map<String, Value>) -> String {
     const MAX_PROMPT_CHARS: usize = 220;
     let mut terms: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -667,7 +693,7 @@ pub fn build_online_hotword_prompt(paths: &KBPaths, st: &serde_json::Map<String,
     // 1. User explicit custom_phrase.txt entries first
     let cp_path = paths.custom_phrase_file();
     if cp_path.is_file()
-        && let Ok(txt) = fs::read_to_string(&cp_path)
+        && let Ok(txt) = read_voice_regular_file_to_string(&cp_path)
     {
         for raw_ln in txt.lines() {
             let ln = raw_ln.trim();
@@ -726,7 +752,7 @@ pub fn build_online_hotword_prompt(paths: &KBPaths, st: &serde_json::Map<String,
         let per_addon_cap = if aid == "steam-local-library" { 18usize } else { 10usize };
         let mut taken = 0usize;
         for df in dfs {
-            let Ok(txt) = fs::read_to_string(&df) else { continue };
+            let Ok(txt) = read_voice_regular_file_to_string(&df) else { continue };
             let mut in_body = !txt.lines().take(40).any(|l| l.trim() == "...");
             for raw_ln in txt.lines() {
                 let ln = raw_ln.trim();
@@ -934,7 +960,7 @@ impl VoiceDiagnosticMetadata {
         let enabled = v_obj
             .and_then(|o| o.get("enabled"))
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(true);
         let dev_recording_enabled = v_obj
             .and_then(|o| o.get("devRecordingEnabled"))
             .and_then(Value::as_bool)

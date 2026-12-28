@@ -20,6 +20,11 @@ const runRust = () => {
   run("cargo", ["test", "--manifest-path", "backend-rs/Cargo.toml", "--locked", ...offline]);
 };
 
+const runPython = () => {
+  run("python3", ["scripts/backend_build.py", "--if-needed"]);
+  run("python3", ["-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]);
+};
+
 const frontendFiles = globSync("tests/*.test.mjs", { cwd: root, nodir: true }).sort();
 if (process.argv.includes("--native")) {
   runRust();
@@ -30,10 +35,10 @@ if (process.argv.includes("--native")) {
     run(process.execPath, ["--experimental-strip-types", "--test", ...frontendFiles]);
   }
 } else if (process.argv.includes("--python")) {
-  run("python3", ["-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]);
+  runPython();
 } else {
   runRust();
-  run("python3", ["-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]);
+  runPython();
   if (frontendFiles.length) {
     run(process.execPath, ["--experimental-strip-types", "--test", ...frontendFiles]);
   }

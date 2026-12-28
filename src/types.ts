@@ -507,9 +507,14 @@ export interface DiagnosticExportPayload {
 export interface DiagnosticShareState {
   ok: boolean;
   active: boolean;
+  sessionId?: number;
+  clientToken?: string;
   starting?: boolean;
   stopping?: boolean;
   cancelled?: boolean;
+  expired?: boolean;
+  ignoredStaleStop?: boolean;
+  reconciledAfterTimeout?: boolean;
   bindLocalOnly?: boolean;
   inFlightConnections?: number;
   status?: string;
@@ -520,6 +525,8 @@ export interface DiagnosticShareState {
   port: number;
   fileName: string;
   ttlSeconds?: number;
+  expiresAtEpochMs?: number;
+  remainingMs?: number;
   remainingSeconds: number;
   displayPath?: string;
   summaryText?: string;

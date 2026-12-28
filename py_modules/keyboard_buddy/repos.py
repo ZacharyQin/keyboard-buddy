@@ -109,6 +109,7 @@ def download_repo(
         DEFAULT_CDN_SOURCES,
         apply_github_mirror_prefix,
         extract_tar_any,
+        inspect_tar_unpacked_bytes,
         resolve_local_sim_cdn_dir,
         stream_from_local_sim_cdn,
         validate_mirror_prefix,
@@ -133,6 +134,8 @@ def download_repo(
         if meta["kind"] == "dict-addon"
         else max(estimated_size * 2, 16 * 1024 * 1024)
     )
+    if local_arch_ready and local_archive is not None and meta["kind"] != "dict-addon":
+        repo_unpacked_est = max(repo_unpacked_est, inspect_tar_unpacked_bytes(local_archive))
     peak_repo_bytes = compute_install_space_needed(
         local_archive.stat().st_size if local_arch_ready and local_archive is not None else estimated_size,
         repo_unpacked_est,
@@ -276,6 +279,7 @@ def download_repo(
                     version_ref = parsed_ver
         else:
             tmp_tar = stage_dir / "_archive.tar"
+            archive_src: Path = tmp_tar
             cdn_archive = str(meta.get("cdnArchive") or "").strip()
             local_schema_file = (
                 (local_sim_cdn / Path(cdn_archive).name)
@@ -283,7 +287,8 @@ def download_repo(
                 else None
             )
             if local_archive and local_archive.is_file():
-                shutil.copy2(local_archive, tmp_tar)
+                # H-06: Extract directly from local_archive without duplicating archive bytes via shutil.copy2!
+                archive_src = local_archive
                 version_ref = "local"
             elif local_schema_file is not None and local_schema_file.is_file():
                 stream_from_local_sim_cdn(
@@ -331,12 +336,13 @@ def download_repo(
                 if not downloaded:
                     raise RuntimeError(f"无法下载词库方案 {slug}: {last_exc}")
 
-            actual_tar_sz = tmp_tar.stat().st_size if tmp_tar.is_file() else 0
+            actual_tar_sz = archive_src.stat().st_size if archive_src.is_file() else 0
+            actual_unpacked_sz = inspect_tar_unpacked_bytes(archive_src)
             ensure_disk_space(
                 paths.repos_dir,
                 compute_install_space_needed(
                     actual_tar_sz,
-                    max(repo_unpacked_est, actual_tar_sz * 2),
+                    max(repo_unpacked_est, actual_unpacked_sz, actual_tar_sz * 2),
                     archive_already_on_disk=True,
                     margin_bytes=repo_margin,
                 ),
@@ -344,8 +350,9 @@ def download_repo(
             )
             extract_root = stage_dir / "extracted"
             extract_root.mkdir()
-            extract_tar_any(tmp_tar, extract_root)
-            tmp_tar.unlink(missing_ok=True)
+            extract_tar_any(archive_src, extract_root)
+            if archive_src == tmp_tar:
+                tmp_tar.unlink(missing_ok=True)
 
             children = [p for p in extract_root.iterdir()]
             src_tree = children[0] if len(children) == 1 and children[0].is_dir() else extract_root

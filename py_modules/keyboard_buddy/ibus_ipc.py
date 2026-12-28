@@ -260,6 +260,13 @@ def is_ibus_socket_ready(
     reply = send_ibus_command(socket_path, {"action": "ping"}, timeout=timeout)
     if reply.get("ok") is not True:
         return False
+    if expected_version is not None or expected_fingerprint is not None or expected_protocol is not None:
+        backend_tag = str(reply.get("backend") or "")
+        ver_str = str(reply.get("version") or "")
+        if backend_tag not in ("rust", "python") and not (
+            ver_str and ("ibusMode" in reply or "protocolVersion" in reply or "buildFingerprint" in reply)
+        ):
+            return False
     if expected_version is not None and str(reply.get("version") or "") != expected_version:
         return False
     proto_req = expected_protocol if expected_protocol is not None else (PROTOCOL_VERSION if expected_fingerprint is not None else None)
@@ -373,13 +380,23 @@ async def async_probe_core_daemon(
         }
 
     reply = await async_send_ibus_command(path_obj, {"action": "ping"}, timeout=timeout)
-    alive = reply.get("ok") is True
     ver = str(reply.get("version") or "")
     fp = str(reply.get("buildFingerprint") or "")
+    backend_tag = str(reply.get("backend") or "")
     raw_proto = reply.get("protocolVersion")
     proto = int(raw_proto) if isinstance(raw_proto, int) else 0
+    # H-01: Positively confirm the peer is a Keyboard Buddy daemon (never classify {"ok": false}
+    # or an arbitrary foreign JSON responder as "mismatch" eligible for `shutdown`!).
+    has_kb_signature = bool(
+        reply.get("ok") is True
+        and (
+            backend_tag in ("rust", "python")
+            or (bool(ver) and ("ibusMode" in reply or "protocolVersion" in reply or "buildFingerprint" in reply))
+        )
+    )
+    alive = has_kb_signature
 
-    if alive:
+    if has_kb_signature:
         ver_ok = (expected_version is None) or (ver == expected_version)
         proto_req = (
             expected_protocol
@@ -406,8 +423,7 @@ async def async_probe_core_daemon(
             status = "busy_timeout"
             busy_timeout = True
         else:
-            # Daemon accepted and parsed JSON but returned {"ok": false, ...}
-            status = "mismatch"
+            status = "invalid_response"
             busy_timeout = False
 
     return {
@@ -415,6 +431,7 @@ async def async_probe_core_daemon(
         "socketExists": status != "missing",
         "socketInode": inode if status != "missing" else None,
         "alive": alive,
+        "confirmedKbDaemon": has_kb_signature,
         "busyTimeout": busy_timeout,
         "inSync": in_sync,
         "ibusMode": bool(reply.get("ibusMode", False)),

@@ -393,6 +393,12 @@ pub fn compute_storage_usage(paths: &KBPaths) -> Value {
 /// - Subdirectories are opened via `openat(..., O_DIRECTORY | O_NOFOLLOW)`, eliminating any
 ///   TOCTOU window where a directory is replaced by a symlink mid-cleanup.
 /// - Regular files contribute their byte size to `freedBytes` ONLY when `unlinkat` returns `0`.
+#[cfg(test)]
+type MidCleanupHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
+static MID_CLEANUP_HOOK: std::sync::Mutex<Option<MidCleanupHook>> = std::sync::Mutex::new(None);
+
 fn clear_anchored_dir_contents(dir_fd: RawFd, skip_top_entry: fn(&str) -> bool, depth: usize) -> u64
 {
     if depth > MAX_DIR_WALK_DEPTH {
@@ -415,16 +421,44 @@ fn clear_anchored_dir_contents(dir_fd: RawFd, skip_top_entry: fn(&str) -> bool, 
         if rc != 0 {
             continue;
         }
+        #[cfg(test)]
+        {
+            let hook = MID_CLEANUP_HOOK.lock().ok().and_then(|g| g.clone());
+            if let Some(cb) = hook {
+                cb(&name);
+            }
+        }
         let ftype = st.st_mode & libc::S_IFMT;
         if ftype == libc::S_IFLNK {
             unsafe {
                 let _ = libc::unlinkat(dir_fd, c_name.as_ptr(), 0);
             }
         } else if ftype == libc::S_IFREG {
-            let sz = st.st_size.max(0) as u64;
-            let unlinked = unsafe { libc::unlinkat(dir_fd, c_name.as_ptr(), 0) == 0 };
-            if unlinked {
-                freed = freed.saturating_add(sz);
+            // Re-stat immediately before unlinkat so mid-cleanup replacement by a symlink or
+            // differently-sized file NEVER attributes stale pre-swap bytes to `freedBytes`!
+            let mut pre_unlink: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    dir_fd,
+                    c_name.as_ptr(),
+                    &mut pre_unlink,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                continue;
+            }
+            let cur_type = pre_unlink.st_mode & libc::S_IFMT;
+            if cur_type == libc::S_IFLNK {
+                unsafe {
+                    let _ = libc::unlinkat(dir_fd, c_name.as_ptr(), 0);
+                }
+            } else if cur_type == libc::S_IFREG {
+                let actual_sz = pre_unlink.st_size.max(0) as u64;
+                let unlinked = unsafe { libc::unlinkat(dir_fd, c_name.as_ptr(), 0) == 0 };
+                if unlinked {
+                    freed = freed.saturating_add(actual_sz);
+                }
             }
         } else if ftype == libc::S_IFDIR {
             if let Some(sub_fd) = open_subdir_at_nofollow(dir_fd, &c_name) {
@@ -534,11 +568,11 @@ mod tests {
     fn storage_usage_counts_wallpapers_ibus_statvfs_blocks_root_and_nested_symlinks_and_counts_actual_bytes() {
         let tmp = std::env::temp_dir().join(format!("kb-storage-test-{}", unsafe { libc::getpid() }));
         let _ = fs::remove_dir_all(&tmp);
-        let paths = KBPaths {
-            uid: unsafe { libc::getuid() },
-            home: tmp.join("home"),
-            data_dir: tmp.join("data"),
-        };
+        let paths = KBPaths::isolated_for_test(
+            unsafe { libc::getuid() },
+            tmp.join("home"),
+            tmp.join("data"),
+        );
         let outside_dir = tmp.join("outside-sentinel");
         fs::create_dir_all(&outside_dir).unwrap();
         let sentinel_a = outside_dir.join("precious-a.txt");
@@ -597,6 +631,7 @@ mod tests {
 
         // Verify M07: undeletable files in read-only directory are NOT falsely counted in freedBytes
         if unsafe { libc::geteuid() } != 0 {
+            println!("[NON_ROOT_PERM_VERIFIED] storage.rs locked_dir skippedEntries euid={}", unsafe { libc::geteuid() });
             let locked_dir = paths.cache_dir().join("locked-sub");
             fs::create_dir_all(&locked_dir).unwrap();
             fs::write(locked_dir.join("stuck.bin"), vec![9u8; 1024]).unwrap();
@@ -622,6 +657,46 @@ mod tests {
         assert!(paths.custom_phrase_file().is_file());
         assert!(paths.wallpapers_dir().join("wp-112233445566.png").is_file());
         assert!(paths.ibus_dir().join("keyboard-buddy-core").is_file());
+
+        // B-03 Concurrent Replacement Tests (deterministic mid-cleanup hook between initial fstatat and openat/unlinkat):
+        // Case A: Subdirectory `swap-dir` is atomically replaced by a symlink to `outside_dir`,
+        //         AND regular 8192-byte `swap-to-link.bin` is replaced by a symlink to `sentinel_a`,
+        //         AND regular 8192-byte `swap-to-small.bin` is replaced by a 512-byte regular file!
+        let swap_dir = paths.cache_dir().join("swap-dir");
+        fs::create_dir_all(&swap_dir).unwrap();
+        fs::write(swap_dir.join("inner.bin"), vec![7u8; 4096]).unwrap();
+        fs::write(paths.cache_dir().join("swap-to-link.bin"), vec![8u8; 8192]).unwrap();
+        fs::write(paths.cache_dir().join("swap-to-small.bin"), vec![6u8; 8192]).unwrap();
+
+        let cache_for_hook = paths.cache_dir();
+        let out_for_hook = outside_dir.clone();
+        let sent_a_for_hook = sentinel_a.clone();
+        *MID_CLEANUP_HOOK.lock().unwrap() = Some(std::sync::Arc::new(move |entry_name: &str| {
+            if entry_name == "swap-dir" {
+                let target = cache_for_hook.join("swap-dir");
+                let _ = fs::remove_dir_all(&target);
+                let _ = symlink(&out_for_hook, &target);
+            } else if entry_name == "swap-to-link.bin" {
+                let target = cache_for_hook.join("swap-to-link.bin");
+                let _ = fs::remove_file(&target);
+                let _ = symlink(&sent_a_for_hook, &target);
+            } else if entry_name == "swap-to-small.bin" {
+                let target = cache_for_hook.join("swap-to-small.bin");
+                let _ = fs::write(&target, vec![1u8; 512]);
+            }
+        }));
+
+        let race_res = clear_storage_category(&paths, "downloadCache").unwrap();
+        *MID_CLEANUP_HOOK.lock().unwrap() = None;
+
+        // Only the actual 512-byte unlinked regular file may be counted (NEVER 8192+8192+4096!),
+        // both swapped symlinks are unlinked in place, and outside sentinels remain 100% untouched!
+        assert_eq!(race_res["freedBytes"].as_u64(), Some(512));
+        assert!(fs::symlink_metadata(paths.cache_dir().join("swap-dir")).is_err());
+        assert!(fs::symlink_metadata(paths.cache_dir().join("swap-to-link.bin")).is_err());
+        assert!(fs::symlink_metadata(paths.cache_dir().join("swap-to-small.bin")).is_err());
+        assert_eq!(fs::read(&sentinel_a).unwrap(), b"NEVER-DELETE-ME-A");
+        assert_eq!(fs::read(&sentinel_b).unwrap(), b"NEVER-DELETE-ME-B");
 
         let _ = fs::remove_dir_all(&tmp);
     }

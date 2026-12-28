@@ -43,7 +43,24 @@ export function LicensesPage({
     if (!box || !scroller) return;
     const boxRect = box.getBoundingClientRect();
     const scrollerRect = scroller.getBoundingClientRect();
-    const targetTop = computeRescueScrollTop(scroller.scrollTop, boxRect.top, scrollerRect.top, 18);
+    const inputEl =
+      (typeof box.querySelector === "function" ? (box.querySelector("input") as HTMLElement | null) : null) ?? box;
+    const inputRect = inputEl.getBoundingClientRect();
+    const vv = typeof window !== "undefined" ? window.visualViewport : null;
+    const vvBottom = vv ? (vv.offsetTop || 0) + vv.height : scrollerRect.bottom;
+    const winH = typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : scrollerRect.bottom;
+    // Account for BOTH docked OSK (visualViewport shrinks) AND floating SteamOS OSK (~340px overlay at bottom)
+    const floatingSafeTop = Math.max(scrollerRect.top + 96, winH - 350);
+    const visibleBottomLimit = Math.min(scrollerRect.bottom, vvBottom, floatingSafeTop);
+    const targetTop = computeRescueScrollTop(
+      scroller.scrollTop,
+      boxRect.top,
+      scrollerRect.top,
+      18,
+      inputRect.bottom,
+      visibleBottomLimit,
+      16,
+    );
     if (typeof scroller.scrollTo === "function") {
       scroller.scrollTo({ top: targetTop, behavior });
     } else {

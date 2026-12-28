@@ -527,11 +527,13 @@ fn read_updater_disk_state(paths: &KBPaths) -> Map<String, Value> {
     Map::new()
 }
 
-fn write_updater_disk_state(paths: &KBPaths, map: &Map<String, Value>) {
-    let _ = fs::create_dir_all(&paths.data_dir);
-    if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(map.clone())) {
-        let _ = atomic_write_bytes(&updater_state_file(paths), &bytes, 0o600);
-    }
+fn write_updater_disk_state(paths: &KBPaths, map: &Map<String, Value>) -> Result<(), String> {
+    fs::create_dir_all(&paths.data_dir)
+        .map_err(|e| format!("Failed to create updater data dir: {e}"))?;
+    let bytes = serde_json::to_vec_pretty(&Value::Object(map.clone()))
+        .map_err(|e| format!("Failed to serialize updater state: {e}"))?;
+    atomic_write_bytes(&updater_state_file(paths), &bytes, 0o600)
+        .map_err(|e| format!("Failed to persist updater state: {e}"))
 }
 
 fn active_mirror_prefix(paths: &KBPaths) -> String {
@@ -763,7 +765,9 @@ fn fetch_live_verified_manifest(
         disk.insert("lastError".into(), Value::Null);
         disk.insert("latestStale".into(), json!(false));
         disk.insert("latest".into(), manifest.to_json());
-        write_updater_disk_state(paths, &disk);
+        if let Err(we) = write_updater_disk_state(paths, &disk) {
+            return Err((format!("Failed to persist verified updater state: {we}"), attempts));
+        }
         Ok((src_name, manifest, attempts))
     } else {
         let msg = if errors.is_empty() {
@@ -778,7 +782,9 @@ fn fetch_live_verified_manifest(
         if disk.get("latest").is_some_and(|v| !v.is_null()) {
             disk.insert("latestStale".into(), json!(true));
         }
-        write_updater_disk_state(paths, &disk);
+        if let Err(we) = write_updater_disk_state(paths, &disk) {
+            return Err((format!("{msg}; state write failed: {we}"), attempts));
+        }
         Err((msg, attempts))
     }
 }
@@ -898,10 +904,126 @@ os.chmod(stage_dir / "bin/keyboard-buddy-core", 0o755)
     Ok(())
 }
 
+fn filesystem_dev_for_path(target: &Path) -> Option<u64> {
+    let mut cur = target;
+    while !cur.exists() {
+        let Some(p) = cur.parent() else { break };
+        if p == cur {
+            break;
+        }
+        cur = p;
+    }
+    fs::metadata(cur).map(|m| m.dev()).ok()
+}
+
+/// Parses the ZIP End-of-Central-Directory & Central Directory headers in memory (`H-06`)
+/// to compute the exact total uncompressed payload size (enforcing <= 2000 entries & <= 64 MiB)
+/// BEFORE writing or extracting to disk!
+pub fn inspect_zip_central_dir_uncompressed_bytes(zip_bytes: &[u8]) -> Result<u64, String> {
+    const MAX_FILES: usize = 2000;
+    const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
+    if zip_bytes.len() < 22 {
+        return Err("Archive is too small to be a valid ZIP".to_string());
+    }
+    let min_eocd = zip_bytes.len().saturating_sub(22 + 65535);
+    let mut eocd_pos: Option<usize> = None;
+    let mut pos = zip_bytes.len() - 22;
+    loop {
+        if &zip_bytes[pos..pos + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([zip_bytes[pos + 20], zip_bytes[pos + 21]]) as usize;
+            if pos + 22 + comment_len == zip_bytes.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+        if pos <= min_eocd {
+            break;
+        }
+        pos -= 1;
+    }
+    let eocd = eocd_pos.ok_or_else(|| "ZIP End-of-Central-Directory signature not found".to_string())?;
+    let total_entries = u16::from_le_bytes([zip_bytes[eocd + 10], zip_bytes[eocd + 11]]) as usize;
+    if total_entries > MAX_FILES {
+        return Err(format!("Archive contains too many entries ({total_entries} > {MAX_FILES})"));
+    }
+    let cd_size = u32::from_le_bytes([
+        zip_bytes[eocd + 12],
+        zip_bytes[eocd + 13],
+        zip_bytes[eocd + 14],
+        zip_bytes[eocd + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        zip_bytes[eocd + 16],
+        zip_bytes[eocd + 17],
+        zip_bytes[eocd + 18],
+        zip_bytes[eocd + 19],
+    ]) as usize;
+    if cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
+        return Err("ZIP64 archives exceeding 64 MiB limit are not supported".to_string());
+    }
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= eocd)
+        .ok_or_else(|| "Corrupt ZIP Central Directory bounds".to_string())?;
+
+    let mut cur = cd_offset;
+    let mut seen = 0usize;
+    let mut total_unpacked = 0u64;
+    while cur < cd_end {
+        if cur + 46 > cd_end || &zip_bytes[cur..cur + 4] != b"PK\x01\x02" {
+            return Err("Corrupt ZIP Central Directory entry header".to_string());
+        }
+        let uncomp = u32::from_le_bytes([
+            zip_bytes[cur + 24],
+            zip_bytes[cur + 25],
+            zip_bytes[cur + 26],
+            zip_bytes[cur + 27],
+        ]) as u64;
+        if uncomp == 0xFFFF_FFFF {
+            return Err("Archive uncompressed entry exceeds 64 MiB limit".to_string());
+        }
+        let name_len = u16::from_le_bytes([zip_bytes[cur + 28], zip_bytes[cur + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([zip_bytes[cur + 30], zip_bytes[cur + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([zip_bytes[cur + 32], zip_bytes[cur + 33]]) as usize;
+        let ext_attr = u32::from_le_bytes([
+            zip_bytes[cur + 38],
+            zip_bytes[cur + 39],
+            zip_bytes[cur + 40],
+            zip_bytes[cur + 41],
+        ]);
+        if ((ext_attr >> 16) & 0o170000) == 0o120000 {
+            return Err("Symlink entry not allowed in plugin update ZIP".to_string());
+        }
+        let next = cur
+            .checked_add(46 + name_len + extra_len + comment_len)
+            .filter(|&n| n <= cd_end)
+            .ok_or_else(|| "Truncated ZIP Central Directory entry".to_string())?;
+        total_unpacked = total_unpacked.saturating_add(uncomp);
+        if total_unpacked > MAX_UNPACKED_BYTES {
+            return Err("Archive uncompressed size exceeds 64 MiB limit".to_string());
+        }
+        seen += 1;
+        if seen > MAX_FILES {
+            return Err("Archive contains too many entries".to_string());
+        }
+        cur = next;
+    }
+    Ok(total_unpacked)
+}
+
 pub fn stage_verified_update_zip_with(
     paths: &KBPaths,
     fetcher: &dyn HttpFetcher,
     pubkey: &[u8; 32],
+) -> Result<Value, String> {
+    stage_verified_update_zip_internal(paths, fetcher, pubkey, None)
+}
+
+fn stage_verified_update_zip_internal(
+    paths: &KBPaths,
+    fetcher: &dyn HttpFetcher,
+    pubkey: &[u8; 32],
+    activation_work_dir: Option<&Path>,
 ) -> Result<Value, String> {
     // H05 / D7: Require a LIVE Ed25519-verified manifest from this run; NEVER fall back to
     // historical `disk["latest"]` on check failure, and keep full `manifest.mirrors` intact!
@@ -912,22 +1034,40 @@ pub fn stage_verified_update_zip_with(
         return Err(format!("Current version v{CURRENT_VERSION} is already up to date"));
     }
 
-    // Unified peak space budget (H-06): before download, need `archive + unpacked_est (3x) + 16 MiB`
-    let unpacked_est = manifest.size.saturating_mul(3);
-    let peak_pre_download = manifest
-        .size
-        .saturating_add(unpacked_est)
-        .saturating_add(16 * 1024 * 1024);
-    ensure_disk_space_for_path(&paths.cache_dir(), peak_pre_download, "plugin update package")?;
-
-    let persist_attempts = |attempts_snapshot: &[Value], last_err: Option<&str>| {
+    let persist_attempts = |attempts_snapshot: &[Value], last_err: Option<&str>| -> Result<(), String> {
         let mut disk = read_updater_disk_state(paths);
         disk.insert("lastAttempts".into(), Value::Array(attempts_snapshot.to_vec()));
         if let Some(err_txt) = last_err {
             disk.insert("lastError".into(), json!(err_txt));
         }
-        write_updater_disk_state(paths, &disk);
+        write_updater_disk_state(paths, &disk)
     };
+
+    // H-06: Account for same-filesystem copies (`staged_zip` in cache_dir + user copy in Downloads
+    // + unpacked tree in cache_dir or activation_work_dir) so pre-download and post-download budgets match!
+    let cache_dir = paths.cache_dir();
+    let downloads_pref = if paths.home.join("Downloads").is_dir() {
+        paths.home.join("Downloads")
+    } else {
+        paths.data_dir.join("updates")
+    };
+    let cache_dev = filesystem_dev_for_path(&cache_dir);
+    let dl_dev = filesystem_dev_for_path(&downloads_pref);
+    let work_dev = activation_work_dir.and_then(filesystem_dev_for_path);
+
+    let same_dl_as_cache = cache_dev.is_some() && cache_dev == dl_dev;
+    let same_work_as_cache = work_dev.is_some() && cache_dev == work_dev;
+    let archive_copies_on_cache = 1u64 + u64::from(same_dl_as_cache && (same_work_as_cache || activation_work_dir.is_none()));
+    let unpacked_est_pre = manifest.size.saturating_mul(3);
+    let peak_pre_download = manifest
+        .size
+        .saturating_mul(archive_copies_on_cache)
+        .saturating_add(unpacked_est_pre)
+        .saturating_add(16 * 1024 * 1024);
+    if let Err(space_err) = ensure_disk_space_for_path(&cache_dir, peak_pre_download, "plugin update package") {
+        let _ = persist_attempts(&attempts, Some(&space_err));
+        return Err(space_err);
+    }
 
     let mirror = active_mirror_prefix(paths);
     let mut matched: Option<(String, Vec<u8>)> = None;
@@ -962,57 +1102,102 @@ pub fn stage_verified_update_zip_with(
             "Failed to download SHA-256 verified update ZIP ({})",
             dl_errors.into_iter().take(2).collect::<Vec<_>>().join("; ")
         );
-        persist_attempts(&attempts, Some(&err_msg));
+        let _ = persist_attempts(&attempts, Some(&err_msg));
         return Err(err_msg);
     };
 
-    fs::create_dir_all(paths.cache_dir()).map_err(|e| {
+    // H-06: Compute REAL uncompressed byte total from verified ZIP Central Directory!
+    let actual_unpacked_bytes = match inspect_zip_central_dir_uncompressed_bytes(&zip_bytes) {
+        Ok(total) => total,
+        Err(zip_err) => {
+            let msg = format!("ZIP verification failed: {zip_err}");
+            let _ = persist_attempts(&attempts, Some(&msg));
+            return Err(msg);
+        }
+    };
+
+    fs::create_dir_all(&cache_dir).map_err(|e| {
         let msg = e.to_string();
-        persist_attempts(&attempts, Some(&msg));
+        let _ = persist_attempts(&attempts, Some(&msg));
         msg
     })?;
     let op_id = random_hex_128();
-    let stage_dir = paths.cache_dir().join(format!(".updater-stage-{op_id}"));
-    let staged_zip = paths.cache_dir().join(format!(".updater-verified-{}.zip", manifest.version));
+    let stage_dir = cache_dir.join(format!(".updater-stage-{op_id}"));
+    let staged_zip = cache_dir.join(format!(".updater-verified-{}.zip", manifest.version));
     atomic_write_bytes(&staged_zip, &zip_bytes, 0o600).map_err(|e| {
         let msg = e.to_string();
-        persist_attempts(&attempts, Some(&msg));
+        let _ = persist_attempts(&attempts, Some(&msg));
         msg
     })?;
 
-    // Archive is now written to disk; extraction needs only `unpacked_est + 16 MiB` remaining space
-    if let Err(space_err) = ensure_disk_space_for_path(
-        &paths.cache_dir(),
-        unpacked_est.saturating_add(16 * 1024 * 1024),
-        "plugin update extraction",
-    ) {
+    // `staged_zip` is now written on `cache_dev`; remaining free space on `cache_dev` must cover
+    // `actual_unpacked_bytes` + (second user ZIP copy if on same FS during direct install) + 16 MiB!
+    let extra_user_copy_on_cache = if same_dl_as_cache && same_work_as_cache {
+        manifest.size
+    } else {
+        0
+    };
+    let post_dl_needed_on_cache = actual_unpacked_bytes
+        .saturating_add(extra_user_copy_on_cache)
+        .saturating_add(16 * 1024 * 1024);
+    if let Err(space_err) =
+        ensure_disk_space_for_path(&cache_dir, post_dl_needed_on_cache, "plugin update extraction")
+    {
         let _ = fs::remove_file(&staged_zip);
-        persist_attempts(&attempts, Some(&space_err));
+        let _ = persist_attempts(&attempts, Some(&space_err));
         return Err(space_err);
+    }
+
+    if let Some(wdir) = activation_work_dir
+        && !same_work_as_cache
+    {
+        let extra_dl_on_work = if work_dev.is_some() && work_dev == dl_dev {
+            manifest.size
+        } else {
+            0
+        };
+        if let Err(space_err) = ensure_disk_space_for_path(
+            wdir,
+            actual_unpacked_bytes
+                .saturating_add(extra_dl_on_work)
+                .saturating_add(16 * 1024 * 1024),
+            "plugin activation workspace",
+        ) {
+            let _ = fs::remove_file(&staged_zip);
+            let _ = persist_attempts(&attempts, Some(&space_err));
+            return Err(space_err);
+        }
     }
 
     let verify_res = extract_and_smoke_test_zip(&staged_zip, &stage_dir, &manifest.version);
     let _ = fs::remove_dir_all(&stage_dir);
     if let Err(err) = verify_res {
         let _ = fs::remove_file(&staged_zip);
-        persist_attempts(&attempts, Some(&err));
+        let _ = persist_attempts(&attempts, Some(&err));
         return Err(err);
     }
 
-    // H-05: Explicitly track whether user-facing local ZIP copy succeeded (`zipSaved`) or failed
-    // (`localZipSaveError`), NEVER reporting an empty path as a saved manual ZIP!
-    let (zip_saved, local_zip_display, local_zip_save_error) = match save_user_download_anchored(
-        paths,
-        "updates",
-        &manifest.asset_name,
-        &zip_bytes,
-        0o600,
+    // H-05 & H-06: Pre-check target download directory free space before writing user-visible ZIP copy,
+    // and explicitly track whether user-facing local ZIP copy succeeded (`zipSaved`) or failed (`localZipSaveError`)!
+    let (zip_saved, local_zip_display, local_zip_save_error) = match ensure_disk_space_for_path(
+        &downloads_pref,
+        manifest.size.saturating_add(16 * 1024 * 1024),
+        "local update ZIP export",
     ) {
-        Ok(out_path) => (true, format_user_display_path(paths, &out_path), String::new()),
-        Err(e) => (false, String::new(), e.to_string()),
+        Ok(_) => match save_user_download_anchored(
+            paths,
+            "updates",
+            &manifest.asset_name,
+            &zip_bytes,
+            0o600,
+        ) {
+            Ok(out_path) => (true, format_user_display_path(paths, &out_path), String::new()),
+            Err(e) => (false, String::new(), e.to_string()),
+        },
+        Err(space_e) => (false, String::new(), space_e),
     };
 
-    persist_attempts(&attempts, None);
+    persist_attempts(&attempts, None)?;
 
     Ok(json!({
         "ok": true,
@@ -1023,6 +1208,7 @@ pub fn stage_verified_update_zip_with(
         "assetName": manifest.asset_name,
         "sha256": manifest.sha256,
         "size": manifest.size,
+        "unpackedSize": actual_unpacked_bytes,
         "source": source_name,
         "mirrors": manifest.mirrors,
         "attempts": attempts,
@@ -1048,22 +1234,35 @@ pub fn install_update_direct_with(
         ));
     };
 
-    let staged = stage_verified_update_zip_with(paths, fetcher, pubkey)?;
+    let staged = stage_verified_update_zip_internal(paths, fetcher, pubkey, Some(&work_dir))?;
     let version = staged.get("version").and_then(Value::as_str).unwrap_or("").to_string();
     let source = staged.get("source").and_then(Value::as_str).unwrap_or("").to_string();
     let size = staged.get("size").and_then(Value::as_u64).unwrap_or(0);
+    let actual_unpacked = staged
+        .get("unpackedSize")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| size.saturating_mul(3));
     let zip_path = PathBuf::from(staged.get("zipPath").and_then(Value::as_str).unwrap_or(""));
 
-    ensure_disk_space_for_path(
+    // Both `staged_zip` and optional `Downloads/*.zip` are ALREADY written on disk (deducted from statvfs),
+    // so activation extraction needs `actual_unpacked + 16 MiB` remaining on `work_dir`!
+    if let Err(act_err) = ensure_disk_space_for_path(
         &work_dir,
-        size.saturating_mul(3).saturating_add(16 * 1024 * 1024),
+        actual_unpacked.saturating_add(16 * 1024 * 1024),
         "plugin activation",
-    )?;
+    ) {
+        let _ = fs::remove_file(&zip_path);
+        return Err(act_err);
+    }
 
     let op_id = random_hex_128();
     let stage_dir = work_dir.join(format!(".updater-install-{op_id}"));
     let backup_dir = work_dir.join(format!(".updater-backup-{op_id}"));
-    extract_and_smoke_test_zip(&zip_path, &stage_dir, &version)?;
+    if let Err(ext_err) = extract_and_smoke_test_zip(&zip_path, &stage_dir, &version) {
+        let _ = fs::remove_file(&zip_path);
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(ext_err);
+    }
 
     // Atomic directory swap on verified same-st_dev work_dir (prevents EXDEV & EACCES surprises)
     let swap_res = (|| -> Result<(), String> {
@@ -1090,7 +1289,7 @@ pub fn install_update_direct_with(
     disk.insert("lastSource".into(), json!(source));
     disk.insert("restartRequired".into(), json!(true));
     disk.insert("lastError".into(), Value::Null);
-    write_updater_disk_state(paths, &disk);
+    write_updater_disk_state(paths, &disk)?;
     Ok(get_updater_status_for_plugin(paths, Some(plugin_dir)))
 }
 
@@ -1111,16 +1310,33 @@ impl Drop for LoopbackHandoffServer {
 }
 
 fn serve_loopback_zip_conn(mut stream: TcpStream, expected_path: &str, bytes: &[u8]) -> bool {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
-    let mut buf = [0u8; 4096];
-    let Ok(n) = stream.read(&mut buf) else {
-        return false;
-    };
-    if n == 0 {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut hdr = Vec::with_capacity(512);
+    let mut tmp = [0u8; 1024];
+    while hdr.len() < 4096 {
+        if hdr.windows(4).any(|w| w == b"\r\n\r\n") || hdr.windows(2).any(|w| w == b"\n\n") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(4096 - hdr.len());
+                hdr.extend_from_slice(&tmp[..take]);
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    if hdr.is_empty() {
         return false;
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let req = String::from_utf8_lossy(&hdr);
     let first = req.lines().next().unwrap_or("");
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -1137,9 +1353,14 @@ fn serve_loopback_zip_conn(mut stream: TcpStream, expected_path: &str, bytes: &[
         return false;
     }
     if method == "HEAD" {
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
         return false;
     }
-    stream.write_all(bytes).is_ok()
+    let ok = stream.write_all(bytes).is_ok();
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    ok
 }
 
 pub fn start_loopback_handoff(
@@ -1237,11 +1458,11 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
-        let paths = KBPaths {
-            uid: unsafe { libc::getuid() },
-            home: tmp.join("home"),
-            data_dir: tmp.join("home/.local/share/keyboard-buddy"),
-        };
+        let paths = KBPaths::isolated_for_test(
+            unsafe { libc::getuid() },
+            tmp.join("home"),
+            tmp.join("home/.local/share/keyboard-buddy"),
+        );
         fs::create_dir_all(&paths.data_dir).unwrap();
 
         // 1) Writable plugin parent on same filesystem -> canDirectInstall == true
@@ -1272,6 +1493,7 @@ mod tests {
             let err = install_update_direct_with(&paths, &ro_plugin_dir, &empty_fetcher, &RELEASE_PUBLIC_KEY)
                 .unwrap_err();
             assert!(err.contains("parent_not_writable"), "err={err}");
+            println!("[NON_ROOT_PERM_VERIFIED] updater.rs parent_not_writable euid={}", unsafe { libc::geteuid() });
 
             fs::set_permissions(&ro_plugins, fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -1307,7 +1529,7 @@ mod tests {
                 "notes": {"en": "stale", "zh-cn": "stale"},
             }),
         );
-        write_updater_disk_state(&paths, &stale_disk);
+        write_updater_disk_state(&paths, &stale_disk).unwrap();
 
         let mut broken_manifest_map = HashMap::new();
         broken_manifest_map.insert(stale_asset_url.into(), valid_stale_zip);
@@ -1346,11 +1568,11 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
-        let paths = KBPaths {
-            uid: unsafe { libc::getuid() },
-            home: tmp.clone(),
-            data_dir: tmp.join("data"),
-        };
+        let paths = KBPaths::isolated_for_test(
+            unsafe { libc::getuid() },
+            tmp.clone(),
+            tmp.join("data"),
+        );
         fs::create_dir_all(&paths.data_dir).unwrap();
 
         let key_pem = tmp.join("test-ed25519.pem");
@@ -1452,6 +1674,55 @@ mod tests {
         let mut resp = Vec::new();
         conn.read_to_end(&mut resp).unwrap();
         assert!(resp.ends_with(&zip_bytes));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn h06_inspects_real_zip_central_dir_uncompressed_bytes_and_m04_propagates_state_write_failure() {
+        let tmp = std::env::temp_dir().join(format!("kb-updater-h06-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Build a real high-ratio ZIP via Python zipfile: ~6 KiB compressed -> 4 MiB uncompressed!
+        let hi_zip_path = tmp.join("high-ratio.zip");
+        let py_st = Command::new("python3")
+            .args([
+                "-c",
+                "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w', compression=zipfile.ZIP_DEFLATED) as zf:\n    zf.writestr('keyboard-buddy/bin/keyboard-buddy-core', b'A' * (4 * 1024 * 1024))\n    zf.writestr('keyboard-buddy/plugin.json', b'{\"name\":\"Keyboard Buddy\"}')\n",
+                &hi_zip_path.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(py_st.success());
+        let hi_zip_bytes = fs::read(&hi_zip_path).unwrap();
+        assert!(
+            hi_zip_bytes.len() < 32 * 1024,
+            "Compressed ZIP should be tiny (<32 KiB), got {}",
+            hi_zip_bytes.len()
+        );
+        let unpacked_sum = inspect_zip_central_dir_uncompressed_bytes(&hi_zip_bytes)
+            .expect("Central directory parser must read real deflated ZIP");
+        assert_eq!(
+            unpacked_sum,
+            (4 * 1024 * 1024 + 25) as u64,
+            "Uncompressed byte count must equal exact Central Directory sum, not compressed size * 3!"
+        );
+
+        // M-04: Read-only data_dir causes write_updater_disk_state to return Err instead of silently succeeding
+        if unsafe { libc::geteuid() } != 0 {
+            let ro_paths = KBPaths::isolated_for_test(
+                unsafe { libc::getuid() },
+                tmp.join("ro_home"),
+                tmp.join("ro_data"),
+            );
+            fs::create_dir_all(&ro_paths.data_dir).unwrap();
+            fs::set_permissions(&ro_paths.data_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let err = write_updater_disk_state(&ro_paths, &Map::new()).unwrap_err();
+            assert!(!err.is_empty());
+            println!("[NON_ROOT_PERM_VERIFIED] updater.rs write_updater_disk_state ro_data euid={}", unsafe { libc::geteuid() });
+            fs::set_permissions(&ro_paths.data_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

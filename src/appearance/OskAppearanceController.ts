@@ -362,7 +362,7 @@ export class OskAppearanceController {
       trackpadPipelineContract,
       safetyFuse: {
         tripped: this.safetyFuse.isTripped(),
-        reason: Array.from(this.safetyFuse.reason()).slice(0, 120).join(""),
+        reason: this.safetyFuse.diagnosticReason(),
       },
     };
   }
@@ -2890,7 +2890,7 @@ export class OskAppearanceController {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (!this.safetyFuse.isTripped()) {
-        this.safetyFuse.trip(`reconcileAll: ${msg}`);
+        this.safetyFuse.trip(`reconcileAll: ${msg}`, { scope: "reconcileAll", err });
       } else {
         this.emergencyRestoreStock();
       }
@@ -3210,17 +3210,21 @@ export class OskAppearanceController {
     this.wallpaperCache.dispose();
     closeScopeSync(this.scope);
 
-    for (const { instance, doc } of this.discoverSteamWindows()) {
-      this.reconcileAdaptiveQamLift(instance, doc, undefined, false);
-      const vkm = asRec(instance?.VirtualKeyboardManager);
-      if (vkm) {
-        const rec = this.patchedVkms.get(vkm);
-        if (rec) this.restoreVkm(vkm, rec);
+    try {
+      for (const { instance, doc } of this.discoverSteamWindows()) {
+        this.reconcileAdaptiveQamLift(instance, doc, undefined, false);
+        const vkm = asRec(instance?.VirtualKeyboardManager);
+        if (vkm) {
+          const rec = this.patchedVkms.get(vkm);
+          if (rec) this.restoreVkm(vkm, rec);
+        }
+        this.ensureDocStyle(doc, false);
+        for (const kbRoot of Array.from(doc.querySelectorAll<HTMLElement>('[id="virtual keyboard"]'))) {
+          this.cleanupKeyboardDom(instance, doc, kbRoot);
+        }
       }
-      this.ensureDocStyle(doc, false);
-      for (const kbRoot of Array.from(doc.querySelectorAll<HTMLElement>('[id="virtual keyboard"]'))) {
-        this.cleanupKeyboardDom(instance, doc, kbRoot);
-      }
+    } catch {
+      /* never fail plugin teardown on broken host window store */
     }
   }
 }

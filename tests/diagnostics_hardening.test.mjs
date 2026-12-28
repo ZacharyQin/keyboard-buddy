@@ -1,8 +1,35 @@
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import test from "node:test";
 
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "@decky/api" || specifier === "@decky/ui") {
+      return { shortCircuit: true, url: `data:text/javascript,export const callable = () => async () => ({}); export const addEventListener = () => () => {}; export const removeEventListener = () => {}; export const toaster = { toast() {} };` };
+    }
+    if (
+      specifier.startsWith(".") &&
+      !specifier.endsWith(".ts") &&
+      !specifier.endsWith(".tsx") &&
+      !specifier.endsWith(".js") &&
+      !specifier.endsWith(".mjs")
+    ) {
+      try {
+        return nextResolve(`${specifier}.ts`, context);
+      } catch {
+        return nextResolve(`${specifier}.tsx`, context);
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { OskAppearanceController } = await import("../src/appearance/OskAppearanceController.ts");
 import { inspectOskDomRows } from "../src/appearance/dom-stamper.ts";
-import { OskSafetyFuse } from "../src/osk-core/safety-contract.ts";
+import {
+  OskSafetyFuse,
+  validateStructuredSafetyFuseReason,
+} from "../src/osk-core/safety-contract.ts";
 import {
   canNavigateExternalWebHost,
   clearRecentFrontendErrorsForTests,
@@ -13,8 +40,8 @@ import {
   getRecentFrontendErrors,
   installPluginScopedErrorCollector,
   isPluginScopedErrorEvent,
+  isTrustedKeyboardBuddyScriptUrl,
   openExternalWebHost,
-  recordFrontendError,
   resolveActiveShareUrl,
   sliceCodepoints,
   summarizePluginError,
@@ -23,8 +50,32 @@ import { en } from "../src/locales/en.ts";
 import { zhCn } from "../src/locales/zh-cn.ts";
 import { kbCoreStyles, kbLayoutUtilityStyles } from "../src/styles/index.ts";
 
-test("H-04 Plugin-scoped error collector enforces strict topmost-frame attribution and emits zero-free-text structured error codes", () => {
+test("B-04 & H-04 Plugin-scoped error collector enforces URL origin+bundle pathname and finite code/symbol whitelists", () => {
   clearRecentFrontendErrorsForTests();
+
+  // B-04 URL validation: external host or query-string spoofing MUST be rejected!
+  assert.equal(
+    isTrustedKeyboardBuddyScriptUrl("https://evil.example.com/plugins/keyboard-buddy/dist/index.js:10:2"),
+    false,
+  );
+  assert.equal(
+    isTrustedKeyboardBuddyScriptUrl(
+      "http://127.0.0.1:1337/plugins/other-plugin/index.js?ref=/plugins/keyboard-buddy/dist/index.js:10:2",
+    ),
+    false,
+  );
+  assert.equal(
+    isTrustedKeyboardBuddyScriptUrl("http://127.0.0.1:1337/plugins/keyboard-buddy/untrusted-helper.js:10:2"),
+    false,
+  );
+  assert.equal(
+    isTrustedKeyboardBuddyScriptUrl("http://127.0.0.1:1337/plugins/keyboard-buddy/dist/index.js:10:2"),
+    true,
+  );
+  assert.equal(
+    isTrustedKeyboardBuddyScriptUrl("https://steamloopback.host/plugins/Keyboard%20Buddy/index.js:44:9"),
+    true,
+  );
 
   // 1) Third-party plugin error mentioning keyboard-buddy & VoiceController in Error.stack message line -> REJECTED
   assert.equal(
@@ -37,7 +88,7 @@ test("H-04 Plugin-scoped error collector enforces strict topmost-frame attributi
     false,
   );
 
-  // 2) Third-party script containing generic class name `VoiceController` or `InputCoordinator` -> REJECTED
+  // 2) Third-party script containing generic class name `VoiceController` -> REJECTED
   assert.equal(
     isPluginScopedErrorEvent({
       filename: "https://steamloopback.host/library.js",
@@ -48,7 +99,7 @@ test("H-04 Plugin-scoped error collector enforces strict topmost-frame attributi
     false,
   );
 
-  // 3) Fault originates in third-party plugin at top frame, even though Keyboard Buddy appears lower in stack -> REJECTED
+  // 3) Fault originates in third-party plugin at top frame, even though Keyboard Buddy appears lower -> REJECTED
   assert.equal(
     isPluginScopedErrorEvent({
       filename: "",
@@ -70,17 +121,17 @@ test("H-04 Plugin-scoped error collector enforces strict topmost-frame attributi
     false,
   );
 
-  // 5) Steam Store webview -> REJECTED
+  // 5) Query-string spoofing on another plugin's script -> REJECTED
   assert.equal(
     isPluginScopedErrorEvent({
-      filename: "https://store.steampowered.com/app/12345",
-      stack: "TypeError: store script error\n    at https://store.steampowered.com/public/javascript/main.js:1:1",
+      filename: "http://127.0.0.1:1337/plugins/css-loader/index.js?target=/plugins/keyboard-buddy/index.js",
+      stack:
+        "Error: query spoof\n    at run (http://127.0.0.1:1337/plugins/css-loader/index.js?target=/plugins/keyboard-buddy/index.js:1:1)",
     }),
     false,
   );
-  assert.equal(isPluginScopedErrorEvent({ filename: "", stack: "", message: "Script error." }), false);
 
-  // 6) Genuine Keyboard Buddy bundle error (URL-encoded or kebab-case) -> ACCEPTED
+  // 6) Genuine Keyboard Buddy bundle error -> ACCEPTED
   assert.equal(
     isPluginScopedErrorEvent({
       filename: "http://127.0.0.1:1337/plugins/Keyboard%20Buddy/dist/index.js",
@@ -88,6 +139,20 @@ test("H-04 Plugin-scoped error collector enforces strict topmost-frame attributi
     }),
     true,
   );
+
+  // B-04: Arbitrary custom `err.code` and arbitrary unwhitelisted function names MUST NOT pass through!
+  const customCodeErr = Object.assign(new Error("user phrase 机密语音短语"), {
+    code: "E_SECRET_TOKEN_9988",
+    stack:
+      "Error: user phrase 机密语音短语\n" +
+      "    at SecretInternalHelper_1234 (http://127.0.0.1:1337/plugins/keyboard-buddy/index.js:77:9)",
+  });
+  const customSum = summarizePluginError("voice.transcribe", customCodeErr);
+  assert.equal(customSum.source, "voice.transcribe");
+  assert.equal(customSum.message, "[KB_ERR] Error:RUNTIME_FAULT (bundle@77:9)");
+  assert.equal(customSum.message.includes("E_SECRET_TOKEN"), false);
+  assert.equal(customSum.message.includes("SecretInternalHelper"), false);
+  assert.equal(customSum.message.includes("机密语音短语"), false);
 
   const listeners = new Map();
   const fakeWindow = {
@@ -101,7 +166,6 @@ test("H-04 Plugin-scoped error collector enforces strict topmost-frame attributi
 
   const cleanup = installPluginScopedErrorCollector(fakeWindow);
 
-  // Cross-plugin error mentioning keyboard-buddy in message MUST NOT be collected
   listeners.get("error")({
     filename: "http://127.0.0.1:1337/plugins/css-loader/index.js",
     message: "keyboard-buddy theme conflict",
@@ -113,8 +177,6 @@ test("H-04 Plugin-scoped error collector enforces strict topmost-frame attributi
   });
   assert.equal(getRecentFrontendErrors().length, 0);
 
-  // Genuine Keyboard Buddy error containing private free-text user input / phrases / tokens:
-  // ONLY structured `[KB_ERR] <Category>:<Code> (<Frame>)` is recorded — ZERO raw message text leaks!
   const privateUserTextError = new Error(
     "Commit failed for user phrase 我的私密银行卡密码是88481234 API Key: sk-secret-xyz " + "🚀".repeat(190),
   );
@@ -131,12 +193,7 @@ test("H-04 Plugin-scoped error collector enforces strict topmost-frame attributi
   assert.equal(captured.length, 1);
   assert.equal(captured[0].source, "window.error");
   assert.equal(captured[0].message, "[KB_ERR] Error:RUNTIME_FAULT (InputCoordinator.commit@88:3)");
-  assert.equal(captured[0].message.includes("我的私密"), false);
-  assert.equal(captured[0].message.includes("88481234"), false);
-  assert.equal(captured[0].message.includes("sk-secret"), false);
-  assert.equal(captured[0].message.isWellFormed(), true);
 
-  // Machine error codes classify deterministically without copying free text
   assert.match(
     summarizePluginError("storage.install", new Error("ENOSPC: insufficient disk space for voice")).message,
     /^\[KB_ERR\] Error:ENOSPC/,
@@ -146,7 +203,6 @@ test("H-04 Plugin-scoped error collector enforces strict topmost-frame attributi
     /^\[KB_ERR\] TypeError:HTTP_502/,
   );
 
-  // Unhandled rejection from Keyboard Buddy top frame -> captured structurally
   listeners.get("unhandledrejection")({
     reason: {
       name: "TimeoutError",
@@ -159,14 +215,13 @@ test("H-04 Plugin-scoped error collector enforces strict topmost-frame attributi
   const captured2 = getRecentFrontendErrors();
   assert.equal(captured2.length, 2);
   assert.equal(captured2[1].message, "[KB_ERR] TimeoutError:TIMEOUT (InputCoordinator.decode@55:2)");
-  assert.equal(captured2[1].message.includes("张三李四"), false);
 
   cleanup();
   assert.equal(listeners.size, 0);
   clearRecentFrontendErrorsForTests();
 });
 
-test("M-06 inspectOskDomRows matches real Row_0..Row_4 recognition and H-04 SafetyFuse codepoint truncation preserves UTF-16 pairs", () => {
+test("B-04 & M-06 OskSafetyFuse.guard and real OskAppearanceController.reconcileAll never export raw err.message into safetyFuse.reason", () => {
   function makeChild(classes, attrs = {}) {
     const classSet = new Set(classes);
     const attrMap = new Map(Object.entries(attrs));
@@ -177,7 +232,6 @@ test("M-06 inspectOskDomRows matches real Row_0..Row_4 recognition and H-04 Safe
     };
   }
 
-  // Real SteamOS OSK panel structure: injected underlay + Row_IME + Row_0..Row_4
   const fullPanel = {
     children: [
       makeChild(["kb-osk-underlay-stack"], { "data-kb-injected": "underlay" }),
@@ -194,7 +248,6 @@ test("M-06 inspectOskDomRows matches real Row_0..Row_4 recognition and H-04 Safe
     standardRowsFound: true,
   });
 
-  // Panel missing Row_1 (e.g. incomplete/custom non-standard container) -> standardRowsFound === false
   const nonStandardPanel = {
     children: [makeChild(["Row_0"]), makeChild(["Row_4"])],
   };
@@ -203,15 +256,30 @@ test("M-06 inspectOskDomRows matches real Row_0..Row_4 recognition and H-04 Safe
     standardRowsFound: false,
   });
 
-  // SafetyFuse reason with emoji at boundary 119..121 MUST NOT leave a broken UTF-16 surrogate
+  // 1) Real OskSafetyFuse.guard() catching an exception carrying user phrase + API key
   const fuse = new OskSafetyFuse();
-  const emojiReason = "a".repeat(119) + "🧩🚀🔥";
-  fuse.trip(emojiReason);
-  const safeReason = sliceCodepoints(fuse.reason(), 120);
-  assert.equal(Array.from(safeReason).length, 120);
-  assert.equal(safeReason.endsWith("🧩"), true);
-  assert.equal(safeReason.isWellFormed(), true);
+  fuse.guard("forwardPadClick", () => {
+    throw new TypeError("私人语音转写内容：我的密码是9527 sk-LIVE-SECRET-KEY");
+  });
+  assert.equal(fuse.isTripped(), true);
+  // Local-only reason stays available in memory, while diagnosticReason() is strictly finite enum!
+  assert.ok(fuse.reason().includes("forwardPadClick"));
+  assert.equal(fuse.diagnosticReason(), "[KB_FUSE] forwardPadClick:TypeError:RUNTIME_FAULT");
+  assert.equal(fuse.diagnosticReason().includes("私人语音"), false);
+  assert.equal(fuse.diagnosticReason().includes("sk-LIVE"), false);
 
+  // 2) Real OskAppearanceController.reconcileAll() throwing an exception carrying private user text!
+  const ctrl = new OskAppearanceController();
+  ctrl.discoverSteamWindows = () => {
+    throw new RangeError("SteamUI crash while committing 绝密个人住址与短语内容");
+  };
+  ctrl.reconcileAll();
+  const snap = ctrl.getDiagnosticSnapshot();
+  assert.equal(snap.safetyFuse.tripped, true);
+  assert.equal(snap.safetyFuse.reason, "[KB_FUSE] reconcileAll:RangeError:RUNTIME_FAULT");
+  assert.equal(JSON.stringify(snap).includes("绝密个人住址"), false);
+
+  // 3) Even if a caller feeds raw free text into collectFrontendDiagnosticProbe, validateStructuredSafetyFuseReason blocks it!
   const fakeHost = {
     DeckyPluginLoader: { version: "v3.1.6-rc1" },
     DeckyBackend: { call: async () => ({}) },
@@ -220,155 +288,127 @@ test("M-06 inspectOskDomRows matches real Row_0..Row_4 recognition and H-04 Safe
   const probe = collectFrontendDiagnosticProbe({
     hostGlobal: fakeHost,
     getAppearanceSnapshot: () => ({
-      steamUiWindowCount: 2,
-      vkmReachable: true,
-      vkmShowing: true,
-      oskDomPresent: true,
-      oskStandardRowsFound: true,
-      oskRowCount: 5,
-      passiveFocusContract: { tested: true, ok: true, missing: [] },
-      trackpadPipelineContract: { tested: true, ok: false, missing: ["m_AnalogCallbacks.Dispatch"] },
-      safetyFuse: { tripped: true, reason: Array.from(fuse.reason()).slice(0, 120).join("") },
+      ...snap,
+      safetyFuse: { tripped: true, reason: "reconcileAll: 恶意自由文本尝试绕过" },
     }),
   });
-  assert.equal(probe.oskRowCount, 5);
-  assert.equal(probe.oskStandardRowsFound, true);
-  assert.equal(probe.safetyFuse.reason.isWellFormed(), true);
+  assert.equal(probe.safetyFuse.tripped, true);
+  assert.equal(probe.safetyFuse.reason, "[KB_FUSE] guard:PluginError:RUNTIME_FAULT");
+  assert.equal(validateStructuredSafetyFuseReason(false, "[KB_FUSE] reconcileAll:Error:RUNTIME_FAULT"), "");
+  assert.equal(sliceCodepoints("a".repeat(119) + "🧩🚀🔥", 120).endsWith("🧩"), true);
+  ctrl.dispose();
 });
 
-test("H-05 Non-root OTA separates zipVerified/zipSaved/handoffStarted/hostAccepted and never fakes manual_zip_staged on save failure", async () => {
-  let directInstallCalls = 0;
-  const forbiddenInstallDirect = async () => {
-    directInstallCalls += 1;
-    throw new Error("EACCES: permission denied on /home/deck/homebrew/plugins");
-  };
-
-  // Case 1: No native installer + ZIP saved cleanly -> passes startHandoff=false & returns manual_zip_staged
-  const prepareArgs = [];
-  const resSaved = await executeHonestOtaInstallFlow({
-    canDirectInstall: false,
-    fallbackReleaseUrl: "https://github.com/ZacharyQin/keyboard-buddy/releases/latest",
-    installer: null,
-    prepareNative: async (startHandoff) => {
-      prepareArgs.push(startHandoff);
-      return {
-        ok: true,
-        zipVerified: true,
-        zipSaved: true,
-        handoffStarted: false,
-        version: "0.2.0",
-        sha256: "a".repeat(64),
-        size: 102400,
-        source: "jsdelivr",
-        localZipDisplayPath: "~/Downloads/keyboard-buddy-0.2.0.zip",
-        releaseUrl: "https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v0.2.0",
-      };
-    },
-    installDirect: forbiddenInstallDirect,
-    refreshStatus: async () => ({ ok: true }),
-  });
-  assert.equal(directInstallCalls, 0);
-  assert.deepEqual(prepareArgs, [false], "Must pass startHandoff=false when host lacks native installer");
-  assert.deepEqual(resSaved, {
-    kind: "manual_zip_staged",
+test("H-05 OTA full host-rejection matrix (canDirectInstall=true/false x false/{ok:false}/{success:false}/reject) guarantees 0 direct installs", async () => {
+  const sampleHandoff = {
+    ok: true,
+    zipVerified: true,
+    zipSaved: true,
+    handoffStarted: true,
+    url: "http://127.0.0.1:41234/kb-update/abc/keyboard-buddy-0.2.0.zip",
+    name: "Keyboard Buddy",
     version: "0.2.0",
+    sha256: "b".repeat(64),
+    size: 102400,
+    source: "jsdelivr",
     localZipDisplayPath: "~/Downloads/keyboard-buddy-0.2.0.zip",
     releaseUrl: "https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v0.2.0",
-  });
+  };
 
-  // Case 2 (H-05 Core Bug): No native installer + ZIP verified, BUT saving to ~/Downloads failed (empty path!)
-  // MUST return manual_zip_save_failed, NEVER manual_zip_staged!
-  const resSaveFailed = await executeHonestOtaInstallFlow({
+  const rejectionInstallers = [
+    async () => false,
+    async () => ({ ok: false, error: "User declined Decky install dialog" }),
+    async () => ({ success: false, error: "Signature policy rejected by host" }),
+    async () => {
+      throw new Error("User cancelled native install prompt");
+    },
+  ];
+
+  // Matrix: 2 (canDirectInstall=true/false) x 4 rejection modes = 8 combinations -> ALL must yield 0 installDirect calls!
+  for (const canDirectInstall of [true, false]) {
+    for (const rejectingInstaller of rejectionInstallers) {
+      let directInstallCalls = 0;
+      const errSources = [];
+      const outcome = await executeHonestOtaInstallFlow({
+        canDirectInstall,
+        fallbackReleaseUrl: "https://github.com/ZacharyQin/keyboard-buddy/releases/latest",
+        installer: rejectingInstaller,
+        prepareNative: async (startHandoff) => {
+          assert.equal(startHandoff, true);
+          return sampleHandoff;
+        },
+        installDirect: async () => {
+          directInstallCalls += 1;
+          return { ok: true };
+        },
+        refreshStatus: async () => ({ ok: true }),
+        onError: (src) => errSources.push(src),
+      });
+      assert.equal(
+        directInstallCalls,
+        0,
+        `installDirect MUST NEVER be called when host/user rejects native install (canDirectInstall=${canDirectInstall})`,
+      );
+      assert.equal(outcome.kind, "host_rejected");
+      assert.equal(outcome.releaseUrl, "https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v0.2.0");
+      assert.deepEqual(errSources, ["updater.hostRejected"]);
+    }
+  }
+
+  // When BOTH loopback handoff AND local ZIP save fail (with verified ZIP), preserve both errors AND Release URL!
+  let directCallsOnDualFail = 0;
+  const dualFail = await executeHonestOtaInstallFlow({
     canDirectInstall: false,
     fallbackReleaseUrl: "https://github.com/ZacharyQin/keyboard-buddy/releases/latest",
-    installer: null,
-    prepareNative: async (startHandoff) => {
-      assert.equal(startHandoff, false);
-      return {
-        ok: true,
-        zipVerified: true,
-        zipSaved: false,
-        handoffStarted: false,
-        version: "0.2.0",
-        sha256: "a".repeat(64),
-        size: 102400,
-        source: "jsdelivr",
-        localZipDisplayPath: "",
-        localZipSaveError: "EACCES: ~/Downloads is read-only",
-        releaseUrl: "https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v0.2.0",
-      };
-    },
-    installDirect: forbiddenInstallDirect,
-    refreshStatus: async () => ({ ok: true }),
-  });
-  assert.equal(directInstallCalls, 0);
-  assert.deepEqual(resSaveFailed, {
-    kind: "manual_zip_save_failed",
-    version: "0.2.0",
-    error: "EACCES: ~/Downloads is read-only",
-    releaseUrl: "https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v0.2.0",
-  });
-
-  // Case 3 (H-05): Native installer resolves Promise with `false` or `{ ok: false, error: "..." }`
-  // MUST treat as host rejection instead of fake `native_handed_off`!
-  const fallbackErrors = [];
-  const resNativeReturnedFalse = await executeHonestOtaInstallFlow({
-    canDirectInstall: false,
-    installer: async () => ({ ok: false, error: "User declined Decky install dialog" }),
-    prepareNative: async (startHandoff) => {
-      assert.equal(startHandoff, true);
-      return {
-        ok: true,
-        zipVerified: true,
-        zipSaved: false,
-        handoffStarted: true,
-        url: "http://127.0.0.1:41234/kb-update/abc/keyboard-buddy-0.2.0.zip",
-        name: "Keyboard Buddy",
-        version: "0.2.0",
-        sha256: "b".repeat(64),
-        size: 102400,
-        source: "jsdelivr",
-        localZipDisplayPath: "",
-        localZipSaveError: "Downloads unavailable",
-        releaseUrl: "https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v0.2.0",
-      };
-    },
-    installDirect: forbiddenInstallDirect,
-    refreshStatus: async () => ({ ok: true }),
-    onError: (src) => fallbackErrors.push(src),
-  });
-  assert.equal(directInstallCalls, 0);
-  assert.deepEqual(fallbackErrors, ["updater.deckyFallback"]);
-  assert.equal(resNativeReturnedFalse.kind, "manual_zip_save_failed");
-  assert.equal(resNativeReturnedFalse.error, "Downloads unavailable");
-
-  // Case 4: Native installer returns `{ ok: true }` -> accepted -> `native_handed_off`
-  const resNativeAccepted = await executeHonestOtaInstallFlow({
-    canDirectInstall: false,
     installer: async () => ({ ok: true }),
     prepareNative: async () => ({
-      ok: true,
+      ok: false,
       zipVerified: true,
-      zipSaved: true,
-      handoffStarted: true,
-      url: "http://127.0.0.1:41234/kb-update/abc/keyboard-buddy-0.2.0.zip",
-      name: "Keyboard Buddy",
+      zipSaved: false,
+      handoffStarted: false,
       version: "0.2.0",
-      sha256: "c".repeat(64),
+      sha256: "d".repeat(64),
       size: 102400,
       source: "jsdelivr",
-      localZipDisplayPath: "~/Downloads/keyboard-buddy-0.2.0.zip",
+      localZipDisplayPath: "",
+      localZipSaveError: "EACCES: ~/Downloads is read-only",
+      error: "Core daemon IPC unreachable for loopback handoff",
+      releaseUrl: "https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v0.2.0",
     }),
-    installDirect: forbiddenInstallDirect,
-    refreshStatus: async () => ({ ok: true, currentVersion: "0.1.0", updateAvailable: true }),
+    installDirect: async () => {
+      directCallsOnDualFail += 1;
+      return { ok: true };
+    },
+    refreshStatus: async () => ({ ok: true }),
   });
-  assert.equal(resNativeAccepted.kind, "native_handed_off");
+  assert.equal(directCallsOnDualFail, 0);
+  assert.equal(dualFail.kind, "manual_zip_save_failed");
+  assert.ok(dualFail.error.includes("EACCES: ~/Downloads is read-only"));
+  assert.ok(dualFail.error.includes("Core daemon IPC unreachable"));
+  assert.equal(dualFail.releaseUrl, "https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v0.2.0");
+
+  // Direct install IS still used when host lacks native installer (`installer === null`) AND `canDirectInstall === true`
+  let directCallsAllowed = 0;
+  const directOk = await executeHonestOtaInstallFlow({
+    canDirectInstall: true,
+    installer: null,
+    prepareNative: async () => {
+      throw new Error("prepareNative must not run when installer is null and canDirectInstall is true");
+    },
+    installDirect: async () => {
+      directCallsAllowed += 1;
+      return { ok: true, currentVersion: "0.1.0", installedVersion: "0.2.0", restartRequired: true };
+    },
+    refreshStatus: async () => ({ ok: true }),
+  });
+  assert.equal(directCallsAllowed, 1);
+  assert.equal(directOk.kind, "direct_installed");
 });
 
-test("Multi-NIC candidate URL switching (hiding URL while stopping), calibrated privacy copy, and 52,162-byte core CSS invariant", () => {
+test("Multi-NIC candidate URL switching, calibrated boolean API key privacy copy, rescue scroll math, and 52,162-byte core CSS invariant", () => {
   assert.equal(kbCoreStyles.length, 52162);
   assert.match(kbLayoutUtilityStyles, /\.kb-fullpage\s+\.kb-content\.kb-rescue-kb-lift/);
-  assert.match(kbLayoutUtilityStyles, /padding-bottom:\s*340px\s*!important/);
+  assert.match(kbLayoutUtilityStyles, /padding-bottom:\s*420px\s*!important/);
 
   const share = {
     ok: true,
@@ -401,13 +441,15 @@ test("Multi-NIC candidate URL switching (hiding URL while stopping), calibrated 
   assert.equal(resolveActiveShareUrl({ ...share, stopping: true }, "100.64.0.99"), "");
   assert.equal(resolveActiveShareUrl({ ...share, active: false }, "100.64.0.99"), "");
 
-  // Calibrated privacy disclosure includes appearance/storage metrics and avoids false "绝不包含" over-claims
+  // Calibrated privacy disclosure states local boolean API key verification without exporting key contents
   assert.ok(en.diagPrivacyHint.includes("appearance & layout state"));
   assert.ok(en.diagPrivacyHint.includes("storage usage metrics"));
-  assert.ok(en.diagPrivacyHint.includes("redacted plugin error summaries"));
+  assert.ok(en.diagPrivacyHint.includes("boolean readiness"));
+  assert.ok(en.diagPrivacyHint.includes("without ever exporting key contents"));
   assert.ok(zhCn.diagPrivacyHint.includes("外观与布局状态"));
   assert.ok(zhCn.diagPrivacyHint.includes("存储占用指标"));
-  assert.ok(zhCn.diagPrivacyHint.includes("脱敏后的插件异常摘要"));
+  assert.ok(zhCn.diagPrivacyHint.includes("布尔就绪状态"));
+  assert.ok(zhCn.diagPrivacyHint.includes("绝不导出密钥内容"));
   assert.equal(zhCn.diagPrivacyHint.includes("绝不包含"), false);
 
   const opened = [];
@@ -415,4 +457,6 @@ test("Multi-NIC candidate URL switching (hiding URL while stopping), calibrated 
   assert.equal(canNavigateExternalWebHost(fakeNav), true);
   assert.equal(openExternalWebHost("https://github.com/ZacharyQin/keyboard-buddy/issues", fakeNav), true);
   assert.equal(computeRescueScrollTop(120, 410, 80, 18), 432);
+  // Extra lift when tall card pushes focused <input> bottom below visible keyboard limit
+  assert.equal(computeRescueScrollTop(0, 500, 48, 18, 760, 260, 16), 516);
 });

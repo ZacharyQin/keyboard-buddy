@@ -430,7 +430,7 @@ export const zhCn: Record<MessageKey, string> = {
   storageCatDevTraces: "滑行与开发期语音调试轨迹",
   storageFilesFmt: "{count} 个文件",
   diagCardTitle: "白名单隐私诊断与手机扫码反馈",
-  diagPrivacyHint: "结构化白名单诊断：采集插件版本号、IBus/systemd/音频/hidraw 状态、外观与布局状态、存储占用指标、离线包哈希及脱敏后的插件异常摘要；不读取个人短语与词典正文，并过滤击键、候选词、语音录音/转写文本、API 密钥及硬件序列号。",
+  diagPrivacyHint: "结构化白名单诊断：采集插件版本号、IBus/systemd/音频/hidraw 状态、外观与布局状态、存储占用指标、离线包哈希及脱敏后的插件异常摘要；不读取个人短语与词典正文，过滤击键、候选词、语音录音/转写文本与硬件序列号，仅在本地校验在线语音密钥是否已配置有效并导出布尔就绪状态，绝不导出密钥内容。",
   diagExportBtn: "导出诊断包",
   diagExportingBtn: "导出中...",
   diagQrStartBtn: "手机扫码取包与反馈",

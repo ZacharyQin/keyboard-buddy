@@ -95,7 +95,7 @@ def environment() -> tuple[dict[str, str], str, bool]:
     else:
         use_zig = False
 
-    env["CARGO_TARGET_DIR"] = str(CRATE / "target/steam")
+    env["CARGO_TARGET_DIR"] = env.get("CARGO_TARGET_DIR") or str(CRATE / "target/steam")
     env.pop("RUSTFLAGS", None)
     env["CARGO_ENCODED_RUSTFLAGS"] = f"--remap-path-prefix={ROOT}=/keyboard-buddy"
     return env, rustc_ver, use_zig
@@ -313,7 +313,7 @@ def build() -> None:
     if fingerprint() != source_before:
         raise RuntimeError("Backend sources changed during compilation")
 
-    executable = CRATE / "target/steam" / TARGET / "release/keyboard-buddy-core"
+    executable = Path(env["CARGO_TARGET_DIR"]) / TARGET / "release/keyboard-buddy-core"
     binary = executable.read_bytes()
     if binary[:5] != b"\x7fELF\x02" or int.from_bytes(binary[18:20], "little") != 62:
         raise ValueError("Not an ELF64 x86-64 backend")
@@ -349,5 +349,20 @@ def build() -> None:
     print(json.dumps(metadata))
 
 
-if __name__ == "__main__":
+def build_if_needed() -> None:
+    bin_p = ROOT / "bin/keyboard-buddy-core"
+    meta_p = ROOT / "bin/backend.json"
+    if bin_p.is_file() and os.access(bin_p, os.X_OK) and meta_p.is_file():
+        try:
+            if json.loads(meta_p.read_text(encoding="utf-8")).get("source_sha256") == fingerprint():
+                return
+        except Exception:
+            pass
     build()
+
+
+if __name__ == "__main__":
+    if "--if-needed" in sys.argv[1:]:
+        build_if_needed()
+    else:
+        build()

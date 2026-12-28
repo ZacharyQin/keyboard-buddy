@@ -48,6 +48,26 @@ async def run_ephemeral_worker(fn: Callable[..., Any], *args: Any) -> Any:
         return await loop.run_in_executor(pool, fn, *args)
 
 
+class _ReEntrantTaskLock:
+    def __init__(self, lock: asyncio.Lock, host: HostContext) -> None:
+        self._lock = lock
+        self._host = host
+        self._acquired = False
+
+    async def __aenter__(self) -> None:
+        cur = asyncio.current_task()
+        if cur is not None and self._host._daemon_lock_owner is cur:
+            return
+        await self._lock.acquire()
+        self._host._daemon_lock_owner = cur
+        self._acquired = True
+
+    async def __aexit__(self, _et: Any, _ev: Any, _tb: Any) -> None:
+        if self._acquired:
+            self._host._daemon_lock_owner = None
+            self._lock.release()
+
+
 class HostContext:
     def __init__(
         self,
@@ -70,6 +90,9 @@ class HostContext:
         self._bg_lock_loop: asyncio.AbstractEventLoop | None = None
         self._daemon_lock: asyncio.Lock | None = None
         self._daemon_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._daemon_lock_owner: asyncio.Task[Any] | None = None
+        self._last_reload_error: str = ""
+        self._last_retire_error: str = ""
         self.fallback_trigger: Any = None
         self._daemon_proc: asyncio.subprocess.Process | None = None
         self._event_task: asyncio.Task[None] | None = None
@@ -107,14 +130,18 @@ class HostContext:
             self._daemon_lock_loop = loop
         return self._daemon_lock
 
+    def _daemon_lifecycle_guard(self) -> _ReEntrantTaskLock:
+        return _ReEntrantTaskLock(self._daemon_startup_lock(), self)
+
     def paths(self) -> KBPaths:
         return KBPaths.resolve(self.data_dir_override)
 
     def core_binary_path(self) -> Path:
+        # H-02: Authoritative baseline is strictly the current plugin bundle's binary;
+        # NEVER fall back to `self.paths().ibus_core_binary` when the plugin binary is missing!
         for cand in (
             self.plugin_dir / "bin" / "keyboard-buddy-core",
             self.plugin_dir / "ibus" / "keyboard-buddy-core",
-            self.paths().ibus_core_binary,
         ):
             if cand.is_file():
                 return cand
@@ -153,6 +180,28 @@ class HostContext:
         except OSError:
             return False
 
+    async def _shutdown_verified_mismatch(
+        self,
+        sock: Path,
+        old_inode: tuple[int, int] | None,
+        expected_ver: str | None,
+        expected_fp: str | None,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """H-01: Re-verify `sock` still has `old_inode` immediately before sending `shutdown`."""
+        cur_inode = socket_inode_identity(sock)
+        if cur_inode is None:
+            return True, None
+        if old_inode is not None and cur_inode != old_inode:
+            reprobe = await async_probe_core_daemon(
+                sock,
+                timeout=0.45,
+                expected_version=expected_ver,
+                expected_fingerprint=expected_fp,
+            )
+            return False, reprobe
+        await async_send_ibus_command(sock, {"action": "shutdown"}, 0.8)
+        return True, None
+
     async def _retire_stale_daemon(
         self,
         paths: KBPaths,
@@ -160,11 +209,26 @@ class HostContext:
         expected_ver: str | None,
         expected_fp: str | None,
     ) -> str:
-        """Retire a positively identified mismatched daemon, confirming old process exit & socket inode identity."""
+        """Retire a positively identified mismatched KB daemon, verifying socket inode before shutdown."""
+        self._last_retire_error = ""
         sock = paths.ibus_socket_file
         old_inode = probe.get("socketInode")
-        if probe.get("status") == "mismatch":
-            await async_send_ibus_command(sock, {"action": "shutdown"}, 0.8)
+        if probe.get("status") == "mismatch" and probe.get("confirmedKbDaemon"):
+            sent_shutdown, swapped_probe = await self._shutdown_verified_mismatch(
+                sock,
+                old_inode,
+                expected_ver,
+                expected_fp,
+            )
+            if not sent_shutdown and swapped_probe is not None:
+                sw_st = swapped_probe["status"]
+                if sw_st == "ready":
+                    return "ready"
+                if sw_st == "missing":
+                    return "retired"
+                if sw_st == "invalid_response":
+                    return "invalid_response"
+                old_inode = swapped_probe.get("socketInode")
 
         proc = self._daemon_proc
         self._daemon_proc = None
@@ -183,7 +247,15 @@ class HostContext:
             and self.data_dir_override is None
             and desired_ibus_engines(paths)
         ):
-            await async_reconcile_ibus_deployment(self.plugin_dir, paths, True)
+            rec = await async_reconcile_ibus_deployment(self.plugin_dir, paths, True)
+            rec_failed = bool(
+                rec.get("error")
+                or not rec.get("daemonReloaded", False)
+                or (rec.get("restartRequested", False) and not rec.get("serviceRestarted", False))
+            )
+            if rec_failed:
+                self._last_retire_error = str(rec.get("error") or "IBus deployment restart failed during daemon retirement")
+                return "reconcile_failed"
 
         for _ in range(25):
             reprobe = await async_probe_core_daemon(
@@ -197,12 +269,13 @@ class HostContext:
                 return "ready"
             if st == "missing":
                 return "retired"
+            if st == "invalid_response":
+                return "invalid_response"
             if st == "dead_socket":
                 dead_inode = reprobe.get("socketInode")
                 target_inode = old_inode if old_inode is not None else dead_inode
                 if self._unlink_verified_dead_socket(sock, target_inode):
                     return "retired"
-                # Another process replaced the socket inode between probe and unlink
                 recheck = await async_probe_core_daemon(
                     sock,
                     timeout=0.45,
@@ -215,7 +288,7 @@ class HostContext:
         return "still_alive"
 
     async def ensure_core_daemon_impl(self, paths: KBPaths) -> bool:
-        async with self._daemon_startup_lock():
+        async with self._daemon_lifecycle_guard():
             sock = paths.ibus_socket_file
             core_bin = self.core_binary_path()
             has_bin = core_bin.is_file() and os.access(core_bin, os.X_OK)
@@ -233,8 +306,6 @@ class HostContext:
                 return True
 
             if probe["status"] == "busy_timeout":
-                # Live daemon (potentially `--ibus` under ibus-gamescope) is temporarily busy.
-                # Retry one longer ping, and NEVER unlink `ibus.sock` or spawn a split-brain second daemon!
                 probe = await async_probe_core_daemon(
                     sock,
                     timeout=1.25,
@@ -247,9 +318,11 @@ class HostContext:
                 if probe["status"] == "busy_timeout":
                     return False
 
+            if probe["status"] in ("non_socket", "invalid_response"):
+                return False
+
             if probe["status"] == "mismatch":
                 if not has_bin:
-                    # Synthetic socket mock without local native binary
                     if probe["alive"]:
                         await self._await_event_subscriber_ready()
                         return True
@@ -258,7 +331,7 @@ class HostContext:
                 if retire_outcome == "ready":
                     await self._await_event_subscriber_ready()
                     return True
-                if retire_outcome == "still_alive":
+                if retire_outcome in ("still_alive", "invalid_response", "reconcile_failed"):
                     return False
                 probe = await async_probe_core_daemon(
                     sock,
@@ -269,11 +342,8 @@ class HostContext:
                 if probe["status"] == "ready":
                     await self._await_event_subscriber_ready()
                     return True
-                if probe["status"] in ("busy_timeout", "mismatch", "non_socket"):
+                if probe["status"] in ("busy_timeout", "mismatch", "non_socket", "invalid_response"):
                     return False
-
-            if probe["status"] == "non_socket":
-                return False
 
             if not has_bin:
                 return False
@@ -466,103 +536,185 @@ class HostContext:
             pass
 
     async def notify_core_reload(self, paths: KBPaths) -> bool:
+        self._last_reload_error = ""
         if is_ibus_socket_file(paths.ibus_socket_file):
-            res = await async_send_ibus_command(paths.ibus_socket_file, {"action": "reload_state"}, 1.5)
-            return bool(res.get("ok") is True)
+            res = await async_send_ibus_command(paths.ibus_socket_file, {"action": "reload_state"}, 2.0)
+            ok = bool(res.get("ok") is True)
+            if not ok:
+                self._last_reload_error = str(res.get("error") or "").strip()
+            return ok
+        self._last_reload_error = "IPC socket missing"
         return False
 
     async def pause_core_before_rime_deploy(self, paths: KBPaths) -> None:
         if is_ibus_socket_file(paths.ibus_socket_file):
-            await async_send_ibus_command(paths.ibus_socket_file, {"action": "shutdown"}, 1.5)
-            await asyncio.sleep(0.05)
+            probe = await async_probe_core_daemon(paths.ibus_socket_file, timeout=0.45)
+            if probe.get("confirmedKbDaemon"):
+                await self._shutdown_verified_mismatch(
+                    paths.ibus_socket_file,
+                    probe.get("socketInode"),
+                    None,
+                    None,
+                )
+                await asyncio.sleep(0.05)
 
     async def reconcile_ibus(self, paths: KBPaths, force_restart: bool = False) -> dict[str, Any]:
-        engines = desired_ibus_engines(paths)
-        if self.data_dir_override is not None:
-            sync_ibus_assets(self.plugin_dir, paths, engine_names=engines)
+        async with self._daemon_lifecycle_guard():
+            engines = desired_ibus_engines(paths)
+            if self.data_dir_override is not None:
+                sync_ibus_assets(self.plugin_dir, paths, engine_names=engines)
+                return {
+                    "ok": True,
+                    "daemonReloaded": True,
+                    "restartRequested": False,
+                    "serviceRestarted": False,
+                    "serviceActive": False,
+                    "dropinInstalled": False,
+                    "daemonReady": True,
+                    "reloaded": True,
+                    "error": "",
+                }
+
+            core_bin = self.core_binary_path()
+            has_bin = core_bin.is_file() and os.access(core_bin, os.X_OK)
+            expected_fp = compute_binary_fingerprint(core_bin) if has_bin else None
+            expected_ver = PLUGIN_VERSION if has_bin else None
+            dropin_was_present = paths.systemd_dropin_file.is_file()
+
+            probe = await async_probe_core_daemon(
+                paths.ibus_socket_file,
+                expected_version=expected_ver,
+                expected_fingerprint=expected_fp,
+            )
+            errors: list[str] = []
+            if probe["status"] == "invalid_response":
+                errors.append("Existing IPC socket returned unverified/non-Keyboard-Buddy response")
+
+            stale_daemon = bool(probe["status"] == "mismatch" and probe.get("confirmedKbDaemon"))
+            if stale_daemon:
+                sent_sd, swapped = await self._shutdown_verified_mismatch(
+                    paths.ibus_socket_file,
+                    probe.get("socketInode"),
+                    expected_ver,
+                    expected_fp,
+                )
+                if not sent_sd and swapped is not None:
+                    probe = swapped
+                    stale_daemon = bool(probe["status"] == "mismatch" and probe.get("confirmedKbDaemon"))
+                    if probe["status"] == "invalid_response":
+                        errors.append("Existing IPC socket returned unverified/non-Keyboard-Buddy response")
+
+            need_restart = (
+                force_restart
+                or stale_daemon
+                or (bool(engines) and probe["status"] not in ("ready", "busy_timeout", "invalid_response"))
+            )
+            try:
+                rec = await async_reconcile_ibus_deployment(self.plugin_dir, paths, need_restart)
+            except OSError as exc:
+                rec = {
+                    "daemonReloaded": False,
+                    "restartRequested": need_restart,
+                    "serviceRestarted": False,
+                    "serviceActive": False,
+                    "dropinInstalled": paths.systemd_dropin_file.is_file(),
+                    "error": str(exc),
+                }
+            daemon_reloaded = bool(rec.get("daemonReloaded", False))
+            restart_requested = bool(rec.get("restartRequested", need_restart))
+            service_restarted = bool(rec.get("serviceRestarted", False))
+            dropin_installed = bool(rec.get("dropinInstalled", False))
+            service_active = bool(rec.get("serviceActive", False))
+            engine_restore_attempted = bool(rec.get("engineRestoreAttempted", False))
+            engine_restored = bool(rec.get("engineRestored", True))
+            rec_err = str(rec.get("error") or "").strip()
+
+            # H-02: When `ibus engine <prev_engine>` was actively restored after service restart,
+            # wait briefly for `--ibus` component attachment BEFORE `ensure_core_daemon` spawns any headless `--daemon`!
+            ibus_attached_verified = True
+            if has_bin and engine_restore_attempted and engine_restored and probe["status"] != "invalid_response":
+                ibus_attached_verified = False
+                for _ in range(16):
+                    p_ibus = await async_probe_core_daemon(
+                        paths.ibus_socket_file,
+                        timeout=0.35,
+                        expected_version=expected_ver,
+                        expected_fingerprint=expected_fp,
+                    )
+                    if (
+                        p_ibus["status"] == "ready"
+                        and p_ibus.get("ibusMode")
+                        and p_ibus.get("ibusConnected")
+                    ):
+                        ibus_attached_verified = True
+                        break
+                    await asyncio.sleep(0.04)
+
+            daemon_ok = (
+                await self.ensure_core_daemon(paths)
+                if (has_bin and probe["status"] != "invalid_response")
+                else False
+            )
+            if (
+                has_bin
+                and engine_restore_attempted
+                and engine_restored
+                and not ibus_attached_verified
+                and is_ibus_socket_file(paths.ibus_socket_file)
+            ):
+                post_p = await async_probe_core_daemon(
+                    paths.ibus_socket_file,
+                    timeout=0.45,
+                    expected_version=expected_ver,
+                    expected_fingerprint=expected_fp,
+                )
+                ibus_attached_verified = bool(
+                    post_p["status"] == "ready"
+                    and post_p.get("ibusMode")
+                    and post_p.get("ibusConnected")
+                )
+
+            self._last_reload_error = ""
+            reloaded = await self.notify_core_reload(paths) if daemon_ok else False
+
+            if not has_bin:
+                errors.append("Native keyboard-buddy-core binary is missing or not executable")
+            if rec_err:
+                errors.append(rec_err)
+            if not daemon_reloaded and "daemon-reload" not in rec_err:
+                errors.append("systemctl --user daemon-reload failed")
+            if restart_requested and not service_restarted and "restart" not in rec_err:
+                errors.append("systemctl --user restart ibus-gamescope.service failed")
+            if engine_restore_attempted and not engine_restored and "restore IBus engine" not in rec_err:
+                errors.append(f"Failed to restore IBus engine {rec.get('previousEngine') or ''}".strip())
+            if engine_restore_attempted and engine_restored and not ibus_attached_verified:
+                errors.append("IBus engine restored but live daemon is not attached in --ibus mode")
+            if engines and (not dropin_installed or not service_active):
+                if "not active" not in rec_err:
+                    errors.append("ibus-gamescope.service is not active with Keyboard Buddy drop-in")
+
+            require_daemon = bool(engines) or dropin_was_present or force_restart
+            if has_bin and require_daemon and not daemon_ok:
+                errors.append("Core daemon live ping handshake failed after reconcile_ibus")
+            if daemon_ok and not reloaded:
+                rl_detail = f" ({self._last_reload_error})" if self._last_reload_error else ""
+                errors.append(f"Core daemon reload_state failed after reconcile_ibus{rl_detail}")
+
+            err = "; ".join(dict.fromkeys(e for e in errors if e))
             return {
-                "ok": True,
-                "daemonReloaded": True,
-                "restartRequested": False,
-                "serviceRestarted": False,
-                "serviceActive": False,
-                "dropinInstalled": False,
-                "daemonReady": True,
-                "reloaded": True,
-                "error": "",
+                "ok": len(errors) == 0,
+                "daemonReloaded": daemon_reloaded,
+                "restartRequested": restart_requested,
+                "serviceRestarted": service_restarted,
+                "serviceActive": service_active,
+                "dropinInstalled": dropin_installed,
+                "engineRestoreAttempted": engine_restore_attempted,
+                "engineRestored": engine_restored,
+                "ibusAttached": ibus_attached_verified,
+                "daemonReady": daemon_ok,
+                "reloaded": reloaded,
+                "error": err,
             }
-
-        core_bin = self.core_binary_path()
-        has_bin = core_bin.is_file() and os.access(core_bin, os.X_OK)
-        expected_fp = compute_binary_fingerprint(core_bin) if has_bin else None
-        dropin_was_present = paths.systemd_dropin_file.is_file()
-
-        probe = await async_probe_core_daemon(
-            paths.ibus_socket_file,
-            expected_version=PLUGIN_VERSION if has_bin else None,
-            expected_fingerprint=expected_fp,
-        )
-        stale_daemon = probe["status"] == "mismatch"
-        if stale_daemon:
-            await async_send_ibus_command(paths.ibus_socket_file, {"action": "shutdown"}, 0.8)
-
-        need_restart = (
-            force_restart
-            or stale_daemon
-            or (bool(engines) and probe["status"] not in ("ready", "busy_timeout"))
-        )
-        try:
-            rec = await async_reconcile_ibus_deployment(self.plugin_dir, paths, need_restart)
-        except OSError as exc:
-            rec = {
-                "daemonReloaded": False,
-                "restartRequested": need_restart,
-                "serviceRestarted": False,
-                "serviceActive": False,
-                "dropinInstalled": paths.systemd_dropin_file.is_file(),
-                "error": str(exc),
-            }
-        daemon_reloaded = bool(rec.get("daemonReloaded", False))
-        restart_requested = bool(rec.get("restartRequested", need_restart))
-        service_restarted = bool(rec.get("serviceRestarted", False))
-        dropin_installed = bool(rec.get("dropinInstalled", False))
-        service_active = bool(rec.get("serviceActive", False))
-        rec_err = str(rec.get("error") or "").strip()
-
-        daemon_ok = await self.ensure_core_daemon(paths) if has_bin else False
-        reloaded = await self.notify_core_reload(paths) if daemon_ok else False
-
-        errors: list[str] = []
-        if not has_bin:
-            errors.append("Native keyboard-buddy-core binary is missing or not executable")
-        if rec_err:
-            errors.append(rec_err)
-        if not daemon_reloaded and "daemon-reload" not in rec_err:
-            errors.append("systemctl --user daemon-reload failed")
-        if restart_requested and not service_restarted and "restart" not in rec_err:
-            errors.append("systemctl --user restart ibus-gamescope.service failed")
-        if engines and (not dropin_installed or not service_active):
-            if "not active" not in rec_err:
-                errors.append("ibus-gamescope.service is not active with Keyboard Buddy drop-in")
-
-        require_daemon = bool(engines) or dropin_was_present or force_restart
-        if has_bin and require_daemon and not daemon_ok:
-            errors.append("Core daemon live ping handshake failed after reconcile_ibus")
-        if daemon_ok and not reloaded:
-            errors.append("Core daemon reload_state failed after reconcile_ibus")
-
-        err = "; ".join(dict.fromkeys(e for e in errors if e))
-        return {
-            "ok": len(errors) == 0,
-            "daemonReloaded": daemon_reloaded,
-            "restartRequested": restart_requested,
-            "serviceRestarted": service_restarted,
-            "serviceActive": service_active,
-            "dropinInstalled": dropin_installed,
-            "daemonReady": daemon_ok,
-            "reloaded": reloaded,
-            "error": err,
-        }
 
     async def call_core_ipc(
         self,

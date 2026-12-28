@@ -234,6 +234,41 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                     cleared = await plugin.clear_storage_category("allSafe")
                     self.assertTrue(cleared.get("ok"))
 
+                    # T-10 & H-03: Real Python -> Rust CoreDaemon diagnostic share start / status / session-scoped stop!
+                    try:
+                        share_started = await plugin.start_diagnostic_share(
+                            [{"at": 2, "source": "plugin.bundle", "message": "[KB_ERR] TypeError:RUNTIME_FAULT (reconcileAll@12:4)"}],
+                            locale="zh-cn",
+                            ttl_seconds=90,
+                            bind_local_only=True,
+                            client_token="py-e2e-tok-1",
+                        )
+                        self.assertTrue(share_started.get("ok"), f"share_started={share_started}")
+                        self.assertTrue(share_started.get("active"))
+                        self.assertIsInstance(share_started.get("candidates"), list)
+                        self.assertGreaterEqual(len(share_started["candidates"]), 1)
+                        sid = int(share_started["sessionId"])
+                        self.assertGreater(sid, 0)
+                        self.assertEqual(share_started.get("clientToken"), "py-e2e-tok-1")
+
+                        share_st = await plugin.get_diagnostic_share_status()
+                        self.assertTrue(share_st.get("ok"))
+                        self.assertTrue(share_st.get("active"))
+                        self.assertEqual(share_st.get("sessionId"), sid)
+
+                        # Stale session stop MUST NOT close current session!
+                        stale_stop = await plugin.stop_diagnostic_share(session_id=sid + 999)
+                        self.assertTrue(stale_stop.get("ok"))
+                        self.assertTrue(stale_stop.get("ignoredStaleStop"))
+                        self.assertTrue(stale_stop.get("active"))
+
+                        # Owned session stop closes cleanly
+                        owned_stop = await plugin.stop_diagnostic_share(session_id=sid, client_token="py-e2e-tok-1")
+                        self.assertTrue(owned_stop.get("ok"))
+                        self.assertFalse(owned_stop.get("active"))
+                    finally:
+                        await plugin._unload()
+
         asyncio.run(scenario())
         after_real_downloads = (
             set(os.listdir(real_downloads)) if real_downloads.is_dir() else set()
@@ -371,6 +406,15 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                     self.assertFalse(raw_disk_state["shuangpin"]["keycapHints"])
                     self.assertFalse(raw_disk_state["swipeEnabled"])
                     self.assertEqual(st_after_rime["phraseCount"], 1)
+                    # T-10: Verify RPC return object `st_after_rime` (not only raw state.json on disk!)
+                    self.assertFalse(st_after_rime["enabled"])
+                    self.assertIsNone(st_after_rime["activeRepoId"])
+                    self.assertEqual(st_after_rime["enabledAddons"], [])
+                    self.assertFalse(st_after_rime["runtime"]["installed"])
+                    self.assertFalse(st_after_rime["shuangpin"]["enabled"])
+                    self.assertFalse(st_after_rime["shuangpin"]["keycapHints"])
+                    self.assertFalse(st_after_rime["swipe"]["enabled"])
+                    self.assertFalse(st_after_rime["swipe"]["ctcEncoderEnabled"])
 
                     paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
                     paths.librime_so.write_bytes(b"\x7fELFmock")
@@ -472,6 +516,34 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         self.assertNotIn("PIPEWIRE_RUNTIME_DIR", env_cross)
                         self.assertNotIn("PULSE_RUNTIME_PATH", env_cross)
 
+                    # M-09: Even when session_ok=True (owned XDG_RUNTIME_DIR exists WITHOUT pulse/ subdir),
+                    # an inherited foreign PULSE_RUNTIME_PATH MUST still be stripped!
+                    owned_xdg = Path(tmp) / "owned-xdg-no-pulse"
+                    owned_xdg.mkdir(parents=True, exist_ok=True)
+                    (owned_xdg / "bus").write_text("", encoding="utf-8")
+                    cur_uid = os.getuid()
+                    cur_user = UserIdentity("deck", cur_uid, os.getgid(), paths.user.home)
+                    cur_paths = KBPaths(user=cur_user, data_dir=paths.data_dir, is_custom_data_dir=True)
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "XDG_RUNTIME_DIR": str(owned_xdg),
+                            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/0/bus",
+                            "PIPEWIRE_RUNTIME_DIR": "/run/user/0",
+                            "PULSE_RUNTIME_PATH": "/run/user/0/pulse",
+                        },
+                        clear=False,
+                    ), patch("keyboard_buddy.paths._is_owned_real_dir", side_effect=lambda p, uid: Path(p) == owned_xdg):
+                        env_partial, _ = build_target_user_subprocess_env(cur_paths)
+                        self.assertEqual(env_partial.get("KB_USER_SESSION_AVAILABLE"), "1")
+                        self.assertEqual(env_partial.get("XDG_RUNTIME_DIR"), str(owned_xdg))
+                        self.assertEqual(env_partial.get("DBUS_SESSION_BUS_ADDRESS"), f"unix:path={owned_xdg}/bus")
+                        self.assertNotIn(
+                            "PULSE_RUNTIME_PATH",
+                            env_partial,
+                            "Foreign PULSE_RUNTIME_PATH must be stripped when target pulse/ dir does not exist",
+                        )
+
                     with patch("os.geteuid", return_value=1000):
                         _, priv_nonroot = build_target_user_subprocess_env(paths)
                         self.assertEqual(priv_nonroot, {})
@@ -518,10 +590,16 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         self.assertTrue(raw_timeout["connected"])
                         self.assertEqual(raw_timeout["phase"], "read")
 
-                        # Mapped stop_diagnostic_share & get_diagnostic_share_status with real hung server
+                        # T-04: Verify BOTH get_diagnostic_share_status() AND stop_diagnostic_share() against real hung server!
                         real_status_to = await asyncio.wait_for(plugin.get_diagnostic_share_status(), timeout=3.0)
                         self.assertFalse(real_status_to["ok"])
                         self.assertEqual(real_status_to["status"], "timeout")
+                        self.assertTrue(real_status_to["transportError"])
+
+                        real_stop_to = await asyncio.wait_for(plugin.stop_diagnostic_share(session_id=7), timeout=3.5)
+                        self.assertFalse(real_stop_to["ok"])
+                        self.assertEqual(real_stop_to["status"], "timeout")
+                        self.assertTrue(real_stop_to["transportError"])
                     finally:
                         hung_release.set()
                         hung_srv.close()
@@ -701,6 +779,99 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         ctrl_srv.stop()
                         await host.unload()
 
+                    # 7) H-01: Foreign Unix socket returning {"ok": false} or unverified {"ok": true}
+                    #    MUST classify as "invalid_response", send ZERO shutdowns, and preserve socket inode!
+                    paths.ibus_socket_file.unlink(missing_ok=True)
+                    foreign_state = {"shutdowns": 0, "reply": {"ok": False, "error": "unknown_method"}}
+                    foreign_srv = IbusControlServer(paths.ibus_socket_file)
+
+                    def foreign_handler(req: dict) -> dict:
+                        if req.get("action") == "shutdown":
+                            foreign_state["shutdowns"] = int(foreign_state["shutdowns"]) + 1  # type: ignore[arg-type]
+                        return dict(foreign_state["reply"])  # type: ignore[arg-type]
+
+                    foreign_srv.start_threaded(foreign_handler)
+                    try:
+                        f_inode = socket_inode_identity(paths.ibus_socket_file)
+                        for fake_reply in (
+                            {"ok": False, "error": "unknown_method"},
+                            {"ok": True, "service": "some-other-daemon"},
+                        ):
+                            foreign_state["reply"] = fake_reply
+                            p_inv = await async_probe_core_daemon(
+                                paths.ibus_socket_file,
+                                expected_version="0.1.0",
+                                expected_fingerprint=real_fp,
+                            )
+                            self.assertEqual(p_inv["status"], "invalid_response")
+                            self.assertFalse(p_inv["confirmedKbDaemon"])
+                            ens_inv = await host.ensure_core_daemon(paths)
+                            self.assertFalse(ens_inv)
+                            self.assertEqual(foreign_state["shutdowns"], 0, "Must NEVER send shutdown to unverified socket")
+                            self.assertEqual(socket_inode_identity(paths.ibus_socket_file), f_inode)
+                    finally:
+                        foreign_srv.stop()
+
+                    # 8) H-01: Socket inode swap between initial mismatch probe (proc A) and _shutdown_verified_mismatch:
+                    #    replacement proc B (matching real_fp) MUST receive ZERO shutdown commands!
+                    paths.ibus_socket_file.unlink(missing_ok=True)
+                    proc_b_state = {"shutdowns": 0, "diagStops": []}
+                    srv_b = IbusControlServer(paths.ibus_socket_file)
+
+                    def proc_b_handler(req: dict) -> dict:
+                        act = req.get("action")
+                        if act == "shutdown":
+                            proc_b_state["shutdowns"] += 1  # type: ignore[operator]
+                        if act == "diag_share_stop":
+                            proc_b_state["diagStops"].append(req)  # type: ignore[attr-defined]
+                            return {"ok": True, "active": False, "status": "stopped"}
+                        return {
+                            "ok": True,
+                            "backend": "rust",
+                            "version": "0.1.0",
+                            "protocolVersion": PROTOCOL_VERSION,
+                            "buildFingerprint": real_fp,
+                            "ibusMode": True,
+                            "ibusConnected": True,
+                        }
+
+                    srv_b.start_threaded(proc_b_handler)
+                    try:
+                        b_inode = socket_inode_identity(paths.ibus_socket_file)
+                        assert b_inode is not None
+                        stale_probe_a = {
+                            "status": "mismatch",
+                            "confirmedKbDaemon": True,
+                            "socketInode": (b_inode[0], b_inode[1] + 99999),
+                            "ibusMode": False,
+                            "ibusConnected": False,
+                        }
+                        retire_swapped = await host._retire_stale_daemon(paths, stale_probe_a, "0.1.0", real_fp)
+                        self.assertEqual(retire_swapped, "ready")
+                        self.assertEqual(proc_b_state["shutdowns"], 0, "New process B must NEVER receive stale shutdown!")
+
+                        # 9) H-03 #6: When start_diagnostic_share times out, Python reconciles & cancels
+                        #    the background ticket using its exact `clientToken`!
+                        with patch.object(
+                            host,
+                            "call_core_ipc",
+                            new=AsyncMock(return_value={"ok": False, "timedOut": True, "transportError": True, "error": "timed out"}),
+                        ):
+                            to_start = await plugin.start_diagnostic_share(
+                                [],
+                                locale="en",
+                                ttl_seconds=60,
+                                bind_local_only=True,
+                                client_token="tok-orphan-guard-77",
+                            )
+                        self.assertFalse(to_start["ok"])
+                        self.assertEqual(to_start["status"], "timeout")
+                        self.assertTrue(to_start["reconciledAfterTimeout"])
+                        self.assertEqual(len(proc_b_state["diagStops"]), 1)
+                        self.assertEqual(proc_b_state["diagStops"][0].get("clientToken"), "tok-orphan-guard-77")
+                    finally:
+                        srv_b.stop()
+
         asyncio.run(scenario())
 
     def test_h02_reconcile_ibus_detects_real_failures_and_propagates_to_callers(self) -> None:
@@ -791,11 +962,17 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         self.assertFalse(rec_rl["ok"])
                         self.assertIn("reload_state", rec_rl["error"])
 
-                    # Case D: missing core binary -> reconcile_ibus MUST report ok=False
+                    # Case D: missing plugin binary EVEN WHEN deployed paths.ibus_core_binary exists -> MUST NOT fallback!
                     empty_plug = Path(tmp) / "empty-plugin"
                     import shutil as _shutil
                     _shutil.copytree(REPO_ROOT / "ibus", empty_plug / "ibus")
+                    paths.ibus_core_binary.parent.mkdir(parents=True, exist_ok=True)
+                    _shutil.copy2(host.core_binary_path(), paths.ibus_core_binary)
                     missing_host = HostContext(plugin_dir=empty_plug, data_dir_override=None)
+                    self.assertFalse(
+                        missing_host.core_binary_path().is_file(),
+                        "core_binary_path() MUST NOT fall back to deployed paths.ibus_core_binary!",
+                    )
                     with patch(
                         "keyboard_buddy.rpc_host.async_reconcile_ibus_deployment",
                         new=AsyncMock(
@@ -812,6 +989,55 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         rec_missing = await missing_host.reconcile_ibus(paths, force_restart=False)
                     self.assertFalse(rec_missing["ok"])
                     self.assertIn("missing", rec_missing["error"])
+
+                    # Case E: `ibus_service.async_reload_and_maybe_restart` detects `ibus engine <prev_engine>` failure!
+                    from keyboard_buddy import ibus_service
+                    paths.systemd_dropin_file.parent.mkdir(parents=True, exist_ok=True)
+                    paths.systemd_dropin_file.write_text("[Service]\n", encoding="utf-8")
+
+                    async def fake_run_user_eng_fail(cmd, _user, timeout=15.0):
+                        if cmd == ["ibus", "engine"]:
+                            return (0, "pinyin\n", "")
+                        if cmd == ["ibus", "engine", "pinyin"]:
+                            return (1, "", "No engine named pinyin")
+                        if cmd[:3] == ["systemctl", "--user", "is-active"]:
+                            return (0, "active\n", "")
+                        return (0, "", "")
+
+                    with patch("keyboard_buddy.ibus_service.async_run_as_target_user", side_effect=fake_run_user_eng_fail):
+                        eng_fail_res = await ibus_service.async_reload_and_maybe_restart(paths, restart_service=True)
+                    self.assertTrue(eng_fail_res["engineRestoreAttempted"])
+                    self.assertFalse(eng_fail_res["engineRestored"])
+                    self.assertIn("Failed to restore IBus engine pinyin", eng_fail_res["error"])
+
+                    # Case F: Real CoreDaemon running headless (`ibusMode=False`) + corrupt `librime.so`:
+                    #   - When `engineRestoreAttempted=True`, headless `--daemon` is rejected (`ibusAttached=False`)!
+                    #   - Even when `engineRestoreAttempted=False`, real Rust `reload_state` rejects corrupt `librime.so`!
+                    try:
+                        with patch(
+                            "keyboard_buddy.rpc_host.async_reconcile_ibus_deployment",
+                            new=AsyncMock(
+                                return_value={
+                                    "daemonReloaded": True,
+                                    "restartRequested": True,
+                                    "serviceRestarted": True,
+                                    "serviceActive": True,
+                                    "dropinInstalled": True,
+                                    "previousEngine": "pinyin",
+                                    "engineRestoreAttempted": True,
+                                    "engineRestored": True,
+                                    "error": "",
+                                }
+                            ),
+                        ):
+                            rec_headless_and_bad_rime = await host.reconcile_ibus(paths, force_restart=True)
+                        self.assertFalse(rec_headless_and_bad_rime["ok"])
+                        self.assertFalse(rec_headless_and_bad_rime["ibusAttached"])
+                        self.assertFalse(rec_headless_and_bad_rime["reloaded"])
+                        self.assertIn("not attached in --ibus mode", rec_headless_and_bad_rime["error"])
+                        self.assertIn("reload_state failed", rec_headless_and_bad_rime["error"])
+                    finally:
+                        await host.unload()
 
         asyncio.run(scenario())
 
@@ -913,20 +1139,22 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         "paraformer/model.int8.ort": b"ORT",
                         "paraformer/tokens.txt": b"<blk> 0\n",
                     }
-                    arc_buf = io.BytesIO()
-                    with gzip.GzipFile(filename="", mode="wb", fileobj=arc_buf, mtime=0) as gz:
-                        with tarfile.open(mode="w", fileobj=gz) as tf:
-                            for rel, body in members.items():
-                                ti = tarfile.TarInfo(name=rel)
-                                ti.size = len(body)
-                                ti.mode = 0o755 if rel.endswith(".so") else 0o644
-                                tf.addfile(ti, io.BytesIO(body))
-                    arc_bytes = arc_buf.getvalue()
-                    arc_sha = hashlib.sha256(arc_bytes).hexdigest()
+                    # H-06: Build a REAL sparse `.tar` whose actual `stat().st_size == 385_382_813`!
+                    # Any regression to `archive.stat().st_size * 3` (1.15 GiB > 656.5 MiB remaining) WILL FAIL!
+                    sparse_src = tdir / "sparse-voice-368m.tar"
+                    with tarfile.open(sparse_src, mode="w") as tf:
+                        for rel, body in members.items():
+                            ti = tarfile.TarInfo(name=rel)
+                            ti.size = len(body)
+                            ti.mode = 0o755 if rel.endswith(".so") else 0o644
+                            tf.addfile(ti, io.BytesIO(body))
+                    os.truncate(sparse_src, arch_sz)
+                    self.assertEqual(sparse_src.stat().st_size, arch_sz)
+                    from keyboard_buddy.cdn_fetch import sha256_file
+                    arc_sha = sha256_file(sparse_src)
 
                     m_copy = load_bundles_manifest(REPO_ROOT)
                     m_copy["bundles"]["voice-zh-offline"]["sha256"] = arc_sha
-                    # Keep the real 385,382,813 size & 488,626,535 unpackedSize in manifest to test the real 1 GiB budget!
                     (plugin_copy / "config/bundles-manifest.json").write_text(json.dumps(m_copy), encoding="utf-8")
 
                     free_bytes_state = [1024 * 1024 * 1024]  # 1.0 GiB before download
@@ -939,11 +1167,12 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                             return free_bytes_state[0]
 
                     def fake_fetch_writing_368mib(**kwargs):
-                        # Simulate writing the 385,382,813-byte archive to disk, reducing free space to 656.5 MiB!
                         free_bytes_state[0] -= arch_sz
-                        dl_dest = paths.data_dir / ".dl-simulated-voice.tar.gz"
+                        dl_dest = paths.data_dir / ".dl-simulated-voice.tar"
                         dl_dest.parent.mkdir(parents=True, exist_ok=True)
-                        dl_dest.write_bytes(arc_bytes)
+                        dl_dest.unlink(missing_ok=True)
+                        os.link(sparse_src, dl_dest)
+                        self.assertEqual(dl_dest.stat().st_size, arch_sz)
                         return dl_dest
 
                     with (
@@ -954,6 +1183,39 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         self.assertEqual(spy_ok.call_count, 1)
                         self.assertEqual(installed_info["sha256"], arc_sha)
                         self.assertTrue(is_voice_offline_bundle_ready(paths.bundles_dir / "voice-zh-offline"))
+                    sparse_src.unlink(missing_ok=True)
+
+                    # 3) H-06: High-ratio repo archive (`< 60 KiB` compressed `.tar.gz` -> `48 MiB` uncompressed dict)
+                    #    verifies `inspect_tar_unpacked_bytes` enforces real 48 MiB + 32 MiB = 80 MiB budget AND
+                    #    `local_archive` extracts directly without calling `shutil.copy2`!
+                    from keyboard_buddy.repos import download_repo
+                    hi_repo_tgz = tdir / "hi-ratio-rime-ice.tar.gz"
+                    with gzip.open(hi_repo_tgz, "wb", compresslevel=6) as gzf:
+                        with tarfile.open(mode="w", fileobj=gzf) as tf:
+                            big_dict = b"a\ta\t1\n" * (8 * 1024 * 1024)  # 48 MiB uncompressed!
+                            ti = tarfile.TarInfo(name="rime-ice/rime_ice.dict.yaml")
+                            ti.size = len(big_dict)
+                            ti.mode = 0o644
+                            tf.addfile(ti, io.BytesIO(big_dict))
+                    self.assertLess(hi_repo_tgz.stat().st_size, 256 * 1024)
+
+                    class Stat65MiB:
+                        f_bavail = 65 * 1024 * 1024
+                        f_frsize = 1
+
+                    # 65 MiB free would falsely pass `estimatedSize * 2` or `actual_tar_sz * 2`,
+                    # but MUST fail against real 48 MiB unpacked + 32 MiB margin = 80 MiB!
+                    with patch("os.statvfs", side_effect=lambda _p: Stat65MiB()):
+                        with self.assertRaises(OSError) as ctx_repo_low:
+                            download_repo(REPO_ROOT, paths, "rime-ice", local_archive=hi_repo_tgz)
+                        self.assertEqual(ctx_repo_low.exception.errno, errno.ENOSPC)
+
+                    import shutil as _shutil_mod
+                    with patch.object(_shutil_mod, "copy2", side_effect=AssertionError("Must NOT copy2 local_archive!")) as spy_copy2:
+                        repo_rec = download_repo(REPO_ROOT, paths, "rime-ice", local_archive=hi_repo_tgz)
+                        self.assertEqual(repo_rec["versionRef"], "local")
+                        self.assertEqual(spy_copy2.call_count, 0)
+                        self.assertTrue((paths.repos_dir / "rime-ice" / "rime_ice.dict.yaml").is_file())
 
         asyncio.run(scenario())
 

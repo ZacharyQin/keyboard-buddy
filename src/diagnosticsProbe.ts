@@ -1,6 +1,11 @@
 import type {
   AppearanceDiagnosticSnapshot,
 } from "./appearance/OskAppearanceController.ts";
+import {
+  classifyDiagnosticErrorCategory,
+  classifyDiagnosticErrorCode,
+  validateStructuredSafetyFuseReason,
+} from "./osk-core/safety-contract.ts";
 import type {
   DiagnosticShareState,
   FrontendDiagnosticProbe,
@@ -50,10 +55,10 @@ export function sliceCodepoints(text: string, maxChars: number): string {
   return chars.length <= maxChars ? text : chars.slice(0, maxChars).join("");
 }
 
-const KB_TRUSTED_PLUGIN_PATH_RE =
-  /(?:^|\/)plugins\/(?:keyboard-buddy|keyboard%20buddy|keyboard buddy)(?:\/|$)/i;
+const KB_BUNDLE_PATHNAME_RE =
+  /^\/plugins\/(?:keyboard-buddy|keyboard%20buddy|keyboard buddy)\/(?:(?:dist\/)?index\.m?js|src\/[A-Za-z0-9_./-]+\.[tj]sx?)$/i;
 
-const ANY_PLUGIN_PATH_RE = /(?:^|\/)plugins\/[^/\s]+(?:\/|$)/i;
+const ANY_PLUGIN_PATH_RE = /(?:^|\/)plugins\/[^/\s?#]+(?:\/|$)/i;
 
 const THIRD_PARTY_OR_STORE_DENY = [
   "store.steampowered.com",
@@ -61,14 +66,74 @@ const THIRD_PARTY_OR_STORE_DENY = [
   "checkout.steampowered.com",
 ];
 
+function isTrustedLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return (
+    h === "127.0.0.1" ||
+    h === "localhost" ||
+    h === "::1" ||
+    h === "[::1]" ||
+    h === "steamloopback.host" ||
+    h.endsWith(".steamloopback.host")
+  );
+}
+
+function extractFrameUrlCandidate(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  // V8 frame: `at Symbol (url:line:col)` or `at url:line:col`
+  const parenMatch = trimmed.match(/\(([^()\s]+)\)\s*$/);
+  let token = parenMatch ? parenMatch[1] : "";
+  if (!token) {
+    const atMatch = trimmed.match(/^at\s+(\S+)$/i);
+    if (atMatch) {
+      token = atMatch[1];
+    } else if (trimmed.includes("@")) {
+      token = trimmed.slice(trimmed.indexOf("@") + 1);
+    } else {
+      token = trimmed;
+    }
+  }
+  // Strip trailing `:line:col` (preserving IPv6 brackets / ports before pathname)
+  return token.replace(/:\d+:\d+$/, "");
+}
+
+/**
+ * B-04: Parses full URL and validates BOTH trusted SteamUI/Decky loopback protocol+host
+ * AND Keyboard Buddy's exact plugin bundle pathname (ignoring query strings and hashes).
+ */
+export function isTrustedKeyboardBuddyScriptUrl(rawInput: string): boolean {
+  const candidate = extractFrameUrlCandidate(rawInput);
+  if (!candidate) return false;
+  try {
+    let parsed: URL;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+      parsed = new URL(candidate);
+      const proto = parsed.protocol.toLowerCase();
+      if (proto === "http:" || proto === "https:") {
+        if (!isTrustedLoopbackHost(parsed.hostname)) {
+          return false;
+        }
+      } else if (proto !== "webpack:" && proto !== "decky:") {
+        return false;
+      }
+    } else if (candidate.startsWith("/")) {
+      parsed = new URL(candidate, "https://steamloopback.host");
+    } else {
+      return false;
+    }
+    return KB_BUNDLE_PATHNAME_RE.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
 function extractStackFrameLines(rawStack: string): string[] {
   if (!rawStack) return [];
   const frames: string[] = [];
   for (const line of rawStack.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    // Match V8/CEF `at ...` frames or SpiderMonkey/WebKit `fn@url:line:col` frames;
-    // strictly exclude `Error: <message>` header lines so message text never affects attribution!
     if (/^at\s+\S+/i.test(trimmed) || /^[^\s@]*@\S+:\d+:\d+$/.test(trimmed)) {
       frames.push(trimmed);
     }
@@ -76,11 +141,12 @@ function extractStackFrameLines(rawStack: string): string[] {
   return frames;
 }
 
-function frameHasExplicitOriginOrPluginPath(frame: string): boolean {
+function frameHasExplicitOriginOrPath(frame: string): boolean {
+  const cand = extractFrameUrlCandidate(frame);
   return (
-    ANY_PLUGIN_PATH_RE.test(frame) ||
-    /https?:\/\//i.test(frame) ||
-    /webpack:\/\//i.test(frame)
+    cand.startsWith("/") ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(cand) ||
+    ANY_PLUGIN_PATH_RE.test(cand)
   );
 }
 
@@ -102,90 +168,88 @@ export function isPluginScopedErrorEvent(info: {
     }
   }
 
-  if (filename && ANY_PLUGIN_PATH_RE.test(filename) && !KB_TRUSTED_PLUGIN_PATH_RE.test(filename)) {
+  const fileTrusted = filename ? isTrustedKeyboardBuddyScriptUrl(filename) : false;
+  if (filename && frameHasExplicitOriginOrPath(filename) && !fileTrusted) {
     return false;
   }
 
-  // Locate the topmost concrete (non-<anonymous>/native) stack frame where the fault originated
   const topConcreteFrame =
     frames.find((f) => !/\(<anonymous>\)|native code/i.test(f)) ?? frames[0] ?? "";
 
   if (topConcreteFrame) {
-    if (frameHasExplicitOriginOrPluginPath(topConcreteFrame)) {
-      return KB_TRUSTED_PLUGIN_PATH_RE.test(topConcreteFrame);
+    if (frameHasExplicitOriginOrPath(topConcreteFrame)) {
+      return isTrustedKeyboardBuddyScriptUrl(topConcreteFrame);
     }
-    // Relative filename in top frame (e.g. `at OskAppearanceController.reconcileAll (index.js:420:11)`):
-    // trust ONLY when `info.filename` positively points to Keyboard Buddy's bundle!
-    return Boolean(filename && KB_TRUSTED_PLUGIN_PATH_RE.test(filename));
+    const relCand = extractFrameUrlCandidate(topConcreteFrame);
+    const isRelativeBundleFile = /^(?:\.\/)?(?:dist\/)?index\.m?js$/i.test(relCand);
+    return Boolean(isRelativeBundleFile && fileTrusted);
   }
 
-  return Boolean(filename && KB_TRUSTED_PLUGIN_PATH_RE.test(filename));
+  return fileTrusted;
 }
 
-const ALLOWED_ERROR_NAMES = new Set([
-  "Error",
-  "TypeError",
-  "ReferenceError",
-  "RangeError",
-  "SyntaxError",
-  "URIError",
-  "EvalError",
-  "DOMException",
-  "AbortError",
-  "TimeoutError",
-  "NetworkError",
-  "SecurityError",
+const ALLOWED_DIAG_FRAME_SYMBOLS = new Set<string>([
+  "bundle",
+  "reconcileAll",
+  "OskAppearanceController.reconcileAll",
+  "OskAppearanceController",
+  "InputCoordinator.decode",
+  "InputCoordinator.commit",
+  "InputCoordinator.run",
+  "InputCoordinator",
+  "VoiceController",
+  "LanInputController",
+  "SpaceCursorController",
+  "UpdatePanel",
+  "DiagnosticsPanel",
+  "StorageUsagePanel",
+  "LicensesPage",
+  "ManagerPage",
 ]);
 
-function classifyMachineErrorCode(err: unknown): string {
-  const errObj = err && typeof err === "object" ? (err as Record<string, unknown>) : null;
-  const rawCode = typeof errObj?.code === "string" ? errObj.code.trim().toUpperCase() : "";
-  if (/^E[A-Z0-9_]{2,18}$/.test(rawCode)) {
-    return rawCode;
-  }
-  const probeText =
-    err instanceof Error
-      ? err.message
-      : typeof errObj?.message === "string"
-        ? errObj.message
-        : typeof err === "string"
-          ? err
-          : "";
+const ALLOWED_FE_SOURCE_PREFIXES = [
+  "window.error",
+  "window.unhandledrejection",
+  "updater.",
+  "storage.",
+  "diag.",
+  "voice.",
+  "swipe.",
+  "lexicon.",
+  "appearance.",
+  "lan.",
+  "cursor.",
+  "osk.",
+  "plugin",
+];
 
-  const errnoMatch = probeText.match(
-    /\b(EACCES|EPERM|ENOSPC|ENOENT|EEXIST|ECONNREFUSED|ETIMEDOUT|EPIPE|EADDRINUSE|EINVAL|EROFS|EBUSY|ELOOP|EXDEV)\b/i,
+function sanitizeFrontendSourceTag(rawSource: string): string {
+  const s = String(rawSource || "plugin")
+    .trim()
+    .replace(/[^A-Za-z0-9._-]/g, "_")
+    .slice(0, 40);
+  if (!s) return "plugin";
+  const ok = ALLOWED_FE_SOURCE_PREFIXES.some(
+    (pref) =>
+      s === pref ||
+      (pref.endsWith(".") && s.startsWith(pref)) ||
+      (pref === "plugin" && s.startsWith("plugin.")),
   );
-  if (errnoMatch) return errnoMatch[1].toUpperCase();
-
-  const httpMatch = probeText.match(/\b(?:HTTP|status)[_/\s:=#-]*([45]\d{2})\b/i);
-  if (httpMatch) return `HTTP_${httpMatch[1]}`;
-
-  const low = probeText.toLowerCase();
-  if (low.includes("timed out") || low.includes("timeout")) return "TIMEOUT";
-  if (low.includes("sha-256") || low.includes("sha256") || low.includes("ed25519") || low.includes("signature")) {
-    return "VERIFY_FAILED";
-  }
-  if (low.includes("manifest")) return "MANIFEST_ERROR";
-  if (low.includes("disk space") || low.includes("no space")) return "DISK_FULL";
-  if (low.includes("permission") || low.includes("denied")) return "PERMISSION_DENIED";
-  if (low.includes("unreachable") || low.includes("daemon") || low.includes("ipc") || low.includes("socket")) {
-    return "IPC_ERROR";
-  }
-  if (low.includes("ibus") || low.includes("systemctl")) return "IBUS_SERVICE_ERROR";
-  if (low.includes("network") || low.includes("fetch") || low.includes("cdn")) return "NETWORK_ERROR";
-  if (low.includes("unsupported")) return "UNSUPPORTED";
-  return "RUNTIME_FAULT";
+  return ok ? s : "plugin.external";
 }
 
 function extractSafeTopFrameTag(stack: string): string {
   const frames = extractStackFrameLines(stack);
-  const top = frames.find((f) => KB_TRUSTED_PLUGIN_PATH_RE.test(f)) ?? frames[0] ?? "";
+  const top =
+    frames.find((f) => isTrustedKeyboardBuddyScriptUrl(f)) ?? frames[0] ?? "";
   if (!top) return "";
-  const locMatch = top.match(/:(\d+):(\d+)\)?\s*$/);
-  const lineCol = locMatch ? `${locMatch[1]}:${locMatch[2]}` : "";
-  const fnMatch = top.match(/^at\s+([A-Za-z0-9_.$]{1,36})\s+\(/);
-  const fnName = fnMatch ? fnMatch[1] : "bundle";
-  return lineCol ? `${fnName}@${lineCol}` : fnName !== "bundle" ? fnName : "";
+  const locMatch = top.match(/:(\d{1,6}):(\d{1,6})\)?\s*$/);
+  if (!locMatch) return "";
+  const lineCol = `${locMatch[1]}:${locMatch[2]}`;
+  const fnMatch = top.match(/^at\s+([A-Za-z0-9_.]{1,40})\s+\(/);
+  const rawFn = fnMatch ? fnMatch[1] : "bundle";
+  const safeFn = ALLOWED_DIAG_FRAME_SYMBOLS.has(rawFn) ? rawFn : "bundle";
+  return `${safeFn}@${lineCol}`;
 }
 
 export function summarizePluginError(
@@ -193,15 +257,10 @@ export function summarizePluginError(
   err: unknown,
   stackOverride?: string,
 ): { source: string; message: string } {
-  const cleanSource =
-    String(source || "plugin")
-      .trim()
-      .replace(/[^A-Za-z0-9._:-]/g, "_")
-      .slice(0, 40) || "plugin";
-  const errObj = err && typeof err === "object" ? (err as { name?: unknown; stack?: unknown }) : null;
-  const rawName = typeof errObj?.name === "string" ? errObj.name.trim() : "";
-  const errCategory = ALLOWED_ERROR_NAMES.has(rawName) ? rawName : "PluginError";
-  const code = classifyMachineErrorCode(err);
+  const cleanSource = sanitizeFrontendSourceTag(source);
+  const errCategory = classifyDiagnosticErrorCategory(err);
+  const code = classifyDiagnosticErrorCode(err);
+  const errObj = err && typeof err === "object" ? (err as { stack?: unknown }) : null;
   const stack =
     typeof stackOverride === "string" && stackOverride
       ? stackOverride
@@ -336,6 +395,7 @@ export function collectFrontendDiagnosticProbe(
     ? p.getSoftTriggerStats()
     : { listenerCount: 0, activeLeaseCount: 0 };
 
+  const fuseTripped = Boolean(appSnap.safetyFuse.tripped);
   return {
     deckyVersion: detectDeckyVersion(hostGlobal),
     steamUiWindowCount: appSnap.steamUiWindowCount,
@@ -347,8 +407,8 @@ export function collectFrontendDiagnosticProbe(
     passiveFocusContract: appSnap.passiveFocusContract,
     trackpadPipelineContract: appSnap.trackpadPipelineContract,
     safetyFuse: {
-      tripped: Boolean(appSnap.safetyFuse.tripped),
-      reason: sliceCodepoints(String(appSnap.safetyFuse.reason || ""), 120),
+      tripped: fuseTripped,
+      reason: validateStructuredSafetyFuseReason(fuseTripped, String(appSnap.safetyFuse.reason || "")),
     },
     softTriggerListeners: trigSnap.listenerCount,
     softTriggerActiveLeases: trigSnap.activeLeaseCount,
@@ -361,6 +421,12 @@ export function collectFrontendDiagnosticProbe(
 export type OtaInstallOutcome =
   | { kind: "native_handed_off"; version: string; status: UpdateStatusPayload | null }
   | { kind: "direct_installed"; status: UpdateStatusPayload }
+  | {
+      kind: "host_rejected";
+      version: string;
+      error: string;
+      releaseUrl: string;
+    }
   | {
       kind: "manual_zip_staged";
       version: string;
@@ -402,6 +468,13 @@ function hasVerifiedSavedZip(payload: NativeInstallHandoff): payload is NativeIn
   return typeof payload.localZipDisplayPath === "string" && payload.localZipDisplayPath.trim().length > 0;
 }
 
+function combineHandoffErrors(primary?: string, saveErr?: string, fallback = "Failed to stage verified update package"): string {
+  const p = typeof primary === "string" ? primary.trim() : "";
+  const s = typeof saveErr === "string" ? saveErr.trim() : "";
+  if (p && s && !p.includes(s)) return `${p}; ${s}`;
+  return p || s || fallback;
+}
+
 export async function executeHonestOtaInstallFlow(opts: {
   canDirectInstall: boolean;
   fallbackReleaseUrl?: string;
@@ -424,13 +497,9 @@ export async function executeHonestOtaInstallFlow(opts: {
   if (installer) {
     const handoff = await prepareNative(true);
     const savedZipOk = hasVerifiedSavedZip(handoff);
-    if (!handoff.ok && !savedZipOk) {
-      return {
-        kind: "error",
-        error: handoff.error || handoff.localZipSaveError || "Failed to stage verified update package",
-      };
-    }
+    const effectiveReleaseUrl = handoff.releaseUrl || fallbackReleaseUrl;
     const handoffUrl = typeof handoff.url === "string" ? handoff.url.trim() : "";
+
     if (handoff.ok && handoffUrl && handoff.handoffStarted !== false) {
       try {
         const hostResult = await installer(
@@ -443,7 +512,13 @@ export async function executeHonestOtaInstallFlow(opts: {
         );
         const rejectedReason = inspectNativeInstallerRejection(hostResult);
         if (rejectedReason) {
-          throw new Error(rejectedReason);
+          onError?.("updater.hostRejected", new Error(rejectedReason));
+          return {
+            kind: "host_rejected",
+            version: handoff.version || "",
+            error: rejectedReason,
+            releaseUrl: effectiveReleaseUrl,
+          };
         }
         let refreshed: UpdateStatusPayload | null = null;
         try {
@@ -457,56 +532,46 @@ export async function executeHonestOtaInstallFlow(opts: {
           status: refreshed,
         };
       } catch (deckyErr) {
-        onError?.("updater.deckyFallback", deckyErr);
-        if (!canDirectInstall) {
-          if (savedZipOk) {
-            return {
-              kind: "manual_zip_staged",
-              version: handoff.version,
-              localZipDisplayPath: handoff.localZipDisplayPath.trim(),
-              releaseUrl: handoff.releaseUrl || fallbackReleaseUrl,
-            };
-          }
-          const errMsg =
-            handoff.localZipSaveError ||
-            (deckyErr instanceof Error ? deckyErr.message : String(deckyErr));
-          return {
-            kind: "manual_zip_save_failed",
-            version: handoff.version || "",
-            error: errMsg,
-            releaseUrl: handoff.releaseUrl || fallbackReleaseUrl,
-          };
-        }
-      }
-    } else if (!canDirectInstall) {
-      if (savedZipOk) {
+        onError?.("updater.hostRejected", deckyErr);
+        const errMsg = deckyErr instanceof Error ? deckyErr.message : String(deckyErr);
         return {
-          kind: "manual_zip_staged",
-          version: handoff.version,
-          localZipDisplayPath: handoff.localZipDisplayPath.trim(),
-          releaseUrl: handoff.releaseUrl || fallbackReleaseUrl,
-        };
-      }
-      if (handoff.zipVerified) {
-        return {
-          kind: "manual_zip_save_failed",
+          kind: "host_rejected",
           version: handoff.version || "",
-          error:
-            handoff.localZipSaveError ||
-            handoff.error ||
-            "Verified ZIP could not be saved to local Downloads folder",
-          releaseUrl: handoff.releaseUrl || fallbackReleaseUrl,
+          error: errMsg || "Decky native installer cancelled or failed",
+          releaseUrl: effectiveReleaseUrl,
         };
       }
+    }
+
+    if (savedZipOk) {
+      return {
+        kind: "manual_zip_staged",
+        version: handoff.version,
+        localZipDisplayPath: handoff.localZipDisplayPath.trim(),
+        releaseUrl: effectiveReleaseUrl,
+      };
+    }
+    if (handoff.zipVerified || handoff.localZipSaveError) {
+      return {
+        kind: "manual_zip_save_failed",
+        version: handoff.version || "",
+        error: combineHandoffErrors(
+          handoff.localZipSaveError,
+          handoff.error,
+          "Verified ZIP could not be saved or handed off locally",
+        ),
+        releaseUrl: effectiveReleaseUrl,
+      };
+    }
+    if (!canDirectInstall) {
       return {
         kind: "error",
-        error: handoff.error || "Verified package handoff URL unavailable",
+        error: combineHandoffErrors(handoff.error, handoff.localZipSaveError),
       };
     }
   }
 
   if (!canDirectInstall) {
-    // Do NOT start loopback HTTP server when host lacks native installer support
     const staged = await prepareNative(false);
     if (!staged.ok) {
       return {
@@ -563,8 +628,23 @@ export function computeRescueScrollTop(
   boxTop: number,
   scrollerTop: number,
   topMarginPx = 18,
+  focusBottom?: number,
+  visibleBottomLimit?: number,
+  bottomClearancePx = 18,
 ): number {
-  const next = scrollerScrollTop + (boxTop - scrollerTop) - topMarginPx;
+  let next = scrollerScrollTop + (boxTop - scrollerTop) - topMarginPx;
+  if (
+    typeof focusBottom === "number" &&
+    typeof visibleBottomLimit === "number" &&
+    Number.isFinite(focusBottom) &&
+    Number.isFinite(visibleBottomLimit)
+  ) {
+    const projectedFocusBottom = focusBottom - (next - scrollerScrollTop);
+    const maxAllowedBottom = visibleBottomLimit - bottomClearancePx;
+    if (projectedFocusBottom > maxAllowedBottom) {
+      next += projectedFocusBottom - maxAllowedBottom;
+    }
+  }
   return Math.max(0, Math.round(next));
 }
 

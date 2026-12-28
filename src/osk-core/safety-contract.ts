@@ -163,6 +163,163 @@ export function installSafeCallbackInterceptor(
  * Runtime fail-safe circuit breaker: if an internal SteamUI call throws unexpectedly on a future
  * SteamOS release, trips synchronously and executes all registered rollback handlers immediately.
  */
+export const ALLOWED_FUSE_SCOPES = new Set<string>([
+  "reconcileAll",
+  "forwardPadClick",
+  "syntheticTriggerEdge",
+  "vkmInterceptor",
+  "navTreePatch",
+  "passiveFocus",
+  "trackpadHook",
+  "softTrigger",
+  "domObserver",
+  "imeChrome",
+  "floatingGeom",
+  "guard",
+]);
+
+export const ALLOWED_DIAG_ERR_CATEGORIES = new Set<string>([
+  "Error",
+  "TypeError",
+  "ReferenceError",
+  "RangeError",
+  "SyntaxError",
+  "URIError",
+  "EvalError",
+  "DOMException",
+  "AbortError",
+  "TimeoutError",
+  "NetworkError",
+  "SecurityError",
+  "PluginError",
+]);
+
+export const ALLOWED_DIAG_ERR_CODES = new Set<string>([
+  "RUNTIME_FAULT",
+  "CONTRACT_MISMATCH",
+  "EACCES",
+  "EPERM",
+  "ENOSPC",
+  "ENOENT",
+  "EEXIST",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EADDRINUSE",
+  "EINVAL",
+  "EROFS",
+  "EBUSY",
+  "ELOOP",
+  "EXDEV",
+  "TIMEOUT",
+  "VERIFY_FAILED",
+  "MANIFEST_ERROR",
+  "DISK_FULL",
+  "PERMISSION_DENIED",
+  "IPC_ERROR",
+  "IBUS_SERVICE_ERROR",
+  "NETWORK_ERROR",
+  "UNSUPPORTED",
+  "UNSTRUCTURED_DROPPED",
+  "HTTP_400",
+  "HTTP_401",
+  "HTTP_403",
+  "HTTP_404",
+  "HTTP_408",
+  "HTTP_429",
+  "HTTP_500",
+  "HTTP_502",
+  "HTTP_503",
+  "HTTP_504",
+]);
+
+const ALLOWED_ERR_NAMES_NON_GENERIC = new Set<string>(
+  Array.from(ALLOWED_DIAG_ERR_CATEGORIES).filter((n) => n !== "PluginError"),
+);
+
+function extractFuseScopePrefix(rawReason: string): string {
+  const idx = rawReason.indexOf(":");
+  const head = (idx >= 0 ? rawReason.slice(0, idx) : rawReason).trim();
+  return ALLOWED_FUSE_SCOPES.has(head) ? head : "guard";
+}
+
+export function classifyDiagnosticErrorCategory(err: unknown): string {
+  const errObj = err && typeof err === "object" ? (err as { name?: unknown }) : null;
+  const rawName = typeof errObj?.name === "string" ? errObj.name.trim() : "";
+  return ALLOWED_ERR_NAMES_NON_GENERIC.has(rawName) ? rawName : "PluginError";
+}
+
+export function classifyDiagnosticErrorCode(err: unknown): string {
+  const errObj = err && typeof err === "object" ? (err as Record<string, unknown>) : null;
+  const rawCode = typeof errObj?.code === "string" ? errObj.code.trim().toUpperCase() : "";
+  if (rawCode && ALLOWED_DIAG_ERR_CODES.has(rawCode)) {
+    return rawCode;
+  }
+  const probeText =
+    err instanceof Error
+      ? err.message
+      : typeof errObj?.message === "string"
+        ? errObj.message
+        : typeof err === "string"
+          ? err
+          : "";
+
+  const errnoMatch = probeText.match(
+    /\b(EACCES|EPERM|ENOSPC|ENOENT|EEXIST|ECONNREFUSED|ETIMEDOUT|EPIPE|EADDRINUSE|EINVAL|EROFS|EBUSY|ELOOP|EXDEV)\b/i,
+  );
+  if (errnoMatch) {
+    const up = errnoMatch[1].toUpperCase();
+    if (ALLOWED_DIAG_ERR_CODES.has(up)) return up;
+  }
+
+  const httpMatch = probeText.match(/\b(?:HTTP|status)[_/\s:=#-]*([45]\d{2})\b/i);
+  if (httpMatch) {
+    const hCode = `HTTP_${httpMatch[1]}`;
+    if (ALLOWED_DIAG_ERR_CODES.has(hCode)) return hCode;
+  }
+
+  const low = probeText.toLowerCase();
+  if (low.includes("contract")) return "CONTRACT_MISMATCH";
+  if (low.includes("timed out") || low.includes("timeout")) return "TIMEOUT";
+  if (low.includes("sha-256") || low.includes("sha256") || low.includes("ed25519") || low.includes("signature")) {
+    return "VERIFY_FAILED";
+  }
+  if (low.includes("manifest")) return "MANIFEST_ERROR";
+  if (low.includes("disk space") || low.includes("no space")) return "DISK_FULL";
+  if (low.includes("permission") || low.includes("denied")) return "PERMISSION_DENIED";
+  if (low.includes("unreachable") || low.includes("daemon") || low.includes("ipc") || low.includes("socket")) {
+    return "IPC_ERROR";
+  }
+  if (low.includes("ibus") || low.includes("systemctl")) return "IBUS_SERVICE_ERROR";
+  if (low.includes("network") || low.includes("fetch") || low.includes("cdn")) return "NETWORK_ERROR";
+  if (low.includes("unsupported")) return "UNSUPPORTED";
+  return "RUNTIME_FAULT";
+}
+
+export function formatStructuredSafetyFuseReason(scope: string, err: unknown): string {
+  const safeScope = ALLOWED_FUSE_SCOPES.has(scope) ? scope : "guard";
+  const cat = classifyDiagnosticErrorCategory(err);
+  const code = classifyDiagnosticErrorCode(err);
+  return `[KB_FUSE] ${safeScope}:${cat}:${code}`;
+}
+
+export function validateStructuredSafetyFuseReason(tripped: boolean, raw: string): string {
+  if (!tripped) return "";
+  const trimmed = String(raw || "").trim();
+  if (trimmed.startsWith("[KB_FUSE] ")) {
+    const parts = trimmed.slice("[KB_FUSE] ".length).split(":");
+    if (
+      parts.length === 3 &&
+      ALLOWED_FUSE_SCOPES.has(parts[0]) &&
+      ALLOWED_DIAG_ERR_CATEGORIES.has(parts[1]) &&
+      ALLOWED_DIAG_ERR_CODES.has(parts[2])
+    ) {
+      return `[KB_FUSE] ${parts[0]}:${parts[1]}:${parts[2]}`;
+    }
+  }
+  return "[KB_FUSE] guard:PluginError:RUNTIME_FAULT";
+}
+
 export class OskSafetyFuse {
   private tripped = false;
   private tripReason = "";
@@ -173,8 +330,18 @@ export class OskSafetyFuse {
     return this.tripped;
   }
 
+  private diagnosticTripReason = "";
+
   reason(): string {
     return this.tripReason;
+  }
+
+  /**
+   * B-04: Returns strictly finite enumerated `[KB_FUSE] <AllowedScope>:<AllowedCategory>:<AllowedCode>`.
+   * Never contains raw `err.message` or arbitrary free text.
+   */
+  diagnosticReason(): string {
+    return this.tripped ? this.diagnosticTripReason : "";
   }
 
   lastTrippedAt(): number {
@@ -188,10 +355,18 @@ export class OskSafetyFuse {
     };
   }
 
-  trip(reason: string): void {
+  trip(reason: string, meta?: { scope?: string; err?: unknown }): void {
     if (this.tripped) return;
     this.tripped = true;
     this.tripReason = reason;
+    const rawScope =
+      typeof meta?.scope === "string" && meta.scope.trim()
+        ? meta.scope.trim()
+        : extractFuseScopePrefix(reason);
+    this.diagnosticTripReason = formatStructuredSafetyFuseReason(
+      rawScope,
+      meta && "err" in meta ? meta.err : reason,
+    );
     this.trippedAt = Date.now();
     for (const fn of Array.from(this.listeners)) {
       try {
@@ -205,6 +380,7 @@ export class OskSafetyFuse {
   reset(): void {
     this.tripped = false;
     this.tripReason = "";
+    this.diagnosticTripReason = "";
     this.trippedAt = 0;
   }
 
@@ -216,7 +392,7 @@ export class OskSafetyFuse {
       return fn();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.trip(`${label}: ${msg}`);
+      this.trip(`${label}: ${msg}`, { scope: label, err });
       return fallback ? fallback() : undefined;
     }
   }

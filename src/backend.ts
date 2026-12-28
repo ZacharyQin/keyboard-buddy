@@ -128,10 +128,15 @@ export const startDiagnosticShare = callable<
     ttl_seconds?: number,
     bind_local_only?: boolean,
     frontend_probe?: FrontendDiagnosticProbe,
+    preserve_expires_at_ms?: number | null,
+    client_token?: string,
   ],
   DiagnosticShareState
 >("start_diagnostic_share");
-export const stopDiagnosticShare = callable<[], DiagnosticShareState>("stop_diagnostic_share");
+export const stopDiagnosticShare = callable<
+  [session_id?: number | null, client_token?: string],
+  DiagnosticShareState
+>("stop_diagnostic_share");
 export const getDiagnosticShareStatus = callable<[], DiagnosticShareState>("get_diagnostic_share_status");
 
 export const getStorageUsage = callable<[], StorageUsagePayload>("get_storage_usage");

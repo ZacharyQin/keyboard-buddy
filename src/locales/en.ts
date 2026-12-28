@@ -588,7 +588,7 @@ export const en = {
   storageCatDevTraces: "Debug Swipe & Voice Traces",
   storageFilesFmt: "{count} files",
   diagCardTitle: "Privacy Diagnostics & Phone QR Feedback",
-  diagPrivacyHint: "Structured diagnostic whitelist: exports plugin version, IBus/systemd/audio/hidraw status, appearance & layout state, storage usage metrics, bundle hashes, and redacted plugin error summaries. Does not read custom phrases or dictionary entries, and excludes keystrokes, candidates, voice audio/transcripts, API keys, and hardware serials.",
+  diagPrivacyHint: "Structured diagnostic whitelist: exports plugin version, IBus/systemd/audio/hidraw status, appearance & layout state, storage usage metrics, bundle hashes, and redacted plugin error summaries. Does not read custom phrases or dictionary entries, excludes keystrokes, candidates, voice audio/transcripts, and hardware serials, and only checks online voice API key presence locally to export boolean readiness without ever exporting key contents.",
   diagExportBtn: "Export Diagnostics",
   diagExportingBtn: "Exporting...",
   diagQrStartBtn: "Phone QR Pickup",
