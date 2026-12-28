@@ -16,6 +16,7 @@ import fcntl
 import stat as _stat
 
 from .paths import (
+    INSTALL_DISK_MARGIN_BYTES,
     KBPaths,
     MIN_POST_INSTALL_FREE_BYTES,
     atomic_write_json,
@@ -50,6 +51,36 @@ def _format_bundle_in_use_message(bundle_id: str) -> str:
 
 
 _BUNDLE_FS_METADATA_OVERHEAD_BYTES = 1 * 1024 * 1024
+_RESERVED_BUNDLE_ROOT_ENTRIES = frozenset({".lease", ".installed.json"})
+
+
+def _resolve_target_dev(target_path: Path) -> int:
+    """Resolve `st_dev` of `target_path` (or its nearest existing non-symlink ancestor)."""
+    cur = Path(os.path.abspath(os.fspath(target_path)))
+    while not os.path.lexists(cur) and cur != cur.parent:
+        cur = cur.parent
+    st = os.lstat(cur)
+    if _stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Unsafe symlink in bundle path ancestry: {cur}")
+    return int(st.st_dev)
+
+
+def _measure_reclaimable_file_bytes(file_path: Path, target_dev: int) -> int:
+    """Conservatively compute bytes actually freed on `target_dev` when `file_path` is unlinked."""
+    try:
+        st = os.lstat(file_path)
+    except OSError:
+        return 0
+    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
+        return 0
+    if int(st.st_dev) != int(target_dev):
+        return 0
+    if int(getattr(st, "st_nlink", 1)) != 1:
+        return 0
+    logical = max(0, int(st.st_size))
+    if hasattr(st, "st_blocks"):
+        return min(logical, max(0, int(st.st_blocks) * 512))
+    return logical
 
 
 def _close_fd_quiet(fd: int) -> None:
@@ -106,8 +137,8 @@ def _measure_stage_allocated_bytes(root: Path) -> int:
     return total
 
 
-def _measure_reclaimable_tree_bytes(root: Path) -> int:
-    """Conservatively measure disk bytes actually freed when an existing bundle directory is removed."""
+def _measure_reclaimable_tree_bytes(root: Path, target_dev: int | None = None) -> int:
+    """Conservatively measure disk bytes freed on `target_dev` when `root` is removed, deduplicating hardlinks."""
     try:
         st_root = os.lstat(root)
     except OSError:
@@ -115,7 +146,12 @@ def _measure_reclaimable_tree_bytes(root: Path) -> int:
     if _stat.S_ISLNK(st_root.st_mode) or not _stat.S_ISDIR(st_root.st_mode):
         return 0
 
-    total = 0
+    eff_dev = int(st_root.st_dev) if target_dev is None else int(target_dev)
+    if int(st_root.st_dev) != eff_dev:
+        return 0
+
+    # Map (st_dev, st_ino) -> (seen_links_in_tree, st_nlink, alloc_bytes)
+    inode_table: dict[tuple[int, int], tuple[int, int, int]] = {}
     stack = [root]
     while stack:
         cur = stack.pop()
@@ -129,16 +165,30 @@ def _measure_reclaimable_tree_bytes(root: Path) -> int:
                     mode = st.st_mode
                     if _stat.S_ISLNK(mode):
                         continue
+                    if int(st.st_dev) != eff_dev:
+                        continue
                     if _stat.S_ISDIR(mode):
                         stack.append(Path(ent.path))
                     elif _stat.S_ISREG(mode):
                         logical = max(0, int(st.st_size))
                         if hasattr(st, "st_blocks"):
-                            total += min(logical, max(0, int(st.st_blocks) * 512))
+                            alloc_bytes = min(logical, max(0, int(st.st_blocks) * 512))
                         else:
-                            total += logical
+                            alloc_bytes = logical
+                        nlink = max(1, int(getattr(st, "st_nlink", 1)))
+                        key = (int(st.st_dev), int(st.st_ino))
+                        prev = inode_table.get(key)
+                        if prev is None:
+                            inode_table[key] = (1, nlink, alloc_bytes)
+                        else:
+                            inode_table[key] = (prev[0] + 1, nlink, alloc_bytes)
         except OSError:
             continue
+
+    total = 0
+    for seen_links, nlink, alloc_bytes in inode_table.values():
+        if seen_links == nlink:
+            total += alloc_bytes
     return total
 
 
@@ -243,7 +293,7 @@ def _acquire_bundle_publish_lock(paths: KBPaths, bundle_id: str):
 
 @contextmanager
 def _prepare_and_lock_stage_lease(staging_dir: Path, bundle_id: str, user: Any = None):
-    """Pre-create an empty regular `.lease` file inside `staging_dir` and hold `LOCK_EX` across atomic publish."""
+    """Exclusively create a fresh regular `.lease` inode (`O_CREAT | O_EXCL | O_NOFOLLOW`) inside `staging_dir` and hold `LOCK_EX`."""
     dir_flags = (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
@@ -253,7 +303,7 @@ def _prepare_and_lock_stage_lease(staging_dir: Path, bundle_id: str, user: Any =
     lease_flags = (
         os.O_RDWR
         | os.O_CREAT
-        | os.O_TRUNC
+        | os.O_EXCL
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_NONBLOCK", 0)
@@ -264,13 +314,19 @@ def _prepare_and_lock_stage_lease(staging_dir: Path, bundle_id: str, user: Any =
     try:
         try:
             lease_fd = os.open(".lease", lease_flags, 0o644, dir_fd=stage_dir_fd)
+        except FileExistsError as exc:
+            raise ValueError(
+                f"Invalid bundle archive: reserved .lease entry pre-existed in staged bundle {bundle_id}"
+            ) from exc
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise ValueError(f"Unsafe symlinked .lease file in staged bundle {bundle_id}") from exc
+            if exc.errno in (errno.ELOOP, errno.EEXIST):
+                raise ValueError(
+                    f"Invalid bundle archive: reserved or symlinked .lease entry in staged bundle {bundle_id}"
+                ) from exc
             raise
         st_lease = os.fstat(lease_fd)
-        if not _stat.S_ISREG(st_lease.st_mode):
-            raise ValueError(f"Unsafe non-regular .lease entry in staged bundle {bundle_id}")
+        if not _stat.S_ISREG(st_lease.st_mode) or int(getattr(st_lease, "st_nlink", 1)) != 1 or int(st_lease.st_size) != 0:
+            raise ValueError(f"Unsafe non-exclusive .lease entry in staged bundle {bundle_id}")
         if user is not None and os.geteuid() == 0 and getattr(user, "uid", 0) > 0:
             try:
                 os.fchown(lease_fd, user.uid, user.gid)
@@ -703,7 +759,7 @@ def install_bundle_archive(
     """Verify, validate, and atomically install one bundle archive under publish lock + verified .lease flock."""
     import shutil
     import tempfile
-    from .cdn_fetch import extract_tar_any, inspect_tar_unpacked_bytes, sha256_file
+    from .cdn_fetch import extract_tar_any, inspect_tar_archive_summary, sha256_file
 
     archive = Path(archive_path)
     if not archive.is_file():
@@ -719,16 +775,24 @@ def install_bundle_archive(
         raise ValueError(f"Bundle SHA-256 mismatch: expected {expected}, got {actual}")
 
     arch_size = archive.stat().st_size
-    actual_archive_unpacked = inspect_tar_unpacked_bytes(archive)
+    actual_archive_unpacked = inspect_tar_archive_summary(
+        archive,
+        forbidden_root_entries=_RESERVED_BUNDLE_ROOT_ENTRIES,
+    )
     manifest_unpacked = _estimate_bundle_unpacked_bytes(safe_id, arch_size, unpacked_size)
     effective_unpacked = max(manifest_unpacked, actual_archive_unpacked) + _BUNDLE_FS_METADATA_OVERHEAD_BYTES
 
     with _acquire_bundle_publish_lock(paths, safe_id):
         bundle_root = paths.bundles_dir
+        target_dev = _resolve_target_dev(bundle_root)
         target = _bundle_path(paths, safe_id)
         with _acquire_existing_bundle_exclusive_lease(target, safe_id, user=paths.user):
-            old_target_reclaim = _measure_reclaimable_tree_bytes(target)
-            reclaim_after_publish = max(0, int(reclaimable_bytes)) + old_target_reclaim
+            old_target_reclaim = _measure_reclaimable_tree_bytes(target, target_dev=target_dev)
+            verified_archive_reclaim = min(
+                max(0, int(reclaimable_bytes)),
+                _measure_reclaimable_file_bytes(archive, target_dev),
+            )
+            reclaim_after_publish = verified_archive_reclaim + old_target_reclaim
 
             # Gate 2 (pre-unpack): archive + old_target + new .stage coexist at peak,
             # while reclaim_after_publish only credits post-publish >= 1 GiB free floor.
@@ -754,6 +818,11 @@ def install_bundle_archive(
             backup: Path | None = None
             try:
                 extract_tar_any(archive, staging)
+                for reserved_name in _RESERVED_BUNDLE_ROOT_ENTRIES:
+                    if os.path.lexists(staging / reserved_name):
+                        raise ValueError(
+                            f"Invalid bundle archive for {safe_id}: reserved installer file {reserved_name!r} is forbidden"
+                        )
                 word_count, _payload = _validate_archive_contents(staging, safe_id)
                 atomic_write_json(
                     staging / ".installed.json",
@@ -765,15 +834,17 @@ def install_bundle_archive(
                     },
                     paths.user,
                 )
+                st_receipt = os.lstat(staging / ".installed.json")
+                if not _stat.S_ISREG(st_receipt.st_mode) or int(getattr(st_receipt, "st_nlink", 1)) != 1:
+                    raise ValueError(f"Unsafe non-exclusive .installed.json receipt in staged bundle {safe_id}")
 
                 with _prepare_and_lock_stage_lease(staging, safe_id, user=paths.user):
-                    # Gate 3 (post-stage, pre-replace): verify >= 1 GiB post-install free floor
-                    # against BOTH live filesystem free bytes (with .stage already allocated)
-                    # AND measured block-aligned .stage footprint before touching old target_dir.
+                    # Gate 3 (post-stage, pre-replace): enforce BOTH >= 256 MiB live peak headroom
+                    # AND >= 1 GiB post-install free floor against live statvfs & block-aligned .stage footprint.
                     actual_stage_bytes = _measure_stage_allocated_bytes(staging)
                     ensure_disk_space(
                         bundle_root,
-                        0,
+                        INSTALL_DISK_MARGIN_BYTES,
                         label=f"bundle {safe_id}",
                         net_install_bytes=0,
                         reclaimable_bytes=reclaim_after_publish,
@@ -781,7 +852,7 @@ def install_bundle_archive(
                     )
                     ensure_disk_space(
                         bundle_root,
-                        0,
+                        actual_stage_bytes + INSTALL_DISK_MARGIN_BYTES,
                         label=f"bundle {safe_id}",
                         available_override=avail_before_stage,
                         net_install_bytes=actual_stage_bytes,
@@ -870,22 +941,24 @@ def download_and_install_bundle(
         expected,
         str(custom_url or "").strip(),
     )
+    target_dev = _resolve_target_dev(paths.bundles_dir)
     existing_target = _bundle_path(paths, bundle_id)
     with _acquire_existing_bundle_exclusive_lease(existing_target, bundle_id, user=paths.user):
-        old_target_reclaim = _measure_reclaimable_tree_bytes(existing_target)
+        old_target_reclaim = _measure_reclaimable_tree_bytes(existing_target, target_dev=target_dev)
     peak_needed = compute_install_space_needed(
         expected_size,
         pre_dl_unpacked_est,
         archive_already_on_disk=already_cached,
         reclaimable_bytes=old_target_reclaim,
     )
-    ensure_disk_space(
+    avail_before_download = ensure_disk_space(
         paths.data_dir,
         peak_needed,
         label=f"bundle {bundle_id}",
         net_install_bytes=pre_dl_unpacked_est,
         reclaimable_bytes=old_target_reclaim,
     )
+    max_download_bytes = max(0, avail_before_download - INSTALL_DISK_MARGIN_BYTES)
     dl_path = fetch_verified_asset(
         asset_id=f"bundle-{bundle_id}",
         filename=filename,
@@ -902,10 +975,15 @@ def download_and_install_bundle(
         skip_default_cdn=bool(entry.get("skipDefaultCdn", False)),
         mirror_prefix=str(state.get("mirrorPrefix") or "").strip(),
         r2_fallback_base=str(manifest.get("r2FallbackBaseUrl") or "").strip(),
+        max_download_bytes=max_download_bytes,
         on_progress=on_progress,
     )
     is_cached = paths.cache_dir in dl_path.parents
-    reclaim_dl_bytes = 0 if is_cached else (dl_path.stat().st_size if dl_path.is_file() else 0)
+    reclaim_dl_bytes = (
+        0
+        if is_cached
+        else _measure_reclaimable_file_bytes(dl_path, _resolve_target_dev(paths.bundles_dir))
+    )
     try:
         return install_bundle_archive(
             dl_path,

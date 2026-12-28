@@ -29,13 +29,16 @@ if str(REPO_ROOT / "scripts" / "build-librime") not in sys.path:
 from keyboard_buddy.bundles import (  # noqa: E402
     BundleInUseError,
     _acquire_existing_bundle_exclusive_lease,
+    _measure_reclaimable_file_bytes,
+    _measure_reclaimable_tree_bytes,
+    _prepare_and_lock_stage_lease,
     download_and_install_bundle,
     install_bundle_archive,
     is_voice_offline_bundle_ready,
     load_bundles_manifest,
     remove_bundle,
 )
-from keyboard_buddy.cdn_fetch import sha256_file  # noqa: E402
+from keyboard_buddy.cdn_fetch import fetch_verified_asset, sha256_file  # noqa: E402
 from keyboard_buddy.paths import (  # noqa: E402
     INSTALL_DISK_MARGIN_BYTES,
     KBPaths,
@@ -506,10 +509,11 @@ class AbiStorageAndLeaseTests(unittest.TestCase):
                     return free_state[0]
 
             def _fake_custom_fetch(**_kwargs):
+                import shutil as _sh
                 dl_tmp = paths.data_dir / ".dl-custom-512m.tar.gz"
                 dl_tmp.parent.mkdir(parents=True, exist_ok=True)
                 dl_tmp.unlink(missing_ok=True)
-                os.link(custom_tgz, dl_tmp)
+                _sh.copyfile(custom_tgz, dl_tmp)
                 free_state[0] -= dl_sz
                 return dl_tmp
 
@@ -689,9 +693,14 @@ class AbiStorageAndLeaseTests(unittest.TestCase):
                 ("short-magic-only", b"Rime::Grammar/1.0\x00"),
                 ("unterminated-format", b"Rime::Grammar/1.0" + (b"X" * 15) + struct.pack("<IIi", 0, 256, 4) + (b"\x00" * 1024)),
                 ("wrong-magic-version", struct.pack("<32sIIi", b"Rime::Grammar/2.0", 0, 256, 4) + (b"\x00" * 1024)),
-                ("zero-array-units", struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0, 0, 4) + (b"\x00" * 64)),
-                ("overlapping-offset-2", struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0, 16, 2) + (b"\x00" * 128)),
-                ("negative-offset", struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0, 16, -8) + (b"\x00" * 128)),
+                ("zero-array-units", struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0, 0, 4) + (b"\x00" * 2048)),
+                ("darts-non-block-1-unit", struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0, 1, 4) + (b"\x00" * 2048)),
+                ("darts-non-block-255-units", struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0, 255, 4) + (b"\x00" * 2048)),
+                ("darts-non-block-257-units", struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0, 257, 4) + (b"\x00" * 2048)),
+                ("darts-non-block-511-units", struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0, 511, 4) + (b"\x00" * 4096)),
+                ("overlapping-offset-2", struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0, 256, 2) + (b"\x00" * 2048)),
+                ("unaligned-offset-6", struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0, 256, 6) + (b"\x00" * 2048)),
+                ("negative-offset", struct.pack("<32sIIi", b"Rime::Grammar/1.0", 0, 256, -8) + (b"\x00" * 2048)),
                 ("truncated-by-1-byte", valid_full[:-1]),
             ]
             for label, bad_bytes in invalid_payloads:
@@ -722,6 +731,300 @@ class AbiStorageAndLeaseTests(unittest.TestCase):
             flypy_custom_with_gram = (paths.rime_user_dir / "double_pinyin_flypy.custom.yaml").read_text(encoding="utf-8")
             self.assertNotIn('grammar/language: ""', flypy_custom_with_gram)
             self.assertEqual((repo_wx_dir / "wanxiang.schema.yaml").read_bytes(), repo_schema_before)
+
+    def test_reclaimable_bytes_hardlink_dedup_external_link_and_cross_dev_sparse_archive(self) -> None:
+        """[Astra R2 P1-1] Deduplicate internal hardlinks, zero-credit external hardlinks, and reject cross-dev/sparse reclaim."""
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            paths = KBPaths.resolve(troot / "kb-hardlink")
+            bdir = paths.bundles_dir / "voice-zh-offline"
+            bdir.mkdir(parents=True, exist_ok=True)
+            target_dev = os.lstat(bdir).st_dev
+
+            # 1) Create a real 2 MiB allocated file and 2 extra internal hardlinks (st_nlink == 3, seen == 3).
+            payload_2m = b"\x5a" * (2 * 1024 * 1024)
+            f_a = bdir / "weights_a.bin"
+            f_b = bdir / "weights_b.bin"
+            f_c = bdir / "weights_c.bin"
+            f_a.write_bytes(payload_2m)
+            single_reclaim = _measure_reclaimable_tree_bytes(bdir, target_dev=target_dev)
+            self.assertGreaterEqual(single_reclaim, 2 * 1024 * 1024)
+
+            os.link(f_a, f_b)
+            os.link(f_a, f_c)
+            self.assertEqual(os.lstat(f_a).st_nlink, 3)
+            # Must credit the inode AT MOST ONCE, never 3x!
+            dedup_reclaim = _measure_reclaimable_tree_bytes(bdir, target_dev=target_dev)
+            self.assertEqual(dedup_reclaim, single_reclaim)
+
+            # 2) Add an EXTERNAL hardlink outside bdir (st_nlink == 4, seen == 3 < 4) -> deleting bdir frees 0 blocks!
+            ext_link = troot / "external_pin.bin"
+            os.link(f_a, ext_link)
+            self.assertEqual(os.lstat(f_a).st_nlink, 4)
+            self.assertEqual(_measure_reclaimable_tree_bytes(bdir, target_dev=target_dev), 0)
+
+            # 3) Different st_dev -> 0 reclaimable bytes for both directory trees and temp archive files!
+            self.assertEqual(_measure_reclaimable_tree_bytes(bdir, target_dev=target_dev + 999999), 0)
+            ext_link.unlink()
+            self.assertEqual(os.lstat(f_a).st_nlink, 3)
+
+            real_arc = troot / "temp-dl.tar"
+            arc_sha, unp = _build_voice_bundle_tar(real_arc, marker=b"REAL_DL")
+            self.assertGreater(_measure_reclaimable_file_bytes(real_arc, target_dev), 0)
+            self.assertEqual(_measure_reclaimable_file_bytes(real_arc, target_dev + 999999), 0)
+
+            # Multi-hardlinked temp archive -> unlinking frees 0 blocks!
+            arc_pin = troot / "temp-dl-pin.tar"
+            os.link(real_arc, arc_pin)
+            self.assertEqual(_measure_reclaimable_file_bytes(real_arc, target_dev), 0)
+            arc_pin.unlink()
+
+            # Sparse temp archive (400 MiB logical st_size, ~12 KiB allocated blocks) -> must NOT credit 400 MiB!
+            sparse_arc = troot / "sparse-400m.tar"
+            with tarfile.open(sparse_arc, "w") as tf:
+                for rel, body in (
+                    ("libonnxruntime.so", b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56),
+                    ("firered_stream_vad.aicv", b"AICV"),
+                    ("lexicon.aicl", b"AICL"),
+                    ("bert_mlm.aicb", b"AICB"),
+                    ("firered_punc.aicb", b"AICB"),
+                    ("paraformer/model.int8.ort", b"ORT"),
+                    ("paraformer/tokens.txt", b"<blk> 0\n"),
+                ):
+                    ti = tarfile.TarInfo(name=rel)
+                    ti.size = len(body)
+                    ti.mode = 0o755 if rel.endswith(".so") else 0o644
+                    tf.addfile(ti, io.BytesIO(body))
+            os.truncate(sparse_arc, 400 * 1024 * 1024)
+            sparse_sha = sha256_file(sparse_arc)
+            sparse_reclaim = _measure_reclaimable_file_bytes(sparse_arc, target_dev)
+            self.assertLess(sparse_reclaim, 1 * 1024 * 1024, "Sparse hole bytes must NEVER count as reclaimable")
+
+            # Passing bogus reclaimable_bytes=400 MiB on sparse_arc when only 1150 MiB is free for a 466 MiB manifest
+            # unpack MUST fail closed with ENOSPC (1150 - 467 + 0.01 = 683 MiB < 1024 MiB)!
+            shutil_rm_bdir = paths.bundles_dir / "voice-zh-offline"
+            for child in list(shutil_rm_bdir.iterdir()):
+                child.unlink()
+            shutil_rm_bdir.rmdir()
+
+            class Stat1150MiB:
+                f_bavail = 1150 * 1024 * 1024
+                f_frsize = 1
+
+            with patch("os.statvfs", return_value=Stat1150MiB()):
+                with self.assertRaises(OSError) as ctx_sp:
+                    install_bundle_archive(
+                        sparse_arc,
+                        paths,
+                        bundle_id="voice-zh-offline",
+                        expected_sha256=sparse_sha,
+                        version="2026.05.4",
+                        unpacked_size=466 * 1024 * 1024,
+                        reclaimable_bytes=400 * 1024 * 1024,
+                    )
+                self.assertEqual(ctx_sp.exception.errno, errno.ENOSPC)
+
+    def test_gate3_live_256mib_peak_headroom_and_streaming_download_cap_cleans_part(self) -> None:
+        """[Astra R2 P1-2] Gate 3 enforces >= 256 MiB live peak margin; streaming download cap aborts & cleans .part."""
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            paths = KBPaths.resolve(troot / "kb-gate3-stream")
+
+            # Part A: Gate 3 live < 256 MiB peak check EVEN WHEN post-install free >= 1 GiB!
+            # Create an existing installed bundle with a real 16 MiB allocated payload, and set
+            # min_post_install_free_bytes=200 MiB while live free space at Gate 3 drops to 210 MiB (< 256 MiB margin,
+            # even though 210 + 16 = 226 >= 200 MiB post-install floor!).
+            arc_v1 = troot / "v1.tar"
+            sha_v1, unp_v1 = _build_voice_bundle_tar(arc_v1, marker=b"V1_KEEP", extra_payload_bytes=4 * 1024 * 1024)
+            arc_v2 = troot / "v2.tar"
+            sha_v2, unp_v2 = _build_voice_bundle_tar(arc_v2, marker=b"V2_BLOCK")
+
+            class GenerousStatVfs:
+                f_bavail = (8 * 1024 * 1024 * 1024) // 4096
+                f_frsize = 4096
+
+            with patch("os.statvfs", return_value=GenerousStatVfs()):
+                install_bundle_archive(
+                    arc_v1,
+                    paths,
+                    bundle_id="voice-zh-offline",
+                    expected_sha256=sha_v1,
+                    version="v1",
+                    unpacked_size=unp_v1,
+                )
+            bdir = paths.bundles_dir / "voice-zh-offline"
+            snap_v1 = _snapshot_tree_digests(bdir)
+
+            live_free = [1600 * 1024 * 1024]
+
+            class PeakDropStatVfs:
+                f_frsize = 1
+
+                @property
+                def f_bavail(self) -> int:
+                    return live_free[0]
+
+            from keyboard_buddy import cdn_fetch as _cdn_mod
+            real_extract = _cdn_mod.extract_tar_any
+
+            def _extract_drop_below_256m(arc_p: Path, dst_p: Path) -> None:
+                real_extract(arc_p, dst_p)
+                # Drop live free space to 200 MiB (< 256 MiB peak margin), while post-install floor is set to 100 MiB!
+                live_free[0] = 200 * 1024 * 1024
+
+            with (
+                patch("os.statvfs", side_effect=lambda _p: PeakDropStatVfs()),
+                patch("keyboard_buddy.cdn_fetch.extract_tar_any", side_effect=_extract_drop_below_256m),
+            ):
+                with self.assertRaises(OSError) as ctx_peak:
+                    install_bundle_archive(
+                        arc_v2,
+                        paths,
+                        bundle_id="voice-zh-offline",
+                        expected_sha256=sha_v2,
+                        version="v2",
+                        unpacked_size=unp_v2,
+                        min_post_install_free_bytes=100 * 1024 * 1024,
+                    )
+                self.assertEqual(ctx_peak.exception.errno, errno.ENOSPC)
+            self.assertEqual(_snapshot_tree_digests(bdir), snap_v1)
+
+            # Part B: Streaming download without Content-Length exceeding max_download_bytes (avail - 256 MiB)
+            # must abort mid-stream BEFORE exhausting disk, raise ENOSPC, and leave ZERO .part residue!
+            work_dl = troot / "dl-work"
+            work_dl.mkdir(parents=True, exist_ok=True)
+            # Simulate 260 MiB free -> max_download_bytes = 260 MiB - 256 MiB = 4 MiB!
+            class Stat260MiB:
+                f_bavail = 260 * 1024 * 1024
+                f_frsize = 1
+
+            chunks_emitted = [0]
+
+            class _InfiniteChunkStream:
+                status = 200
+                headers: dict[str, str] = {}
+
+                def getcode(self) -> int:
+                    return 200
+
+                def read(self, n: int = 131072) -> bytes:
+                    if chunks_emitted[0] >= 200:  # up to 25 MiB if uncapped
+                        return b""
+                    chunks_emitted[0] += 1
+                    return b"A" * min(n, 131072)
+
+                def __enter__(self) -> "_InfiniteChunkStream":
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    pass
+
+            # Pre-plant a stale .part file to verify it is also purged cleanly on ENOSPC abort!
+            stale_part_probe = work_dl / f".dl-bundle-test-{os.getpid()}-voice.tar.zst.part"
+            stale_part_probe.write_bytes(b"stale-partial-bytes")
+
+            with (
+                patch("os.statvfs", return_value=Stat260MiB()),
+                patch("urllib.request.urlopen", return_value=_InfiniteChunkStream()),
+            ):
+                with self.assertRaises(OSError) as ctx_stream:
+                    fetch_verified_asset(
+                        asset_id="bundle-test",
+                        filename="voice.tar.zst",
+                        expected_sha256="a" * 64,
+                        expected_size=1024 * 1024,
+                        work_dir=work_dl,
+                        custom_url="https://mirror.example.com/huge-unbounded.tar.zst",
+                    )
+                self.assertEqual(ctx_stream.exception.errno, errno.ENOSPC)
+
+            # 4 MiB = 32 chunks of 128 KiB -> stream MUST abort at chunk 33 (<< 200 chunks)!
+            self.assertLessEqual(chunks_emitted[0], 35, "Stream must abort immediately once budget is exceeded")
+            leftover_dl_files = [p.name for p in work_dl.iterdir()]
+            self.assertEqual(leftover_dl_files, [], f"All .part and temp files must be deleted on ENOSPC: {leftover_dl_files}")
+
+    def test_archive_reserved_lease_or_hardlink_rejected_without_truncating_payload(self) -> None:
+        """[Astra R2 P1-3] Reject pre-packaged .lease/.installed.json and enforce O_CREAT|O_EXCL without O_TRUNC."""
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            paths = KBPaths.resolve(troot / "kb-reserved-lease")
+
+            class GenerousStatVfs:
+                f_bavail = (8 * 1024 * 1024 * 1024) // 4096
+                f_frsize = 4096
+
+            # 1) Build a malicious tar where `.lease` is hard-linked (`LNKTYPE`) to `paraformer/model.int8.ort`!
+            evil_tar = troot / "evil-hardlink-lease.tar"
+            elf64_stub = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56
+            precious_ort = b"ORT_PRECIOUS_MODEL_BYTES_" * 64
+            with tarfile.open(evil_tar, "w") as tf:
+                for rel, body in (
+                    ("libonnxruntime.so", elf64_stub),
+                    ("firered_stream_vad.aicv", b"AICV"),
+                    ("lexicon.aicl", b"AICL"),
+                    ("bert_mlm.aicb", b"AICB"),
+                    ("firered_punc.aicb", b"AICB"),
+                    ("paraformer/model.int8.ort", precious_ort),
+                    ("paraformer/tokens.txt", b"<blk> 0\n"),
+                ):
+                    ti = tarfile.TarInfo(name=rel)
+                    ti.size = len(body)
+                    ti.mode = 0o755 if rel.endswith(".so") else 0o644
+                    tf.addfile(ti, io.BytesIO(body))
+                hl = tarfile.TarInfo(name=".lease")
+                hl.type = tarfile.LNKTYPE
+                hl.linkname = "paraformer/model.int8.ort"
+                tf.addfile(hl)
+            evil_sha = sha256_file(evil_tar)
+
+            with patch("os.statvfs", return_value=GenerousStatVfs()):
+                with self.assertRaises(ValueError) as ctx_evil:
+                    install_bundle_archive(
+                        evil_tar,
+                        paths,
+                        bundle_id="voice-zh-offline",
+                        expected_sha256=evil_sha,
+                        version="evil-1",
+                    )
+                self.assertIn("reserved", str(ctx_evil.exception).lower())
+
+            # Also reject pre-packaged `.installed.json`
+            evil_rcpt_tar = troot / "evil-receipt.tar"
+            with tarfile.open(evil_rcpt_tar, "w") as tf:
+                ti = tarfile.TarInfo(name="./.installed.json")
+                raw_j = b'{"version":"spoof"}'
+                ti.size = len(raw_j)
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(raw_j))
+            evil_rcpt_sha = sha256_file(evil_rcpt_tar)
+            with patch("os.statvfs", return_value=GenerousStatVfs()):
+                with self.assertRaises(ValueError) as ctx_rcpt:
+                    install_bundle_archive(
+                        evil_rcpt_tar,
+                        paths,
+                        bundle_id="swipe-en-lexicon",
+                        expected_sha256=evil_rcpt_sha,
+                        version="evil-2",
+                    )
+                self.assertIn("reserved", str(ctx_rcpt.exception).lower())
+
+            # 2) Direct unit proof on `_prepare_and_lock_stage_lease`: if `.lease` exists and shares an inode
+            #    with `model.int8.ort`, `O_CREAT | O_EXCL` MUST fail with ValueError WITHOUT truncating `model.int8.ort`!
+            stage_sim = troot / "stage-sim"
+            stage_sim.mkdir(parents=True, exist_ok=True)
+            model_fp = stage_sim / "model.int8.ort"
+            model_fp.write_bytes(precious_ort)
+            os.link(model_fp, stage_sim / ".lease")
+            self.assertEqual(os.lstat(model_fp).st_nlink, 2)
+
+            with self.assertRaises(ValueError):
+                with _prepare_and_lock_stage_lease(stage_sim, "voice-zh-offline"):
+                    self.fail("O_CREAT | O_EXCL must reject pre-existing .lease")
+            self.assertEqual(
+                model_fp.read_bytes(),
+                precious_ort,
+                "Pre-existing hardlinked payload MUST NEVER be truncated to 0 bytes!",
+            )
 
     def test_librime_runtime_archive_glibc_le_228_and_manifest_consistency(self) -> None:
         manifest = json.loads((REPO_ROOT / "config" / "runtime-manifest.json").read_text(encoding="utf-8"))

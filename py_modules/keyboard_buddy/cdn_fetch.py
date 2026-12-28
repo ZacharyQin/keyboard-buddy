@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 from .paths import create_ssl_context
 
 JSDELIVR_MAX_SINGLE_FILE_BYTES = 19 * 1024 * 1024  # 19 MiB safe ceiling under jsDelivr 20 MB cap
+HARD_MAX_ARCHIVE_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB hard ceiling for single archive stream
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 GITHUB_REPO_SLUG = "ZacharyQin/keyboard-buddy"
@@ -73,9 +74,11 @@ def stream_from_local_sim_cdn(
     expected_sha256: str = "",
     progress_offset: int = 0,
     grand_total: int = 0,
+    max_download_bytes: int | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> str:
     """Stream an isolated local mirror archive with optional realistic bandwidth pacing and inline SHA-256."""
+    import errno
     import hashlib
     import json
     import time
@@ -98,6 +101,14 @@ def stream_from_local_sim_cdn(
             pass
 
     file_total = src_file.stat().st_size
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    part_file = dest_file.with_name(f"{dest_file.name}.part")
+    if max_download_bytes is not None and file_total > max_download_bytes:
+        part_file.unlink(missing_ok=True)
+        raise OSError(
+            errno.ENOSPC,
+            f"Local archive size ({file_total} B) exceeds safe disk download budget ({max_download_bytes} B)",
+        )
     report_total = grand_total if grand_total > 0 else file_total
     chunk_sz = max(1, min(256 * 1024, max(1, file_total // 12)))
 
@@ -105,8 +116,6 @@ def stream_from_local_sim_cdn(
     bw_sec = (file_total / (eff_bw * 1024.0 * 1024.0)) if eff_bw > 0 else 0.0
     target_sec = max(min_dur if (eff_bw > 0 or min_dur > 0) else 0.0, bw_sec)
 
-    dest_file.parent.mkdir(parents=True, exist_ok=True)
-    part_file = dest_file.with_name(f"{dest_file.name}.part")
     h = hashlib.sha256()
     downloaded = 0
     t0 = time.monotonic()
@@ -117,6 +126,11 @@ def stream_from_local_sim_cdn(
                 buf = in_fh.read(chunk_sz)
                 if not buf:
                     break
+                if max_download_bytes is not None and (downloaded + len(buf)) > max_download_bytes:
+                    raise OSError(
+                        errno.ENOSPC,
+                        f"Streaming download exceeded safe disk budget ({max_download_bytes} B)",
+                    )
                 out_fh.write(buf)
                 h.update(buf)
                 downloaded += len(buf)
@@ -279,8 +293,40 @@ def _extract_stream_or_file_tar(tf: Any, dest: Path) -> None:
 
 
 
-def inspect_tar_unpacked_bytes(archive_path: Path) -> int:
-    """Inspect actual uncompressed payload byte sum from a .tar/.tar.gz/.tar.xz/.tar.bz2/.tar.zst archive."""
+def _check_tar_member_forbidden_roots(member: Any, forbidden_roots: frozenset[str] | set[str]) -> None:
+    raw_name = str(getattr(member, "name", "") or "").replace("\\", "/")
+    parts = [seg for seg in raw_name.split("/") if seg and seg != "."]
+    if parts and parts[0] in forbidden_roots:
+        raise ValueError(
+            f"Invalid bundle archive: reserved installer metadata entry {member.name!r} is forbidden"
+        )
+    if (member.issym() or member.islnk()) and getattr(member, "linkname", ""):
+        raw_link = str(member.linkname).replace("\\", "/")
+        if member.issym() and len(parts) > 1:
+            combined = "/".join(parts[:-1]) + "/" + raw_link
+        else:
+            combined = raw_link
+        norm_segments: list[str] = []
+        for seg in combined.split("/"):
+            if not seg or seg == ".":
+                continue
+            if seg == "..":
+                if norm_segments:
+                    norm_segments.pop()
+            else:
+                norm_segments.append(seg)
+        if norm_segments and norm_segments[0] in forbidden_roots:
+            raise ValueError(
+                f"Invalid bundle archive: link {member.name!r} -> {member.linkname!r} targets reserved metadata"
+            )
+
+
+def inspect_tar_archive_summary(
+    archive_path: Path,
+    *,
+    forbidden_root_entries: frozenset[str] | set[str] | None = None,
+) -> int:
+    """Inspect actual uncompressed payload byte sum and reject forbidden top-level reserved entries."""
     import shutil
     import subprocess
     import tarfile
@@ -290,7 +336,15 @@ def inspect_tar_unpacked_bytes(archive_path: Path) -> int:
     with archive_path.open("rb") as fh:
         magic = fh.read(6)
 
-    total = 0
+    def _accumulate(tf: Any) -> int:
+        subtotal = 0
+        for m in tf:
+            if forbidden_root_entries:
+                _check_tar_member_forbidden_roots(m, forbidden_root_entries)
+            if m.isfile():
+                subtotal += max(0, int(m.size))
+        return subtotal
+
     if magic[:4] == bytes.fromhex("28b52ffd"):
         try:
             from compression import zstd as stdlib_zstd  # type: ignore[import-not-found]
@@ -299,10 +353,7 @@ def inspect_tar_unpacked_bytes(archive_path: Path) -> int:
         if stdlib_zstd is not None:
             with stdlib_zstd.open(archive_path, "rb") as zfh:
                 with tarfile.open(fileobj=zfh, mode="r|") as tf:
-                    for m in tf:
-                        if m.isfile():
-                            total += max(0, int(m.size))
-            return total
+                    return _accumulate(tf)
         zstd_bin = shutil.which("zstd")
         if not zstd_bin:
             raise RuntimeError("zstd decompression requires Python 3.14+ compression.zstd or zstd CLI")
@@ -313,25 +364,30 @@ def inspect_tar_unpacked_bytes(archive_path: Path) -> int:
         )
         assert proc.stdout is not None
         try:
+            total = 0
             with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
-                for m in tf:
-                    if m.isfile():
-                        total += max(0, int(m.size))
+                total = _accumulate(tf)
             rc = proc.wait(timeout=30)
             if rc != 0:
                 stderr_b = proc.stderr.read() if proc.stderr else b""
                 raise ValueError(f"zstd header scan failed (rc={rc}): {stderr_b.decode('utf-8', 'ignore').strip()}")
+            return total
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-        return total
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
 
     with tarfile.open(archive_path, mode="r:*") as tf:
-        for m in tf:
-            if m.isfile():
-                total += max(0, int(m.size))
-    return total
+        return _accumulate(tf)
+
+
+def inspect_tar_unpacked_bytes(archive_path: Path) -> int:
+    """Inspect actual uncompressed payload byte sum from a .tar/.tar.gz/.tar.xz/.tar.bz2/.tar.zst archive."""
+    return inspect_tar_archive_summary(archive_path)
 
 
 def extract_tar_any(archive_path: Path, dest: Path) -> None:
@@ -392,9 +448,11 @@ def _download_single_with_fallback(
     timeout_sec: int = 90,
     progress_offset: int = 0,
     grand_total: int = 0,
+    max_download_bytes: int | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> str:
-    """Download one file across ordered candidate URLs with HTTP Range .part resume and SHA-256 check."""
+    """Download one file across ordered candidate URLs with HTTP Range .part resume, disk cap, and SHA-256 check."""
+    import errno
     import urllib.error
     import urllib.parse
     import urllib.request
@@ -410,6 +468,9 @@ def _download_single_with_fallback(
         try:
             parsed_scheme = urllib.parse.urlsplit(url).scheme.lower()
             existing = part_file.stat().st_size if (part_file.is_file() and parsed_scheme in ("http", "https")) else 0
+            if max_download_bytes is not None and existing > max_download_bytes:
+                part_file.unlink(missing_ok=True)
+                existing = 0
             headers = {"User-Agent": "KeyboardBuddy/0.1"}
             if existing > 0 and (expected_size <= 0 or existing < expected_size):
                 headers["Range"] = f"bytes={existing}-"
@@ -425,6 +486,13 @@ def _download_single_with_fallback(
                     existing = 0
                 cl_raw = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
                 content_len = int(cl_raw) if (cl_raw and str(cl_raw).isdigit()) else 0
+                if max_download_bytes is not None and content_len > 0 and (existing + content_len) > max_download_bytes:
+                    part_file.unlink(missing_ok=True)
+                    raise OSError(
+                        errno.ENOSPC,
+                        f"下载体积超出可用磁盘安全预算（{src_name} 响应大小 {(existing + content_len) / (1024 * 1024):.1f} MiB > 上限 {max_download_bytes / (1024 * 1024):.1f} MiB） / "
+                        f"Download Content-Length ({existing + content_len} B) exceeds safe disk budget ({max_download_bytes} B)",
+                    )
                 file_total = (existing + content_len) if content_len > 0 else expected_size
                 report_total = grand_total if grand_total > 0 else file_total
 
@@ -437,6 +505,12 @@ def _download_single_with_fallback(
                         buf = resp.read(128 * 1024)
                         if not buf:
                             break
+                        if max_download_bytes is not None and (downloaded + len(buf)) > max_download_bytes:
+                            raise OSError(
+                                errno.ENOSPC,
+                                f"流式下载体积超出可用磁盘安全预算（已接收 {(downloaded + len(buf)) / (1024 * 1024):.1f} MiB > 上限 {max_download_bytes / (1024 * 1024):.1f} MiB） / "
+                                f"Streaming download ({downloaded + len(buf)} B) exceeded safe disk budget ({max_download_bytes} B)",
+                            )
                         out.write(buf)
                         downloaded += len(buf)
                         if on_progress:
@@ -446,22 +520,20 @@ def _download_single_with_fallback(
             if expected_sha256:
                 actual = sha256_file(part_file).lower()
                 if actual != expected_sha256.lower():
-                    try:
-                        part_file.unlink()
-                    except OSError:
-                        pass
+                    part_file.unlink(missing_ok=True)
                     raise ValueError(f"SHA-256 mismatch from {src_name}: expected {expected_sha256}, got {actual}")
 
             part_file.replace(dest_file)
             return src_name
         except Exception as exc:
+            if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                part_file.unlink(missing_ok=True)
+                raise
             if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500:
-                try:
-                    part_file.unlink()
-                except OSError:
-                    pass
+                part_file.unlink(missing_ok=True)
             errors.append(f"{src_name}: {exc}")
 
+    part_file.unlink(missing_ok=True)
     if len(candidates) == 1 and any("SHA-256 mismatch" in msg for msg in errors):
         raise ValueError(errors[0])
     raise RuntimeError("所有内置 CDN 与备用下载源均未能完成下载（" + "；".join(errors[:3]) + "）")
@@ -508,11 +580,14 @@ def fetch_verified_asset(
     skip_default_cdn: bool = False,
     mirror_prefix: str = "",
     r2_fallback_base: str = "",
+    max_download_bytes: int | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> Path:
     """Download an archive (via <=19 MiB chunks or single file) across the multi-CDN chain and verify SHA-256."""
+    import errno
     import hashlib
     import shutil
+    from .paths import INSTALL_DISK_MARGIN_BYTES, ensure_disk_space
 
     expected = str(expected_sha256 or "").strip().lower()
     if not _SHA256_RE.fullmatch(expected):
@@ -527,7 +602,19 @@ def fetch_verified_asset(
             on_progress(sz, sz)
         return cached
 
+    if max_download_bytes is None:
+        avail_now = ensure_disk_space(
+            work_dir,
+            INSTALL_DISK_MARGIN_BYTES,
+            label=f"download {asset_id}",
+            min_post_install_free_bytes=0,
+        )
+        eff_max_dl = min(HARD_MAX_ARCHIVE_DOWNLOAD_BYTES, max(0, avail_now - INSTALL_DISK_MARGIN_BYTES))
+    else:
+        eff_max_dl = min(HARD_MAX_ARCHIVE_DOWNLOAD_BYTES, max(0, int(max_download_bytes)))
+
     dest_archive = work_dir / f".dl-{asset_id}-{os.getpid()}-{filename or 'archive.tar'}"
+    dest_part = dest_archive.with_name(f"{dest_archive.name}.part")
 
     local_sim_cdn = resolve_local_sim_cdn_dir(work_dir) if not str(custom_url or "").strip() else None
     if local_sim_cdn is not None and filename:
@@ -538,6 +625,7 @@ def fetch_verified_asset(
                 dest_archive,
                 expected_sha256=expected,
                 grand_total=expected_size,
+                max_download_bytes=eff_max_dl,
                 on_progress=on_progress,
             )
             return dest_archive
@@ -555,8 +643,11 @@ def fetch_verified_asset(
                 csha = str(cmeta["sha256"]).strip().lower()
                 csize = int(cmeta.get("size") or 0)
                 cpath = chunk_root / f"{idx:04d}-{Path(cfname).name}"
+                rem_budget = max(0, eff_max_dl - completed_bytes)
                 if cpath.is_file() and sha256_file(cpath).lower() == csha:
                     actual_csize = cpath.stat().st_size
+                    if actual_csize > rem_budget:
+                        raise OSError(errno.ENOSPC, f"Cached chunk size exceeds remaining disk budget ({rem_budget} B)")
                     completed_bytes += actual_csize
                     if on_progress:
                         on_progress(completed_bytes, max(grand_total, completed_bytes))
@@ -571,6 +662,7 @@ def fetch_verified_asset(
                         expected_sha256=csha,
                         progress_offset=completed_bytes,
                         grand_total=grand_total,
+                        max_download_bytes=rem_budget,
                         on_progress=on_progress,
                     )
                 else:
@@ -590,6 +682,7 @@ def fetch_verified_asset(
                         timeout_sec=90,
                         progress_offset=completed_bytes,
                         grand_total=grand_total,
+                        max_download_bytes=rem_budget,
                         on_progress=on_progress,
                     )
                 completed_bytes += cpath.stat().st_size
@@ -610,8 +703,11 @@ def fetch_verified_asset(
                 raise ValueError(f"Assembled archive SHA-256 mismatch for {asset_id}")
             shutil.rmtree(chunk_root, ignore_errors=True)
             return dest_archive
-        except Exception:
+        except Exception as exc:
             dest_archive.unlink(missing_ok=True)
+            if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                shutil.rmtree(chunk_root, ignore_errors=True)
+                raise
             if not filename:
                 raise
 
@@ -628,12 +724,18 @@ def fetch_verified_asset(
         r2_fallback_base=r2_fallback_base,
     )
     timeout_sec = 300 if expected_size > 50 * 1024 * 1024 else 90
-    _download_single_with_fallback(
-        cands,
-        dest_archive,
-        expected_sha256=expected,
-        expected_size=expected_size,
-        timeout_sec=timeout_sec,
-        on_progress=on_progress,
-    )
+    try:
+        _download_single_with_fallback(
+            cands,
+            dest_archive,
+            expected_sha256=expected,
+            expected_size=expected_size,
+            timeout_sec=timeout_sec,
+            max_download_bytes=eff_max_dl,
+            on_progress=on_progress,
+        )
+    except Exception:
+        dest_archive.unlink(missing_ok=True)
+        dest_part.unlink(missing_ok=True)
+        raise
     return dest_archive

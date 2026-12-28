@@ -310,10 +310,11 @@ _OCTAGRAM_FORMAT_MAGIC = b"Rime::Grammar/1.0"
 _OCTAGRAM_HEADER_BYTES = 44
 _OCTAGRAM_OFFSET_PTR_POS = 40
 _OCTAGRAM_DARTS_UNIT_BYTES = 4
+_OCTAGRAM_DARTS_BLOCK_UNITS = 256
 
 
 def _is_valid_gram_model_file(path: Path) -> bool:
-    """Return True iff `path` is a non-symlink regular Octagram `Rime::Grammar/1.0` binary with valid header & bounds."""
+    """Return True iff `path` is a non-symlink regular Octagram `Rime::Grammar/1.0` binary with valid Darts 256-unit blocks."""
     import stat as _stat
     import struct
 
@@ -333,7 +334,8 @@ def _is_valid_gram_model_file(path: Path) -> bool:
         if not _stat.S_ISREG(st.st_mode):
             return False
         file_size = int(st.st_size)
-        if file_size < _OCTAGRAM_HEADER_BYTES + _OCTAGRAM_DARTS_UNIT_BYTES:
+        min_valid_bytes = _OCTAGRAM_HEADER_BYTES + (_OCTAGRAM_DARTS_BLOCK_UNITS * _OCTAGRAM_DARTS_UNIT_BYTES)
+        if file_size < min_valid_bytes:
             return False
 
         buf = bytearray()
@@ -356,7 +358,11 @@ def _is_valid_gram_model_file(path: Path) -> bool:
         return False
 
     _db_checksum, double_array_size, double_array_rel_offset = struct.unpack("<IIi", bytes(buf[32:44]))
-    if double_array_size <= 0 or double_array_rel_offset <= 0:
+    if (
+        double_array_size < _OCTAGRAM_DARTS_BLOCK_UNITS
+        or (double_array_size % _OCTAGRAM_DARTS_BLOCK_UNITS) != 0
+        or double_array_rel_offset <= 0
+    ):
         return False
     array_file_offset = _OCTAGRAM_OFFSET_PTR_POS + double_array_rel_offset
     if array_file_offset < _OCTAGRAM_HEADER_BYTES or (array_file_offset % _OCTAGRAM_DARTS_UNIT_BYTES) != 0:

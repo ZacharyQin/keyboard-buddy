@@ -1227,7 +1227,7 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                     m_copy["bundles"]["voice-zh-offline"]["sha256"] = arc_sha
                     (plugin_copy / "config/bundles-manifest.json").write_text(json.dumps(m_copy), encoding="utf-8")
 
-                    free_bytes_state = [1500 * 1024 * 1024]  # 1500 MiB before download (~1033.7 MiB >= 1 GiB post-install)
+                    free_bytes_state = [1900 * 1024 * 1024]  # 1900 MiB before sparse download (leaves ~1532.5 MiB with 0 sparse reclaim)
 
                     class DynamicStatVfs:
                         f_frsize = 1
