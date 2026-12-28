@@ -87,8 +87,10 @@ export interface KbRpcService {
   readonly ibusCommitText: (
     text: string,
   ) => Effect.Effect<{ ok: boolean; delivery?: "committed" | "not_executed" | "unknown_after_send"; error?: string }, KbRpcError>;
-  readonly ibusClearComposition: () => Effect.Effect<
-    { ok: boolean; delivery?: "committed" | "not_executed" | "unknown_after_send"; error?: string },
+  readonly ibusClearComposition: (
+    expectedToken?: string,
+  ) => Effect.Effect<
+    { ok: boolean; delivery?: "committed" | "not_executed" | "unknown_after_send"; skippedSuperseded?: boolean; error?: string },
     KbRpcError
   >;
   readonly setAppearanceConfig: (patch: Partial<AppearanceConfig>) => Effect.Effect<PluginState, KbRpcError>;

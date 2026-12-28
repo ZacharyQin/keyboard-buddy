@@ -173,8 +173,8 @@ class Plugin:
         return await rpc_swipe.swipe_inject_pinyin(self._host, pinyin)
     async def ibus_commit_text(self, text: str) -> dict[str, Any]:
         return await rpc_swipe.ibus_commit_text(self._host, text)
-    async def ibus_clear_composition(self) -> dict[str, Any]:
-        return await rpc_swipe.ibus_clear_composition(self._host)
+    async def ibus_clear_composition(self, expected_token: str | None = None) -> dict[str, Any]:
+        return await rpc_swipe.ibus_clear_composition(self._host, expected_token)
 
     # --- Domain 3: Appearance, Wallpapers & Neptune Soft-Trigger Watch ---
     async def set_appearance_config(self, patch: dict[str, Any]) -> dict[str, Any]:

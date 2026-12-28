@@ -9,8 +9,9 @@ use crate::ibus_dbus::{
 };
 use crate::paths::{KBPaths, VERSION, load_state};
 use crate::rime_ffi::{
-    RimeLibrary, RimeSessionId, merge_bilingual_pinyin_candidates, rerank_pinyin_paths_with_rime,
+    PinyinRerankResult, RimeLibrary, RimeSessionId, merge_bilingual_pinyin_candidates, rerank_pinyin_paths_with_rime,
 };
+use std::collections::HashMap;
 use crate::swipe::SwipeEngine;
 use crate::trace_recorder::{
     AsyncTraceRecorder, clear_recorded_traces, get_trace_recording_stats,
@@ -37,6 +38,22 @@ enum FocusedKind {
     English(u32),
 }
 
+enum CachedDecodedSwipePayload {
+    Pinyin {
+        fused: PinyinRerankResult,
+        path_strs: Vec<String>,
+    },
+    English {
+        words: Vec<String>,
+    },
+}
+
+struct CachedDecodedSwipe {
+    binding_id: String,
+    epoch: u64,
+    payload: CachedDecodedSwipePayload,
+}
+
 pub struct CoreDaemon {
     pub paths: KBPaths,
     pub ibus_mode: bool,
@@ -57,12 +74,73 @@ pub struct CoreDaemon {
     next_engine_id: u32,
     dbus_chan: Option<Channel>,
     subscribers: Vec<UnixStream>,
+    swipe_min_epochs: HashMap<String, u64>,
+    next_swipe_token: u64,
+    cached_decoded_swipe: Option<CachedDecodedSwipe>,
     pub should_quit: bool,
 }
 
 impl CoreDaemon {
     pub fn new(paths: KBPaths, ibus_mode: bool) -> Self {
         Self::new_with_channel(paths, ibus_mode, None)
+    }
+
+    #[cfg(test)]
+    pub fn attach_mock_english_engine_for_test(&mut self) -> u32 {
+        let id = self.next_engine_id;
+        self.next_engine_id += 1;
+        let path = format!("/org/freedesktop/IBus/Engine/{id}");
+        self.english_engines.push(EnglishEngineInstance::new(id, path));
+        self.focused = FocusedKind::English(id);
+        id
+    }
+
+    #[cfg(test)]
+    pub fn attach_mock_pinyin_engine_for_test(&mut self) -> u32 {
+        let id = self.next_engine_id;
+        self.next_engine_id += 1;
+        let path = format!("/org/freedesktop/IBus/Engine/{id}");
+        let mut eng = PinyinEngineInstance::new(id, path, &self.active_schema, 0);
+        eng.enabled_flag = true;
+        self.pinyin_engines.push(eng);
+        self.focused = FocusedKind::Pinyin(id);
+        id
+    }
+
+    #[cfg(test)]
+    pub fn mock_english_pending_word(&self, id: u32) -> String {
+        self.english_engines
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.session.pending_word().to_string())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn set_mock_english_pending_for_test(&mut self, id: u32, cands: &[String], swipe_token: Option<u64>) {
+        if let Some(en) = self.english_engines.iter_mut().find(|e| e.id == id) {
+            let _ = en.session.begin_swipe(cands);
+            en.active_swipe_token = swipe_token;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn mock_pinyin_standalone_candidates(&self, id: u32) -> Vec<String> {
+        self.pinyin_engines
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.standalone_candidates.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn set_mock_pinyin_standalone_for_test(&mut self, id: u32, cands: Vec<String>, swipe_token: Option<u64>) {
+        if let Some(py) = self.pinyin_engines.iter_mut().find(|e| e.id == id) {
+            py.standalone_candidates = cands;
+            py.standalone_page_no = 0;
+            py.last_input_was_swipe = !py.standalone_candidates.is_empty();
+            py.active_swipe_token = swipe_token;
+        }
     }
 
     pub fn new_with_channel(paths: KBPaths, ibus_mode: bool, dbus_chan: Option<Channel>) -> Self {
@@ -119,6 +197,9 @@ impl CoreDaemon {
             next_engine_id: 1,
             dbus_chan,
             subscribers: Vec::new(),
+            swipe_min_epochs: HashMap::new(),
+            next_swipe_token: 1,
+            cached_decoded_swipe: None,
             should_quit: false,
         }
     }
@@ -903,12 +984,112 @@ impl CoreDaemon {
                 let Some(trace) = req.get("trace") else {
                     return json!({"ok": false, "candidates": [], "error": "Invalid swipe trace payload"});
                 };
-                let Some(keys) = req.get("keys").and_then(Value::as_array) else {
-                    return json!({"ok": false, "candidates": [], "error": "Invalid swipe trace payload"});
-                };
                 if !trace.is_object() {
                     return json!({"ok": false, "candidates": [], "error": "Invalid swipe trace payload"});
                 }
+                let phase = trace
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+
+                if phase == "fence" {
+                    if let Some(bid) = trace
+                        .get("bindingId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && s.len() <= 64)
+                        && let Some(min_ep) = trace.get("minEpoch").and_then(Value::as_u64)
+                    {
+                        if self.swipe_min_epochs.len() > 64 && !self.swipe_min_epochs.contains_key(bid) {
+                            self.swipe_min_epochs.clear();
+                        }
+                        let entry = self.swipe_min_epochs.entry(bid.to_string()).or_insert(0);
+                        if min_ep > *entry {
+                            *entry = min_ep;
+                        }
+                        if self
+                            .cached_decoded_swipe
+                            .as_ref()
+                            .is_some_and(|c| c.binding_id == bid && c.epoch < min_ep)
+                        {
+                            self.cached_decoded_swipe = None;
+                        }
+                        return json!({
+                            "ok": true,
+                            "fenced": true,
+                            "minEpoch": *entry,
+                            "committed": false,
+                            "staged": false,
+                            "applied": false,
+                            "candidates": [],
+                        });
+                    }
+                    return json!({"ok": false, "committed": false, "staged": false, "applied": false, "candidates": [], "error": "Invalid swipe fence payload"});
+                }
+
+                if phase == "rollback_swipe" {
+                    let Some(tok) = trace.get("swipeToken").and_then(Value::as_u64).filter(|&t| t > 0) else {
+                        return json!({"ok": false, "rolledBack": false, "committed": false, "staged": false, "candidates": [], "error": "Invalid swipeToken"});
+                    };
+                    let mut rolled_back = false;
+                    let rime_ref = self.rime.as_ref();
+                    let mut pending_emits: Vec<(String, Vec<UiAction>)> = Vec::new();
+                    for py in &mut self.pinyin_engines {
+                        let mut acts = Vec::new();
+                        if py.rollback_owned_swipe(tok, &self.paths, &self.recorder, rime_ref, &mut acts) {
+                            rolled_back = true;
+                            pending_emits.push((py.path.clone(), acts));
+                        }
+                    }
+                    for en in &mut self.english_engines {
+                        let mut acts = Vec::new();
+                        if en.rollback_owned_swipe(tok, &self.paths, &self.recorder, &mut acts) {
+                            rolled_back = true;
+                            pending_emits.push((en.path.clone(), acts));
+                        }
+                    }
+                    for (ep, acts) in pending_emits {
+                        self.emit_ui_actions(&ep, &acts);
+                    }
+                    return json!({
+                        "ok": true,
+                        "rolledBack": rolled_back,
+                        "superseded": !rolled_back,
+                        "committed": false,
+                        "staged": false,
+                        "applied": false,
+                        "candidates": [],
+                    });
+                }
+
+                let Some(keys) = req.get("keys").and_then(Value::as_array) else {
+                    return json!({"ok": false, "candidates": [], "error": "Invalid swipe trace payload"});
+                };
+
+                let binding_id = trace
+                    .get("bindingId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 64);
+                let req_epoch = trace.get("epoch").and_then(Value::as_u64);
+                if let (Some(bid), Some(ep_num)) = (binding_id, req_epoch)
+                    && let Some(&min_ep) = self.swipe_min_epochs.get(bid)
+                    && ep_num < min_ep
+                {
+                    return json!({
+                        "ok": false,
+                        "stale": true,
+                        "committed": false,
+                        "staged": false,
+                        "applied": false,
+                        "candidates": [],
+                        "error": "Stale swipe epoch",
+                    });
+                }
+
+                let decode_only = phase == "decode_only";
+
                 let mut req_lang = req
                     .get("language")
                     .and_then(Value::as_str)
@@ -943,7 +1124,7 @@ impl CoreDaemon {
                         &mut self.probe_sid,
                         &mut sync_acts,
                     );
-                    if !sync_acts.is_empty() {
+                    if !decode_only && !sync_acts.is_empty() {
                         let ep = self.pinyin_engines[py_idx].path.clone();
                         self.emit_ui_actions(&ep, &sync_acts);
                     }
@@ -951,45 +1132,117 @@ impl CoreDaemon {
                         return json!({"ok": false, "language": "pinyin", "candidates": [], "error": "IBus Rime engine is disabled"});
                     }
 
-                    let (py_paths, en_cands) =
-                        self.swipe.decode_pinyin_and_bilingual(&self.paths, trace, keys, 6, 5);
-                    let path_strs: Vec<String> = py_paths.iter().map(|p| p.text.clone()).collect();
-
-                    let _ = self.pinyin_engines[py_idx]
-                        .ensure_session(self.rime.as_ref().unwrap(), &mut self.probe_sid);
-                    let reranked = if !py_paths.is_empty() && self.probe_sid != 0 {
-                        let swipe_ref = &self.swipe;
-                        let cur_schema = &self.pinyin_engines[py_idx].schema_id;
-                        rerank_pinyin_paths_with_rime(
-                            self.rime.as_ref().unwrap(),
-                            self.probe_sid,
-                            cur_schema,
-                            &py_paths,
-                            |sk| swipe_ref.is_known_phrase(sk),
-                        )
+                    // Reuse Phase 1 cached decode in O(1) when Phase 2 "apply" matches (binding_id, req_epoch)
+                    let cached_hit = if phase == "apply"
+                        && let (Some(bid), Some(ep_num)) = (binding_id, req_epoch)
+                        && self
+                            .cached_decoded_swipe
+                            .as_ref()
+                            .is_some_and(|c| c.binding_id == bid && c.epoch == ep_num && matches!(c.payload, CachedDecodedSwipePayload::Pinyin { .. }))
+                    {
+                        self.cached_decoded_swipe.take()
                     } else {
                         None
                     };
-                    let fused = merge_bilingual_pinyin_candidates(reranked, &py_paths, &en_cands);
-                    let sensitive = self.pinyin_engines[py_idx].sensitive_context;
 
+                    let (fused, path_strs) = if let Some(CachedDecodedSwipe {
+                        payload: CachedDecodedSwipePayload::Pinyin { fused, path_strs },
+                        ..
+                    }) = cached_hit
+                    {
+                        (Some(fused), path_strs)
+                    } else {
+                        let (py_paths, en_cands) =
+                            self.swipe.decode_pinyin_and_bilingual(&self.paths, trace, keys, 6, 5);
+                        let p_strs: Vec<String> = py_paths.iter().map(|p| p.text.clone()).collect();
+                        let cur_schema = self.pinyin_engines[py_idx].schema_id.clone();
+                        let simplified = self.pinyin_engines[py_idx].simplified;
+                        {
+                            let lib = self.rime.as_ref().unwrap();
+                            self.probe_sid = lib.ensure_session(self.probe_sid, Some(&cur_schema));
+                            if self.probe_sid != 0 {
+                                lib.set_simplified(self.probe_sid, simplified);
+                            }
+                        }
+                        let reranked = if !py_paths.is_empty() && self.probe_sid != 0 {
+                            let swipe_ref = &self.swipe;
+                            rerank_pinyin_paths_with_rime(
+                                self.rime.as_ref().unwrap(),
+                                self.probe_sid,
+                                &cur_schema,
+                                &py_paths,
+                                |sk| swipe_ref.is_known_phrase(sk),
+                            )
+                        } else {
+                            None
+                        };
+                        (merge_bilingual_pinyin_candidates(reranked, &py_paths, &en_cands), p_strs)
+                    };
+
+                    let sensitive = self.pinyin_engines[py_idx].sensitive_context;
                     let Some(fused) = fused else {
-                        self.recorder.record_swipe_trace(
-                            &self.paths,
-                            "pinyin",
-                            trace,
-                            keys,
-                            &[],
-                            "",
-                            &path_strs,
-                            sensitive,
-                            None,
-                            None,
-                            None,
-                            Some("unmatched".into()),
-                        );
+                        if !decode_only {
+                            self.recorder.record_swipe_trace(
+                                &self.paths,
+                                "pinyin",
+                                trace,
+                                keys,
+                                &[],
+                                "",
+                                &path_strs,
+                                sensitive,
+                                None,
+                                None,
+                                None,
+                                Some("unmatched".into()),
+                            );
+                        }
                         return json!({"ok": false, "language": "pinyin", "candidates": [], "error": "No valid Pinyin or English swipe match"});
                     };
+
+                    if decode_only {
+                        let preview_cands: Vec<String> = if !fused.override_page0.is_empty() {
+                            fused.override_page0.clone()
+                        } else {
+                            fused.candidates.clone()
+                        };
+                        let best_py = fused.best_pinyin.clone();
+                        let p_strs = path_strs.clone();
+                        if let (Some(bid), Some(ep_num)) = (binding_id, req_epoch) {
+                            self.cached_decoded_swipe = Some(CachedDecodedSwipe {
+                                binding_id: bid.to_string(),
+                                epoch: ep_num,
+                                payload: CachedDecodedSwipePayload::Pinyin { fused, path_strs },
+                            });
+                        }
+                        return json!({
+                            "ok": true,
+                            "language": "pinyin",
+                            "committed": false,
+                            "staged": false,
+                            "applied": false,
+                            "pinyin": best_py,
+                            "paths": p_strs,
+                            "candidates": preview_cands,
+                        });
+                    }
+
+                    // Final pre-apply epoch fence check right before mutating live PinyinEngineInstance!
+                    if let (Some(bid), Some(ep_num)) = (binding_id, req_epoch)
+                        && let Some(&min_ep) = self.swipe_min_epochs.get(bid)
+                        && ep_num < min_ep
+                    {
+                        return json!({
+                            "ok": false,
+                            "stale": true,
+                            "language": "pinyin",
+                            "committed": false,
+                            "staged": false,
+                            "applied": false,
+                            "candidates": [],
+                            "error": "Stale swipe epoch",
+                        });
+                    }
 
                     let mut ui_acts = Vec::new();
                     let shown = self.pinyin_engines[py_idx].apply_pinyin_swipe(
@@ -1000,6 +1253,9 @@ impl CoreDaemon {
                         &fused,
                         &mut ui_acts,
                     );
+                    let swipe_tok = self.next_swipe_token;
+                    self.next_swipe_token += 1;
+                    self.pinyin_engines[py_idx].active_swipe_token = Some(swipe_tok);
                     let ep = self.pinyin_engines[py_idx].path.clone();
                     self.emit_ui_actions(&ep, &ui_acts);
 
@@ -1031,6 +1287,9 @@ impl CoreDaemon {
                         "ok": true,
                         "language": "pinyin",
                         "committed": false,
+                        "staged": !shown.is_empty() || !fused.best_pinyin.is_empty(),
+                        "applied": true,
+                        "swipeToken": swipe_tok,
                         "pinyin": fused.best_pinyin,
                         "paths": path_strs,
                         "candidates": shown,
@@ -1041,30 +1300,95 @@ impl CoreDaemon {
                     if !self.swipe.sync_english_bundle(&self.paths) {
                         return json!({"ok": false, "language": "en", "candidates": [], "error": "English swipe lexicon is not enabled"});
                     }
-                    let en_cands = self.swipe.decode_english_only(&self.paths, trace, keys, 12);
+                    let cached_hit = if phase == "apply"
+                        && let (Some(bid), Some(ep_num)) = (binding_id, req_epoch)
+                        && self
+                            .cached_decoded_swipe
+                            .as_ref()
+                            .is_some_and(|c| c.binding_id == bid && c.epoch == ep_num && matches!(c.payload, CachedDecodedSwipePayload::English { .. }))
+                    {
+                        self.cached_decoded_swipe.take()
+                    } else {
+                        None
+                    };
+
+                    let words: Vec<String> = if let Some(CachedDecodedSwipe {
+                        payload: CachedDecodedSwipePayload::English { words },
+                        ..
+                    }) = cached_hit
+                    {
+                        words
+                    } else {
+                        self.swipe
+                            .decode_english_only(&self.paths, trace, keys, 12)
+                            .into_iter()
+                            .map(|c| c.text)
+                            .collect()
+                    };
+
                     let en_idx = self.active_english_idx();
                     let sensitive = en_idx.map(|i| self.english_engines[i].sensitive_context).unwrap_or(false);
 
-                    if en_cands.is_empty() {
-                        self.recorder.record_swipe_trace(
-                            &self.paths,
-                            "en",
-                            trace,
-                            keys,
-                            &[],
-                            "",
-                            &[],
-                            sensitive,
-                            None,
-                            None,
-                            None,
-                            Some("unmatched".into()),
-                        );
+                    if words.is_empty() {
+                        if !decode_only {
+                            self.recorder.record_swipe_trace(
+                                &self.paths,
+                                "en",
+                                trace,
+                                keys,
+                                &[],
+                                "",
+                                &[],
+                                sensitive,
+                                None,
+                                None,
+                                None,
+                                Some("unmatched".into()),
+                            );
+                        }
                         return json!({"ok": false, "language": "en", "candidates": [], "error": "No matching English swipe word"});
                     }
-                    let words: Vec<String> = en_cands.into_iter().map(|c| c.text).collect();
+
+                    if decode_only {
+                        let first_word = words[0].clone();
+                        let out_words = words.clone();
+                        if let (Some(bid), Some(ep_num)) = (binding_id, req_epoch) {
+                            self.cached_decoded_swipe = Some(CachedDecodedSwipe {
+                                binding_id: bid.to_string(),
+                                epoch: ep_num,
+                                payload: CachedDecodedSwipePayload::English { words },
+                            });
+                        }
+                        return json!({
+                            "ok": true,
+                            "language": "en",
+                            "committed": false,
+                            "staged": false,
+                            "applied": false,
+                            "word": first_word,
+                            "candidates": out_words,
+                        });
+                    }
+
+                    if let (Some(bid), Some(ep_num)) = (binding_id, req_epoch)
+                        && let Some(&min_ep) = self.swipe_min_epochs.get(bid)
+                        && ep_num < min_ep
+                    {
+                        return json!({
+                            "ok": false,
+                            "stale": true,
+                            "language": "en",
+                            "committed": false,
+                            "staged": false,
+                            "applied": false,
+                            "candidates": [],
+                            "error": "Stale swipe epoch",
+                        });
+                    }
+
                     let mut handled_by_ibus = false;
                     let mut pending_word = words[0].clone();
+                    let mut swipe_tok: Option<u64> = None;
                     if let Some(idx) = en_idx {
                         let mut ui_acts = Vec::new();
                         pending_word = self.english_engines[idx].apply_english_swipe(
@@ -1074,6 +1398,12 @@ impl CoreDaemon {
                             &mut ui_acts,
                         );
                         handled_by_ibus = !pending_word.is_empty();
+                        if handled_by_ibus {
+                            let tok = self.next_swipe_token;
+                            self.next_swipe_token += 1;
+                            self.english_engines[idx].active_swipe_token = Some(tok);
+                            swipe_tok = Some(tok);
+                        }
                         let ep = self.english_engines[idx].path.clone();
                         self.emit_ui_actions(&ep, &ui_acts);
                     }
@@ -1096,14 +1426,19 @@ impl CoreDaemon {
                     {
                         self.english_engines[idx].attach_recorded_trace(tid);
                     }
-                    return json!({
+                    let mut resp = json!({
                         "ok": true,
                         "language": "en",
                         "committed": handled_by_ibus,
                         "staged": handled_by_ibus,
+                        "applied": handled_by_ibus,
                         "word": pending_word,
                         "candidates": words,
                     });
+                    if let Some(tok) = swipe_tok {
+                        resp["swipeToken"] = json!(tok);
+                    }
+                    return resp;
                 }
 
                 json!({"ok": false, "candidates": [], "error": format!("Unsupported swipe language: {req_lang}")})
@@ -1370,10 +1705,10 @@ impl CoreDaemon {
 
             "commit_text" => {
                 let Some(text) = req.get("text").and_then(Value::as_str) else {
-                    return json!({"ok": false, "error": "Invalid text"});
+                    return json!({"ok": false, "delivery": "not_executed", "error": "Invalid text"});
                 };
                 if text.is_empty() || text.chars().count() > 2048 {
-                    return json!({"ok": false, "error": "Invalid text"});
+                    return json!({"ok": false, "delivery": "not_executed", "error": "Invalid text"});
                 }
                 let target_py = match self.focused {
                     FocusedKind::Pinyin(id) => self.pinyin_engines.iter().position(|e| e.id == id),
@@ -1396,6 +1731,7 @@ impl CoreDaemon {
                 }
                 if let Some(idx) = self.active_english_idx() {
                     let mut acts = Vec::new();
+                    self.english_engines[idx].active_swipe_token = None;
                     self.english_engines[idx].session.reset();
                     crate::engine_state::hide_all_actions(&mut acts);
                     acts.push(UiAction::CommitText(text.to_string()));
@@ -1403,10 +1739,43 @@ impl CoreDaemon {
                     self.emit_ui_actions(&ep, &acts);
                     return json!({"ok": true});
                 }
-                json!({"ok": false, "error": "No Keyboard Buddy IBus engine is active"})
+                json!({"ok": false, "delivery": "not_executed", "error": "No Keyboard Buddy IBus engine is active"})
             }
 
             "clear_composition" => {
+                let expected_tok = req
+                    .get("expected_token")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 256);
+
+                if let Some(exp) = expected_tok {
+                    let rime_ref = self.rime.as_ref();
+                    let mut any_live_tokens = false;
+                    let mut matched = false;
+                    if let Some(idx) = self.active_pinyin_idx() {
+                        let toks = self.pinyin_engines[idx].current_composition_tokens(rime_ref);
+                        if !toks.is_empty() {
+                            any_live_tokens = true;
+                            if toks.iter().any(|t| t == exp) {
+                                matched = true;
+                            }
+                        }
+                    }
+                    if let Some(idx) = self.active_english_idx() {
+                        let toks = self.english_engines[idx].current_composition_tokens();
+                        if !toks.is_empty() {
+                            any_live_tokens = true;
+                            if toks.iter().any(|t| t == exp) {
+                                matched = true;
+                            }
+                        }
+                    }
+                    if any_live_tokens && !matched {
+                        return json!({"ok": true, "skippedSuperseded": true});
+                    }
+                }
+
                 if let Some(idx) = self.active_pinyin_idx() {
                     let mut acts = Vec::new();
                     if let Some(lib) = self.rime.as_ref()
@@ -1422,6 +1791,7 @@ impl CoreDaemon {
                 }
                 if let Some(idx) = self.active_english_idx() {
                     let mut acts = Vec::new();
+                    self.english_engines[idx].active_swipe_token = None;
                     self.english_engines[idx].clear_trace_tracking();
                     self.english_engines[idx].session.reset();
                     crate::engine_state::hide_all_actions(&mut acts);

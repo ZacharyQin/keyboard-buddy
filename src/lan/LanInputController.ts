@@ -2,7 +2,8 @@ import type { KeyboardBuddyApp } from "../effect/runtime.ts";
 import {
   applyClampedDomCursorStep,
   applyDomDeltaEdit,
-  applyDomForwardDelete,
+  applyDomDeltaEditDetailed,
+  applyDomForwardDeleteDetailed,
   asRecord,
   discoverDocuments,
   isEditableTextTarget,
@@ -203,14 +204,23 @@ export class LanInputController {
         return;
       }
 
-      if (editable && applyDomDeltaEdit(editable, bs, text) === "handled") {
-        return;
+      let remainingBs = bs;
+      let shouldInsertText = text.length > 0;
+      if (editable) {
+        const res = applyDomDeltaEditDetailed(editable, bs, text);
+        if (res.status === "handled") {
+          return;
+        }
+        remainingBs = Math.max(0, bs - res.backspacesApplied);
+        if (res.textInserted) {
+          shouldInsertText = false;
+        }
       }
 
-      for (let i = 0; i < bs; i++) {
+      for (let i = 0; i < remainingBs; i++) {
         this.sendGamescopeKeyOrText(vkm, "Backspace");
       }
-      if (text.length > 0) {
+      if (shouldInsertText && text.length > 0) {
         this.sendGamescopeKeyOrText(vkm, text);
       }
       return;
@@ -218,7 +228,7 @@ export class LanInputController {
 
     if (evt.kind === "key") {
       const key = String(evt.key || "");
-      const count = Math.max(1, Math.min(32, Math.trunc(evt.count ?? 1)));
+      let count = Math.max(1, Math.min(32, Math.trunc(evt.count ?? 1)));
       if (!key) return;
 
       if (hasCustomVkmHandler && !editable) {
@@ -255,9 +265,15 @@ export class LanInputController {
             return;
           }
         } else if (key === "Backspace") {
-          if (applyDomDeltaEdit(editable, count, "") === "handled") return;
+          const res = applyDomDeltaEditDetailed(editable, count, "");
+          if (res.status === "handled") return;
+          count = Math.max(0, count - res.backspacesApplied);
+          if (count === 0) return;
         } else if (key === "Delete") {
-          if (applyDomForwardDelete(editable, count) === "handled") return;
+          const res = applyDomForwardDeleteDetailed(editable, count);
+          if (res.status === "handled") return;
+          count = Math.max(0, count - res.deletedCount);
+          if (count === 0) return;
         } else if (key === "Enter") {
           if (vkm?.m_currentVirtualKeyboardRef && asRecord(vkm?.m_ActiveElementProps)?.onEnterKeyPress) {
             this.sendGamescopeKeyOrText(vkm, "Enter");

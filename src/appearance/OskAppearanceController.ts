@@ -161,7 +161,7 @@ export class OskAppearanceController {
   constructor(app?: KeyboardBuddyApp) {
     this.app = app;
     if (app) {
-      bindAppearanceRuntimeApp(app);
+      bindAppearanceRuntimeApp(app, this);
     }
     this.wallpaperCache = new OskWallpaperCache(app);
     this.safetyFuse.onTrip(() => {
@@ -599,6 +599,21 @@ export class OskAppearanceController {
     return true;
   }
 
+  private isKeyboardLiveVisible(
+    inst: Record<string, any> | undefined,
+    doc: Document | undefined,
+    kbRoot: HTMLElement,
+    panel: HTMLElement | undefined,
+  ): boolean {
+    if (this.disposed || !panel || !panel.isConnected || !kbRoot.isConnected) return false;
+    const liveKb = this.findKeyboardStateNode(kbRoot);
+    const liveVkm = asRec(inst?.VirtualKeyboardManager) ?? asRec(liveKb?.props?.VirtualKeyboardManager);
+    if (liveVkm && !isSteamVkmShowing(liveVkm)) return false;
+    const ownerDoc = doc ?? panel.ownerDocument;
+    if (ownerDoc && !this.isPanelActuallyVisible(ownerDoc, panel)) return false;
+    return true;
+  }
+
   private reconcileAdaptiveQamLift(
     inst: Record<string, any> | undefined,
     doc: Document,
@@ -946,11 +961,13 @@ export class OskAppearanceController {
       // Prevent dedicated OSK shortcut buttons (X=Backspace, Y=Space, L1/R1=IME page when candidates exist)
       // from leaking into the background Steam Search / Library NavTree while the floating keyboard is visible!
       const onDocVgpCapture = (ev: Event) => {
+        const isUp = ev.type === "vgp_onbuttonup";
+        const showingNow = isKeyboardCurrentlyShowing();
         const symCtrl = this.symPanels.get(panel);
-        if (symCtrl?.handleDocVgpEvent(ev)) {
+        if (symCtrl && (showingNow || isUp) && symCtrl.handleDocVgpEvent(ev)) {
           return;
         }
-        if (!isKeyboardCurrentlyShowing()) return;
+        if (!showingNow) return;
         const target = ev.target as Node | null;
         if (target && panel.contains(target)) return;
         const detail = asRec((ev as CustomEvent).detail);
@@ -1299,7 +1316,9 @@ export class OskAppearanceController {
         }
         if (needFullPanelPass) {
           stampKeyboardStructure(panel, this.getSpStampOptions(kbRoot));
-          this.symPanels.get(panel)?.syncHostState(true, panel.getAttribute("data-kb-std-layout") === "1");
+          const liveInstForSym = inst ?? asRec(this.findKeyboardStateNode(kbRoot)?.props?.VirtualKeyboardManager)?.m_Instance;
+          const liveVisibleNow = this.isKeyboardLiveVisible(liveInstForSym, doc ?? panel.ownerDocument, kbRoot, panel);
+          this.symPanels.get(panel)?.syncHostState(liveVisibleNow, panel.getAttribute("data-kb-std-layout") === "1");
           const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
           if (imeRow) imeRow.scrollLeft = 0;
           const liveKb = this.findKeyboardStateNode(kbRoot);
@@ -1879,11 +1898,11 @@ export class OskAppearanceController {
             doc,
             vkm: liveVkm,
             kbNode: liveKb,
-            clearComposition: async () => {
+            clearComposition: async (expectedToken?: string) => {
               const liveApp = this.app ?? getAppearanceRuntimeApp();
               if (!liveApp) return { ok: false, delivery: "not_executed" as const };
               try {
-                return await liveApp.runRpc((rpc) => rpc.ibusClearComposition());
+                return await liveApp.runRpc((rpc) => rpc.ibusClearComposition(expectedToken));
               } catch (err) {
                 return {
                   ok: false,
@@ -1910,6 +1929,7 @@ export class OskAppearanceController {
               (typeof window !== "undefined" ? (window as any).SteamClient?.Input : undefined),
           };
         },
+        isHostLiveVisible: () => this.isKeyboardLiveVisible(inst, doc, kbRoot, panel),
         onLayoutChanged: () => {
           const liveKb = this.findKeyboardStateNode(kbRoot);
           if (liveKb) {
@@ -3107,7 +3127,7 @@ export class OskAppearanceController {
 
         mountOskImeChrome(doc, panel, this.imeCleanups);
         this.reconcileKeyboardStructureAndHooks(kbRoot, panel, instance, doc);
-        const kbVisibleNow = !winVkm || isSteamVkmShowing(winVkm);
+        const kbVisibleNow = (!winVkm || isSteamVkmShowing(winVkm)) && this.isPanelActuallyVisible(doc, panel);
         this.ensureCompactSymbolPanel(instance, doc, kbRoot, panel, compactHere, kbVisibleNow);
         this.ensureUnderlayStack(doc, panel);
         this.ensureDragBar(instance, doc, kbRoot, panel, floatingHere && this.cfg.dragBarEnabled);
@@ -3183,8 +3203,8 @@ export class OskAppearanceController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    teardownSoftTriggerBridge(false);
-    unbindAppearanceRuntimeApp(this.app);
+    teardownSoftTriggerBridge(false, this);
+    unbindAppearanceRuntimeApp(this, this.app);
     if (this.scanTimer !== undefined) clearInterval(this.scanTimer);
     if (this.saveTimer !== undefined) clearTimeout(this.saveTimer);
 

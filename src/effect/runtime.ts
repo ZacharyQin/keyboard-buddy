@@ -107,6 +107,7 @@ export interface SimulatorAsyncController {
     keys: Array<{ key: string; x: number; y: number; width: number; height: number }>,
     onResult: (res: SwipeDecodeResult | null) => void,
   ): void;
+  cancelSwipePreview(): void;
   loadWallpaper(wallpaperId: string | undefined, enabled: boolean, onDataUrl: (url: string) => void): void;
   dispose(): void;
 }
@@ -851,6 +852,10 @@ export function createKeyboardBuddyApp(
             }),
           ),
         );
+      },
+      cancelSwipePreview() {
+        if (controllerDisposed) return;
+        runtime.runSync(FiberHandle.clear(swipeHandle));
       },
       loadWallpaper(wallpaperId, enabled, onDataUrl) {
         if (controllerDisposed) return;

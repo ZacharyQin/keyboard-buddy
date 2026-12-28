@@ -79,7 +79,7 @@ export const previewSwipeDecode = callable<
 export const swipeInjectPinyin = callable<[pinyin: string], SwipeInjectResult>("swipe_inject_pinyin");
 export type IbusDeliveryStatus = "committed" | "not_executed" | "unknown_after_send";
 export const ibusCommitText = callable<[text: string], { ok: boolean; delivery?: IbusDeliveryStatus; error?: string }>("ibus_commit_text");
-export const ibusClearComposition = callable<[], { ok: boolean; delivery?: IbusDeliveryStatus; error?: string }>("ibus_clear_composition");
+export const ibusClearComposition = callable<[expected_token?: string], { ok: boolean; delivery?: IbusDeliveryStatus; skippedSuperseded?: boolean; error?: string }>("ibus_clear_composition");
 
 export const setAppearanceConfig = callable<[patch: Partial<AppearanceConfig>], PluginState>("set_appearance_config");
 export const importKeyboardWallpaper = callable<[source_path: string], PluginState>("import_keyboard_wallpaper");

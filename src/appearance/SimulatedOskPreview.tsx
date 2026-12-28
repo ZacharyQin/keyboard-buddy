@@ -2,9 +2,12 @@ import { Focusable, NavEntryPositionPreferences, TextField } from "@decky/ui";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { voiceCancel, voiceStart, voiceStop } from "../backend.ts";
 import { kbApp } from "../effect/live.ts";
-import { bindAppearanceRuntimeApp } from "./softTriggerBridge.ts";
-
-bindAppearanceRuntimeApp(kbApp);
+import { bindAppearanceRuntimeApp, unbindAppearanceRuntimeApp } from "./softTriggerBridge.ts";
+import {
+  applySimCaretEdit,
+  shouldAllowSimSpaceCursorScrub,
+  stepSimulatorCompactSymbolKey,
+} from "./sim-symbol-state.ts";
 import { useSimulatorController } from "../effect/react.ts";
 import { getLocale, t } from "../i18n.ts";
 import { KeyboardFeedback, type FeedbackKey } from "../swipe/feedback.ts";
@@ -227,6 +230,29 @@ export function SimulatedOskPreview({
   const imeScrollDragRef = useRef<{ pointerId: number; startX: number; startScroll: number; moved: boolean } | null>(null);
 
   const simAsync = useSimulatorController(kbApp);
+  const simBridgeOwnerRef = useRef<object>({});
+  const simSwipeEpochRef = useRef(0);
+  const pendingCaretRef = useRef<number | null>(null);
+  useEffect(() => {
+    const owner = simBridgeOwnerRef.current;
+    bindAppearanceRuntimeApp(kbApp, owner);
+    return () => {
+      unbindAppearanceRuntimeApp(owner, kbApp);
+    };
+  }, []);
+  useEffect(() => {
+    const targetCaret = pendingCaretRef.current;
+    if (targetCaret === null) return;
+    pendingCaretRef.current = null;
+    const inputEl = hudInputWrapRef.current?.querySelector<HTMLInputElement>("input");
+    if (inputEl && typeof inputEl.setSelectionRange === "function") {
+      try {
+        inputEl.setSelectionRange(targetCaret, targetCaret, "none");
+      } catch {
+        /* ignore */
+      }
+    }
+  }, [typedText]);
   const activeFeedbackRef = useRef<KeyboardFeedback | null>(null);
 
   const swipeSessionRef = useRef<{
@@ -1147,67 +1173,93 @@ export function SimulatedOskPreview({
     return out;
   };
 
+  const abortSimSpaceScrubber = () => {
+    if (simSpaceTimerRef.current !== null) {
+      clearTimeout(simSpaceTimerRef.current);
+      simSpaceTimerRef.current = null;
+    }
+    if (simSpaceScrubberRef.current.isActive()) {
+      simSpaceScrubberRef.current.end();
+      setIsSimSpaceScrubbing(false);
+    }
+  };
+
+  const applySimDirectCaretDelta = (backspaces: number, insertText: string) => {
+    const inputEl = hudInputWrapRef.current?.querySelector<HTMLInputElement>("input");
+    const selS =
+      inputEl && typeof inputEl.selectionStart === "number" ? inputEl.selectionStart : typedText.length;
+    const selE =
+      inputEl && typeof inputEl.selectionEnd === "number" ? inputEl.selectionEnd : selS;
+    const edited = applySimCaretEdit(typedText, selS, selE, backspaces, insertText);
+    pendingCaretRef.current = edited.caret;
+    setTypedText(edited.typedText);
+  };
+
   const handleSingleKeyTap = (k: string) => {
     if (!k) return;
-    if (k === "CompactSym123") {
-      if (swipeSessionRef.current) {
+    const inputEl = hudInputWrapRef.current?.querySelector<HTMLInputElement>("input");
+    const curSelStart =
+      inputEl && typeof inputEl.selectionStart === "number" ? inputEl.selectionStart : typedText.length;
+    const curSelEnd =
+      inputEl && typeof inputEl.selectionEnd === "number" ? inputEl.selectionEnd : curSelStart;
+
+    const symStep = stepSimulatorCompactSymbolKey(
+      {
+        simSymPage,
+        typedText,
+        selectionStart: curSelStart,
+        selectionEnd: curSelEnd,
+        tapPinyin,
+        stagedWord,
+        simPreedit,
+        simCands,
+        imeExpanded,
+        shifted,
+        swipeEpoch: simSwipeEpochRef.current,
+      },
+      k,
+      rows,
+      { inputEl },
+    );
+
+    if (symStep.handled) {
+      if (symStep.abortedSpaceScrub) {
+        abortSimSpaceScrubber();
+      }
+      if (k === "CompactSym123" && swipeSessionRef.current) {
         swipeSessionRef.current.feedback?.finish("canceled");
         swipeSessionRef.current = null;
       }
-      setImeExpanded(false);
-      if (shifted) setShifted(false);
-      setSimSymPage("123");
-      return;
-    }
-    if (k === "CompactSymMore") {
-      setImeExpanded(false);
-      setSimSymPage("sym2");
-      return;
-    }
-    if (k === "CompactSymABC") {
-      setImeExpanded(false);
-      setSimSymPage(null);
-      return;
-    }
-    // 1:1 parity with Real OSK Compact Symbol Panel: browsing ?123 <-> #+= <-> ABC is non-destructive,
-    // while actual input actions on the symbol panel deterministically clear uncommitted preedit first!
-    if (simSymPage !== null) {
-      if (k === "Close") {
-        setImeExpanded(false);
-        setSimSymPage(null);
-        return;
-      }
-      if (k === "Paste" || k === "Tab" || k === "Sym") {
-        return;
-      }
-      if (stagedWord || tapPinyin || simPreedit || simCands.length > 0) {
+      if (symStep.canceledTapPinyin) {
         simAsync.cancelTapPinyin();
-        clearActiveIme();
-      } else if (imeExpanded) {
-        setImeExpanded(false);
       }
-      if (k === "Backspace") {
-        setTypedText((prev) => Array.from(prev).slice(0, -1).join(""));
-        return;
+      if (symStep.canceledSwipePreview) {
+        simSwipeEpochRef.current = symStep.next.swipeEpoch;
+        simAsync.cancelSwipePreview();
       }
-      if (k === " ") {
-        setTypedText((prev) => `${prev} `.slice(-36));
-        return;
+      if (symStep.next.imeExpanded !== imeExpanded) {
+        setImeExpanded(symStep.next.imeExpanded);
       }
-      if (k === "Enter") {
-        return;
+      if (symStep.next.shifted !== shifted) {
+        setShifted(symStep.next.shifted);
       }
-      if (k === "Left" || k === "Right") {
-        const inputEl = hudInputWrapRef.current?.querySelector<HTMLInputElement>("input");
-        if (inputEl) {
-          applyClampedDomCursorStep(inputEl, k === "Left" ? -1 : 1, false);
-        }
-        return;
+      if (symStep.next.simSymPage !== simSymPage) {
+        setSimSymPage(symStep.next.simSymPage);
       }
-      const keyDef = rows.flat().find((item) => item.id === k);
-      const outGlyph = keyDef?.symValue ?? keyDef?.label ?? k;
-      if (outGlyph.length >= 1) {
-        setTypedText((prev) => (prev + outGlyph).slice(-36));
+      if (
+        symStep.next.tapPinyin !== tapPinyin ||
+        symStep.next.stagedWord !== stagedWord ||
+        symStep.next.simPreedit !== simPreedit ||
+        symStep.next.simCands.length !== simCands.length
+      ) {
+        setTapPinyin(symStep.next.tapPinyin);
+        setStagedWord(symStep.next.stagedWord);
+        setSimPreedit(symStep.next.simPreedit);
+        setSimCands([...symStep.next.simCands]);
+      }
+      if (symStep.next.typedText !== typedText) {
+        pendingCaretRef.current = symStep.next.selectionStart;
+        setTypedText(symStep.next.typedText);
       }
       return;
     }
@@ -1231,7 +1283,7 @@ export function SimulatedOskPreview({
       } else if (simLang === "zh" && tapPinyin) {
         queryTapPinyin(tapPinyin.slice(0, -1));
       } else {
-        setTypedText((prev) => Array.from(prev).slice(0, -1).join(""));
+        applySimDirectCaretDelta(1, "");
         clearActiveIme();
       }
       return;
@@ -1242,7 +1294,7 @@ export function SimulatedOskPreview({
       } else if (simLang === "zh" && tapPinyin) {
         commitCandidate(simCands[0] || tapPinyin);
       } else {
-        setTypedText((prev) => `${prev} `.slice(-36));
+        applySimDirectCaretDelta(0, " ");
       }
       return;
     }
@@ -1263,7 +1315,16 @@ export function SimulatedOskPreview({
       }
       return;
     }
-    if (k === "Close" || k === "Tab" || k === "Sym" || k === "Paste") {
+    if (k === "Close" || k === "Paste") {
+      if (stagedWord || tapPinyin || simPreedit || simCands.length > 0) {
+        simAsync.cancelTapPinyin();
+        simSwipeEpochRef.current += 1;
+        simAsync.cancelSwipePreview();
+        clearActiveIme();
+      }
+      return;
+    }
+    if (k === "Tab" || k === "Sym") {
       return;
     }
 
@@ -1379,8 +1440,11 @@ export function SimulatedOskPreview({
     }
     if (
       voiceStudio &&
-      k === " " &&
-      (voiceStudio.spaceCursorEnabled || voiceStudio.spotlight === "space_cursor")
+      shouldAllowSimSpaceCursorScrub(
+        simSymPage,
+        k,
+        Boolean(voiceStudio.spaceCursorEnabled || voiceStudio.spotlight === "space_cursor"),
+      )
     ) {
       simSpaceScrubberRef.current.begin(e.clientX, e.clientY, now, hasActiveIme);
       simSpaceTimerRef.current = setTimeout(() => {
@@ -1576,6 +1640,8 @@ export function SimulatedOskPreview({
       height: fk.rect.height,
     }));
     const live = latestSimBridgeRef.current;
+    if (live.simSymPage !== null) return;
+    const reqEpoch = simSwipeEpochRef.current;
     const decodeLang = live.simLang === "en" ? "en" : "pinyin";
     simAsync.querySwipePreview(
       decodeLang,
@@ -1586,8 +1652,11 @@ export function SimulatedOskPreview({
       },
       keyBoxes,
       (res) => {
+        const cur = latestSimBridgeRef.current;
+        if (reqEpoch !== simSwipeEpochRef.current || cur.simSymPage !== null) {
+          return;
+        }
         if (res?.ok && res.candidates?.length) {
-          const cur = latestSimBridgeRef.current;
           const topWord = res.candidates[0] || res.word || "";
           const prevPending =
             cur.stagedWord || (cur.simLang === "zh" && cur.tapPinyin ? cur.simCands[0] || cur.tapPinyin : "");
@@ -1611,6 +1680,7 @@ export function SimulatedOskPreview({
   const triggerSoftPullPct = cfg.enabled ? (effCfg.trackpadTriggerSoftPullPct ?? 35) : 95;
 
   const latestSimBridgeRef = useRef({
+    simSymPage,
     simLang,
     stagedWord,
     tapPinyin,
@@ -1639,6 +1709,7 @@ export function SimulatedOskPreview({
     runSimSwipeDecode,
   });
   latestSimBridgeRef.current = {
+    simSymPage,
     simLang,
     stagedWord,
     tapPinyin,

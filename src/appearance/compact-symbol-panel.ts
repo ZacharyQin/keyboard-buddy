@@ -8,16 +8,14 @@ import {
   isWritableEditableTextTarget,
   notifyCompactSymbolPanelState,
   triggerKeyboardGeometryScan,
+  unwrapDeepActiveElement,
 } from "../osk-core/index.ts";
 import {
   nowMs,
   PAD_BTN_BUMPER_LEFT,
   PAD_BTN_BUMPER_RIGHT,
-  PAD_BTN_LPAD_CLICK,
   PAD_BTN_OPTIONS,
-  PAD_BTN_RPAD_CLICK,
   PAD_BTN_SECONDARY,
-  PAD_BTN_TRIGGER_LEFT,
   PAD_BTN_TRIGGER_RIGHT,
   toggleAttr,
 } from "./dom-stamper.ts";
@@ -42,7 +40,7 @@ export const PAD_BTN_SELECT = 13;
 
 const BACKSPACE_INITIAL_DELAY_MS = 420;
 const BACKSPACE_REPEAT_INTERVAL_MS = 75;
-const CLAIM_RELEASE_DEDUP_MS = 36;
+const CLAIM_RELEASE_DEDUP_MS = 64;
 
 const GAMESCOPE_CTRL_BYTES: Readonly<Record<string, string>> = {
   Enter: "\x01",
@@ -67,6 +65,7 @@ const ICON_SVG_PATHS: Readonly<Record<string, string>> = {
 export interface IbusActionReply {
   ok: boolean;
   delivery?: IbusDeliveryStatus;
+  skippedSuperseded?: boolean;
   error?: string;
 }
 
@@ -77,7 +76,7 @@ export interface CompactSymbolCommitContext {
   kbNode?: Record<string, any>;
   isSessionAlive?: () => boolean;
   resolveEditable?: () => unknown;
-  clearComposition?: () => Promise<IbusActionReply | void> | IbusActionReply | void;
+  clearComposition?: (expectedToken?: string) => Promise<IbusActionReply | void> | IbusActionReply | void;
   commitViaIbus?: (text: string) => Promise<IbusActionReply> | IbusActionReply;
   getSteamInput?: () =>
     | {
@@ -92,39 +91,122 @@ export interface CompactSymbolCommitResult {
   preeditCleared: boolean;
   canceled?: boolean;
   ambiguous?: boolean;
+  clearFailed?: boolean;
+}
+
+export interface PreeditGuardResult {
+  hadPreedit: boolean;
+  cleared: boolean;
+  status: "clean" | "cleared" | "failed_not_executed" | "failed_unknown";
+}
+
+function isImeElementActuallyHidden(el: HTMLElement): boolean {
+  if (el.getAttribute?.("aria-hidden") === "true" && !el.classList?.contains?.("kb-osk-ime-preedit-lip")) {
+    return true;
+  }
+  const inlineDisplay = el.style?.display;
+  const inlineVis = el.style?.visibility;
+  if (inlineDisplay === "none" || inlineVis === "hidden") return true;
+  try {
+    const win = el.ownerDocument?.defaultView;
+    if (win && typeof win.getComputedStyle === "function") {
+      const cs = win.getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden") return true;
+    }
+  } catch {
+    /* resilient in synthetic DOM tests */
+  }
+  return false;
+}
+
+export function extractActiveImeSnapshotToken(
+  panel: HTMLElement | undefined,
+  kbNode?: Record<string, any>,
+): string | undefined {
+  if (panel && typeof panel.querySelector === "function") {
+    const lip = panel.querySelector<HTMLElement>(".kb-osk-ime-preedit-lip");
+    if (lip && !isImeElementActuallyHidden(lip)) {
+      const lipText = (lip.textContent || "").trim();
+      if (lipText.length > 0 && !/not[_\s-]*available|\u4e0d\u53ef\u7528/i.test(lipText)) {
+        return lipText;
+      }
+    }
+    const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
+    if (imeRow && !String(imeRow.className || "").includes("Unavailable") && !isImeElementActuallyHidden(imeRow)) {
+      if (typeof imeRow.querySelectorAll === "function") {
+        const auxNodes = Array.from(imeRow.querySelectorAll<HTMLElement>('[data-kb-ime-aux="1"]'));
+        for (const aux of auxNodes) {
+          if (isImeElementActuallyHidden(aux)) continue;
+          const t = (aux.textContent || "").trim();
+          if (t.length > 0 && !/not[_\s-]*available|\u4e0d\u53ef\u7528/i.test(t)) {
+            return t;
+          }
+        }
+        const cands = Array.from(imeRow.querySelectorAll<HTMLElement>('[data-key^="IME_LUT_Select_"]'));
+        for (const c of cands) {
+          if (c.getAttribute?.("data-kb-ime-empty") === "1" || isImeElementActuallyHidden(c)) continue;
+          const t = (c.textContent || "").trim();
+          if (t.length > 0) return t;
+        }
+      } else if (typeof imeRow.querySelector === "function") {
+        const cand = imeRow.querySelector<HTMLElement>('[data-key^="IME_LUT_Select_"]');
+        if (cand && cand.getAttribute?.("data-kb-ime-empty") !== "1" && !isImeElementActuallyHidden(cand)) {
+          const t = (cand.textContent || "").trim();
+          if (t.length > 0) return t;
+        }
+      }
+    }
+  }
+
+  const ctx = asRecord(kbNode?.context);
+  if (ctx) {
+    for (const key of ["preedit", "preeditText", "composition", "auxText"]) {
+      const val = ctx[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        return val.trim();
+      }
+    }
+    if (Array.isArray(ctx.candidates) && ctx.candidates.length > 0) {
+      const first = ctx.candidates[0];
+      const text = typeof first === "string" ? first : asRecord(first)?.text;
+      if (typeof text === "string" && text.trim().length > 0) {
+        return text.trim();
+      }
+    }
+  }
+  return undefined;
 }
 
 export function hasActiveImePreedit(
   panel: HTMLElement | undefined,
   kbNode?: Record<string, any>,
 ): boolean {
-  if (panel) {
-    if (
-      panel.getAttribute?.("data-kb-has-ime") === "1" ||
-      panel.getAttribute?.("data-kb-ime-has-aux") === "1"
-    ) {
-      return true;
-    }
-    if (typeof panel.querySelector === "function") {
-      const lip = panel.querySelector<HTMLElement>(".kb-osk-ime-preedit-lip");
-      if (lip && (lip.textContent || "").trim().length > 0) {
-        return true;
-      }
-      const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
-      if (imeRow && !String(imeRow.className || "").includes("Unavailable")) {
-        if (typeof imeRow.querySelectorAll === "function") {
-          const cands = Array.from(imeRow.querySelectorAll<HTMLElement>('[data-key^="IME_LUT_Select_"]'));
-          if (cands.some((c) => c.getAttribute?.("data-kb-ime-empty") !== "1" && (c.textContent || "").trim().length > 0)) {
-            return true;
-          }
-        } else if (typeof imeRow.querySelector === "function") {
-          const cand = imeRow.querySelector<HTMLElement>('[data-key^="IME_LUT_Select_"]');
-          if (cand && cand.getAttribute?.("data-kb-ime-empty") !== "1") {
-            return true;
-          }
+  if (extractActiveImeSnapshotToken(panel, kbNode) !== undefined) {
+    return true;
+  }
+  if (panel && typeof panel.querySelector === "function") {
+    const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
+    if (imeRow && !String(imeRow.className || "").includes("Unavailable") && !isImeElementActuallyHidden(imeRow)) {
+      if (typeof imeRow.querySelectorAll === "function") {
+        const cands = Array.from(imeRow.querySelectorAll<HTMLElement>('[data-key^="IME_LUT_Select_"]'));
+        if (
+          cands.some(
+            (c) =>
+              c.getAttribute?.("data-kb-ime-empty") !== "1" &&
+              !isImeElementActuallyHidden(c) &&
+              (c.textContent || "").trim().length > 0,
+          )
+        ) {
+          return true;
         }
-        const rawText = (imeRow.textContent || "").trim();
-        if (rawText.length > 0 && !/not[_\s-]*available|\u4e0d\u53ef\u7528/i.test(rawText)) {
+      } else if (typeof imeRow.querySelector === "function") {
+        const cand = imeRow.querySelector<HTMLElement>('[data-key^="IME_LUT_Select_"]');
+        if (
+          cand &&
+          cand.getAttribute?.("data-kb-ime-empty") !== "1" &&
+          !isImeElementActuallyHidden(cand) &&
+          (cand.textContent || "").trim().length > 0
+        ) {
           return true;
         }
       }
@@ -136,12 +218,6 @@ export function hasActiveImePreedit(
     if (ctx.composing === true || ctx.hasPreedit === true) {
       return true;
     }
-    for (const key of ["preedit", "preeditText", "composition", "auxText"]) {
-      const val = ctx[key];
-      if (typeof val === "string" && val.trim().length > 0) {
-        return true;
-      }
-    }
     if (Array.isArray(ctx.candidates) && ctx.candidates.length > 0) {
       return true;
     }
@@ -150,14 +226,36 @@ export function hasActiveImePreedit(
   return false;
 }
 
+function unwrapShadowEditable(el: unknown): unknown {
+  const rec = asRecord(el);
+  if (!rec) return el;
+  const sr = asRecord(rec.shadowRoot);
+  if (!sr?.activeElement) return el;
+  let cur: Element | null | undefined = sr.activeElement as Element;
+  let depth = 0;
+  while (cur && depth < 8) {
+    const innerSr: ShadowRoot | null | undefined = (cur as HTMLElement).shadowRoot;
+    if (innerSr?.activeElement && innerSr.activeElement !== cur) {
+      cur = innerSr.activeElement;
+      depth += 1;
+    } else {
+      break;
+    }
+  }
+  return isWritableEditableTextTarget(cur) ? cur : el;
+}
+
 export function resolveSymbolEditableTarget(
   vkm?: Record<string, any>,
   doc?: Document,
   panel?: HTMLElement,
 ): unknown {
   const directInput = asRecord(vkm?.m_ActiveElementProps)?.m_elInput;
-  if (isWritableEditableTextTarget(directInput)) {
-    return directInput;
+  if (directInput) {
+    const unwrapped = unwrapShadowEditable(directInput);
+    if (isWritableEditableTextTarget(unwrapped)) {
+      return unwrapped;
+    }
   }
 
   const localDocs = new Set<Document>();
@@ -175,17 +273,7 @@ export function resolveSymbolEditableTarget(
     }
     if (!docFocused) continue;
 
-    let cur: Element | null | undefined = d.activeElement;
-    let depth = 0;
-    while (cur && depth < 6) {
-      const sr: ShadowRoot | null | undefined = (cur as HTMLElement).shadowRoot;
-      if (sr?.activeElement && sr.activeElement !== cur) {
-        cur = sr.activeElement;
-        depth += 1;
-      } else {
-        break;
-      }
-    }
+    const cur = unwrapDeepActiveElement(d);
     if (!cur || (panel && typeof panel.contains === "function" && panel.contains(cur as Node))) {
       continue;
     }
@@ -196,30 +284,102 @@ export function resolveSymbolEditableTarget(
   return undefined;
 }
 
-export async function guardImePreeditBeforeSymbol(ctx: CompactSymbolCommitContext): Promise<boolean> {
+export interface SymbolTargetDescriptor {
+  readonly editable: unknown;
+  readonly vkmInput: unknown;
+  readonly deepActive: unknown;
+  readonly hasCustomVkm: boolean;
+}
+
+export function captureSymbolTargetDescriptor(ctx: CompactSymbolCommitContext): SymbolTargetDescriptor {
+  const activeProps = asRecord(ctx.vkm?.m_ActiveElementProps);
+  const vkmInput = activeProps?.m_elInput;
+  const hasCustomVkm = Boolean(
+    ctx.vkm?.m_currentVirtualKeyboardRef &&
+      (typeof ctx.vkm?.m_fnVROnTextEnteredOverride === "function" ||
+        typeof activeProps?.onTextEntered === "function"),
+  );
+  const resolveEditable =
+    ctx.resolveEditable ?? (() => resolveSymbolEditableTarget(ctx.vkm, ctx.doc, ctx.panel));
+  const editable = resolveEditable();
+  const ownerDoc =
+    (asRecord(ctx.vkm?.m_ownerWindow)?.document as Document | undefined) ??
+    ctx.doc ??
+    ctx.panel?.ownerDocument;
+  const deepActive = unwrapDeepActiveElement(ownerDoc);
+  return {
+    editable,
+    vkmInput,
+    deepActive,
+    hasCustomVkm,
+  };
+}
+
+export function areSymbolTargetDescriptorsCompatible(
+  expected: SymbolTargetDescriptor,
+  current: SymbolTargetDescriptor,
+): boolean {
+  if (expected.editable !== current.editable) return false;
+  if (expected.vkmInput !== current.vkmInput) return false;
+  if (expected.hasCustomVkm !== current.hasCustomVkm) return false;
+  if (expected.editable !== undefined && !isWritableEditableTextTarget(current.editable)) {
+    return false;
+  }
+  if (expected.editable === undefined && !expected.hasCustomVkm && expected.deepActive !== current.deepActive) {
+    return false;
+  }
+  return true;
+}
+
+export async function guardImePreeditBeforeSymbolDetailed(
+  ctx: CompactSymbolCommitContext,
+): Promise<PreeditGuardResult> {
   if (ctx.panel?.getAttribute?.("data-kb-ime-expanded") === "1") {
     collapseOskImeExpanded(ctx.panel);
   }
   const hadPreedit = hasActiveImePreedit(ctx.panel, ctx.kbNode);
   if (!hadPreedit) {
-    return false;
+    return { hadPreedit: false, cleared: false, status: "clean" };
   }
+
+  const expectedToken = extractActiveImeSnapshotToken(ctx.panel, ctx.kbNode);
+  let resetSucceeded = false;
   try {
     const resetFn = asRecord(ctx.kbNode?.context)?.reset;
     if (typeof resetFn === "function") {
       resetFn.call(ctx.kbNode!.context);
+      resetSucceeded = true;
     }
   } catch {
-    /* resilient across SteamUI builds */
+    resetSucceeded = false;
   }
+
   if (typeof ctx.clearComposition === "function") {
     try {
-      await ctx.clearComposition();
+      const reply = await ctx.clearComposition(expectedToken);
+      if (reply === undefined) {
+        return { hadPreedit: true, cleared: true, status: "cleared" };
+      }
+      if (reply.ok === true) {
+        return { hadPreedit: true, cleared: true, status: "cleared" };
+      }
+      const status =
+        reply.delivery === "not_executed" ? "failed_not_executed" : "failed_unknown";
+      return { hadPreedit: true, cleared: false, status };
     } catch {
-      /* ignore transient RPC error */
+      return { hadPreedit: true, cleared: false, status: "failed_unknown" };
     }
   }
-  return true;
+
+  if (resetSucceeded && !hasActiveImePreedit(ctx.panel, ctx.kbNode)) {
+    return { hadPreedit: true, cleared: true, status: "cleared" };
+  }
+  return { hadPreedit: true, cleared: false, status: "failed_not_executed" };
+}
+
+export async function guardImePreeditBeforeSymbol(ctx: CompactSymbolCommitContext): Promise<boolean> {
+  const res = await guardImePreeditBeforeSymbolDetailed(ctx);
+  return res.hadPreedit && res.cleared;
 }
 
 export function clearTransientKeyboardModifiers(kbNode: Record<string, any> | undefined): void {
@@ -258,89 +418,31 @@ export function clearTransientKeyboardModifiers(kbNode: Record<string, any> | un
   }
 }
 
-function trySyncFastCommitNoPreedit(
+function resolveFunctionalVkmKey(
+  action: CompactSymbolActionKind,
+  panel: HTMLElement | undefined,
+): string {
+  if (action === "backspace") return "Backspace";
+  if (action === "enter") return "Enter";
+  if (action === "arrow-left") return "ArrowLeft";
+  if (action === "arrow-right") return "ArrowRight";
+  if (action === "paste") return "VKPaste";
+  if (action === "dismiss") {
+    const hasDone = Boolean(panel?.querySelector?.('[data-key="VKDone"]'));
+    return hasDone ? "VKDone" : "VKClose";
+  }
+  return "";
+}
+
+function executeSyncPostPreeditDispatch(
   action: CompactSymbolActionKind,
   value: string | undefined,
   ctx: CompactSymbolCommitContext,
-): CompactSymbolCommitResult | "needs_async" {
+  preeditCleared: boolean,
+): CompactSymbolCommitResult | "needs_async_ibus" {
   if (ctx.panel?.getAttribute?.("data-kb-ime-expanded") === "1") {
     collapseOskImeExpanded(ctx.panel);
   }
-  const vkm = ctx.vkm;
-  const resolveEditable =
-    ctx.resolveEditable ?? (() => resolveSymbolEditableTarget(vkm, ctx.doc, ctx.panel));
-
-  if (action === "literal" || action === "space") {
-    const text = action === "space" ? " " : String(value ?? "");
-    if (!text) return { ok: false, via: "none", preeditCleared: false };
-
-    if (vkm && typeof vkm.HandleVirtualKeyDown === "function") {
-      try {
-        vkm.ResetDeadKeyState?.();
-        vkm.HandleVirtualKeyDown(text, false);
-        return { ok: true, via: "vkm", preeditCleared: false };
-      } catch {
-        /* fall through */
-      }
-    }
-    const editable = resolveEditable();
-    if (editable && applyDomDeltaEdit(editable, 0, text) === "handled") {
-      return { ok: true, via: "dom", preeditCleared: false };
-    }
-    if (typeof ctx.commitViaIbus === "function") {
-      return "needs_async";
-    }
-    const steamInput = ctx.getSteamInput?.();
-    if (typeof steamInput?.ControllerKeyboardSendText === "function") {
-      try {
-        steamInput.ControllerKeyboardSendText(text);
-        return { ok: true, via: "steam-input", preeditCleared: false };
-      } catch {
-        /* ignore */
-      }
-    }
-    return { ok: false, via: "none", preeditCleared: false };
-  }
-
-  let vkmKey = "";
-  if (action === "backspace") vkmKey = "Backspace";
-  else if (action === "enter") vkmKey = "Enter";
-  else if (action === "arrow-left") vkmKey = "ArrowLeft";
-  else if (action === "arrow-right") vkmKey = "ArrowRight";
-  else if (action === "paste") vkmKey = "VKPaste";
-  else if (action === "dismiss") {
-    const hasDone = Boolean(ctx.panel?.querySelector?.('[data-key="VKDone"]'));
-    vkmKey = hasDone ? "VKDone" : "VKClose";
-  }
-  if (!vkmKey) return { ok: false, via: "none", preeditCleared: false };
-
-  if (vkm && typeof vkm.HandleVirtualKeyDown === "function") {
-    try {
-      vkm.HandleVirtualKeyDown(vkmKey, false);
-      return { ok: true, via: "vkm", preeditCleared: false };
-    } catch {
-      /* fall through */
-    }
-  }
-  // Defer remaining functional fallbacks cleanly if needed or execute synchronously since no async step exists
-  return "needs_async";
-}
-
-export async function commitCompactSymbolAction(
-  action: CompactSymbolActionKind,
-  value: string | undefined,
-  ctx: CompactSymbolCommitContext,
-): Promise<CompactSymbolCommitResult> {
-  const isAlive = () => (ctx.isSessionAlive ? ctx.isSessionAlive() : true);
-  if (!isAlive()) {
-    return { ok: false, via: "none", preeditCleared: false, canceled: true };
-  }
-
-  const preeditCleared = await guardImePreeditBeforeSymbol(ctx);
-  if (!isAlive()) {
-    return { ok: false, via: "none", preeditCleared, canceled: true };
-  }
-
   const vkm = ctx.vkm;
   const resolveEditable =
     ctx.resolveEditable ?? (() => resolveSymbolEditableTarget(vkm, ctx.doc, ctx.panel));
@@ -355,7 +457,8 @@ export async function commitCompactSymbolAction(
         vkm.HandleVirtualKeyDown(text, false);
         return { ok: true, via: "vkm", preeditCleared };
       } catch {
-        /* fall through to DOM / IBus / SteamClient.Input */
+        // VKM threw inside HandleVirtualKeyDown: effect may have partially mutated input; NEVER duplicate via fallback!
+        return { ok: false, via: "none", preeditCleared, ambiguous: true };
       }
     }
 
@@ -365,54 +468,23 @@ export async function commitCompactSymbolAction(
     }
 
     if (typeof ctx.commitViaIbus === "function") {
-      if (!isAlive()) {
-        return { ok: false, via: "none", preeditCleared, canceled: true };
-      }
-      let ibusReply: IbusActionReply | undefined;
-      try {
-        ibusReply = await ctx.commitViaIbus(text);
-      } catch {
-        // Transport / RPC timeout after dispatch: outcome is unknown, NEVER auto-retry via SteamClient.Input!
-        return { ok: false, via: "none", preeditCleared, ambiguous: true };
-      }
-      if (!isAlive()) {
-        return { ok: false, via: "none", preeditCleared, canceled: true };
-      }
-      if (ibusReply?.ok) {
-        return { ok: true, via: "ibus", preeditCleared: true };
-      }
-      if (ibusReply?.delivery === "unknown_after_send") {
-        return { ok: false, via: "none", preeditCleared, ambiguous: true };
-      }
+      return "needs_async_ibus";
     }
 
-    if (!isAlive()) {
-      return { ok: false, via: "none", preeditCleared, canceled: true };
-    }
     const steamInput = ctx.getSteamInput?.();
     if (typeof steamInput?.ControllerKeyboardSendText === "function") {
       try {
         steamInput.ControllerKeyboardSendText(text);
         return { ok: true, via: "steam-input", preeditCleared };
       } catch {
-        /* ignore */
+        return { ok: false, via: "none", preeditCleared, ambiguous: true };
       }
     }
 
     return { ok: false, via: "none", preeditCleared };
   }
 
-  let vkmKey = "";
-  if (action === "backspace") vkmKey = "Backspace";
-  else if (action === "enter") vkmKey = "Enter";
-  else if (action === "arrow-left") vkmKey = "ArrowLeft";
-  else if (action === "arrow-right") vkmKey = "ArrowRight";
-  else if (action === "paste") vkmKey = "VKPaste";
-  else if (action === "dismiss") {
-    const hasDone = Boolean(ctx.panel?.querySelector?.('[data-key="VKDone"]'));
-    vkmKey = hasDone ? "VKDone" : "VKClose";
-  }
-
+  const vkmKey = resolveFunctionalVkmKey(action, ctx.panel);
   if (!vkmKey) return { ok: false, via: "none", preeditCleared };
 
   if (vkm && typeof vkm.HandleVirtualKeyDown === "function") {
@@ -420,7 +492,7 @@ export async function commitCompactSymbolAction(
       vkm.HandleVirtualKeyDown(vkmKey, false);
       return { ok: true, via: "vkm", preeditCleared };
     } catch {
-      /* fall through */
+      return { ok: false, via: "none", preeditCleared, ambiguous: true };
     }
   }
 
@@ -483,7 +555,89 @@ export async function commitCompactSymbolAction(
       steamInput.ControllerKeyboardSendText(ctrlWire);
       return { ok: true, via: "steam-input", preeditCleared };
     } catch {
-      /* ignore */
+      return { ok: false, via: "none", preeditCleared, ambiguous: true };
+    }
+  }
+
+  return { ok: false, via: "none", preeditCleared };
+}
+
+export async function commitCompactSymbolAction(
+  action: CompactSymbolActionKind,
+  value: string | undefined,
+  ctx: CompactSymbolCommitContext,
+): Promise<CompactSymbolCommitResult> {
+  const isAlive = () => (ctx.isSessionAlive ? ctx.isSessionAlive() : true);
+  if (!isAlive()) {
+    return { ok: false, via: "none", preeditCleared: false, canceled: true };
+  }
+
+  const guard = await guardImePreeditBeforeSymbolDetailed(ctx);
+  if (!isAlive()) {
+    return {
+      ok: false,
+      via: "none",
+      preeditCleared: guard.cleared,
+      canceled: true,
+    };
+  }
+
+  // Fail-closed: if preedit was active and clearing failed or timed out, NEVER inject symbols/keys into active IME!
+  // (Exception: "dismiss" closing the OSK may still hide the keyboard shell safely.)
+  if (guard.hadPreedit && !guard.cleared && action !== "dismiss") {
+    return {
+      ok: false,
+      via: "none",
+      preeditCleared: false,
+      clearFailed: true,
+      ambiguous: guard.status === "failed_unknown",
+    };
+  }
+
+  const preeditCleared = guard.cleared;
+  const syncRes = executeSyncPostPreeditDispatch(action, value, ctx, preeditCleared);
+  if (syncRes !== "needs_async_ibus") {
+    return syncRes;
+  }
+
+  const text = action === "space" ? " " : String(value ?? "");
+  if (!text) return { ok: false, via: "none", preeditCleared };
+
+  if (!isAlive()) {
+    return { ok: false, via: "none", preeditCleared, canceled: true };
+  }
+
+  let ibusReply: IbusActionReply | undefined;
+  try {
+    ibusReply = await ctx.commitViaIbus!(text);
+  } catch {
+    return { ok: false, via: "none", preeditCleared, ambiguous: true };
+  }
+
+  if (!isAlive()) {
+    return { ok: false, via: "none", preeditCleared, canceled: true };
+  }
+  if (ibusReply?.ok === true) {
+    return { ok: true, via: "ibus", preeditCleared: true };
+  }
+
+  // Strict fail-closed whitelist: ONLY allow SteamClient.Input fallback when IBus explicitly proves "not_executed"!
+  const explicitlyNotExecuted =
+    ibusReply?.ok === false && ibusReply.delivery === "not_executed";
+  if (!explicitlyNotExecuted) {
+    return { ok: false, via: "none", preeditCleared, ambiguous: true };
+  }
+
+  if (!isAlive()) {
+    return { ok: false, via: "none", preeditCleared, canceled: true };
+  }
+  const steamInput = ctx.getSteamInput?.();
+  if (typeof steamInput?.ControllerKeyboardSendText === "function") {
+    try {
+      steamInput.ControllerKeyboardSendText(text);
+      return { ok: true, via: "steam-input", preeditCleared };
+    } catch {
+      return { ok: false, via: "none", preeditCleared, ambiguous: true };
     }
   }
 
@@ -528,15 +682,30 @@ function resolveAriaLabelForKey(spec: SimKeyDef): string {
   return spec.label || spec.id;
 }
 
+type VgpLeaseSource = 0 | 5 | 6;
+
 type SymPressOwner =
   | { kind: "mouse" }
   | { kind: "touch"; touchId: number }
-  | { kind: "vgp"; button: number; source: number };
+  | { kind: "vgp"; button: number; source: VgpLeaseSource };
 
 interface ActiveSymPress {
   owner: SymPressOwner;
+  pressId: number;
+  targetSnapshot: SymbolTargetDescriptor;
   buttonEl: HTMLElement | null;
   isBackspaceRepeater: boolean;
+}
+
+interface ButtonLeaseState {
+  source: VgpLeaseSource;
+  button: number;
+  downAt: number;
+  rawDownSeen: boolean;
+  domDownSeen: boolean;
+  rawUpSeen: boolean;
+  domUpSeen: boolean;
+  upAt: number | null;
 }
 
 export interface MountCompactSymbolPanelOptions {
@@ -544,6 +713,7 @@ export interface MountCompactSymbolPanelOptions {
   kbRoot: HTMLElement;
   panel: HTMLElement;
   getCommitContext: () => CompactSymbolCommitContext;
+  isHostLiveVisible?: () => boolean;
   onLayoutChanged?: () => void;
 }
 
@@ -564,7 +734,7 @@ export interface CompactSymbolPanelInstance {
 export function mountCompactSymbolPanel(
   options: MountCompactSymbolPanelOptions,
 ): CompactSymbolPanelInstance {
-  const { doc, kbRoot, panel, getCommitContext, onLayoutChanged } = options;
+  const { doc, kbRoot, panel, getCommitContext, isHostLiveVisible, onLayoutChanged } = options;
   const win = doc.defaultView;
 
   let disposed = false;
@@ -576,23 +746,22 @@ export function mountCompactSymbolPanel(
   let focusRow = 1;
   let focusCol = 0;
   let preferredColRatio = 0;
+  let imeCandCursorIdx = 0;
 
   let sessionGen = 0;
+  let nextPressId = 1;
   let actionQueue: Promise<void> = Promise.resolve();
   let asyncQueueDepth = 0;
   let repeatInFlight = false;
 
   let activePress: ActiveSymPress | null = null;
   let activeTouchStartPt: { x: number; y: number } | null = null;
-  let activeTouchMoved = false;
   let pressedBtnEl: HTMLElement | null = null;
   let lastTouchAt = 0;
   let bsDelayTimer: ReturnType<typeof setTimeout> | undefined;
   let bsRepeatTimer: ReturnType<typeof setInterval> | undefined;
 
-  let lastGamepadEdge: { btn: number; down: boolean; at: number } | undefined;
-  const claimedGamepadButtons = new Set<number>();
-  const recentClaimReleases = new Map<number, number>();
+  const activeButtonLeases = new Map<string, ButtonLeaseState>();
 
   for (const stale of Array.from(
     panel.querySelectorAll<HTMLElement>(
@@ -635,6 +804,14 @@ export function mountCompactSymbolPanel(
 
   let rowButtons: HTMLElement[][] = [];
 
+  const isLiveAcceptingInput = (): boolean => {
+    if (disposed || !hostAcceptingInput || panel.isConnected === false) return false;
+    const stdAttr = panel.getAttribute("data-kb-std-layout");
+    if (stdAttr !== null && stdAttr !== "1") return false;
+    if (isHostLiveVisible && !isHostLiveVisible()) return false;
+    return true;
+  };
+
   const clearBackspaceTimers = () => {
     if (bsDelayTimer !== undefined) {
       clearTimeout(bsDelayTimer);
@@ -659,21 +836,61 @@ export function mountCompactSymbolPanel(
 
   const releaseActivePress = () => {
     clearBackspaceTimers();
+    nextPressId += 1;
+    repeatInFlight = false;
     activePress = null;
     activeTouchStartPt = null;
-    activeTouchMoved = false;
     setPressedElement(null);
   };
 
+  const isImeExpandedSheetOpen = (): boolean =>
+    openState && panel.getAttribute("data-kb-ime-expanded") === "1";
+
+  const getVisibleImeCandidateNodes = (): HTMLElement[] => {
+    const imeRow =
+      typeof panel.querySelector === "function"
+        ? panel.querySelector<HTMLElement>(".Row_IME")
+        : null;
+    if (!imeRow || typeof imeRow.querySelectorAll !== "function") return [];
+    return Array.from(imeRow.querySelectorAll<HTMLElement>('[data-key^="IME_LUT_Select_"]')).filter(
+      (c) =>
+        c.getAttribute("data-kb-ime-empty") !== "1" &&
+        !isImeElementActuallyHidden(c) &&
+        (c.textContent || "").trim().length > 0,
+    );
+  };
+
+  const syncImeCandidateFocusHighlight = () => {
+    const cands = getVisibleImeCandidateNodes();
+    if (!isImeExpandedSheetOpen() || cands.length === 0) {
+      for (const c of cands) {
+        toggleAttr(c, "data-kb-sym-focus", false);
+      }
+      return;
+    }
+    if (imeCandCursorIdx >= cands.length) {
+      imeCandCursorIdx = cands.length - 1;
+    }
+    if (imeCandCursorIdx < 0) {
+      imeCandCursorIdx = 0;
+    }
+    for (let i = 0; i < cands.length; i++) {
+      toggleAttr(cands[i], "data-kb-sym-focus", i === imeCandCursorIdx);
+    }
+  };
+
   const syncFocusAttributes = () => {
-    toggleAttr(triggerEl, "data-kb-sym-focus", !openState && triggerFocused && hostAcceptingInput);
+    const liveAccepting = isLiveAcceptingInput();
+    const sheetOpen = isImeExpandedSheetOpen();
+    toggleAttr(triggerEl, "data-kb-sym-focus", !openState && triggerFocused && liveAccepting);
     for (let r = 0; r < rowButtons.length; r++) {
       const row = rowButtons[r];
       for (let c = 0; c < row.length; c++) {
-        const focused = openState && dpadFocusActive && r === focusRow && c === focusCol;
+        const focused = openState && !sheetOpen && dpadFocusActive && r === focusRow && c === focusCol;
         toggleAttr(row[c], "data-kb-sym-focus", focused);
       }
     }
+    syncImeCandidateFocusHighlight();
   };
 
   const renderPageDom = (page: CompactSymbolPageId) => {
@@ -760,28 +977,34 @@ export function mountCompactSymbolPanel(
     triggerKeyboardGeometryScan();
   };
 
-  const snapshotActiveTargetIdentity = (ctx: CompactSymbolCommitContext): unknown => {
-    const direct = asRecord(ctx.vkm?.m_ActiveElementProps)?.m_elInput;
-    if (direct) return direct;
-    return ctx.doc?.activeElement ?? null;
-  };
+  interface EnqueueOptions {
+    allowWhenClosed?: boolean;
+    boundTarget?: SymbolTargetDescriptor;
+    boundPressId?: number;
+    onDone?: () => void;
+  }
 
   const enqueueCommitAction = (
     action: CompactSymbolActionKind,
     val: string | undefined,
-    allowWhenClosed = false,
-    onDone?: () => void,
+    opts: EnqueueOptions = {},
   ): void => {
+    const { allowWhenClosed = false, boundTarget, boundPressId, onDone } = opts;
     const expectedGen = sessionGen;
     const initialCtx = getCommitContext();
-    const expectedTarget = snapshotActiveTargetIdentity(initialCtx);
+    const expectedTarget = boundTarget ?? captureSymbolTargetDescriptor(initialCtx);
 
     const isSessionAlive = (): boolean => {
       if (disposed || sessionGen !== expectedGen) return false;
-      if (!allowWhenClosed && (!openState || !hostAcceptingInput)) return false;
-      if (expectedTarget !== null) {
-        const curTarget = snapshotActiveTargetIdentity(getCommitContext());
-        if (curTarget !== null && curTarget !== expectedTarget) {
+      if (!allowWhenClosed && (!openState || !isLiveAcceptingInput())) return false;
+      if (boundPressId !== undefined) {
+        if (!activePress || activePress.pressId !== boundPressId || !activePress.isBackspaceRepeater) {
+          return false;
+        }
+      }
+      if (action !== "dismiss") {
+        const curTarget = captureSymbolTargetDescriptor(getCommitContext());
+        if (!areSymbolTargetDescriptorsCompatible(expectedTarget, curTarget)) {
           return false;
         }
       }
@@ -794,8 +1017,8 @@ export function mountCompactSymbolPanel(
     }
 
     if (asyncQueueDepth === 0 && !hasActiveImePreedit(initialCtx.panel, initialCtx.kbNode)) {
-      const fastRes = trySyncFastCommitNoPreedit(action, val, initialCtx);
-      if (fastRes !== "needs_async") {
+      const fastRes = executeSyncPostPreeditDispatch(action, val, initialCtx, false);
+      if (fastRes !== "needs_async_ibus") {
         onDone?.();
         return;
       }
@@ -821,10 +1044,11 @@ export function mountCompactSymbolPanel(
   };
 
   const openPanel = (page: CompactSymbolPageId = "123", withDpadFocus = false) => {
-    if (disposed || !hostAcceptingInput) return;
+    if (!isLiveAcceptingInput()) return;
     releaseActivePress();
     sessionGen += 1;
     triggerFocused = false;
+    imeCandCursorIdx = 0;
     collapseOskImeExpanded(panel);
     clearTransientKeyboardModifiers(getCommitContext().kbNode);
     if (currentPage !== page || rowButtons.length === 0) {
@@ -860,7 +1084,7 @@ export function mountCompactSymbolPanel(
     syncFocusAttributes();
   };
 
-  const resetInteractiveState = (preserveClaimedUps = false) => {
+  const resetInteractiveState = (preserveClaimedLeases = false) => {
     releaseActivePress();
     const wasOpen =
       openState ||
@@ -872,9 +1096,9 @@ export function mountCompactSymbolPanel(
     openState = false;
     dpadFocusActive = false;
     triggerFocused = false;
-    if (!preserveClaimedUps) {
-      claimedGamepadButtons.clear();
-      recentClaimReleases.clear();
+    imeCandCursorIdx = 0;
+    if (!preserveClaimedLeases) {
+      activeButtonLeases.clear();
     }
 
     toggleAttr(kbRoot, COMPACT_SYM_OPEN_ATTR, false);
@@ -892,38 +1116,61 @@ export function mountCompactSymbolPanel(
     }
   };
 
-  const closePanel = (preserveClaimedUps = false) => {
-    resetInteractiveState(preserveClaimedUps);
+  const closePanel = (preserveClaimedLeases = false) => {
+    resetInteractiveState(preserveClaimedLeases);
   };
 
-  const isBackspaceRepeatStillValid = (): boolean => {
-    if (disposed || !openState || !hostAcceptingInput || !activePress || !activePress.isBackspaceRepeater) {
+  const isBackspaceRepeatStillValid = (expectedPressId: number): boolean => {
+    if (
+      disposed ||
+      !openState ||
+      !isLiveAcceptingInput() ||
+      isImeExpandedSheetOpen() ||
+      !activePress ||
+      activePress.pressId !== expectedPressId ||
+      !activePress.isBackspaceRepeater
+    ) {
       return false;
     }
     const btn = activePress.buttonEl;
     if (btn && (btn.isConnected === false || btn.getAttribute("data-kb-sym-action") !== "backspace")) {
       return false;
     }
+    const curTarget = captureSymbolTargetDescriptor(getCommitContext());
+    if (!areSymbolTargetDescriptorsCompatible(activePress.targetSnapshot, curTarget)) {
+      return false;
+    }
     return true;
   };
 
-  const armBackspaceRepeat = () => {
+  const armBackspaceRepeat = (pressId: number, boundTarget: SymbolTargetDescriptor) => {
     clearBackspaceTimers();
     bsDelayTimer = setTimeout(() => {
       bsDelayTimer = undefined;
-      if (!isBackspaceRepeatStillValid()) {
+      if (!isBackspaceRepeatStillValid(pressId)) {
+        if (activePress?.pressId === pressId) {
+          activePress.isBackspaceRepeater = false;
+        }
         clearBackspaceTimers();
         return;
       }
       bsRepeatTimer = setInterval(() => {
-        if (!isBackspaceRepeatStillValid()) {
+        if (!isBackspaceRepeatStillValid(pressId)) {
+          if (activePress?.pressId === pressId) {
+            activePress.isBackspaceRepeater = false;
+          }
           clearBackspaceTimers();
           return;
         }
         if (repeatInFlight) return;
         repeatInFlight = true;
-        enqueueCommitAction("backspace", undefined, false, () => {
-          repeatInFlight = false;
+        enqueueCommitAction("backspace", undefined, {
+          allowWhenClosed: false,
+          boundTarget,
+          boundPressId: pressId,
+          onDone: () => {
+            repeatInFlight = false;
+          },
         });
       }, BACKSPACE_REPEAT_INTERVAL_MS);
     }, BACKSPACE_INITIAL_DELAY_MS);
@@ -931,7 +1178,8 @@ export function mountCompactSymbolPanel(
 
   const executeButtonElement = (
     btnEl: HTMLElement | null | undefined,
-    preserveClaimedUpsOnClose = false,
+    preserveClaimedLeasesOnClose = false,
+    boundTarget?: SymbolTargetDescriptor,
   ) => {
     if (disposed || !btnEl) return;
     const action = (btnEl.getAttribute("data-kb-sym-action") || "literal") as CompactSymbolActionKind;
@@ -949,34 +1197,56 @@ export function mountCompactSymbolPanel(
       return;
     }
     if (action === "close-abc") {
-      closePanel(preserveClaimedUpsOnClose);
+      closePanel(preserveClaimedLeasesOnClose);
       return;
     }
     if (action === "dismiss") {
-      closePanel(preserveClaimedUpsOnClose);
-      enqueueCommitAction("dismiss", undefined, true);
+      closePanel(preserveClaimedLeasesOnClose);
+      enqueueCommitAction("dismiss", undefined, { allowWhenClosed: true });
       return;
     }
-    enqueueCommitAction(action, val, false);
+    enqueueCommitAction(action, val, { allowWhenClosed: false, boundTarget });
+  };
+
+  const isSamePressOwner = (a: SymPressOwner, b: SymPressOwner): boolean => {
+    if (a.kind !== b.kind) return false;
+    if (a.kind === "mouse") return true;
+    if (a.kind === "touch" && b.kind === "touch") return a.touchId === b.touchId;
+    if (a.kind === "vgp" && b.kind === "vgp") return a.source === b.source && a.button === b.button;
+    return false;
   };
 
   const beginOwnedPress = (
     owner: SymPressOwner,
     btnEl: HTMLElement | null,
     fireImmediateIfBackspace: boolean,
-  ) => {
+  ): boolean => {
+    if (activePress && !isSamePressOwner(activePress.owner, owner)) {
+      return false;
+    }
     clearBackspaceTimers();
-    const isBs = Boolean(btnEl && btnEl.getAttribute("data-kb-sym-action") === "backspace");
+    const pressId = (nextPressId += 1);
+    const targetSnapshot = captureSymbolTargetDescriptor(getCommitContext());
+    const isBs = Boolean(
+      fireImmediateIfBackspace &&
+        (!btnEl || btnEl.getAttribute("data-kb-sym-action") === "backspace"),
+    );
     activePress = {
       owner,
+      pressId,
+      targetSnapshot,
       buttonEl: btnEl,
-      isBackspaceRepeater: isBs && fireImmediateIfBackspace,
+      isBackspaceRepeater: isBs,
     };
     setPressedElement(btnEl);
-    if (isBs && fireImmediateIfBackspace) {
-      enqueueCommitAction("backspace", undefined, false);
-      armBackspaceRepeat();
+    if (isBs) {
+      enqueueCommitAction("backspace", undefined, {
+        allowWhenClosed: false,
+        boundTarget: targetSnapshot,
+      });
+      armBackspaceRepeat(pressId, targetSnapshot);
     }
+    return true;
   };
 
   const findSymButtonFromTarget = (target: EventTarget | null): HTMLElement | null => {
@@ -1014,6 +1284,7 @@ export function mountCompactSymbolPanel(
     clientY <= r.bottom;
 
   const hitSymButtonAtPoint = (clientX: number, clientY: number): HTMLElement | null => {
+    if (isImeExpandedSheetOpen()) return null;
     const container = openState ? symPanelEl : triggerEl;
     let containerRect:
       | { left: number; top: number; right: number; bottom: number; width: number; height: number }
@@ -1054,22 +1325,108 @@ export function mountCompactSymbolPanel(
     return null;
   };
 
+  const isSameRect = (
+    a: { left: number; top: number; width: number; height: number },
+    b: { left: number; top: number; width: number; height: number },
+  ): boolean =>
+    a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
+
+  const isButtonIndividuallyLaidOut = (btn: HTMLElement | null): boolean => {
+    if (!btn || typeof btn.getBoundingClientRect !== "function") return false;
+    const br = btn.getBoundingClientRect();
+    if (br.width <= 0 || br.height <= 0) return false;
+    if (!openState) {
+      // Trigger pill in CSS is ~11.8% width at bottom-left; if it equals the full panel width or shares
+      // the identical unlaid-out mock default rect as symPanelEl, CSS layout is not active.
+      if (typeof symPanelEl.getBoundingClientRect === "function") {
+        const sr = symPanelEl.getBoundingClientRect();
+        if (isSameRect(br, sr)) return false;
+      }
+      return true;
+    }
+    const firstRow = rowButtons[0] || [];
+    if (firstRow.length >= 2) {
+      const r0 = firstRow[0].getBoundingClientRect();
+      const r1 = firstRow[1].getBoundingClientRect();
+      if (isSameRect(br, r0) && isSameRect(r0, r1)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const isContainerLaidOut = (): boolean => {
+    const container = openState ? symPanelEl : triggerEl;
+    if (typeof container.getBoundingClientRect !== "function") return false;
+    const cr = container.getBoundingClientRect();
+    if (cr.width <= 0 || cr.height <= 0) return false;
+    if (!openState) {
+      return isButtonIndividuallyLaidOut(triggerEl);
+    }
+    if (typeof triggerEl.getBoundingClientRect === "function") {
+      const tr = triggerEl.getBoundingClientRect();
+      if (isSameRect(cr, tr)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const resolveTouchReleaseButton = (
+    clientX: number,
+    clientY: number,
+    fallbackStationaryBtn: HTMLElement | null,
+  ): HTMLElement | null => {
+    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) {
+      return fallbackStationaryBtn;
+    }
+    if (isImeExpandedSheetOpen()) return null;
+    if (typeof doc.elementFromPoint === "function") {
+      return findSymButtonFromTarget(doc.elementFromPoint(clientX, clientY));
+    }
+    const containerLaidOut = isContainerLaidOut();
+    const container = openState ? symPanelEl : triggerEl;
+    if (containerLaidOut && typeof container.getBoundingClientRect === "function") {
+      const cr = container.getBoundingClientRect();
+      if (!isPointInsideRect(clientX, clientY, cr)) {
+        return null;
+      }
+    }
+    if (openState) {
+      for (const row of rowButtons) {
+        for (const btn of row) {
+          if (isButtonIndividuallyLaidOut(btn) && isPointInsideRect(clientX, clientY, btn.getBoundingClientRect())) {
+            return btn;
+          }
+        }
+      }
+    } else if (isButtonIndividuallyLaidOut(triggerEl)) {
+      return isPointInsideRect(clientX, clientY, triggerEl.getBoundingClientRect()) ? triggerEl : null;
+    }
+    if (fallbackStationaryBtn && isButtonIndividuallyLaidOut(fallbackStationaryBtn)) {
+      if (!isPointInsideRect(clientX, clientY, fallbackStationaryBtn.getBoundingClientRect())) {
+        return null;
+      }
+    }
+    return fallbackStationaryBtn;
+  };
+
   const isNativeSwitch123Target = (target: EventTarget | null): boolean => {
-    if (openState || !hostAcceptingInput) return false;
+    if (openState || !isLiveAcceptingInput()) return false;
     const el = asRecord(target) as HTMLElement | undefined;
     if (!el || typeof el.closest !== "function") return false;
     const keyEl = el.closest<HTMLElement>('[data-key="SwitchKeys_123"]');
     return Boolean(keyEl && panel.contains(keyEl));
   };
 
-  // --- 1. Touch Events (single-finger exclusive, slide-out cancel, Backspace hold-to-repeat) ---
+  // --- 1. Touch Events (single-finger & cross-source exclusive, exact end-point validation, Backspace hold-to-repeat) ---
   const onTouchStart = (ev: TouchEvent) => {
-    if (disposed || !hostAcceptingInput) return;
+    if (!isLiveAcceptingInput() || isImeExpandedSheetOpen()) return;
     const firstChanged = ev.changedTouches?.[0];
     const target = firstChanged?.target ?? ev.target;
 
-    // Single-finger exclusivity: never allow a 2nd finger to hijack activePress or activeTouchId!
-    if (activePress?.owner.kind === "touch") {
+    // Cross-source & multi-finger exclusivity: never hijack an active press owned by touch/mouse/VGP!
+    if (activePress) {
       if (openState && target && symPanelEl.contains(target as Node)) {
         lastTouchAt = nowMs();
         ev.preventDefault();
@@ -1097,7 +1454,6 @@ export function mountCompactSymbolPanel(
     if (!firstChanged || (ev.touches && ev.touches.length > 1)) return;
 
     activeTouchStartPt = { x: firstChanged.clientX, y: firstChanged.clientY };
-    activeTouchMoved = false;
     const hit = symBtn ?? hitSymButtonAtPoint(firstChanged.clientX, firstChanged.clientY);
     beginOwnedPress({ kind: "touch", touchId: firstChanged.identifier }, hit, true);
   };
@@ -1111,15 +1467,14 @@ export function mountCompactSymbolPanel(
     ev.preventDefault();
     ev.stopImmediatePropagation();
 
-    if (
-      activeTouchStartPt &&
-      Math.hypot(touch.clientX - activeTouchStartPt.x, touch.clientY - activeTouchStartPt.y) > 4
-    ) {
-      activeTouchMoved = true;
-    }
-    if (!activeTouchMoved) return;
-
-    const hit = hitSymButtonAtPoint(touch.clientX, touch.clientY);
+    const movedFar =
+      Boolean(activeTouchStartPt) &&
+      Math.hypot(touch.clientX - activeTouchStartPt!.x, touch.clientY - activeTouchStartPt!.y) > 4;
+    const hit = resolveTouchReleaseButton(
+      touch.clientX,
+      touch.clientY,
+      movedFar ? null : activePress.buttonEl,
+    );
     if (hit !== pressedBtnEl) {
       if (activePress.isBackspaceRepeater) {
         clearBackspaceTimers();
@@ -1139,14 +1494,13 @@ export function mountCompactSymbolPanel(
     ev.preventDefault();
     ev.stopImmediatePropagation();
 
-    const wasMoved = activeTouchMoved;
     const wasBsRepeater = activePress.isBackspaceRepeater;
-    const stationaryBtn = activePress.buttonEl;
-    const movedBtn = wasMoved ? hitSymButtonAtPoint(touch.clientX, touch.clientY) : stationaryBtn;
+    const boundTarget = activePress.targetSnapshot;
+    const finalBtn = resolveTouchReleaseButton(touch.clientX, touch.clientY, activePress.buttonEl);
     releaseActivePress();
 
-    if (movedBtn && !(wasBsRepeater && movedBtn.getAttribute("data-kb-sym-action") === "backspace")) {
-      executeButtonElement(movedBtn, false);
+    if (finalBtn && !(wasBsRepeater && finalBtn.getAttribute("data-kb-sym-action") === "backspace")) {
+      executeButtonElement(finalBtn, false, boundTarget);
     }
   };
 
@@ -1160,20 +1514,20 @@ export function mountCompactSymbolPanel(
     releaseActivePress();
   };
 
-  // --- 2. Mouse & Pointer Events (0 focus-theft, cross-boundary doc/win release, slide-out cancel) ---
+  // --- 2. Mouse & Pointer Events (0 focus-theft, cross-boundary doc+win release, slide-out cancel) ---
   const onMouseDown = (ev: MouseEvent) => {
-    if (disposed || !hostAcceptingInput || ev.button !== 0) return;
+    if (!isLiveAcceptingInput() || isImeExpandedSheetOpen() || ev.button !== 0) return;
     if (isNativeSwitch123Target(ev.target)) {
       ev.preventDefault();
       ev.stopImmediatePropagation();
-      if (nowMs() - lastTouchAt >= 650) openPanel("123", false);
+      if (!activePress && nowMs() - lastTouchAt >= 650) openPanel("123", false);
       return;
     }
     const symBtn = findSymButtonFromTarget(ev.target);
     if (!symBtn && !(openState && ev.target && symPanelEl.contains(ev.target as Node))) return;
     ev.preventDefault();
     ev.stopImmediatePropagation();
-    if (nowMs() - lastTouchAt < 650) return;
+    if (activePress || nowMs() - lastTouchAt < 650) return;
     beginOwnedPress({ kind: "mouse" }, symBtn, true);
   };
 
@@ -1209,15 +1563,16 @@ export function mountCompactSymbolPanel(
     ev.preventDefault();
     ev.stopImmediatePropagation();
     const wasBsRepeater = activePress.isBackspaceRepeater;
+    const boundTarget = activePress.targetSnapshot;
     const hitFromTarget = ev.target ? findSymButtonFromTarget(ev.target) : null;
     const finalBtn =
       hitFromTarget ??
       (Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)
-        ? hitSymButtonAtPoint(ev.clientX, ev.clientY)
+        ? resolveTouchReleaseButton(ev.clientX, ev.clientY, activePress.buttonEl)
         : activePress.buttonEl);
     releaseActivePress();
     if (finalBtn && !(wasBsRepeater && finalBtn.getAttribute("data-kb-sym-action") === "backspace")) {
-      executeButtonElement(finalBtn, false);
+      executeButtonElement(finalBtn, false, boundTarget);
     }
   };
 
@@ -1225,9 +1580,15 @@ export function mountCompactSymbolPanel(
     if (!activePress) return;
     const pType = String(asRecord(ev)?.pointerType || "");
     if (ev.type === "pointercancel") {
-      releaseActivePress();
+      if (pType === "mouse" && activePress.owner.kind === "mouse") {
+        releaseActivePress();
+      } else if (pType === "touch" && activePress.owner.kind === "touch") {
+        releaseActivePress();
+      } else if (!pType && activePress.owner.kind !== "vgp") {
+        releaseActivePress();
+      }
     } else if (ev.type === "pointerup" && pType === "mouse" && activePress.owner.kind === "mouse") {
-      // Paired onDocMouseUp handles commit; if mouseup is suppressed by host pointer capture, ensure timer never leaks
+      // Paired onDocMouseUp handles commit; ensure Backspace timer stops immediately on pointerup
       clearBackspaceTimers();
     }
   };
@@ -1249,45 +1610,120 @@ export function mountCompactSymbolPanel(
   const onVisibilityOrWindowBlur = () => {
     if (doc.visibilityState === "hidden") {
       releaseActivePress();
-      claimedGamepadButtons.clear();
-      recentClaimReleases.clear();
+      activeButtonLeases.clear();
       return;
     }
     releaseActivePress();
   };
 
-  // --- 3. Trackpad & Gamepad Navigation (D-Pad 2D Grid + Claimed Down/Up Pairing + SELECT Passive Entry) ---
-  const claimButtonDown = (btn: number) => {
-    claimedGamepadButtons.add(btn);
-    recentClaimReleases.delete(btn);
+  // --- 3. Cross-Channel Button Lease Table (pairing raw trackpadInput + DOM vgp_onbuttondown/up cleanly) ---
+  const makeLeaseKey = (src: VgpLeaseSource, btn: number): string => `${src}:${btn}`;
+
+  const pruneStaleButtonLeases = (tNow: number) => {
+    for (const [k, lease] of Array.from(activeButtonLeases.entries())) {
+      if (lease.upAt !== null && tNow - lease.upAt > CLAIM_RELEASE_DEDUP_MS) {
+        activeButtonLeases.delete(k);
+      } else if (lease.upAt === null && tNow - lease.downAt > 15000) {
+        activeButtonLeases.delete(k);
+      }
+    }
   };
 
-  const consumeClaimedButtonUp = (btn: number): boolean => {
+  const claimCrossChannelDown = (
+    src: VgpLeaseSource,
+    btn: number,
+    channel: "raw" | "dom",
+    isRepeat: boolean,
+  ): "execute" | "duplicate_channel_down" | "repeat_down" => {
     const tNow = nowMs();
-    if (claimedGamepadButtons.has(btn)) {
-      claimedGamepadButtons.delete(btn);
-      recentClaimReleases.set(btn, tNow);
+    pruneStaleButtonLeases(tNow);
+    const key = makeLeaseKey(src, btn);
+    const existing = activeButtonLeases.get(key);
+    if (existing && existing.upAt === null) {
+      if (isRepeat) {
+        if (channel === "raw") existing.rawDownSeen = true;
+        else existing.domDownSeen = true;
+        return "repeat_down";
+      }
+      const alreadySeenSameChannel =
+        channel === "raw" ? existing.rawDownSeen : existing.domDownSeen;
+      if (!alreadySeenSameChannel && tNow - existing.downAt <= CLAIM_RELEASE_DEDUP_MS) {
+        if (channel === "raw") existing.rawDownSeen = true;
+        else existing.domDownSeen = true;
+        return "duplicate_channel_down";
+      }
+    }
+    activeButtonLeases.set(key, {
+      source: src,
+      button: btn,
+      downAt: tNow,
+      rawDownSeen: channel === "raw",
+      domDownSeen: channel === "dom",
+      rawUpSeen: false,
+      domUpSeen: false,
+      upAt: null,
+    });
+    return isRepeat ? "repeat_down" : "execute";
+  };
+
+  const hasActiveOrPendingLease = (
+    src: VgpLeaseSource,
+    btn: number,
+    channel: "raw" | "dom",
+    isDown: boolean,
+  ): boolean => {
+    const tNow = nowMs();
+    pruneStaleButtonLeases(tNow);
+    const lease = activeButtonLeases.get(makeLeaseKey(src, btn));
+    if (!lease) return false;
+    if (isDown) {
+      if (lease.upAt !== null) return false;
+      const seenHere = channel === "raw" ? lease.rawDownSeen : lease.domDownSeen;
+      return !seenHere || tNow - lease.downAt <= CLAIM_RELEASE_DEDUP_MS;
+    }
+    if (lease.upAt === null) return true;
+    const upSeenHere = channel === "raw" ? lease.rawUpSeen : lease.domUpSeen;
+    return !upSeenHere && tNow - lease.upAt <= CLAIM_RELEASE_DEDUP_MS;
+  };
+
+  const consumeCrossChannelUp = (
+    src: VgpLeaseSource,
+    btn: number,
+    channel: "raw" | "dom",
+  ): boolean => {
+    const tNow = nowMs();
+    pruneStaleButtonLeases(tNow);
+    const key = makeLeaseKey(src, btn);
+    const lease = activeButtonLeases.get(key);
+    if (!lease) return false;
+    if (lease.upAt === null) {
+      lease.upAt = tNow;
+      if (channel === "raw") lease.rawUpSeen = true;
+      else lease.domUpSeen = true;
+      if (
+        (lease.rawDownSeen ? lease.rawUpSeen : true) &&
+        (lease.domDownSeen ? lease.domUpSeen : true) &&
+        lease.rawDownSeen === lease.domDownSeen
+      ) {
+        activeButtonLeases.delete(key);
+      }
       return true;
     }
-    const prevAt = recentClaimReleases.get(btn);
-    if (prevAt !== undefined) {
-      if (tNow - prevAt <= CLAIM_RELEASE_DEDUP_MS) {
-        return true;
-      }
-      recentClaimReleases.delete(btn);
+    const alreadyUpHere = channel === "raw" ? lease.rawUpSeen : lease.domUpSeen;
+    if (!alreadyUpHere && tNow - lease.upAt <= CLAIM_RELEASE_DEDUP_MS) {
+      if (channel === "raw") lease.rawUpSeen = true;
+      else lease.domUpSeen = true;
+      activeButtonLeases.delete(key);
+      return true;
     }
+    activeButtonLeases.delete(key);
     return false;
   };
 
-  const releaseVgpOwnedPressMatching = (btn: number, src?: number) => {
+  const releaseVgpOwnedPressMatching = (btn: number, src: VgpLeaseSource) => {
     if (activePress?.owner.kind !== "vgp") return;
     const owned = activePress.owner;
-    const matchesDirect = owned.button === btn || (src !== undefined && src !== 0 && owned.source === src);
-    const matchesLeftPad =
-      owned.source === 5 && (btn === PAD_BTN_OK || btn === PAD_BTN_LPAD_CLICK || btn === PAD_BTN_TRIGGER_LEFT || src === 5);
-    const matchesRightPad =
-      owned.source === 6 && (btn === PAD_BTN_OK || btn === PAD_BTN_RPAD_CLICK || btn === PAD_BTN_TRIGGER_RIGHT || src === 6);
-    if (matchesDirect || matchesLeftPad || matchesRightPad) {
+    if (owned.source === src && owned.button === btn) {
       releaseActivePress();
     }
   };
@@ -1321,57 +1757,139 @@ export function mountCompactSymbolPanel(
     syncFocusAttributes();
   };
 
-  const handleGamepadButton = (
+  const handleExpandedImeGamepadButton = (
+    button: number,
+    isRepeat: boolean,
+  ): boolean => {
+    const cands = getVisibleImeCandidateNodes();
+    const kbNode = getCommitContext().kbNode;
+
+    if (button === PAD_BTN_CANCEL || button === PAD_BTN_SELECT) {
+      if (!isRepeat) {
+        collapseOskImeExpanded(panel);
+        syncFocusAttributes();
+      }
+      return true;
+    }
+
+    if (
+      button === PAD_BTN_DIR_LEFT ||
+      button === PAD_BTN_DIR_RIGHT ||
+      button === PAD_BTN_DIR_UP ||
+      button === PAD_BTN_DIR_DOWN
+    ) {
+      if (cands.length > 0) {
+        const cols = 5;
+        if (button === PAD_BTN_DIR_LEFT) {
+          imeCandCursorIdx = (imeCandCursorIdx - 1 + cands.length) % cands.length;
+        } else if (button === PAD_BTN_DIR_RIGHT) {
+          imeCandCursorIdx = (imeCandCursorIdx + 1) % cands.length;
+        } else if (button === PAD_BTN_DIR_UP) {
+          imeCandCursorIdx = Math.max(0, imeCandCursorIdx - cols);
+        } else if (button === PAD_BTN_DIR_DOWN) {
+          imeCandCursorIdx = Math.min(cands.length - 1, imeCandCursorIdx + cols);
+        }
+        syncImeCandidateFocusHighlight();
+      }
+      return true;
+    }
+
+    if (button === PAD_BTN_BUMPER_LEFT || button === PAD_BTN_BUMPER_RIGHT) {
+      if (!isRepeat) {
+        kbNode?.TypeKeyInternal?.({
+          strKey: button === PAD_BTN_BUMPER_LEFT ? "IME_LUT_Up" : "IME_LUT_Down",
+        });
+        syncImeCandidateFocusHighlight();
+      }
+      return true;
+    }
+
+    if (button === PAD_BTN_OK) {
+      if (!isRepeat) {
+        const targetCand = cands[imeCandCursorIdx] ?? cands[0];
+        if (targetCand) {
+          const dataKey = targetCand.getAttribute("data-key") || "";
+          if (typeof kbNode?.TypeKey === "function") {
+            kbNode.TypeKey(targetCand);
+          } else if (dataKey && typeof kbNode?.TypeKeyInternal === "function") {
+            kbNode.TypeKeyInternal({ strKey: dataKey });
+          } else {
+            targetCand.click?.();
+          }
+        }
+        collapseOskImeExpanded(panel);
+        syncFocusAttributes();
+      }
+      return true;
+    }
+
+    if (button === PAD_BTN_SECONDARY) {
+      if (!isRepeat) {
+        const bsEl =
+          typeof panel.querySelector === "function"
+            ? panel.querySelector<HTMLElement>('[data-key="Backspace"]')
+            : null;
+        if (bsEl && typeof kbNode?.TypeKey === "function") {
+          kbNode.TypeKey(bsEl);
+        } else if (typeof kbNode?.TypeKeyInternal === "function") {
+          kbNode.TypeKeyInternal({ strKey: "Backspace" });
+        } else {
+          collapseOskImeExpanded(panel);
+        }
+        if (!hasActiveImePreedit(panel, kbNode)) {
+          collapseOskImeExpanded(panel);
+        }
+        syncFocusAttributes();
+      }
+      return true;
+    }
+
+    // Swallow OPTIONS (Y) and R2 while expanded IME candidate sheet occludes symbol keys!
+    if (button === PAD_BTN_OPTIONS || button === PAD_BTN_TRIGGER_RIGHT) {
+      return true;
+    }
+
+    return false;
+  };
+
+  const dispatchGamepadButtonInternal = (
     button: number,
     isDown: boolean,
-    isRepeat = false,
-    source?: number,
+    isRepeat: boolean,
+    source: number | undefined,
+    channel: "raw" | "dom",
   ): boolean => {
     if (disposed) return false;
+    if (source === 5 || source === 6) return false;
+    const leaseSrc: VgpLeaseSource = 0;
 
     if (!isDown) {
-      releaseVgpOwnedPressMatching(button, source);
-      if (consumeClaimedButtonUp(button)) {
-        lastGamepadEdge = { btn: button, down: false, at: nowMs() };
-        return true;
-      }
+      releaseVgpOwnedPressMatching(button, leaseSrc);
+      return consumeCrossChannelUp(leaseSrc, button, channel);
     }
 
-    // Trackpad clicks (source 5 / 6) dispatch vgp_onbuttondown onto the hovered [data-key] element directly
-    if (source === 5 || source === 6) return false;
-    if (!hostAcceptingInput) return false;
-
-    const tNow = nowMs();
-    if (
-      !isRepeat &&
-      lastGamepadEdge &&
-      lastGamepadEdge.btn === button &&
-      lastGamepadEdge.down === isDown &&
-      tNow - lastGamepadEdge.at < 28
-    ) {
-      return openState || triggerFocused || claimedGamepadButtons.has(button);
+    // If a sibling channel already claimed this physical button press (e.g. raw B down closed the panel,
+    // and now the paired DOM vgp_onbuttondown arrives for the same press), swallow the duplicate cleanly!
+    if (hasActiveOrPendingLease(leaseSrc, button, channel, true) && !isRepeat) {
+      claimCrossChannelDown(leaseSrc, button, channel, false);
+      return true;
     }
+
+    if (!isLiveAcceptingInput()) return false;
 
     if (!openState) {
-      // Dedicated View/Select button (PAD_BTN_SELECT=13) opens ?123 with 2D D-pad focus in both passive & standard modes!
       if (button === PAD_BTN_SELECT) {
-        lastGamepadEdge = { btn: button, down: isDown, at: tNow };
-        if (isDown) {
-          claimButtonDown(button);
-          if (!isRepeat) {
-            openPanel("123", true);
-          }
-          return true;
+        const claim = claimCrossChannelDown(leaseSrc, button, channel, isRepeat);
+        if (claim === "execute") {
+          openPanel("123", true);
         }
-        return false;
+        return true;
       }
 
       if (!triggerFocused) return false;
-      lastGamepadEdge = { btn: button, down: isDown, at: tNow };
-      if (!isDown) return true;
       if (button === PAD_BTN_OK) {
-        claimButtonDown(button);
-        if (!isRepeat) {
+        const claim = claimCrossChannelDown(leaseSrc, button, channel, isRepeat);
+        if (claim === "execute") {
           openPanel("123", true);
         }
         return true;
@@ -1380,79 +1898,84 @@ export function mountCompactSymbolPanel(
         triggerFocused = false;
         syncFocusAttributes();
         if (button === PAD_BTN_CANCEL) {
-          claimButtonDown(button);
+          claimCrossChannelDown(leaseSrc, button, channel, isRepeat);
           return true;
         }
         return false;
       }
       if (button === PAD_BTN_DIR_LEFT || button === PAD_BTN_DIR_DOWN) {
-        claimButtonDown(button);
+        claimCrossChannelDown(leaseSrc, button, channel, isRepeat);
         return true;
       }
       return false;
     }
 
-    // While Compact Symbol Panel is OPEN:
+    // When .Row_IME is re-expanded while ?123/#+= is open, route gamepad controls to the candidate sheet
+    // instead of operating the occluded symbol grid underneath!
+    if (isImeExpandedSheetOpen()) {
+      const handled = [
+        PAD_BTN_CANCEL,
+        PAD_BTN_SELECT,
+        PAD_BTN_DIR_LEFT,
+        PAD_BTN_DIR_RIGHT,
+        PAD_BTN_DIR_UP,
+        PAD_BTN_DIR_DOWN,
+        PAD_BTN_BUMPER_LEFT,
+        PAD_BTN_BUMPER_RIGHT,
+        PAD_BTN_OK,
+        PAD_BTN_SECONDARY,
+        PAD_BTN_OPTIONS,
+        PAD_BTN_TRIGGER_RIGHT,
+      ].includes(button);
+      if (!handled) return false;
+      const claim = claimCrossChannelDown(leaseSrc, button, channel, isRepeat);
+      if (claim !== "duplicate_channel_down") {
+        handleExpandedImeGamepadButton(button, claim === "repeat_down");
+      }
+      return true;
+    }
+
     if (
       button === PAD_BTN_DIR_UP ||
       button === PAD_BTN_DIR_DOWN ||
       button === PAD_BTN_DIR_LEFT ||
       button === PAD_BTN_DIR_RIGHT
     ) {
-      lastGamepadEdge = { btn: button, down: isDown, at: tNow };
-      if (isDown) {
-        claimButtonDown(button);
+      const claim = claimCrossChannelDown(leaseSrc, button, channel, isRepeat);
+      if (claim !== "duplicate_channel_down") {
         moveDpadCursor(button);
       }
       return true;
     }
 
     if (button === PAD_BTN_CANCEL || button === PAD_BTN_SELECT) {
-      lastGamepadEdge = { btn: button, down: isDown, at: tNow };
-      if (isDown) {
-        claimButtonDown(button);
-        if (!isRepeat) {
-          closePanel(true);
-        }
+      const claim = claimCrossChannelDown(leaseSrc, button, channel, isRepeat);
+      if (claim === "execute") {
+        closePanel(true);
       }
       return true;
     }
 
     if (button === PAD_BTN_BUMPER_LEFT || button === PAD_BTN_BUMPER_RIGHT) {
-      lastGamepadEdge = { btn: button, down: isDown, at: tNow };
-      if (isDown) {
-        claimButtonDown(button);
-        if (!isRepeat) {
-          switchPage(currentPage === "123" ? "sym2" : "123");
-        }
+      const claim = claimCrossChannelDown(leaseSrc, button, channel, isRepeat);
+      if (claim === "execute") {
+        switchPage(currentPage === "123" ? "sym2" : "123");
       }
       return true;
     }
 
     if (button === PAD_BTN_SECONDARY) {
-      lastGamepadEdge = { btn: button, down: isDown, at: tNow };
-      if (isDown) {
-        claimButtonDown(button);
-        // Ignore native VGP isRepeat: our single timer drives Backspace repeats deterministically!
-        if (!isRepeat) {
-          beginOwnedPress({ kind: "vgp", button: PAD_BTN_SECONDARY, source: 0 }, null, false);
-          activePress!.isBackspaceRepeater = true;
-          enqueueCommitAction("backspace", undefined, false);
-          armBackspaceRepeat();
-        }
-      } else {
-        releaseVgpOwnedPressMatching(PAD_BTN_SECONDARY, 0);
+      const claim = claimCrossChannelDown(leaseSrc, button, channel, isRepeat);
+      if (claim === "execute") {
+        beginOwnedPress({ kind: "vgp", button: PAD_BTN_SECONDARY, source: 0 }, null, true);
       }
       return true;
     }
 
     if (button === PAD_BTN_OPTIONS) {
-      lastGamepadEdge = { btn: button, down: isDown, at: tNow };
-      if (isDown) {
-        claimButtonDown(button);
-        if (!isRepeat) {
-          enqueueCommitAction("space", " ", false);
-        }
+      const claim = claimCrossChannelDown(leaseSrc, button, channel, isRepeat);
+      if (claim === "execute") {
+        enqueueCommitAction("space", " ");
       }
       return true;
     }
@@ -1462,42 +1985,37 @@ export function mountCompactSymbolPanel(
       if (kbNode?.m_rightTrackpad?.active || kbNode?.state?.bRightTrackpadDown) {
         return false;
       }
-      lastGamepadEdge = { btn: button, down: isDown, at: tNow };
-      if (isDown) {
-        claimButtonDown(button);
-        if (!isRepeat) {
-          enqueueCommitAction("enter", undefined, false);
-        }
+      const claim = claimCrossChannelDown(leaseSrc, button, channel, isRepeat);
+      if (claim === "execute") {
+        enqueueCommitAction("enter", undefined);
       }
       return true;
     }
 
     if (button === PAD_BTN_OK) {
-      lastGamepadEdge = { btn: button, down: isDown, at: tNow };
-      if (isDown) {
-        claimButtonDown(button);
-        if (!dpadFocusActive) {
-          dpadFocusActive = true;
-          syncFocusAttributes();
-        }
-        const focusedEl = rowButtons[focusRow]?.[focusCol];
-        if (!focusedEl) return true;
-        const act = focusedEl.getAttribute("data-kb-sym-action");
-        if (isRepeat) {
-          // Single repeat source for Backspace; allow arrow keys on repeat if held
-          if (act === "arrow-left" || act === "arrow-right") {
-            executeButtonElement(focusedEl, true);
-          }
-          return true;
-        }
-        if (act === "backspace") {
-          beginOwnedPress({ kind: "vgp", button: PAD_BTN_OK, source: 0 }, focusedEl, true);
-        } else {
-          beginOwnedPress({ kind: "vgp", button: PAD_BTN_OK, source: 0 }, focusedEl, false);
+      const claim = claimCrossChannelDown(leaseSrc, button, channel, isRepeat);
+      if (claim === "duplicate_channel_down") {
+        return true;
+      }
+      if (!dpadFocusActive) {
+        dpadFocusActive = true;
+        syncFocusAttributes();
+      }
+      const focusedEl = rowButtons[focusRow]?.[focusCol];
+      if (!focusedEl) return true;
+      const act = focusedEl.getAttribute("data-kb-sym-action");
+      if (claim === "repeat_down") {
+        if (act === "arrow-left" || act === "arrow-right") {
           executeButtonElement(focusedEl, true);
         }
+        return true;
+      }
+      if (act === "backspace") {
+        beginOwnedPress({ kind: "vgp", button: PAD_BTN_OK, source: 0 }, focusedEl, true);
       } else {
-        releaseVgpOwnedPressMatching(PAD_BTN_OK, 0);
+        if (beginOwnedPress({ kind: "vgp", button: PAD_BTN_OK, source: 0 }, focusedEl, false)) {
+          executeButtonElement(focusedEl, true, activePress?.targetSnapshot);
+        }
       }
       return true;
     }
@@ -1505,62 +2023,94 @@ export function mountCompactSymbolPanel(
     return false;
   };
 
+  const handleGamepadButton = (
+    button: number,
+    isDown: boolean,
+    isRepeat = false,
+    source?: number,
+  ): boolean => dispatchGamepadButtonInternal(button, isDown, isRepeat, source, "raw");
+
   const onPanelVgpCapture = (ev: Event) => {
     if (disposed) return;
     const isDown = ev.type === "vgp_onbuttondown";
     const detail = asRecord((ev as CustomEvent).detail);
     const btn = Number(detail?.button);
-    const src = typeof detail?.source === "number" ? detail.source : undefined;
+    const rawSrc = typeof detail?.source === "number" ? detail.source : undefined;
     const isRepeat = Boolean(detail?.is_repeat);
+    if (!Number.isFinite(btn)) return;
+
+    const isTrackpadSrc = rawSrc === 5 || rawSrc === 6;
+    const leaseSrc: VgpLeaseSource = rawSrc === 5 ? 5 : rawSrc === 6 ? 6 : 0;
 
     if (!isDown) {
-      releaseVgpOwnedPressMatching(btn, src);
-    }
-
-    if (!hostAcceptingInput) return;
-
-    if (isDown && btn === PAD_BTN_OK && isNativeSwitch123Target(ev.target)) {
-      ev.preventDefault();
-      ev.stopImmediatePropagation();
-      if (src !== 5 && src !== 6) claimButtonDown(btn);
-      openPanel("123", src !== 5 && src !== 6);
+      if (isTrackpadSrc) {
+        if (btn === PAD_BTN_OK) {
+          releaseVgpOwnedPressMatching(PAD_BTN_OK, leaseSrc);
+          if (consumeCrossChannelUp(leaseSrc, PAD_BTN_OK, "dom")) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+          }
+        }
+        return;
+      }
+      releaseVgpOwnedPressMatching(btn, 0);
       return;
     }
 
-    // Trackpad click (source 5 = LPAD, 6 = RPAD) MUST carry PAD_BTN_OK (1)!
-    const symBtn = findSymButtonFromTarget(ev.target);
-    if (symBtn && btn === PAD_BTN_OK && (src === 5 || src === 6 || (!openState && symBtn === triggerEl))) {
+    if (!isLiveAcceptingInput()) return;
+
+    // Trackpad events (source 5 / 6) only trigger clicks on PAD_BTN_OK (1); never treat non-OK as D-pad/trigger!
+    if (isTrackpadSrc && btn !== PAD_BTN_OK) {
+      return;
+    }
+
+    if (btn === PAD_BTN_OK && isNativeSwitch123Target(ev.target)) {
       ev.preventDefault();
       ev.stopImmediatePropagation();
-      if (isDown) {
-        const act = symBtn.getAttribute("data-kb-sym-action");
-        if (isRepeat) {
-          if (act === "arrow-left" || act === "arrow-right") {
-            executeButtonElement(symBtn, false);
-          }
-          return;
-        }
-        const ownerSrc = src === 5 || src === 6 ? src : 0;
-        if (ownerSrc === 0) claimButtonDown(btn);
-        if (symBtn === triggerEl) {
-          openPanel("123", ownerSrc === 0);
-        } else if (act === "backspace") {
-          beginOwnedPress({ kind: "vgp", button: PAD_BTN_OK, source: ownerSrc }, symBtn, true);
-        } else {
-          beginOwnedPress({ kind: "vgp", button: PAD_BTN_OK, source: ownerSrc }, symBtn, false);
-          executeButtonElement(symBtn, ownerSrc === 0);
-        }
-      } else {
-        releaseVgpOwnedPressMatching(btn, src);
+      const claim = claimCrossChannelDown(leaseSrc, PAD_BTN_OK, "dom", isRepeat);
+      if (claim === "execute") {
+        openPanel("123", !isTrackpadSrc);
       }
       return;
     }
 
-    // D-pad Left from leftmost visible Row_4 key on ABC keyboard focuses the ?123 trigger pill!
+    const symBtn = findSymButtonFromTarget(ev.target);
     if (
+      !isImeExpandedSheetOpen() &&
+      symBtn &&
+      btn === PAD_BTN_OK &&
+      (isTrackpadSrc || (!openState && symBtn === triggerEl))
+    ) {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      const act = symBtn.getAttribute("data-kb-sym-action");
+      const claim = claimCrossChannelDown(leaseSrc, PAD_BTN_OK, "dom", isRepeat);
+      if (claim === "duplicate_channel_down") {
+        return;
+      }
+      if (claim === "repeat_down") {
+        if (act === "arrow-left" || act === "arrow-right") {
+          executeButtonElement(symBtn, true);
+        }
+        return;
+      }
+      if (symBtn === triggerEl) {
+        openPanel("123", !isTrackpadSrc);
+      } else if (act === "backspace") {
+        beginOwnedPress({ kind: "vgp", button: PAD_BTN_OK, source: leaseSrc }, symBtn, true);
+      } else {
+        if (beginOwnedPress({ kind: "vgp", button: PAD_BTN_OK, source: leaseSrc }, symBtn, false)) {
+          executeButtonElement(symBtn, true, activePress?.targetSnapshot);
+        }
+      }
+      return;
+    }
+
+    // D-pad Left (strictly gamepad source !== 5/6) from leftmost visible Row_4 key on ABC keyboard focuses ?123 trigger pill!
+    if (
+      !isTrackpadSrc &&
       !openState &&
       !triggerFocused &&
-      isDown &&
       btn === PAD_BTN_DIR_LEFT &&
       panel.getAttribute("data-kb-std-layout") === "1"
     ) {
@@ -1574,7 +2124,7 @@ export function mountCompactSymbolPanel(
       ) {
         ev.preventDefault();
         ev.stopImmediatePropagation();
-        claimButtonDown(btn);
+        claimCrossChannelDown(0, PAD_BTN_DIR_LEFT, "dom", isRepeat);
         triggerFocused = true;
         syncFocusAttributes();
         return;
@@ -1587,34 +2137,31 @@ export function mountCompactSymbolPanel(
     const isDown = ev.type === "vgp_onbuttondown";
     const detail = asRecord((ev as CustomEvent).detail);
     const btn = Number(detail?.button);
-    const src = typeof detail?.source === "number" ? detail.source : undefined;
+    const rawSrc = typeof detail?.source === "number" ? detail.source : undefined;
     const isRepeat = Boolean(detail?.is_repeat);
     if (!Number.isFinite(btn)) return false;
 
-    if (!isDown) {
-      const hadActiveVgpPress =
-        activePress?.owner.kind === "vgp" &&
-        (activePress.owner.button === btn || (src !== undefined && src !== 0 && activePress.owner.source === src));
-      releaseVgpOwnedPressMatching(btn, src);
-      if (src === 5 || src === 6) {
-        if (hadActiveVgpPress) {
+    if (rawSrc === 5 || rawSrc === 6) {
+      const padSrc: VgpLeaseSource = rawSrc;
+      if (!isDown) {
+        if (btn !== PAD_BTN_OK) return false;
+        releaseVgpOwnedPressMatching(PAD_BTN_OK, padSrc);
+        if (consumeCrossChannelUp(padSrc, PAD_BTN_OK, "dom")) {
           ev.preventDefault();
           ev.stopImmediatePropagation();
           return true;
         }
-        return false;
       }
-    } else if (src === 5 || src === 6) {
       return false;
     }
 
-    const hasPendingClaim = !isDown && (claimedGamepadButtons.has(btn) || recentClaimReleases.has(btn));
-    const canWakeSelect = isDown && hostAcceptingInput && !openState && btn === PAD_BTN_SELECT;
-    if (!openState && !triggerFocused && !hasPendingClaim && !canWakeSelect) {
+    const hasPendingLease = hasActiveOrPendingLease(0, btn, "dom", isDown);
+    const canWakeSelect = isDown && isLiveAcceptingInput() && !openState && btn === PAD_BTN_SELECT;
+    if (!openState && !triggerFocused && !hasPendingLease && !canWakeSelect) {
       return false;
     }
 
-    if (handleGamepadButton(btn, isDown, isRepeat, src)) {
+    if (dispatchGamepadButtonInternal(btn, isDown, isRepeat, rawSrc, "dom")) {
       ev.preventDefault();
       ev.stopImmediatePropagation();
       return true;
@@ -1635,6 +2182,13 @@ export function mountCompactSymbolPanel(
   doc.addEventListener("mouseup", onDocMouseUp, true);
   doc.addEventListener("pointerup", onDocPointerCancelOrUp, true);
   doc.addEventListener("pointercancel", onDocPointerCancelOrUp, true);
+  if (win && win !== (doc as unknown)) {
+    win.addEventListener?.("mouseup", onDocMouseUp, true);
+    win.addEventListener?.("pointerup", onDocPointerCancelOrUp, true);
+    win.addEventListener?.("pointercancel", onDocPointerCancelOrUp, true);
+    win.addEventListener?.("touchend", onDocTouchEnd as EventListener, true);
+    win.addEventListener?.("touchcancel", onDocTouchCancel as EventListener, true);
+  }
   panel.addEventListener("click", onClickCapture, true);
   panel.addEventListener("vgp_onbuttondown", onPanelVgpCapture, true);
   panel.addEventListener("vgp_onbuttonup", onPanelVgpCapture, true);
@@ -1656,6 +2210,8 @@ export function mountCompactSymbolPanel(
       hostAcceptingInput = nextAccepting;
       if (!nextAccepting) {
         resetInteractiveState(false);
+      } else {
+        syncFocusAttributes();
       }
     },
     handleGamepadButton,
@@ -1671,8 +2227,7 @@ export function mountCompactSymbolPanel(
       openState = false;
       triggerFocused = false;
       dpadFocusActive = false;
-      claimedGamepadButtons.clear();
-      recentClaimReleases.clear();
+      activeButtonLeases.clear();
       toggleAttr(kbRoot, COMPACT_SYM_OPEN_ATTR, false);
       toggleAttr(panel, COMPACT_SYM_OPEN_ATTR, false);
       panel.removeAttribute(COMPACT_SYM_PAGE_ATTR);
@@ -1688,6 +2243,13 @@ export function mountCompactSymbolPanel(
       doc.removeEventListener("mouseup", onDocMouseUp, true);
       doc.removeEventListener("pointerup", onDocPointerCancelOrUp, true);
       doc.removeEventListener("pointercancel", onDocPointerCancelOrUp, true);
+      if (win && win !== (doc as unknown)) {
+        win.removeEventListener?.("mouseup", onDocMouseUp, true);
+        win.removeEventListener?.("pointerup", onDocPointerCancelOrUp, true);
+        win.removeEventListener?.("pointercancel", onDocPointerCancelOrUp, true);
+        win.removeEventListener?.("touchend", onDocTouchEnd as EventListener, true);
+        win.removeEventListener?.("touchcancel", onDocTouchCancel as EventListener, true);
+      }
       panel.removeEventListener("click", onClickCapture, true);
       panel.removeEventListener("vgp_onbuttondown", onPanelVgpCapture, true);
       panel.removeEventListener("vgp_onbuttonup", onPanelVgpCapture, true);

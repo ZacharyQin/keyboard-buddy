@@ -248,6 +248,7 @@ pub struct PinyinEngineInstance {
     pending_trace_pinyin: String,
     pending_accept_meta: (Option<i64>, String),
     last_committed_trace_id: Option<String>,
+    pub active_swipe_token: Option<u64>,
 }
 
 impl PinyinEngineInstance {
@@ -273,10 +274,12 @@ impl PinyinEngineInstance {
             pending_trace_pinyin: String::new(),
             pending_accept_meta: (None, "slot".into()),
             last_committed_trace_id: None,
+            active_swipe_token: None,
         }
     }
 
     pub fn clear_swipe_flags(&mut self) {
+        self.active_swipe_token = None;
         self.last_input_was_swipe = false;
         self.swipe_override_page0 = None;
         self.standalone_candidates.clear();
@@ -328,6 +331,60 @@ impl PinyinEngineInstance {
         self.pending_trace_pinyin.clear();
         self.pending_accept_meta = (None, "slot".into());
         self.last_committed_trace_id = Some(tid);
+    }
+
+    pub fn rollback_owned_swipe(
+        &mut self,
+        token: u64,
+        paths: &KBPaths,
+        recorder: &AsyncTraceRecorder,
+        rime: Option<&RimeLibrary>,
+        actions: &mut Vec<UiAction>,
+    ) -> bool {
+        if self.active_swipe_token != Some(token) {
+            return false;
+        }
+        self.active_swipe_token = None;
+        self.reject_pending_trace(paths, recorder, "canceled_panel");
+        if let Some(lib) = rime
+            && self.session_id != 0
+        {
+            lib.clear_composition(self.session_id);
+        }
+        self.clear_swipe_flags();
+        hide_all_actions(actions);
+        true
+    }
+
+    pub fn current_composition_tokens(&self, rime: Option<&RimeLibrary>) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(first) = self.standalone_candidates.first()
+            && !first.is_empty()
+        {
+            out.push(first.clone());
+        }
+        if let Some(ov) = self.swipe_override_page0.as_ref().and_then(|v| v.first())
+            && !ov.is_empty()
+        {
+            out.push(ov.clone());
+        }
+        if let Some(lib) = rime
+            && self.session_id != 0
+            && lib.is_composing(self.session_id)
+        {
+            let snap = lib.get_context_snapshot(self.session_id);
+            let pre = snap.preedit.trim().to_string();
+            if !pre.is_empty() {
+                out.push(pre.replace("'", " "));
+                out.push(pre);
+            }
+            if let Some(c0) = snap.candidates.first()
+                && !c0.text.trim().is_empty()
+            {
+                out.push(c0.text.trim().to_string());
+            }
+        }
+        out
     }
 
     fn reject_pending_trace(&mut self, paths: &KBPaths, recorder: &AsyncTraceRecorder, via: &str) {
@@ -805,6 +862,7 @@ impl PinyinEngineInstance {
         if !self.enabled_flag {
             return;
         }
+        self.active_swipe_token = None;
         let sid = self.ensure_session(lib, probe_sid);
         if !self.standalone_candidates.is_empty() || lib.is_composing(sid) {
             let _ = self.select_slot_with_override(
@@ -889,6 +947,7 @@ impl PinyinEngineInstance {
         if (state & MOD_RELEASE_MASK) != 0 {
             return false;
         }
+        self.active_swipe_token = None;
         self.sync_state_if_changed(paths, rime, probe_sid, actions);
         let Some(lib) = rime.as_ref() else {
             return false;
@@ -999,6 +1058,7 @@ pub struct EnglishEngineInstance {
     pub content_purpose: u32,
     pending_trace_id: Option<String>,
     last_committed_trace_id: Option<String>,
+    pub active_swipe_token: Option<u64>,
 }
 
 impl EnglishEngineInstance {
@@ -1011,6 +1071,7 @@ impl EnglishEngineInstance {
             content_purpose: 0,
             pending_trace_id: None,
             last_committed_trace_id: None,
+            active_swipe_token: None,
         }
     }
 
@@ -1046,6 +1107,32 @@ impl EnglishEngineInstance {
             None,
         );
         self.last_committed_trace_id = Some(tid);
+    }
+
+    pub fn rollback_owned_swipe(
+        &mut self,
+        token: u64,
+        paths: &KBPaths,
+        recorder: &AsyncTraceRecorder,
+        actions: &mut Vec<UiAction>,
+    ) -> bool {
+        if self.active_swipe_token != Some(token) {
+            return false;
+        }
+        self.active_swipe_token = None;
+        self.reject_pending_trace(paths, recorder, "canceled_panel");
+        self.session.reset();
+        hide_all_actions(actions);
+        true
+    }
+
+    pub fn current_composition_tokens(&self) -> Vec<String> {
+        let pw = self.session.pending_word();
+        if pw.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![pw.trim().to_string()]
+        }
     }
 
     fn reject_pending_trace(&mut self, paths: &KBPaths, recorder: &AsyncTraceRecorder, via: &str) {
@@ -1124,6 +1211,7 @@ impl EnglishEngineInstance {
     }
 
     pub fn on_enable(&mut self, actions: &mut Vec<UiAction>) {
+        self.active_swipe_token = None;
         self.session.reset();
         self.clear_trace_tracking();
         hide_all_actions(actions);
@@ -1141,6 +1229,7 @@ impl EnglishEngineInstance {
     }
 
     pub fn on_disable(&mut self, actions: &mut Vec<UiAction>) {
+        self.active_swipe_token = None;
         self.sensitive_context = false;
         self.content_purpose = 0;
         self.clear_trace_tracking();
@@ -1149,6 +1238,7 @@ impl EnglishEngineInstance {
     }
 
     pub fn on_focus_out_or_reset(&mut self, actions: &mut Vec<UiAction>) {
+        self.active_swipe_token = None;
         self.clear_trace_tracking();
         self.session.reset();
         hide_all_actions(actions);
@@ -1161,6 +1251,7 @@ impl EnglishEngineInstance {
         index: u32,
         actions: &mut Vec<UiAction>,
     ) {
+        self.active_swipe_token = None;
         if self.session.has_menu() {
             let _ = self.select_slot(
                 paths,
@@ -1196,6 +1287,7 @@ impl EnglishEngineInstance {
         if (state & MOD_RELEASE_MASK) != 0 {
             return false;
         }
+        self.active_swipe_token = None;
         if !self.session.has_menu()
             && !self.session.after_committed_word
             && self.last_committed_trace_id.is_none()

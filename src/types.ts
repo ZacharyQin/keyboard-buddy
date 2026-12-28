@@ -96,6 +96,12 @@ export interface SwipeDecodeResult {
   via: "ipc" | "local" | "none";
   language: string;
   committed: boolean;
+  staged?: boolean;
+  applied?: boolean;
+  stale?: boolean;
+  swipeToken?: number;
+  rolledBack?: boolean;
+  fenced?: boolean;
   word?: string;
   pinyin?: string;
   paths?: string[];

@@ -319,22 +319,34 @@ async def swipe_decode_trace(
         {"action": "decode_swipe", "language": lang, "trace": trace, "keys": keys},
     )
     if res.get("ok"):
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "via": "ipc",
             "language": str(res.get("language") or lang),
             "committed": bool(res.get("committed", False)),
+            "staged": bool(res.get("staged", False)),
+            "applied": bool(res.get("applied", False)),
             "word": str(res.get("word") or ""),
             "pinyin": str(res.get("pinyin") or ""),
             "paths": [str(x) for x in (res.get("paths") or [])],
             "candidates": [str(x) for x in (res.get("candidates") or [])],
         }
+        if isinstance(res.get("swipeToken"), int) and res["swipeToken"] > 0:
+            out["swipeToken"] = int(res["swipeToken"])
+        if "rolledBack" in res:
+            out["rolledBack"] = bool(res["rolledBack"])
+        if "fenced" in res:
+            out["fenced"] = bool(res["fenced"])
+        return out
     err_msg = str(res.get("error") or "")
     return {
         "ok": False,
         "via": "ipc" if not res.get("transportError") else "none",
         "language": str(res.get("language") or lang),
         "committed": False,
+        "staged": False,
+        "applied": False,
+        **({"stale": True} if res.get("stale") else {}),
         "candidates": [],
         **({"error": err_msg} if err_msg else {}),
     }
@@ -390,27 +402,40 @@ async def swipe_inject_pinyin(host: HostContext, pinyin: str) -> dict[str, Any]:
     }
 
 
+def _classify_ibus_delivery(result: dict[str, Any], ok: bool) -> str:
+    if ok:
+        return "committed"
+    raw = result.get("delivery")
+    if raw in ("not_executed", "unknown_after_send"):
+        return str(raw)
+    # Fail-closed: any unrecognized or unannotated failure defaults to unknown_after_send (never auto-resend!)
+    return "unknown_after_send"
+
+
 async def ibus_commit_text(host: HostContext, text: str) -> dict[str, Any]:
     result = await async_send_ibus_command(
         host.paths().ibus_socket_file,
         {"action": "commit_text", "text": text},
     )
     ok = bool(result.get("ok", False))
-    delivery = "committed" if ok else str(result.get("delivery") or "not_executed")
-    output: dict[str, Any] = {"ok": ok, "delivery": delivery}
+    output: dict[str, Any] = {"ok": ok, "delivery": _classify_ibus_delivery(result, ok)}
     if result.get("error"):
         output["error"] = str(result["error"])
     return output
 
 
-async def ibus_clear_composition(host: HostContext) -> dict[str, Any]:
+async def ibus_clear_composition(host: HostContext, expected_token: str | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"action": "clear_composition"}
+    if isinstance(expected_token, str) and expected_token.strip():
+        payload["expected_token"] = expected_token.strip()[:256]
     result = await async_send_ibus_command(
         host.paths().ibus_socket_file,
-        {"action": "clear_composition"},
+        payload,
     )
     ok = bool(result.get("ok", False))
-    delivery = "committed" if ok else str(result.get("delivery") or "not_executed")
-    output: dict[str, Any] = {"ok": ok, "delivery": delivery}
+    output: dict[str, Any] = {"ok": ok, "delivery": _classify_ibus_delivery(result, ok)}
+    if result.get("skippedSuperseded"):
+        output["skippedSuperseded"] = True
     if result.get("error"):
         output["error"] = str(result["error"])
     return output

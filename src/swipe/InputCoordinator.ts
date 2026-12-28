@@ -4,6 +4,8 @@ import { isCoreLexiconActive, isEnglishSwipeLexiconActive, isSwipeEffectivelyAct
 import type { PluginState } from "../types";
 import { cleanupSharedSwipeFeedback, KeyboardFeedback, type FeedbackKey } from "./feedback.ts";
 import {
+  areTargetSnapshotsCompatible,
+  captureTargetIdentitySnapshot,
   extractSwipeGeometry,
   isCompactSymbolPanelOpen,
   subscribeCompactSymbolPanelState,
@@ -24,6 +26,8 @@ interface BindingEntry {
   geometry: SwipeGeometry;
   feedbackKeys: FeedbackKey[];
   scope: ReturnType<typeof makeCloseableScope>;
+  swipeEpoch: number;
+  inFlightSwipeCount: number;
   cachedLanguage?: "en" | "pinyin";
   touch?: NativeTouchCapture;
   pads?: DualPadSwipeCapture;
@@ -68,17 +72,40 @@ export class InputCoordinator {
     this.reconcileCaptures();
   }
 
+  private fenceBindingSwipeEpoch(entry: BindingEntry): void {
+    entry.swipeEpoch += 1;
+    const minEpoch = entry.swipeEpoch;
+    const bindingId = String(entry.binding.id);
+    if (entry.inFlightSwipeCount > 0 && this.app) {
+      const lang = entry.cachedLanguage ?? "en";
+      void this.app
+        .runRpc(rpc =>
+          rpc.swipeDecodeTrace(
+            lang,
+            {
+              phase: "fence",
+              bindingId,
+              minEpoch,
+              points: { touch: [], left: [], right: [] },
+            },
+            [],
+          ),
+        )
+        .catch(() => {});
+    }
+  }
+
   private startWatcher(): void {
     if (!this.unsubSymState) {
       this.unsubSymState = subscribeCompactSymbolPanelState((kbRoot, panel, isOpen) => {
         if (!isOpen) return;
-        this.generation++;
         for (const entry of this.bindings.values()) {
           if (
             entry.binding.root === kbRoot ||
             entry.binding.keyboard?.m_keyboardDiv === panel ||
             entry.binding.root === panel
           ) {
+            this.fenceBindingSwipeEpoch(entry);
             entry.touch?.cancelActive("symbol panel open");
             entry.pads?.cancelActive("symbol panel open");
           }
@@ -102,6 +129,8 @@ export class InputCoordinator {
       geometry: extracted.geometry,
       feedbackKeys: extracted.feedbackKeys,
       scope: makeCloseableScope(),
+      swipeEpoch: 1,
+      inFlightSwipeCount: 0,
     };
     this.bindings.set(binding.id, entry);
     void this.detectLanguage(binding).then(lang => {
@@ -114,6 +143,7 @@ export class InputCoordinator {
     this.knownBindings.delete(id);
     const entry = this.bindings.get(id);
     if (!entry) return;
+    this.fenceBindingSwipeEpoch(entry);
     this.disposeEntry(entry);
     this.bindings.delete(id);
   }
@@ -128,7 +158,8 @@ export class InputCoordinator {
     }
     const extracted = extractSwipeGeometry(binding.root);
     if (!extracted) {
-      // Keyboard temporarily collapsed to 0x0 (hidden): dispose active listeners but keep in knownBindings!
+      // Keyboard temporarily collapsed to 0x0 (hidden): dispose active listeners & fence late swipes!
+      this.fenceBindingSwipeEpoch(old);
       this.disposeEntry(old);
       this.bindings.delete(binding.id);
       return;
@@ -161,6 +192,8 @@ export class InputCoordinator {
             geometry: extracted.geometry,
             feedbackKeys: extracted.feedbackKeys,
             scope: makeCloseableScope(),
+            swipeEpoch: 1,
+            inFlightSwipeCount: 0,
           };
           this.bindings.set(binding.id, entry);
           void this.detectLanguage(binding).then(lang => {
@@ -233,6 +266,9 @@ export class InputCoordinator {
 
   private teardown(): void {
     this.generation++;
+    for (const entry of this.bindings.values()) {
+      this.fenceBindingSwipeEpoch(entry);
+    }
     this.unsubSymState?.();
     this.unsubSymState = undefined;
     this.watcher?.stop();
@@ -259,8 +295,23 @@ export class InputCoordinator {
   async complete(entry: BindingEntry, trace: InputTrace): Promise<void> {
     const state = this.state;
     const generation = this.generation;
-    const isSymOpenNow = () =>
-      isCompactSymbolPanelOpen(entry.binding.root, entry.binding.keyboard?.m_keyboardDiv);
+    const swipeEpoch = entry.swipeEpoch;
+    const bindingId = String(entry.binding.id);
+    const panelEl = entry.binding.keyboard?.m_keyboardDiv;
+    const isSymOpenNow = () => isCompactSymbolPanelOpen(entry.binding.root, panelEl);
+    const initialTarget = captureTargetIdentitySnapshot(entry.binding, panelEl);
+    const isStillValid = () =>
+      !this.disposed &&
+      generation === this.generation &&
+      swipeEpoch === entry.swipeEpoch &&
+      this.bindings.get(entry.binding.id) === entry &&
+      Boolean(this.state?.swipe?.enabled) &&
+      !isSymOpenNow() &&
+      areTargetSnapshotsCompatible(
+        initialTarget,
+        captureTargetIdentitySnapshot(entry.binding, entry.binding.keyboard?.m_keyboardDiv),
+      );
+
     if (
       !state?.swipe?.enabled ||
       trace.status !== "completed" ||
@@ -269,39 +320,98 @@ export class InputCoordinator {
     ) {
       return;
     }
+
+    entry.inFlightSwipeCount += 1;
     try {
       const language = await this.detectLanguage(entry.binding);
-      if (generation !== this.generation || !language || isSymOpenNow()) return;
+      if (!language || !isStillValid()) return;
       entry.cachedLanguage = language;
       if (language === "pinyin" && !state.enabled) return;
       if (language === "en" && (!state.swipe.enLexiconInstalled || !state.swipe.enLexiconEnabled)) return;
 
-      const compactTrace = {
-        mode: trace.mode,
-        sensitive: isSensitiveInputContext(entry.binding),
-        points: {
-          touch: trace.points.touch.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time), seg: p.seg ?? 0 })),
-          left: trace.points.left.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time), seg: p.seg ?? 0 })),
-          right: trace.points.right.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time), seg: p.seg ?? 0 })),
-        },
+      const basePoints = {
+        touch: trace.points.touch.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time), seg: p.seg ?? 0 })),
+        left: trace.points.left.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time), seg: p.seg ?? 0 })),
+        right: trace.points.right.map(p => ({ x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), t: Math.round(p.time), seg: p.seg ?? 0 })),
       };
+      const sensitive = isSensitiveInputContext(entry.binding);
       this.syncEntryGeometry(entry);
       if (!this.app) return;
-      const result = await this.app.runRpc((rpc) => rpc.swipeDecodeTrace(language, compactTrace, entry.geometry.keys));
-      if (generation !== this.generation || isSymOpenNow()) {
-        if (result?.ok && !result.committed) {
-          void this.app.runRpc((rpc) => rpc.ibusClearComposition()).catch(() => {});
+      const geometryKeys = entry.geometry.keys;
+
+      // Phase 1: Side-effect-free decode_only — zero mutation of active Rime/English preedit or LookupTable!
+      const decoded = await this.app.runRpc(rpc =>
+        rpc.swipeDecodeTrace(
+          language,
+          {
+            phase: "decode_only",
+            bindingId,
+            epoch: swipeEpoch,
+            mode: trace.mode,
+            sensitive,
+            points: basePoints,
+          },
+          geometryKeys,
+        ),
+      );
+      if (!isStillValid() || !decoded?.ok || decoded.stale) {
+        return;
+      }
+
+      // Phase 2: Fenced apply — server checks epoch >= minEpoch before touching Rime/English session,
+      // and returns an owned swipeToken so rollback_swipe never wipes newer user keystrokes!
+      const result = await this.app.runRpc(rpc =>
+        rpc.swipeDecodeTrace(
+          language,
+          {
+            phase: "apply",
+            bindingId,
+            epoch: swipeEpoch,
+            mode: trace.mode,
+            sensitive,
+            points: basePoints,
+          },
+          geometryKeys,
+        ),
+      );
+
+      if (!isStillValid()) {
+        if (
+          result?.ok &&
+          !result.stale &&
+          (result.applied || result.staged) &&
+          typeof result.swipeToken === "number" &&
+          result.swipeToken > 0
+        ) {
+          const ownedToken = result.swipeToken;
+          void this.app
+            .runRpc(rpc =>
+              rpc.swipeDecodeTrace(
+                language,
+                {
+                  phase: "rollback_swipe",
+                  bindingId,
+                  epoch: swipeEpoch,
+                  swipeToken: ownedToken,
+                  points: { touch: [], left: [], right: [] },
+                },
+                [],
+              ),
+            )
+            .catch(() => {});
         }
         return;
       }
-      if (!this.state?.swipe?.enabled || !result.ok) return;
+      if (!result?.ok || result.stale) return;
 
       // Fallback only when IBus xkb:us::eng engine has not attached yet
-      if (language === "en" && !result.committed && result.word) {
+      if (language === "en" && !result.committed && !result.staged && !result.applied && result.word) {
         entry.binding.manager.HandleVirtualKeyDown(result.word, false);
       }
     } catch {
       /* keep native keyboard responsive even if backend RPC is transiently unavailable */
+    } finally {
+      entry.inFlightSwipeCount = Math.max(0, entry.inFlightSwipeCount - 1);
     }
   }
 

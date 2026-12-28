@@ -21,7 +21,17 @@ import { buildOskStyleSheetText } from "../src/appearance/osk-stylesheet.ts";
 import { bindAppearanceRuntimeApp, getAppearanceRuntimeApp } from "../src/appearance/softTriggerBridge.ts";
 import { createKeyboardBuddyApp } from "../src/effect/runtime.ts";
 import { KbEvents, KbRpc } from "../src/effect/services.ts";
-import { applyDomDeltaEdit } from "../src/osk-core/index.ts";
+import {
+  applyDomDeltaEdit,
+  applyDomDeltaEditDetailed,
+  applyDomForwardDeleteDetailed,
+} from "../src/osk-core/index.ts";
+import { LanInputController } from "../src/lan/LanInputController.ts";
+import {
+  shouldAllowSimSpaceCursorScrub,
+  stepSimulatorCompactSymbolKey,
+} from "../src/appearance/sim-symbol-state.ts";
+import { unbindAppearanceRuntimeApp } from "../src/appearance/softTriggerBridge.ts";
 import { InputCoordinator } from "../src/swipe/InputCoordinator.ts";
 import { OskAppearanceController } from "../src/appearance/OskAppearanceController.ts";
 import { buildCompactRows, buildCompactSymbolRows, buildFullRows } from "../src/appearance/sim-layouts.ts";
@@ -854,6 +864,7 @@ test("3. Rime preedit guard & 4-tier literal commit fallback (VKM HandleVirtualK
   const imeRow = doc.createElement("div");
   imeRow.className = "KeyboardRow Row_IME";
   const auxSlot = doc.createElement("div");
+  auxSlot.setAttribute("data-kb-ime-aux", "1");
   auxSlot.textContent = "fu wu";
   const cand0 = doc.createElement("div");
   cand0.setAttribute("data-key", "IME_LUT_Select_0");
@@ -907,6 +918,10 @@ test("3. Rime preedit guard & 4-tier literal commit fallback (VKM HandleVirtualK
   assert.equal(panel.getAttribute("data-kb-ime-expanded"), null, "expanded candidate sheet must collapse on symbol commit");
   assert.deepEqual(vkmCommitted, [[":", false]]);
 
+  // Simulate IBus clearing live IME candidates after r1 preedit clear
+  imeRow.remove();
+  panel.removeAttribute("data-kb-has-ime");
+
   // Channel 2: Focused DOM <input> caret-aware insertion, Backspace, and ArrowLeft/ArrowRight when VKM is unavailable
   const mockInput = {
     nodeType: 1,
@@ -958,16 +973,26 @@ test("3. Rime preedit guard & 4-tier literal commit fallback (VKM HandleVirtualK
   assert.equal(r3.via, "ibus");
   assert.deepEqual(ibusCommits, ["@"]);
 
-  // Channel 4: Gamescope SteamClient.Input fallback when IBus engine is inactive
+  // Channel 4: Gamescope SteamClient.Input fallback ONLY when IBus explicitly proves delivery: "not_executed"
   const gamescopeSent = [];
   const r4Lit = await commitCompactSymbolAction("literal", "~", {
     panel,
     doc,
-    commitViaIbus: async () => ({ ok: false, error: "No IBus engine" }),
+    commitViaIbus: async () => ({ ok: false, delivery: "not_executed", error: "No IBus engine" }),
     getSteamInput: () => ({
       ControllerKeyboardSendText: (wire) => gamescopeSent.push(wire),
     }),
   });
+  const r4MissingDelivery = await commitCompactSymbolAction("literal", "!", {
+    panel,
+    doc,
+    commitViaIbus: async () => ({ ok: false, error: "Unannotated failure" }),
+    getSteamInput: () => ({
+      ControllerKeyboardSendText: (wire) => gamescopeSent.push(wire),
+    }),
+  });
+  assert.equal(r4MissingDelivery.ok, false);
+  assert.equal(r4MissingDelivery.ambiguous, true, "Missing delivery status must fail-closed without SteamClient.Input fallback");
   const r4Bs = await commitCompactSymbolAction("backspace", undefined, {
     panel,
     doc,
@@ -979,8 +1004,22 @@ test("3. Rime preedit guard & 4-tier literal commit fallback (VKM HandleVirtualK
   assert.equal(r4Bs.via, "steam-input");
   assert.deepEqual(gamescopeSent, ["~", "\x02"]);
 
-  // Preedit guard standalone check
-  assert.equal(await guardImePreeditBeforeSymbol({ panel, kbNode }), true);
+  // Preedit guard standalone check (re-mount live candidate so hasActiveImePreedit is genuinely true)
+  panel.appendChild(imeRow);
+  assert.equal(
+    await guardImePreeditBeforeSymbol({
+      panel,
+      kbNode: {
+        context: {
+          reset() {
+            contextResetCalls += 1;
+            imeRow.remove();
+          },
+        },
+      },
+    }),
+    true,
+  );
   assert.equal(contextResetCalls, 2);
 });
 
@@ -1208,14 +1247,73 @@ test("5. [Astra B4 + K5 + M12 + K3] Non-destructive ?123 browsing preserves Rime
   assert.equal(ibusClearCalls, 1, "Actual symbol commit with active preedit must await ibusClearComposition once");
   assert.deepEqual(vkmCommitted, [[":", false], ["/", false]]);
 
-  // 5C. [M12 + H11 + K3] Static & stylesheet parity checks for SimulatedOskPreview & osk-stylesheet
-  const simSrc = fs.readFileSync(new URL("../src/appearance/SimulatedOskPreview.tsx", import.meta.url), "utf8");
-  assert.match(simSrc, /const effCompact = Boolean\(effFloating && effCfg\.compactLayout\);/);
-  assert.doesNotMatch(
-    simSrc.slice(simSrc.indexOf('if (k === "CompactSym123")'), simSrc.indexOf('if (k === "CompactSymMore")')),
-    /commitCandidate|appendCommittedWord|clearActiveIme/,
-    "SimulatedOskPreview CompactSym123 open must be 100% non-destructive to active preedit",
-  );
+  // 5C. [M12 + K3] Behavioral Simulator Symbol State Machine & Stylesheet Z-Index Verification (zero source-regex!)
+  const rows123 = buildCompactSymbolRows("123", "Paste");
+  const rowsSym2 = buildCompactSymbolRows("sym2", "Paste");
+  let simState = {
+    simSymPage: null,
+    typedText: "http://127.0.0.1/api",
+    selectionStart: 16,
+    selectionEnd: 16,
+    tapPinyin: "ni",
+    stagedWord: "",
+    simPreedit: "ni",
+    simCands: ["\u4f60", "\u62df"],
+    imeExpanded: true,
+    shifted: true,
+    swipeEpoch: 3,
+  };
+  // Open ?123 -> flip #+= -> return ABC without typing: preedit "ni" & candidates stay 100% intact, swipeEpoch fenced!
+  const sOpen = stepSimulatorCompactSymbolKey(simState, "CompactSym123", rows123);
+  assert.equal(sOpen.handled, true);
+  assert.equal(sOpen.canceledSwipePreview, true);
+  assert.equal(sOpen.next.swipeEpoch, 4);
+  assert.equal(sOpen.next.tapPinyin, "ni");
+  assert.deepEqual(sOpen.next.simCands, ["\u4f60", "\u62df"]);
+  const sMore = stepSimulatorCompactSymbolKey(sOpen.next, "CompactSymMore", rows123);
+  assert.equal(sMore.next.simSymPage, "sym2");
+  assert.equal(sMore.next.tapPinyin, "ni");
+  const sBack = stepSimulatorCompactSymbolKey(sMore.next, "CompactSymABC", rowsSym2);
+  assert.equal(sBack.next.simSymPage, null);
+  assert.equal(sBack.next.tapPinyin, "ni");
+
+  // Re-open ?123 and insert ":8080" at mid-string caret (offset 16, before "/api") -> clears preedit first & inserts at caret!
+  let curSim = stepSimulatorCompactSymbolKey(sBack.next, "CompactSym123", rows123).next;
+  for (const ch of [":", "8", "0", "9", "0"]) {
+    const step = stepSimulatorCompactSymbolKey(curSim, ch, rows123);
+    curSim = step.next;
+  }
+  assert.equal(curSim.tapPinyin, "");
+  assert.equal(curSim.simCands.length, 0);
+  assert.equal(curSim.typedText, "http://127.0.0.1:8090/api");
+  assert.equal(curSim.selectionStart, 21);
+
+  // Mid-string Left + Backspace + "8" edits ":8090" -> ":8080" at caret instead of deleting "/api" at tail!
+  curSim = stepSimulatorCompactSymbolKey(curSim, "Left", rows123).next;
+  assert.equal(curSim.selectionStart, 20);
+  curSim = stepSimulatorCompactSymbolKey(curSim, "Backspace", rows123).next;
+  assert.equal(curSim.typedText, "http://127.0.0.1:800/api");
+  curSim = stepSimulatorCompactSymbolKey(curSim, "8", rows123).next;
+  assert.equal(curSim.typedText, "http://127.0.0.1:8080/api");
+
+  // Paste & Close on symbol page with active preedit BOTH clear uncommitted preedit without committing it!
+  const withPreedit = { ...curSim, tapPinyin: "hao", simPreedit: "hao", simCands: ["\u597d"] };
+  const afterPaste = stepSimulatorCompactSymbolKey(withPreedit, "Paste", rows123, { clipboardText: "?k=1" });
+  assert.equal(afterPaste.canceledTapPinyin, true);
+  assert.equal(afterPaste.next.tapPinyin, "");
+  assert.equal(afterPaste.next.typedText, "http://127.0.0.1:808?k=10/api");
+  const afterClose = stepSimulatorCompactSymbolKey(withPreedit, "Close", rows123);
+  assert.equal(afterClose.canceledTapPinyin, true);
+  assert.equal(afterClose.canceledSwipePreview, true);
+  assert.equal(afterClose.next.simSymPage, null);
+  assert.equal(afterClose.next.tapPinyin, "");
+  assert.equal(afterClose.next.typedText, withPreedit.typedText, "Close must never auto-commit uncommitted preedit");
+
+  // Spacebar cursor scrub is blocked on symbol pages and allowed only on ABC page
+  assert.equal(shouldAllowSimSpaceCursorScrub("123", " ", true), false);
+  assert.equal(shouldAllowSimSpaceCursorScrub("sym2", " ", true), false);
+  assert.equal(shouldAllowSimSpaceCursorScrub(null, " ", true), true);
+
   const css = buildOskStyleSheetText();
   assert.match(css, /\[data-kb-ime-expanded="1"\] \[data-kb-ime-row="1"\][\s\S]*?z-index:\s*7\s*!important/);
 
@@ -1228,8 +1326,13 @@ test("6. [Astra B5 + K15 + H14] Serial async preedit queue, session-generation a
   const { kbRoot, panel } = buildMockSteamKeyboardDom(env);
 
   // 6A. Serial async ordering: slow clearComposition completes strictly BEFORE symbol commit, and subsequent taps serialize in FIFO order
-  panel.setAttribute("data-kb-has-ime", "1");
+  const liveLip = doc.createElement("div");
+  liveLip.className = "kb-osk-ime-preedit-lip";
+  liveLip.textContent = "ni hao";
+  panel.appendChild(liveLip);
+
   const events = [];
+  const seenExpectedTokens = [];
   let releaseSlowClear;
   const slowClearPromise = new Promise((resolve) => {
     releaseSlowClear = resolve;
@@ -1250,10 +1353,11 @@ test("6. [Astra B5 + K15 + H14] Serial async preedit queue, session-generation a
       panel,
       doc,
       vkm,
-      clearComposition: async () => {
+      clearComposition: async (expectedToken) => {
+        seenExpectedTokens.push(expectedToken);
         events.push("clear:start");
         await slowClearPromise;
-        panel.removeAttribute("data-kb-has-ime");
+        liveLip.textContent = "";
         events.push("clear:done");
         return { ok: true, delivery: "committed" };
       },
@@ -1271,13 +1375,14 @@ test("6. [Astra B5 + K15 + H14] Serial async preedit queue, session-generation a
   tapViaPad("8");
   await Promise.resolve();
   assert.deepEqual(events, ["clear:start"], "Neither ':' nor '8' may overtake in-flight clearComposition");
+  assert.deepEqual(seenExpectedTokens, ["ni hao"], "clearComposition must forward snapshot expectedToken");
 
   releaseSlowClear();
   await sym.flushQueueForTests();
   assert.deepEqual(events, ["clear:start", "clear:done", "vkm::", "vkm:8"]);
 
   // 6B. Session-generation abort (K15): closing symbol panel while async preedit/IBus RPC is in flight cancels late commit!
-  panel.setAttribute("data-kb-has-ime", "1");
+  liveLip.textContent = "zhong";
   let releaseCanceledClear;
   const slowClear2 = new Promise((resolve) => {
     releaseCanceledClear = resolve;
@@ -1292,6 +1397,7 @@ test("6. [Astra B5 + K15 + H14] Serial async preedit queue, session-generation a
       vkm,
       clearComposition: async () => {
         await slowClear2;
+        liveLip.textContent = "";
         return { ok: true, delivery: "committed" };
       },
     }),
@@ -1303,17 +1409,16 @@ test("6. [Astra B5 + K15 + H14] Serial async preedit queue, session-generation a
   doc.dispatchBubblingEvent(atBtn, "vgp_onbuttonup", { detail: { button: PAD_BTN_OK, source: 5, is_repeat: false } });
 
   await Promise.resolve();
-  // User closes panel BEFORE slowClear2 finishes!
   sym2.close();
   releaseCanceledClear();
   await sym2.flushQueueForTests();
   assert.equal(events.includes("vkm:@"), false, "Closing symbol panel must abort in-flight async commit");
 
-  // Also verify input target switch mid-await aborts late DOM fallback write onto the new input!
+  // Input target switch mid-await (A -> B, A -> null, null -> A) aborts late DOM fallback write!
   const inputA = { nodeType: 1, nodeName: "INPUT", tagName: "INPUT", type: "text", disabled: false, readOnly: false, isConnected: true, value: "A", selectionStart: 1, selectionEnd: 1, ownerDocument: doc, setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; }, dispatchEvent() { return true; } };
   const inputB = { nodeType: 1, nodeName: "INPUT", tagName: "INPUT", type: "text", disabled: false, readOnly: false, isConnected: true, value: "B", selectionStart: 1, selectionEnd: 1, ownerDocument: doc, setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; }, dispatchEvent() { return true; } };
   doc.activeElement = inputA;
-  panel.setAttribute("data-kb-has-ime", "1");
+  liveLip.textContent = "shi";
   let releaseTargetSwitchClear;
   const slowClearTarget = new Promise((resolve) => { releaseTargetSwitchClear = resolve; });
   const symTarget = mountCompactSymbolPanel({
@@ -1325,6 +1430,7 @@ test("6. [Astra B5 + K15 + H14] Serial async preedit queue, session-generation a
       doc,
       clearComposition: async () => {
         await slowClearTarget;
+        liveLip.textContent = "";
         return { ok: true, delivery: "committed" };
       },
     }),
@@ -1341,8 +1447,8 @@ test("6. [Astra B5 + K15 + H14] Serial async preedit queue, session-generation a
   assert.equal(inputA.value, "A");
   assert.equal(inputB.value, "B", "Target switch mid-await must abort stale queued write onto new input");
   doc.activeElement = null;
+  liveLip.remove();
   symTarget.dispose();
-  panel.removeAttribute("data-kb-has-ime");
   sym.dispose();
   sym2.dispose();
 
@@ -1670,14 +1776,20 @@ test("8. [Astra H11 + H12 + H13 + K10 + K11 + K13 + H15] Docked non-activation, 
   globalThis.document = doc;
 
   let releaseInFlightSwipeRpc;
+  const swipePhasesSeen = [];
   let ibusClearOnCanceledSwipe = 0;
   const rpcLayer = Layer.succeed(KbRpc, {
-    swipeDecodeTrace: () =>
+    swipeDecodeTrace: (_lang, trace) =>
       Effect.promise(async () => {
+        const phase = String(trace?.phase || "apply");
+        swipePhasesSeen.push(phase);
+        if (phase === "fence" || phase === "rollback_swipe") {
+          return { ok: true, via: "ipc", language: "en", committed: false, staged: false, applied: false, rolledBack: phase === "rollback_swipe", fenced: phase === "fence", candidates: [] };
+        }
         await new Promise((resolve) => {
           releaseInFlightSwipeRpc = resolve;
         });
-        return { ok: true, via: "ipc", language: "en", committed: false, word: "staleword", candidates: ["staleword"] };
+        return { ok: true, via: "ipc", language: "en", committed: false, staged: false, applied: false, word: "staleword", candidates: ["staleword"] };
       }),
     ibusClearComposition: () =>
       Effect.sync(() => {
@@ -1766,16 +1878,856 @@ test("8. [Astra H11 + H12 + H13 + K10 + K11 + K13 + H15] Docked non-activation, 
     padUpCb(PAD_BTN_SELECT, 1, 0);
     assert.equal(panel.getAttribute(COMPACT_SYM_OPEN_ATTR), "1");
 
-    // Now resolve the slow swipe RPC -> "staleword" MUST NOT be committed, and ibusClearComposition MUST wipe any server-staged preedit!
+    // Opening ?123 sent an immediate per-binding epoch fence, and Phase 1 was pure decode_only (0 engine side-effects & 0 blind ibusClearComposition!)
     releaseInFlightSwipeRpc();
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(committed.includes("staleword"), false, "In-flight swipe finishing after ?123 opened must NEVER commit");
-    assert.equal(ibusClearOnCanceledSwipe, 1, "Canceled in-flight swipe must clear any server-staged composition");
+    assert.equal(swipePhasesSeen.includes("decode_only"), true, "Phase 1 must run side-effect-free decode_only");
+    assert.equal(swipePhasesSeen.includes("fence"), true, "Opening ?123 mid-flight must send per-binding fence");
+    assert.equal(swipePhasesSeen.includes("apply"), false, "Canceled Phase 1 decode_only must NEVER advance to apply");
+    assert.equal(ibusClearOnCanceledSwipe, 0, "Canceled decode_only must NEVER fire blind global ibusClearComposition");
   } finally {
     releaseInFlightSwipeRpc?.();
     coordinator.dispose();
     ctrl.dispose();
     await testApp.dispose();
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+  }
+});
+
+test("9. [Astra P0-1 + P1-4] Phase-2 in-flight English/Pinyin swipe rollback_swipe, per-binding epoch isolation (kb-A vs kb-B), and SimulatorController cancelSwipePreview", async () => {
+  // 9A. Phase 1 decode_only succeeds, then ?123 opens while Phase 2 apply (committed:true, staged:true, swipeToken:77) is in flight!
+  //     InputCoordinator MUST dispatch rollback_swipe(swipeToken:77) and NEVER blind global ibusClearComposition()!
+  //     Meanwhile, a second keyboard binding kb-B must NOT be fenced or canceled when kb-A opens ?123!
+  const envA = createMockDomEnv();
+  const envB = createMockDomEnv();
+  const kbA = buildMockSteamKeyboardDom(envA);
+  const kbB = buildMockSteamKeyboardDom(envB);
+
+  const makeAttachableBindingRoot = (env, built, vkmCommitted) => {
+    const kbNode = {
+      m_keyboardDiv: built.panel,
+      props: {
+        VirtualKeyboardManager: {
+          HandleVirtualKeyDown(k) {
+            vkmCommitted.push(k);
+          },
+        },
+      },
+      state: { standardLayout: { layout: 0, name: "qwerty" } },
+      context: null,
+    };
+    built.kbRoot.__reactFiber$test = {
+      tag: 1,
+      stateNode: kbNode,
+      memoizedProps: kbNode.props,
+      child: null,
+      sibling: null,
+      return: null,
+    };
+    return kbNode;
+  };
+
+  const committedA = [];
+  const committedB = [];
+  makeAttachableBindingRoot(envA, kbA, committedA);
+  makeAttachableBindingRoot(envB, kbB, committedB);
+
+  let releaseApplyA;
+  const applyASeen = new Promise((resolve) => {
+    // resolved when kb-A enters Phase 2 apply
+    makeAttachableBindingRoot._onApplyA = resolve;
+  });
+  const rpcCalls = [];
+  let blindClearCount = 0;
+
+  const rpcLayer = Layer.succeed(KbRpc, {
+    swipeDecodeTrace: (lang, trace) =>
+      Effect.promise(async () => {
+        const phase = String(trace?.phase || "apply");
+        const bid = String(trace?.bindingId || "");
+        rpcCalls.push({ lang, phase, bid, epoch: trace?.epoch, minEpoch: trace?.minEpoch, swipeToken: trace?.swipeToken });
+        if (phase === "decode_only") {
+          return {
+            ok: true,
+            via: "ipc",
+            language: "en",
+            committed: false,
+            staged: false,
+            applied: false,
+            word: bid === "1" ? "alpha" : "bravo",
+            candidates: [bid === "1" ? "alpha" : "bravo"],
+          };
+        }
+        if (phase === "apply") {
+          if (trace?.wordHint !== "fastB" && rpcCalls.filter((c) => c.phase === "apply").length === 1) {
+            makeAttachableBindingRoot._onApplyA?.();
+            await new Promise((r) => {
+              releaseApplyA = r;
+            });
+            return {
+              ok: true,
+              via: "ipc",
+              language: "en",
+              committed: true,
+              staged: true,
+              applied: true,
+              swipeToken: 77,
+              word: "alpha",
+              candidates: ["alpha"],
+            };
+          }
+          return {
+            ok: true,
+            via: "ipc",
+            language: "en",
+            committed: true,
+            staged: true,
+            applied: true,
+            swipeToken: 88,
+            word: "bravo",
+            candidates: ["bravo"],
+          };
+        }
+        if (phase === "rollback_swipe") {
+          return {
+            ok: true,
+            via: "ipc",
+            language: "en",
+            committed: false,
+            staged: false,
+            applied: false,
+            rolledBack: true,
+            candidates: [],
+          };
+        }
+        return { ok: true, via: "ipc", language: "en", committed: false, fenced: true, candidates: [] };
+      }),
+    ibusClearComposition: () =>
+      Effect.sync(() => {
+        blindClearCount += 1;
+        return { ok: true, delivery: "committed" };
+      }),
+    previewSwipeDecode: (_lang, _trace) =>
+      Effect.promise(async () => {
+        await new Promise((r) => setTimeout(r, 80));
+        return { ok: true, via: "preview", language: "pinyin", committed: false, word: "\u8fdf\u5230\u8bcd", candidates: ["\u8fdf\u5230\u8bcd"], pinyin: "chi'dao" };
+      }),
+    setTriggerWatch: (active, thresholdPct = 35) =>
+      Effect.succeed({ ok: true, active, thresholdPct, device: null }),
+  });
+  const testApp = createKeyboardBuddyApp(
+    Layer.mergeAll(
+      rpcLayer,
+      Layer.succeed(KbEvents, {
+        subscribeSoftTrigger: () => Effect.void,
+      }),
+    ),
+  );
+
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  globalThis.document = envA.doc;
+  globalThis.window = {
+    ...envA.doc.defaultView,
+    setInterval: (...args) => setInterval(...args),
+    clearInterval: (...args) => clearInterval(...args),
+    SteamUIStore: {
+      WindowStore: {
+        SteamUIWindows: [{ BrowserWindow: { document: envA.doc } }, { BrowserWindow: { document: envB.doc } }],
+      },
+    },
+  };
+
+  const coordinator = new InputCoordinator(testApp);
+  const symA = mountCompactSymbolPanel({
+    doc: envA.doc,
+    kbRoot: kbA.kbRoot,
+    panel: kbA.panel,
+    getCommitContext: () => ({ panel: kbA.panel, doc: envA.doc }),
+  });
+  const symB = mountCompactSymbolPanel({
+    doc: envB.doc,
+    kbRoot: kbB.kbRoot,
+    panel: kbB.panel,
+    getCommitContext: () => ({ panel: kbB.panel, doc: envB.doc }),
+  });
+
+  try {
+    coordinator.setState({
+      enabled: true,
+      deployed: true,
+      runtime: { installed: true },
+      ibus: { serviceActive: true },
+      swipe: {
+        enabled: true,
+        touchEnabled: true,
+        padsEnabled: false,
+        trailEnabled: false,
+        enLexiconInstalled: true,
+        enLexiconEnabled: true,
+      },
+    });
+
+    const fireGlide = (env, built, touchId) => {
+      const qEl = built.keyElementsById.get("q");
+      const g = ["q", "w", "e", "r", "t"].map((id) => built.swipeGeometry.keys.find((k) => k.key === id));
+      const t0 = { identifier: touchId, clientX: g[0].x + 8, clientY: g[0].y + 12, target: qEl };
+      env.doc.dispatchBubblingEvent(qEl, "touchstart", { touches: [t0], changedTouches: [t0] });
+      for (const k of g.slice(1)) {
+        const tm = { identifier: touchId, clientX: k.x + 8, clientY: k.y + 12, target: qEl };
+        env.doc.dispatchBubblingEvent(qEl, "touchmove", { touches: [tm], changedTouches: [tm] });
+      }
+      const te = { identifier: touchId, clientX: g[4].x + 8, clientY: g[4].y + 12, target: qEl };
+      env.doc.dispatchBubblingEvent(qEl, "touchend", { touches: [], changedTouches: [te] });
+    };
+
+    fireGlide(envA, kbA, 11);
+    await applyASeen;
+
+    // Open ?123 ONLY on kbA while kbA's Phase 2 apply is in flight!
+    symA.open("123");
+    // Meanwhile fire a full swipe on sibling keyboard kbB -> kbB MUST succeed unaffected!
+    fireGlide(envB, kbB, 22);
+
+    releaseApplyA();
+    await new Promise((r) => setTimeout(r, 35));
+
+    const rollbackCalls = rpcCalls.filter((c) => c.phase === "rollback_swipe");
+    assert.equal(rollbackCalls.length, 1, "English swipe with committed:true, staged:true must trigger token-scoped rollback_swipe");
+    assert.equal(rollbackCalls[0].swipeToken, 77);
+    assert.equal(blindClearCount, 0, "Must NEVER call blind global ibusClearComposition on late swipe response");
+
+    // Verify kbB's swipe decoded and applied cleanly despite kbA opening ?123!
+    const bidA = rollbackCalls[0].bid;
+    const kbBApplies = rpcCalls.filter((c) => c.phase === "apply" && c.bid !== bidA);
+    assert.equal(kbBApplies.length, 1, "Sibling keyboard kb-B swipe must NOT be fenced by kb-A symbol panel open");
+
+    // 9B. SimulatorController.cancelSwipePreview() interrupts in-flight FiberHandle so late preview callback never fires!
+    const simCtrl = testApp.createSimulatorController();
+    let lateSimSwipeDelivered = false;
+    simCtrl.querySwipePreview("pinyin", { mode: "touch", points: {} }, [], () => {
+      lateSimSwipeDelivered = true;
+    });
+    simCtrl.cancelSwipePreview();
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(lateSimSwipeDelivered, false, "cancelSwipePreview() must interrupt in-flight FiberHandle preview");
+    simCtrl.dispose();
+  } finally {
+    releaseApplyA?.();
+    symA.dispose();
+    symB.dispose();
+    coordinator.dispose();
+    await testApp.dispose();
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+  }
+});
+
+test("10. [Astra P0-2] Preedit clear failure fail-closed guard, VKM throw non-duplication, and owner-scoped softTriggerBridge safety", async () => {
+  const env = createMockDomEnv();
+  const { doc } = env;
+  const { panel } = buildMockSteamKeyboardDom(env);
+
+  const lip = doc.createElement("div");
+  lip.className = "kb-osk-ime-preedit-lip";
+  lip.textContent = "wei";
+  panel.appendChild(lip);
+
+  // 10A. When clearComposition fails (ok:false or throws), commitCompactSymbolAction MUST block unsafe symbol dispatch!
+  let vkmCalls = 0;
+  let domInputVal = "hello";
+  const mockInput = {
+    nodeType: 1,
+    nodeName: "INPUT",
+    tagName: "INPUT",
+    type: "text",
+    disabled: false,
+    readOnly: false,
+    isConnected: true,
+    get value() { return domInputVal; },
+    set value(v) { domInputVal = v; },
+    selectionStart: 5,
+    selectionEnd: 5,
+    ownerDocument: doc,
+    setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; },
+    dispatchEvent() { return true; },
+  };
+  doc.activeElement = mockInput;
+
+  const failClearRes = await commitCompactSymbolAction("literal", ":", {
+    panel,
+    doc,
+    vkm: {
+      HandleVirtualKeyDown() {
+        vkmCalls += 1;
+      },
+    },
+    clearComposition: async () => ({ ok: false, delivery: "unknown_after_send", error: "IBus hung" }),
+  });
+  assert.equal(failClearRes.ok, false);
+  assert.equal(failClearRes.clearFailed, true);
+  assert.equal(failClearRes.ambiguous, true);
+  assert.equal(vkmCalls, 0, "Failed preedit clear must block VKM symbol injection into active IME");
+  assert.equal(domInputVal, "hello", "Failed preedit clear must block DOM symbol injection");
+
+  // Missing both clearComposition AND working context.reset while preedit remains active -> also fails closed!
+  const missingBothRes = await commitCompactSymbolAction("literal", "/", {
+    panel,
+    doc,
+  });
+  assert.equal(missingBothRes.ok, false);
+  assert.equal(missingBothRes.clearFailed, true);
+  assert.equal(domInputVal, "hello");
+
+  // 10B. When VKM HandleVirtualKeyDown throws mid-call (after clean preedit), it is called ONCE and NEVER duplicated via DOM/IBus/SteamInput!
+  lip.textContent = "";
+  let throwingVkmEntryCount = 0;
+  let ibusFallbackCount = 0;
+  let steamInputCount = 0;
+  const vkmThrowRes = await commitCompactSymbolAction("literal", "@", {
+    panel,
+    doc,
+    vkm: {
+      HandleVirtualKeyDown() {
+        throwingVkmEntryCount += 1;
+        throw new Error("Post-mutation SteamUI exception");
+      },
+    },
+    commitViaIbus: async () => {
+      ibusFallbackCount += 1;
+      return { ok: true, delivery: "committed" };
+    },
+    getSteamInput: () => ({
+      ControllerKeyboardSendText() {
+        steamInputCount += 1;
+      },
+    }),
+  });
+  assert.equal(throwingVkmEntryCount, 1, "Throwing VKM must NEVER be invoked twice");
+  assert.equal(vkmThrowRes.ok, false);
+  assert.equal(vkmThrowRes.ambiguous, true);
+  assert.equal(domInputVal, "hello", "Throwing VKM must not fall through to DOM duplicate write");
+  assert.equal(ibusFallbackCount, 0, "Throwing VKM must not fall through to IBus duplicate write");
+  assert.equal(steamInputCount, 0, "Throwing VKM must not fall through to SteamClient.Input duplicate write");
+
+  // 10C. [M3] Multi-instance OskAppearanceController lifecycle: disposing old controllerA NEVER tears down or unbinds newer controllerB's app!
+  let teardownCountA = 0;
+  let teardownCountB = 0;
+  const appA = { teardownSoftTrigger: async () => { teardownCountA += 1; } };
+  const appB = { teardownSoftTrigger: async () => { teardownCountB += 1; } };
+  const ctrlA = new OskAppearanceController(appA);
+  const ctrlB = new OskAppearanceController(appB);
+  assert.equal(getAppearanceRuntimeApp(), appB);
+  ctrlA.dispose();
+  assert.equal(getAppearanceRuntimeApp(), appB, "Disposing older controllerA must preserve newer controllerB's app binding");
+  assert.equal(teardownCountB, 0, "Disposing older controllerA must NOT tear down controllerB's soft-trigger service");
+  assert.equal(teardownCountA, 1);
+  ctrlB.dispose();
+  assert.equal(getAppearanceRuntimeApp(), undefined);
+  assert.equal(teardownCountB, 1);
+  unbindAppearanceRuntimeApp();
+});
+
+test("11. [Astra P0-3 + M2] Positive multi-cycle Backspace repeat (>=3 repeats), pure mouseup-only freeze, press-bound target switching (including Shadow DOM A->B & queued slow async cancel)", async () => {
+  const env = createMockDomEnv();
+  const { doc } = env;
+  const { kbRoot, panel } = buildMockSteamKeyboardDom(env);
+
+  const makeMockInput = (initial) => ({
+    nodeType: 1,
+    nodeName: "INPUT",
+    tagName: "INPUT",
+    type: "text",
+    disabled: false,
+    readOnly: false,
+    isConnected: true,
+    value: initial,
+    selectionStart: initial.length,
+    selectionEnd: initial.length,
+    ownerDocument: doc,
+    setSelectionRange(s, e) {
+      this.selectionStart = s;
+      this.selectionEnd = e;
+    },
+    dispatchEvent() {
+      return true;
+    },
+  });
+
+  // 11A. [M2] Positive multi-cycle Backspace repeat assertion + pure mouseup WITHOUT prior mousemove freezes count immediately!
+  const inputRepeat = makeMockInput("abcdefghij");
+  doc.activeElement = inputRepeat;
+  const sym = mountCompactSymbolPanel({
+    doc,
+    kbRoot,
+    panel,
+    getCommitContext: () => ({ panel, doc }),
+  });
+  sym.open("123");
+  const symPanel = panel.querySelector('[data-kb-injected="compact-sym-panel"]');
+  symPanel.setRect({ left: 196, top: 290, width: 462, height: 224 });
+  const bsBtn = symPanel.querySelector('[data-kb-sym-action="backspace"]');
+  bsBtn.setRect({ left: 590, top: 294, width: 64, height: 38 });
+
+  doc.dispatchBubblingEvent(bsBtn, "mousedown", { button: 0, clientX: 610, clientY: 310 });
+  assert.equal(inputRepeat.value, "abcdefghi", "Initial mousedown deletes 1 character immediately");
+
+  await new Promise((r) => setTimeout(r, 680));
+  const deletedBeforeRelease = 10 - inputRepeat.value.length;
+  assert.ok(
+    deletedBeforeRelease >= 3,
+    `Holding Backspace >=650ms MUST positively fire >=3 deletions (got ${deletedBeforeRelease})`,
+  );
+
+  // Release via pure mouseup on doc.body WITHOUT any prior mousemove!
+  doc.dispatchBubblingEvent(doc.body, "mouseup", { button: 0, clientX: 610, clientY: 310 });
+  const valueAtRelease = inputRepeat.value;
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(
+    inputRepeat.value,
+    valueAtRelease,
+    "Pure mouseup without mousemove must freeze Backspace repeat count immediately",
+  );
+
+  // 11B. [P0-3] Press-bound target protection across Shadow DOM inner activeElement switch (Host stays identical, inner inputA -> inner inputB)!
+  const shadowInnerA = makeMockInput("shadowAAA");
+  const shadowInnerB = makeMockInput("shadowBBB");
+  const shadowHost = {
+    nodeType: 1,
+    nodeName: "CUSTOM-SEARCH-BOX",
+    tagName: "CUSTOM-SEARCH-BOX",
+    isConnected: true,
+    ownerDocument: doc,
+    shadowRoot: {
+      activeElement: shadowInnerA,
+    },
+  };
+  doc.activeElement = shadowHost;
+
+  doc.dispatchBubblingEvent(bsBtn, "mousedown", { button: 0, clientX: 610, clientY: 310 });
+  assert.equal(shadowInnerA.value, "shadowAA");
+
+  // Switch inner Shadow DOM focus to shadowInnerB mid-hold while outer doc.activeElement === shadowHost is unchanged!
+  shadowHost.shadowRoot.activeElement = shadowInnerB;
+  await new Promise((r) => setTimeout(r, 560));
+  doc.dispatchBubblingEvent(doc.body, "mouseup", { button: 0, clientX: 610, clientY: 310 });
+  assert.equal(
+    shadowInnerB.value,
+    "shadowBBB",
+    "Switching Shadow DOM inner activeElement mid-Backspace-hold must NEVER delete from the new input!",
+  );
+
+  // 11C. [P0-3] Releasing Backspace cancels an already-queued repeat task sitting behind a slow async operation!
+  doc.activeElement = null;
+  let releaseSlowIbus;
+  const ibusCommits = [];
+  const symSlow = mountCompactSymbolPanel({
+    doc,
+    kbRoot,
+    panel,
+    getCommitContext: () => ({
+      panel,
+      doc,
+      resolveEditable: () => undefined,
+      commitViaIbus: async (txt) => {
+        if (txt === ":") {
+          await new Promise((r) => {
+            releaseSlowIbus = r;
+          });
+        }
+        ibusCommits.push(txt);
+        return { ok: true, delivery: "committed" };
+      },
+      getSteamInput: () => ({
+        ControllerKeyboardSendText(w) {
+          ibusCommits.push(`gs:${w.charCodeAt(0)}`);
+        },
+      }),
+    }),
+  });
+  symSlow.open("123");
+  const spSlow = panel.querySelector('[data-kb-injected="compact-sym-panel"]');
+  const colonSlow = spSlow.querySelector('[data-kb-sym-key=":"]');
+
+  // Enqueue a slow ':' commit so asyncQueueDepth > 0
+  doc.dispatchBubblingEvent(colonSlow, "vgp_onbuttondown", { detail: { button: PAD_BTN_OK, source: 5, is_repeat: false } });
+  doc.dispatchBubblingEvent(colonSlow, "vgp_onbuttonup", { detail: { button: PAD_BTN_OK, source: 5, is_repeat: false } });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Hold Backspace via Gamepad X (button=3) for 520ms (1 initial press + >=1 repeat tick queued behind slow ':'), then release X BEFORE ':' finishes!
+  symSlow.handleGamepadButton(3, true, false);
+  await new Promise((r) => setTimeout(r, 520));
+  symSlow.handleGamepadButton(3, false, false);
+
+  // Unblock slow ':' -> initial press Backspace runs once, while every repeat tick bound to released pressId is skipped!
+  releaseSlowIbus?.();
+  await symSlow.flushQueueForTests();
+  const gsBsCount = ibusCommits.filter((x) => x === "gs:2").length;
+  assert.equal(gsBsCount, 1, "Releasing Backspace must cancel already-queued repeat ticks behind slow async tasks");
+
+  symSlow.dispose();
+  sym.dispose();
+});
+
+test("12. [Astra P1-1 + P1-2 + P1-3 + P1-5 + P1-6 + M1] Hidden-OSK MutationObserver non-wake, mixed raw+DOM B leases, trackpad L/R isolation, zero-move out-of-bounds touchend, contenteditable partial non-replay, and expanded IME sheet gamepad routing", async () => {
+  // 12A. [P1-5] contenteditable selection containment & partial multi-step failure non-replay in LanInputController!
+  const ceDoc = {
+    activeElement: null,
+    execCalls: [],
+    defaultView: {
+      getSelection: () => null,
+    },
+    execCommand(cmd, _ui, arg) {
+      this.execCalls.push([cmd, arg]);
+      // Succeed on first 2 backspaces, fail on 3rd!
+      if (cmd === "delete" && this.execCalls.filter((c) => c[0] === "delete").length === 3) {
+        return false;
+      }
+      return true;
+    },
+  };
+  const ceTarget = {
+    nodeType: 1,
+    nodeName: "DIV",
+    tagName: "DIV",
+    isContentEditable: true,
+    isConnected: true,
+    ownerDocument: ceDoc,
+    contains(n) {
+      return n === this || n === ceTextNode;
+    },
+  };
+  const ceTextNode = { parentNode: ceTarget };
+  const otherNode = { parentNode: null };
+
+  // Selection pointing to another element -> rejected BEFORE calling execCommand!
+  ceDoc.activeElement = ceTarget;
+  ceDoc.defaultView.getSelection = () => ({
+    rangeCount: 1,
+    getRangeAt: () => ({ startContainer: otherNode, endContainer: otherNode }),
+  });
+  const wrongSelRes = applyDomDeltaEditDetailed(ceTarget, 1, "x");
+  assert.equal(wrongSelRes.status, "unhandled");
+  assert.equal(ceDoc.execCalls.length, 0, "execCommand must NOT fire when Selection range is outside contenteditable target");
+
+  // Selection inside ceTarget, bs=3 + text="Z" where 3rd delete fails -> status="partial", backspacesApplied=2!
+  // LanInputController MUST only send 1 remaining Backspace + "Z" to fallback (NEVER replaying the 2 already-applied deletions!)
+  ceDoc.defaultView.getSelection = () => ({
+    rangeCount: 1,
+    getRangeAt: () => ({ startContainer: ceTextNode, endContainer: ceTextNode }),
+  });
+  const fallbackSent = [];
+  const mockLanApp = {
+    subscribeLanInputAction: () => () => {},
+    subscribeLanConfig: () => () => {},
+    ingestServerState: () => {},
+    runRpc: async () => ({ ok: true }),
+  };
+  const lanCtrl = new LanInputController(mockLanApp, {
+    getDocuments: () => [ceDoc],
+    getActiveVkm: () => ({ m_ActiveElementProps: { m_elInput: ceTarget } }),
+    getSteamInput: () => ({
+      ControllerKeyboardSendText(wire) {
+        fallbackSent.push(wire === String.fromCharCode(2) ? "BS_CTRL" : wire);
+      },
+    }),
+  });
+  try {
+    lanCtrl.executeAction({ kind: "delta", bs: 3, text: "Z" });
+    assert.deepEqual(
+      fallbackSent,
+      ["BS_CTRL", "Z"],
+      "LanInputController must send ONLY the 1 unapplied Backspace + uninserted text on partial contenteditable edit!",
+    );
+    let fwdCalls = 0;
+    ceDoc.execCommand = (cmd) => {
+      if (cmd === "forwardDelete") {
+        fwdCalls += 1;
+        return fwdCalls < 2;
+      }
+      return false;
+    };
+    const fwdRes = applyDomForwardDeleteDetailed(ceTarget, 3);
+    assert.equal(fwdRes.status, "partial");
+    assert.equal(fwdRes.deletedCount, 1);
+  } finally {
+    lanCtrl.dispose();
+  }
+
+  // 12B. [M1] Stale data-kb-has-ime="1" or pager-only Row_IME text without live candidates/preedit MUST return false!
+  const env = createMockDomEnv();
+  const { doc } = env;
+  const { kbRoot, panel } = buildMockSteamKeyboardDom(env);
+  panel.setAttribute("data-kb-has-ime", "1");
+  const pagerOnlyIme = doc.createElement("div");
+  pagerOnlyIme.className = "KeyboardRow Row_IME";
+  const pagerBtn = doc.createElement("div");
+  pagerBtn.setAttribute("data-key", "IME_LUT_Down");
+  pagerBtn.textContent = "1/3";
+  const emptyCand = doc.createElement("div");
+  emptyCand.setAttribute("data-key", "IME_LUT_Select_0");
+  emptyCand.setAttribute("data-kb-ime-empty", "1");
+  emptyCand.textContent = "";
+  pagerOnlyIme.append(pagerBtn, emptyCand);
+  panel.appendChild(pagerOnlyIme);
+  assert.equal(
+    hasActiveImePreedit(panel, undefined),
+    false,
+    "Stale data-kb-has-ime='1' + pager text without live candidates or preedit must NOT trigger false preedit",
+  );
+  pagerOnlyIme.remove();
+  panel.removeAttribute("data-kb-has-ime");
+
+  // 12C. [P1-2] Mixed raw + DOM B down/up in BOTH orders (raw-first & DOM-first), trackpad ?123/#+=/ABC lease consumption,
+  //      Left/Right trackpad Backspace non-interference, and source=5 non-OK rejection!
+  const vkmLog = [];
+  let hostVisible = true;
+  const kbNode = {
+    TypeKey(el) {
+      vkmLog.push(`typeKey:${el.getAttribute("data-key")}`);
+    },
+    TypeKeyInternal(obj) {
+      vkmLog.push(`internal:${obj.strKey}`);
+    },
+  };
+  const sym = mountCompactSymbolPanel({
+    doc,
+    kbRoot,
+    panel,
+    isHostLiveVisible: () => hostVisible,
+    getCommitContext: () => ({
+      panel,
+      doc,
+      kbNode,
+      vkm: {
+        ResetDeadKeyState() {},
+        HandleVirtualKeyDown(k) {
+          vkmLog.push(`vkm:${k}`);
+        },
+      },
+    }),
+  });
+
+  // Order 1: raw B down closes panel -> subsequent DOM B down for same physical press MUST be swallowed! -> raw B up + DOM B up both consumed!
+  sym.open("123", true);
+  assert.equal(sym.handleGamepadButton(PAD_BTN_CANCEL, true, false), true);
+  assert.equal(sym.isOpen(), false);
+  const domBDownAfterRaw = doc.dispatchBubblingEvent(doc.body, "vgp_onbuttondown", {
+    detail: { button: PAD_BTN_CANCEL, source: 0, is_repeat: false },
+  });
+  assert.equal(domBDownAfterRaw.defaultPrevented, true, "Paired DOM B down after raw B down closed panel must be swallowed");
+  assert.equal(sym.handleGamepadButton(PAD_BTN_CANCEL, false, false), true);
+  const domBUpAfterRaw = doc.dispatchBubblingEvent(doc.body, "vgp_onbuttonup", {
+    detail: { button: PAD_BTN_CANCEL, source: 0, is_repeat: false },
+  });
+  assert.equal(domBUpAfterRaw.defaultPrevented, true, "Paired DOM B up must also be consumed cleanly");
+
+  // Order 2: DOM B down closes panel -> subsequent raw B down + DOM B up + raw B up all consumed!
+  sym.open("123", true);
+  const domBDownFirst = doc.dispatchBubblingEvent(doc.body, "vgp_onbuttondown", {
+    detail: { button: PAD_BTN_CANCEL, source: 0, is_repeat: false },
+  });
+  assert.equal(domBDownFirst.defaultPrevented, true);
+  assert.equal(sym.isOpen(), false);
+  assert.equal(sym.handleGamepadButton(PAD_BTN_CANCEL, true, false), true, "Paired raw B down after DOM B down must be swallowed");
+  const domBUpFirst = doc.dispatchBubblingEvent(doc.body, "vgp_onbuttonup", {
+    detail: { button: PAD_BTN_CANCEL, source: 0, is_repeat: false },
+  });
+  assert.equal(domBUpFirst.defaultPrevented, true);
+  assert.equal(sym.handleGamepadButton(PAD_BTN_CANCEL, false, false), true);
+
+  // Trackpad (source=5) clicking trigger -> #+= -> ABC consumes every paired vgp_onbuttonup even after page swap / close!
+  const triggerEl = panel.querySelector('[data-kb-injected="compact-sym-trigger"]');
+  doc.dispatchBubblingEvent(triggerEl, "vgp_onbuttondown", { detail: { button: PAD_BTN_OK, source: 5, is_repeat: false } });
+  assert.equal(sym.isOpen(), true);
+  const trigUp = doc.dispatchBubblingEvent(doc.body, "vgp_onbuttonup", { detail: { button: PAD_BTN_OK, source: 5, is_repeat: false } });
+  assert.equal(trigUp.defaultPrevented, true, "Trackpad click-open on ?123 must consume paired buttonup after trigger hides");
+
+  const symPanel = panel.querySelector('[data-kb-injected="compact-sym-panel"]');
+  const moreBtn = symPanel.querySelector('[data-kb-sym-action="page-sym2"]');
+  doc.dispatchBubblingEvent(moreBtn, "vgp_onbuttondown", { detail: { button: PAD_BTN_OK, source: 5, is_repeat: false } });
+  assert.equal(sym.getPage(), "sym2");
+  const moreUp = doc.dispatchBubblingEvent(doc.body, "vgp_onbuttonup", { detail: { button: PAD_BTN_OK, source: 5, is_repeat: false } });
+  assert.equal(moreUp.defaultPrevented, true, "Trackpad page-flip to #+= must consume paired buttonup after DOM re-render");
+
+  const abcBtn = symPanel.querySelector('[data-kb-sym-action="close-abc"]');
+  doc.dispatchBubblingEvent(abcBtn, "vgp_onbuttondown", { detail: { button: PAD_BTN_OK, source: 5, is_repeat: false } });
+  assert.equal(sym.isOpen(), false);
+  const abcUp = doc.dispatchBubblingEvent(doc.body, "vgp_onbuttonup", { detail: { button: PAD_BTN_OK, source: 5, is_repeat: false } });
+  assert.equal(abcUp.defaultPrevented, true, "Trackpad click on ABC must consume paired buttonup after panel closes");
+
+  // Trackpad source=5 sending PAD_BTN_DIR_LEFT on Row_4 col_0 MUST NOT focus trigger pill!
+  const steamKey = panel.querySelector('[data-key="SwitchKeys_Steam"]');
+  doc.dispatchBubblingEvent(steamKey, "vgp_onbuttondown", { detail: { button: PAD_BTN_DIR_LEFT, source: 5, is_repeat: false } });
+  assert.equal(sym.isTriggerFocused(), false, "Trackpad source=5 DIR_LEFT must never trigger D-pad pill focus");
+
+  // Left trackpad (source=5) holds Backspace while Right trackpad (source=6) releases button=1 AND source=5 releases non-OK button=2 ->
+  // Left trackpad Backspace hold MUST NOT be killed!
+  sym.open("123");
+  vkmLog.length = 0;
+  const bsBtn = symPanel.querySelector('[data-kb-sym-action="backspace"]');
+  doc.dispatchBubblingEvent(bsBtn, "vgp_onbuttondown", { detail: { button: PAD_BTN_OK, source: 5, is_repeat: false } });
+  assert.equal(vkmLog.length, 1);
+  doc.dispatchBubblingEvent(doc.body, "vgp_onbuttonup", { detail: { button: PAD_BTN_OK, source: 6, is_repeat: false } });
+  const nonOkUp = doc.dispatchBubblingEvent(doc.body, "vgp_onbuttonup", { detail: { button: PAD_BTN_CANCEL, source: 5, is_repeat: false } });
+  assert.equal(nonOkUp.defaultPrevented, false, "Non-OK source=5 up must not be swallowed");
+  await new Promise((r) => setTimeout(r, 560));
+  doc.dispatchBubblingEvent(doc.body, "vgp_onbuttonup", { detail: { button: PAD_BTN_OK, source: 5, is_repeat: false } });
+  assert.ok(vkmLog.length >= 2, "Right trackpad release or non-OK release must NOT kill Left trackpad Backspace repeat");
+
+  // 12D. [P1-3] Zero-touchmove out-of-bounds touchend & 3px micro-slip across key gap!
+  symPanel.setRect({ left: 196, top: 290, width: 462, height: 224 });
+  const colonBtn = symPanel.querySelector('[data-kb-sym-key=":"]');
+  const slashBtn = symPanel.querySelector('[data-kb-sym-key="/"]');
+  colonBtn.setRect({ left: 200, top: 336, width: 42, height: 40 });
+  slashBtn.setRect({ left: 243, top: 336, width: 42, height: 40 });
+
+  vkmLog.length = 0;
+  const tStartIn = { identifier: 501, clientX: 215, clientY: 350, target: colonBtn };
+  const tEndOutNoMove = { identifier: 501, clientX: 50, clientY: 80, target: colonBtn };
+  doc.dispatchBubblingEvent(colonBtn, "touchstart", { touches: [tStartIn], changedTouches: [tStartIn] });
+  // NO touchmove event at all — touchend arrives directly outside panel bounds!
+  doc.dispatchBubblingEvent(colonBtn, "touchend", { touches: [], changedTouches: [tEndOutNoMove] });
+  assert.deepEqual(vkmLog, [], "Out-of-bounds touchend without prior touchmove must NOT commit ':'");
+
+  // 3px slip (<4px) across adjacent key boundary from ':' right edge (x=241) onto '/' left edge (x=244)
+  const tEdgeStart = { identifier: 502, clientX: 241, clientY: 350, target: colonBtn };
+  const tEdgeEnd = { identifier: 502, clientX: 244, clientY: 350, target: colonBtn };
+  doc.dispatchBubblingEvent(colonBtn, "touchstart", { touches: [tEdgeStart], changedTouches: [tEdgeStart] });
+  doc.dispatchBubblingEvent(colonBtn, "touchend", { touches: [], changedTouches: [tEdgeEnd] });
+  assert.deepEqual(vkmLog, ["vkm:/"], "3px slip onto adjacent key must resolve actual key under final touchend point");
+
+  // 12E. [P1-6] Re-expanding .Row_IME while ?123 is open routes Gamepad D-pad/A/B to candidate sheet and NEVER types occluded symbols!
+  vkmLog.length = 0;
+  const expImeRow = doc.createElement("div");
+  expImeRow.className = "KeyboardRow Row_IME";
+  const c0 = doc.createElement("div");
+  c0.setAttribute("data-key", "IME_LUT_Select_0");
+  c0.textContent = "\u4f60";
+  const c1 = doc.createElement("div");
+  c1.setAttribute("data-key", "IME_LUT_Select_1");
+  c1.textContent = "\u60a8";
+  expImeRow.append(c0, c1);
+  panel.appendChild(expImeRow);
+  panel.setAttribute("data-kb-ime-expanded", "1");
+
+  // Press D-pad Right + A (OK=1) while expanded sheet covers symbol grid -> selects candidate 1 ("IME_LUT_Select_1") and collapses sheet, 0 symbol VKM commits!
+  sym.handleGamepadButton(PAD_BTN_DIR_RIGHT, true, false);
+  sym.handleGamepadButton(PAD_BTN_DIR_RIGHT, false, false);
+  sym.handleGamepadButton(PAD_BTN_OK, true, false);
+  sym.handleGamepadButton(PAD_BTN_OK, false, false);
+  assert.deepEqual(vkmLog, ["typeKey:IME_LUT_Select_1"], "Gamepad A on expanded IME sheet must select candidate, not occluded symbol");
+  assert.equal(panel.getAttribute("data-kb-ime-expanded"), null);
+  assert.equal(sym.isOpen(), true, "Selecting candidate collapses expanded sheet while keeping ?123 open");
+
+  // Re-expand and press B -> collapses expanded sheet first without closing ?123!
+  panel.setAttribute("data-kb-ime-expanded", "1");
+  sym.handleGamepadButton(PAD_BTN_CANCEL, true, false);
+  sym.handleGamepadButton(PAD_BTN_CANCEL, false, false);
+  assert.equal(panel.getAttribute("data-kb-ime-expanded"), null);
+  assert.equal(sym.isOpen(), true);
+  expImeRow.remove();
+
+  // 12F. [P1-1] Hidden keyboard (hostVisible = false) rejects SELECT wake even if external caller failed to syncHostState(false)!
+  sym.close();
+  hostVisible = false;
+  const hiddenWake = doc.dispatchBubblingEvent(doc.body, "vgp_onbuttondown", {
+    detail: { button: PAD_BTN_SELECT, source: 0, is_repeat: false },
+  });
+  assert.equal(hiddenWake.defaultPrevented, false, "Hidden keyboard must NEVER intercept SELECT button");
+  assert.equal(sym.isOpen(), false);
+
+  sym.dispose();
+});
+
+test("13. [Astra P1-1] OskAppearanceController MutationObserver on hidden keyboard (VKM showing=false) never re-enables SELECT interception", () => {
+  const env = createMockDomEnv();
+  const { doc } = env;
+  const { kbRoot, panel } = buildMockSteamKeyboardDom(env);
+
+  const mutationCallbacks = [];
+  class MockMutationObserver {
+    constructor(cb) {
+      this._cb = cb;
+      mutationCallbacks.push(cb);
+    }
+    observe() {}
+    disconnect() {}
+  }
+
+  let vkmShowing = true;
+  const vkm = {
+    m_bIsVirtualKeyboardShowing: { Value: true, Subscribe: () => ({ Unsubscribe() {} }) },
+    m_bIsVirtualKeyboardModal: { Value: false, Set() {} },
+    HandleVirtualKeyDown() {},
+  };
+  const kbNode = {
+    m_keyboardDiv: panel,
+    props: { VirtualKeyboardManager: vkm },
+    state: { standardLayout: { layout: 0, name: "qwerty" } },
+  };
+  kbRoot.__reactFiber$hiddenTest = {
+    tag: 1,
+    stateNode: kbNode,
+    memoizedProps: kbNode.props,
+    child: null,
+    sibling: null,
+    return: null,
+  };
+
+  doc.defaultView.MutationObserver = MockMutationObserver;
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.MutationObserver = MockMutationObserver;
+  globalThis.window = {
+    ...doc.defaultView,
+    MutationObserver: MockMutationObserver,
+    setInterval: (...args) => setInterval(...args),
+    clearInterval: (...args) => clearInterval(...args),
+    SteamUIStore: {
+      WindowStore: {
+        SteamUIWindows: [
+          {
+            m_Window: doc.defaultView,
+            IsStandaloneKeyboardWindow: () => false,
+            IsDesktopOverlayWindow: () => false,
+            VirtualKeyboardManager: vkm,
+          },
+        ],
+      },
+    },
+  };
+  globalThis.document = doc;
+
+  const ctrl = new OskAppearanceController();
+  try {
+    ctrl.applyLivePatch(buildLayoutPresetPatch("phone-compact"));
+    assert.ok(mutationCallbacks.length > 0, "Panel MutationObserver must be registered");
+
+    // Hide the keyboard (VKM showing = false) and reconcile once
+    vkmShowing = false;
+    vkm.m_bIsVirtualKeyboardShowing.Value = false;
+    ctrl.applyLivePatch(buildLayoutPresetPatch("phone-compact"));
+
+    // Simulate a late DOM mutation inside the hidden keyboard panel (e.g. SteamUI layout / class update while hidden)
+    const dummyAdded = doc.createElement("div");
+    for (const cb of mutationCallbacks) {
+      cb([{ type: "childList", target: panel, addedNodes: [dummyAdded], removedNodes: [] }]);
+    }
+
+    // Press PAD_BTN_SELECT on background SteamUI while keyboard is hidden -> MUST NOT be intercepted or open ?123!
+    const selEv = doc.dispatchBubblingEvent(doc.body, "vgp_onbuttondown", {
+      detail: { button: PAD_BTN_SELECT, source: 0, is_repeat: false },
+    });
+    assert.equal(selEv.defaultPrevented, false, "Hidden keyboard after DOM mutation must NOT intercept SELECT");
+    assert.equal(panel.getAttribute(COMPACT_SYM_OPEN_ATTR), null);
+    assert.equal(vkmShowing, false);
+  } finally {
+    ctrl.dispose();
+    globalThis.MutationObserver = prevMO;
     globalThis.window = prevWin;
     globalThis.document = prevDoc;
   }

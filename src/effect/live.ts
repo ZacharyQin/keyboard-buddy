@@ -48,7 +48,7 @@ export const LiveKbRpcLayer = Layer.succeed(KbRpc, {
   previewSwipeDecode: (lang, tr, keys, sc) => wrapRpc("preview_swipe_decode", () => backend.previewSwipeDecode(lang, tr, keys, sc)),
   swipeInjectPinyin: (py) => wrapRpc("swipe_inject_pinyin", () => backend.swipeInjectPinyin(py)),
   ibusCommitText: (txt) => wrapRpc("ibus_commit_text", () => backend.ibusCommitText(txt)),
-  ibusClearComposition: () => wrapRpc("ibus_clear_composition", () => backend.ibusClearComposition()),
+  ibusClearComposition: (tok) => wrapRpc("ibus_clear_composition", () => backend.ibusClearComposition(tok)),
   setAppearanceConfig: (patch) => wrapRpc("set_appearance_config", () => backend.setAppearanceConfig(patch)),
   importKeyboardWallpaper: (p) => wrapRpc("import_keyboard_wallpaper", () => backend.importKeyboardWallpaper(p)),
   removeKeyboardWallpaper: (id) => wrapRpc("remove_keyboard_wallpaper", () => backend.removeKeyboardWallpaper(id)),
