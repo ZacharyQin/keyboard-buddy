@@ -41,6 +41,7 @@ body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
   bottom: auto !important;
   margin: 0 !important;
   padding: 5px 5px 6px !important;
+  min-height: var(--kb-std-body-height) !important;
   box-sizing: border-box !important;
   pointer-events: auto !important;
   -valve-app-region: no-drag !important;

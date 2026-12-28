@@ -3804,8 +3804,13 @@ test("16. [Zero-Overlap Mobile Symbol Layout & 0-Stutter Emoji Subpanel Height L
     assert.equal(union.has(punct), true, `Missing printable ASCII punctuation character: "${punct}"`);
   }
 
-  // 16B. CSS height lock for floating non-standard subpanels (Emoji / SwitchKeys_Steam)
+  // 16B. CSS height lock for floating panel itself (Frame-0 React commit guard) & non-standard subpanels (Emoji / SwitchKeys_Steam)
   const css = buildOskStyleSheetText();
+  assert.match(
+    css,
+    /\[data-kb-floating="1"\] \[data-kb-osk-panel="1"\] \{[^}]*min-height:\s*var\(--kb-std-body-height\) !important;/,
+    "Floating OSK panel itself must enforce min-height: var(--kb-std-body-height) !important to prevent 1-frame collapse on synchronous React commit before data-kb-std-layout updates",
+  );
   assert.match(
     css,
     /\[data-kb-floating="1"\] \[data-kb-osk-panel="1"\]:not\(\[data-kb-std-layout="1"\]\) \{[^}]*height:\s*var\(--kb-std-body-height\) !important;/,
