@@ -1650,6 +1650,7 @@ export const kbLayoutUtilityStyles = `
 .kb-modal-shell .kb-modal-card {
   box-sizing: border-box !important;
   width: min(432px, 88vw) !important;
+  max-height: min(86vh, 470px) !important;
   margin: 0px auto !important;
   padding: 18px 20px !important;
   border-radius: 14px !important;
@@ -1664,6 +1665,17 @@ export const kbLayoutUtilityStyles = `
   flex-direction: column !important;
   gap: 10px !important;
   color: #eef3f8 !important;
+  overflow: hidden !important;
+}
+.kb-modal-shell .kb-modal-scroll-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  flex: 1 1 auto;
+  min-height: 0px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 .kb-modal-shell .kb-modal-cascade-box {
   display: flex;
@@ -1711,6 +1723,7 @@ export const kbLayoutUtilityStyles = `
   justify-content: flex-end !important;
   gap: 10px !important;
   margin-top: 4px !important;
+  flex-shrink: 0 !important;
 }
 .kb-modal-shell .kb-modal-actions .kb-compact-button {
   min-width: 82px !important;

@@ -276,24 +276,28 @@ class HostContext:
         except Exception:
             pass
 
-    async def notify_core_reload(self, paths: KBPaths) -> None:
+    async def notify_core_reload(self, paths: KBPaths) -> bool:
         if is_ibus_socket_ready(paths.ibus_socket_file):
-            await async_send_ibus_command(paths.ibus_socket_file, {"action": "reload_state"}, 1.5)
+            ack = await async_send_ibus_command(paths.ibus_socket_file, {"action": "reload_state"}, 1.5)
+            return bool(ack.get("ok"))
+        return False
 
     async def pause_core_before_rime_deploy(self, paths: KBPaths) -> None:
         if is_ibus_socket_ready(paths.ibus_socket_file):
             await async_send_ibus_command(paths.ibus_socket_file, {"action": "shutdown"}, 1.5)
             await asyncio.sleep(0.05)
 
-    async def reconcile_ibus(self, paths: KBPaths, force_restart: bool = False) -> None:
+    async def reconcile_ibus(self, paths: KBPaths, force_restart: bool = False) -> bool:
         engines = desired_ibus_engines(paths)
         if self.data_dir_override is not None:
             sync_ibus_assets(self.plugin_dir, paths, engine_names=engines)
-            return
+            return await self.notify_core_reload(paths)
         need_restart = force_restart or (bool(engines) and not is_ibus_socket_ready(paths.ibus_socket_file))
         await async_reconcile_ibus_deployment(self.plugin_dir, paths, need_restart)
-        await self.ensure_core_daemon(paths)
-        await self.notify_core_reload(paths)
+        daemon_ready = await self.ensure_core_daemon(paths)
+        if not daemon_ready:
+            return False
+        return await self.notify_core_reload(paths)
 
     async def call_core_ipc(
         self,

@@ -230,19 +230,24 @@ async def remove_bundle(host: HostContext, bundle_id: str) -> None:
         if bundle_id == "swipe-en-lexicon":
             if not is_core_lexicon_active(paths, state) and state.get("swipeEnabled"):
                 rm_updates["swipeEnabled"] = False
-        elif bundle_id == "voice-zh-offline":
+        was_local_voice = False
+        if bundle_id == "voice-zh-offline":
             voice_raw = dict(state.get("voice") or {}) if isinstance(state.get("voice"), dict) else {}
             cur_mode = str(voice_raw.get("mode") or "local").strip()
             if cur_mode not in ("local", "online"):
                 cur_mode = "local"
             if cur_mode == "local":
+                was_local_voice = True
                 voice_raw["enabled"] = False
                 rm_updates["voice"] = voice_raw
         save_state(paths, rm_updates)
-        await host.notify_core_reload(paths)
+        should_force_restart = (
+            bundle_id == "swipe-ctc-encoder"
+            or (bundle_id == "voice-zh-offline" and was_local_voice)
+        )
         await host.reconcile_ibus(
             paths,
-            force_restart=bundle_id in ("voice-zh-offline", "swipe-ctc-encoder"),
+            force_restart=should_force_restart,
         )
 
 

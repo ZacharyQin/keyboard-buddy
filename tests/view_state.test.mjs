@@ -379,37 +379,45 @@ test("Settings page rename, default-collapsed licenses, installed asset uninstal
   assert.match(licPage, /licensesSectionToggleShow/);
   assert.match(licPage, /licensesSectionToggleHide/);
   assert.match(licPage, /\{showLicenses\s*&&\s*\(/);
-  assert.match(licPage, /<StorageUsagePanel\s+state=\{state\}\s+runAction=\{runAction\}\s*\/>/);
+  assert.match(licPage, /<StorageUsagePanel\s+state=\{state\}\s+actionBusy=\{actionBusy\}\s+runAction=\{runAction\}\s*\/>/);
 
-  // 4. KbConfirmDialog mounts self-contained <KeyboardBuddyStyles />, modalClassName="kb-modal-pos", cascade list, and neutralizes Steam GenericConfirmDialog & CSS-Loader Glance double-frame
+  // 4. KbConfirmDialog mounts self-contained <KeyboardBuddyStyles />, modalClassName="kb-modal-pos", max-height scroll body, single-shot accept lock, and neutralizes Steam GenericConfirmDialog & CSS-Loader Glance double-frame
   const compSrc = fs.readFileSync(path.join(rootDir, "src/components.tsx"), "utf8");
   assert.match(compSrc, /modalClassName="kb-modal-pos"/);
   assert.match(compSrc, /<KeyboardBuddyStyles\s*\/>/);
+  assert.match(compSrc, /kb-modal-scroll-body/);
   assert.match(compSrc, /kb-modal-cascade-box/);
+  assert.match(compSrc, /closedRef\.current/);
   assert.match(compSrc, /confirmCascadeHeader/);
   assert.match(kbLayoutUtilityStyles, /\.kb-modal-pos\s+\.DialogContent\._DialogLayout\.kb-modal-shell/);
   assert.match(kbLayoutUtilityStyles, /\.DialogContent\._DialogLayout\.GenericConfirmDialog\.kb-modal-shell/);
+  assert.match(kbLayoutUtilityStyles, /max-height:\s*min\(86vh,\s*470px\)\s*!important/);
+  assert.match(kbLayoutUtilityStyles, /\.kb-modal-shell\s+\.kb-modal-scroll-body[\s\S]*?overflow-y:\s*auto/);
   assert.match(kbLayoutUtilityStyles, /clip-path:\s*none\s*!important/);
   assert.match(kbStyles, /\.kb-modal-shell\s+\.kb-modal-actions\s+\.kb-compact-button\.kb-btn-danger/);
 
-  // 5. StorageUsagePanel renders uninstall tiles only for installed assets and passes cascadeItems into confirmDestructive
+  // 5. StorageUsagePanel maps ALL UninstallableAssetId targets (including rime-runtime-only, repo, wallpaper) and requires confirmDestructive for cache/traces
   const maintSrc = fs.readFileSync(path.join(rootDir, "src/pages/MaintenancePanels.tsx"), "utf8");
   assert.match(maintSrc, /computeAssetUninstallPlan/);
-  assert.match(maintSrc, /removeRimeCoreAssets/);
-  assert.match(maintSrc, /cascadeItems:\s*item\.cascadeLines/);
+  assert.match(maintSrc, /case "rime-core":[\s\S]*?removeRimeCoreAssets\(\)/);
+  assert.match(maintSrc, /case "rime-runtime-only":[\s\S]*?removeRuntimeBundle\(\)/);
+  assert.match(maintSrc, /uninstallRepo\(target\.repoId\)/);
+  assert.match(maintSrc, /removeKeyboardWallpaper\(target\.wallpaperId\)/);
+  assert.match(maintSrc, /storageConfirmTracesTitle/);
+  assert.match(maintSrc, /storageConfirmAllSafeTitle/);
 
-  // 6. Pure cascade plan truth-table verification across all 4 heavy assets
+  // 6. Pure cascade plan truth-table verification across all heavy assets, residue, diskBytes, and online-mode highlight
   const baseState = {
     enabled: true,
     activeRepoId: "rime-ice",
     activeSchema: "rime_ice",
     deployed: true,
-    runtime: { installed: true, librimeVersion: "1.19.0" },
-    repositories: [{ id: "rime-ice", kind: "schema-pack", installed: true, active: true }],
+    runtime: { installed: true, diskBytes: 12582912, librimeVersion: "1.19.0" },
+    repositories: [{ id: "rime-ice", kind: "schema-pack", installed: true, diskBytes: 39845888, active: true }],
     bundles: [
-      { id: "voice-zh-offline", installed: true, enabled: true },
-      { id: "swipe-ctc-encoder", installed: true, enabled: true },
-      { id: "swipe-en-lexicon", installed: true, enabled: true },
+      { id: "voice-zh-offline", installed: true, diskBytes: 488626535, enabled: true },
+      { id: "swipe-ctc-encoder", installed: true, diskBytes: 4210688, enabled: true },
+      { id: "swipe-en-lexicon", installed: true, diskBytes: 244736, expectedSize: 78401, enabled: true },
     ],
     swipe: {
       enabled: true,
@@ -438,49 +446,66 @@ test("Settings page rename, default-collapsed licenses, installed asset uninstal
     shuangpin: { enabled: true, scheme: "flypy", keycapHints: true },
   };
 
-  // 6a. Offline voice pack: local mode + no API key -> warns Voice Input will pause
+  // 6a. Offline voice pack: local mode + no API key -> effectivelyActive=true, warns Voice Input will pause
   const voiceLocalNoKey = computeAssetUninstallPlan(baseState, "voice-zh-offline");
   assert.equal(voiceLocalNoKey.installed, true);
+  assert.equal(voiceLocalNoKey.effectivelyActive, true);
   assert.deepEqual(voiceLocalNoKey.cascadeKeys, ["storageAssetVoiceCascadePause"]);
 
-  // 6b. Offline voice pack: online mode -> keeps online service active
+  // 6b. Offline voice pack: online mode active -> effectivelyActive MUST be false (offline pack not active!) & keeps online service active
   const voiceOnline = computeAssetUninstallPlan(
     { ...baseState, voice: { ...baseState.voice, mode: "online", hasApiKey: true } },
     "voice-zh-offline",
   );
+  assert.equal(voiceOnline.effectivelyActive, false, "Offline voice card must NOT highlight as active while online mode is selected");
   assert.deepEqual(voiceOnline.cascadeKeys, ["storageAssetVoiceCascadeKeepOnline"]);
 
-  // 6c. Neural CTC encoder -> falls back to built-in geometric kinematic decoder
-  const ctcPlan = computeAssetUninstallPlan(baseState, "swipe-ctc-encoder");
-  assert.equal(ctcPlan.installed, true);
-  assert.deepEqual(ctcPlan.cascadeKeys, ["storageAssetCtcCascadeFallback"]);
-
-  // 6d. English swipe lexicon when Rime is active -> keeps Chinese Pinyin swipe
+  // 6c. English swipe lexicon uses actual unpacked diskBytes (244,736 B ~239 KiB) instead of 78,401 B compressed archive size
   const enWithRime = computeAssetUninstallPlan(baseState, "swipe-en-lexicon");
   assert.equal(enWithRime.installed, true);
+  assert.equal(enWithRime.displayBytes, 244736);
   assert.deepEqual(enWithRime.cascadeKeys, ["storageAssetEnSwipeCascadeKeepZh"]);
 
-  // 6e. English swipe lexicon when Rime is OFF -> disables Swipe master switch + pads/touch
-  const enWithoutRime = computeAssetUninstallPlan({ ...baseState, enabled: false }, "swipe-en-lexicon");
-  assert.deepEqual(enWithoutRime.cascadeKeys, ["storageAssetEnSwipeCascadeDisableAll"]);
+  // 6d. English swipe lexicon residue detection when interrupted download left partial dir
+  const enResidue = computeAssetUninstallPlan(
+    {
+      ...baseState,
+      bundles: baseState.bundles.map((b) =>
+        b.id === "swipe-en-lexicon" ? { ...b, installed: false, hasResidue: true, diskBytes: 12288 } : b,
+      ),
+      swipe: { ...baseState.swipe, enLexiconInstalled: false, enLexiconEnabled: false },
+    },
+    "swipe-en-lexicon",
+  );
+  assert.equal(enResidue.installed, false);
+  assert.equal(enResidue.hasResidue, true);
 
-  // 6f. Rime core + repos when CTC encoder AND English swipe lexicon are active -> turns off Rime + Shuangpin + Keycap hints + CTC encoder, keeps EN swipe
+  // 6e. Rime core + repos when CTC encoder AND English swipe are active -> keeps EN IBus engine registered (no false full-drop-in fallback claim!)
   const rimeWithCtcAndEn = computeAssetUninstallPlan(baseState, "rime-core");
   assert.equal(rimeWithCtcAndEn.installed, true);
   assert.deepEqual(rimeWithCtcAndEn.cascadeKeys, [
     "storageAssetRimeCoreCascadeBase",
     "storageAssetRimeCoreCascadeCtcOff",
     "storageAssetRimeCoreCascadeKeepEnSwipe",
+    "storageAssetRimeCoreRemoveIbusKeepEn",
   ]);
 
-  const rtOnlyWithCtc = computeAssetUninstallPlan(baseState, "rime-runtime-only");
-  assert.deepEqual(rtOnlyWithCtc.cascadeKeys, [
-    "storageAssetRimeRuntimeOnlyCascadeBase",
-    "storageAssetRimeCoreCascadeCtcOff",
-    "storageAssetRimeCoreCascadeKeepEnSwipe",
+  // 6f. Rime core when English swipe lexicon is enabled on disk, but swipe master switch is OFF -> accurate EnSwipeReady + full IBus fallback
+  const rimeEnInstalledButSwipeOff = computeAssetUninstallPlan(
+    {
+      ...baseState,
+      bundles: baseState.bundles.map((b) => (b.id === "swipe-ctc-encoder" ? { ...b, enabled: false } : b)),
+      swipe: { ...baseState.swipe, enabled: false, ctcEncoderEnabled: false },
+    },
+    "rime-core",
+  );
+  assert.deepEqual(rimeEnInstalledButSwipeOff.cascadeKeys, [
+    "storageAssetRimeCoreCascadeBase",
+    "storageAssetRimeCoreCascadeEnSwipeReady",
+    "storageAssetRimeCoreRemoveIbusFullFallback",
   ]);
 
-  // 6g. Rime core + repos when CTC encoder is OFF and English swipe lexicon is NOT enabled -> omits CTC line, turns off Swipe Input!
+  // 6g. Rime core when English swipe lexicon is NOT enabled -> turns off Swipe Input & removes user-space IBus drop-in
   const rimeWithoutCtcOrEn = computeAssetUninstallPlan(
     {
       ...baseState,
@@ -494,9 +519,11 @@ test("Settings page rename, default-collapsed licenses, installed asset uninstal
   assert.deepEqual(rimeWithoutCtcOrEn.cascadeKeys, [
     "storageAssetRimeCoreCascadeBase",
     "storageAssetRimeCoreCascadeSwipeOff",
+    "storageAssetRimeCoreRemoveIbusFullFallback",
   ]);
 
-  // 7. RepositoriesPage passes cascadeItems when uninstalling an active dict-addon
+  // 7. RepositoriesPage allows deleting the primary schema even when paused or active, and passes cascadeItems
   const reposSrc = fs.readFileSync(path.join(rootDir, "src/pages/RepositoriesPage.tsx"), "utf8");
   assert.match(reposSrc, /repoAddonUninstallCascadeFmt/);
+  assert.match(reposSrc, /storageRepoPrimaryRemoveTitleFmt/);
 });

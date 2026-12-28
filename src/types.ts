@@ -1,5 +1,7 @@
 export interface RuntimeStatus {
   installed: boolean;
+  hasResidue?: boolean;
+  diskBytes?: number;
   arch: string;
   version: string;
   librimeVersion: string;
@@ -26,6 +28,8 @@ export interface RepoItem {
   description: string;
   estimatedSize?: number;
   installed: boolean;
+  hasResidue?: boolean;
+  diskBytes?: number;
   active: boolean;
   installedAt: number | null;
   versionRef: string | null;
@@ -52,6 +56,9 @@ export interface BundleStatus {
   license: string;
   source: string;
   installed: boolean;
+  hasResidue?: boolean;
+  diskBytes?: number;
+  unpackedSize?: number;
   enabled: boolean;
   version: string;
   installedSha256: string;

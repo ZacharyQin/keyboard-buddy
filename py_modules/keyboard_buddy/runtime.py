@@ -63,8 +63,22 @@ def get_runtime_status(plugin_dir: Path, paths: KBPaths) -> dict[str, Any]:
         and installed_sha != expected_sha
     )
 
+    rt_present = paths.runtime_dir.exists() or paths.runtime_dir.is_symlink()
+    disk_bytes = 0
+    if paths.runtime_dir.is_dir() and not paths.runtime_dir.is_symlink():
+        for root_d, _dirs, files in os.walk(paths.runtime_dir):
+            for fn in files:
+                fp = Path(root_d) / fn
+                if not fp.is_symlink():
+                    try:
+                        disk_bytes += int(fp.stat().st_size)
+                    except OSError:
+                        pass
+
     return {
         "installed": installed,
+        "hasResidue": bool(rt_present and not installed),
+        "diskBytes": disk_bytes,
         "arch": arch,
         "version": receipt.get("version") or info.get("librimeVersion") or "",
         "librimeVersion": info.get("librimeVersion") or "",
@@ -238,14 +252,9 @@ def remove_rime_core_and_repos(paths: KBPaths) -> None:
     if paths.repos_state_file.exists() or paths.repos_state_file.is_symlink():
         paths.repos_state_file.unlink(missing_ok=True)
 
-    if paths.rime_user_dir.is_dir() and not paths.rime_user_dir.is_symlink():
-        for entry in list(paths.rime_user_dir.iterdir()):
-            if entry.name in ("custom_phrase.txt", "installation.yaml", "user.yaml") or entry.name.endswith(".userdb"):
-                continue
-            if entry.is_symlink() or not entry.is_dir():
-                entry.unlink(missing_ok=True)
-            else:
-                shutil.rmtree(entry)
+    from .repos import clean_managed_rime_user_entries
+
+    clean_managed_rime_user_entries(paths, remove_manifest=True)
 
     if paths.cache_dir.is_dir() and not paths.cache_dir.is_symlink():
         for entry in list(paths.cache_dir.iterdir()):

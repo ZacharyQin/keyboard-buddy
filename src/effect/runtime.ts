@@ -202,6 +202,7 @@ export function createKeyboardBuddyApp(
   let rpcCircuitOpen = false;
 
   let actionInFlight = false;
+  let mutationEpoch = 0;
   let refreshInFlightPromise: Promise<PluginState | null> | null = null;
   let appearanceFlushPromise: Promise<void> = Promise.resolve();
   let pendingPatchVersion = 0;
@@ -237,7 +238,7 @@ export function createKeyboardBuddyApp(
     return next;
   };
 
-  const receiveServerState = (next: PluginState) => {
+  const applyFetchedState = (next: PluginState, preserveError = false) => {
     if (disposed) return;
     consecutiveRpcFailures = 0;
     rpcCircuitOpen = false;
@@ -247,52 +248,63 @@ export function createKeyboardBuddyApp(
         serverState: next,
         effectiveState: mergeEffectiveState(next, prev.pendingAppearancePatch),
         loading: false,
-        error: "",
+        error: preserveError ? prev.error : "",
       }),
       true,
     );
   };
 
-  const pullStateEffect = Effect.gen(function* () {
-    const rpc = yield* KbRpc;
-    const next = yield* rpc.getState();
-    receiveServerState(next);
-    return next;
-  }).pipe(
-    Effect.catch((err: KbRpcError) =>
-      Effect.sync(() => {
-        consecutiveRpcFailures += 1;
-        if (consecutiveRpcFailures >= MAX_CONSECUTIVE_RPC_FAILURES) {
-          rpcCircuitOpen = true;
-        }
-        updateStore(
-          (prev) => ({
-            ...prev,
-            serverState: rpcCircuitOpen ? null : prev.serverState,
-            effectiveState: rpcCircuitOpen ? null : prev.effectiveState,
-            loading: false,
-            error: formatKbError(err),
-          }),
-          rpcCircuitOpen,
-        );
-        return null;
-      }),
-    ),
-  );
+  const receiveServerState = (next: PluginState) => {
+    mutationEpoch += 1;
+    applyFetchedState(next, false);
+  };
+
+  const makePullStateEffect = (preserveError = false) =>
+    Effect.gen(function* () {
+      const epochAtStart = mutationEpoch;
+      const rpc = yield* KbRpc;
+      const next = yield* rpc.getState();
+      if (mutationEpoch !== epochAtStart) {
+        // A newer mutation / authoritative action result committed while get_state was in flight: drop stale snapshot!
+        return SubscriptionRef.getUnsafe(storeRef).serverState;
+      }
+      applyFetchedState(next, preserveError);
+      return next;
+    }).pipe(
+      Effect.catch((err: KbRpcError) =>
+        Effect.sync(() => {
+          consecutiveRpcFailures += 1;
+          if (consecutiveRpcFailures >= MAX_CONSECUTIVE_RPC_FAILURES) {
+            rpcCircuitOpen = true;
+          }
+          updateStore(
+            (prev) => ({
+              ...prev,
+              serverState: rpcCircuitOpen ? null : prev.serverState,
+              effectiveState: rpcCircuitOpen ? null : prev.effectiveState,
+              loading: false,
+              error: preserveError && prev.error ? prev.error : formatKbError(err),
+            }),
+            rpcCircuitOpen,
+          );
+          return null;
+        }),
+      ),
+    );
 
   const autoPollStateEffect = Effect.suspend(() =>
-    rpcCircuitOpen ? Effect.succeed<PluginState | null>(null) : pullStateEffect,
+    rpcCircuitOpen ? Effect.succeed<PluginState | null>(null) : makePullStateEffect(true),
   );
 
-  const refreshNow = (): Promise<PluginState | null> => {
+  const refreshNow = (preserveError = false): Promise<PluginState | null> => {
     if (disposed) return Promise.resolve(null);
-    if (refreshInFlightPromise) return refreshInFlightPromise;
+    if (refreshInFlightPromise && !preserveError) return refreshInFlightPromise;
     // Manual reconnect probe: allow single probe; if still broken, 1 failure re-trips circuit immediately.
     if (rpcCircuitOpen) {
       rpcCircuitOpen = false;
       consecutiveRpcFailures = MAX_CONSECUTIVE_RPC_FAILURES - 1;
     }
-    const p = runtime.runPromise(pullStateEffect).finally(() => {
+    const p = runtime.runPromise(makePullStateEffect(preserveError)).finally(() => {
       if (refreshInFlightPromise === p) {
         refreshInFlightPromise = null;
       }
@@ -396,6 +408,7 @@ export function createKeyboardBuddyApp(
   ): Promise<A | undefined> => {
     if (disposed || actionInFlight) return undefined;
     actionInFlight = true;
+    mutationEpoch += 1;
     updateStore((prev) => ({ ...prev, busy: true, error: "" }));
     const fastPollMs = Math.max(80, Math.min(350, intervals.pollMs));
     const progressTimer = setInterval(() => {
@@ -408,15 +421,21 @@ export function createKeyboardBuddyApp(
       const result = Effect.isEffect(candidate)
         ? await runtime.runPromise(candidate as Effect.Effect<A, KbRpcError, KbRpc>)
         : await candidate;
+      mutationEpoch += 1;
       if (result && typeof result === "object" && "repositories" in (result as Record<string, unknown>) && "runtime" in (result as Record<string, unknown>)) {
         receiveServerState(result as unknown as PluginState);
       } else {
-        await refreshNow();
+        refreshInFlightPromise = null;
+        await refreshNow(false);
       }
       return result;
     } catch (err) {
-      updateStore((prev) => ({ ...prev, error: formatKbError(err) }));
-      await refreshNow();
+      mutationEpoch += 1;
+      const errMsg = formatKbError(err);
+      updateStore((prev) => ({ ...prev, error: errMsg }));
+      refreshInFlightPromise = null;
+      await refreshNow(true);
+      updateStore((prev) => (prev.error ? prev : { ...prev, error: errMsg }));
       return undefined;
     } finally {
       clearInterval(progressTimer);
@@ -695,6 +714,7 @@ export function createKeyboardBuddyApp(
 
   const ingestServerState = (nextState: PluginState): void => {
     if (disposed || !nextState) return;
+    mutationEpoch += 1;
     runtime.runSync(FiberHandle.clear(appearanceDebounceHandle));
     keyVersions = new Map();
     updateStore(
@@ -974,6 +994,7 @@ export function createKeyboardBuddyApp(
       runtime.runSync(FiberHandle.clear(appearanceDebounceHandle));
       consecutiveRpcFailures = 0;
       rpcCircuitOpen = false;
+      mutationEpoch = 0;
       pendingPatchVersion = 0;
       keyVersions = new Map();
       triggerLastAck = null;

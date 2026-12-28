@@ -359,16 +359,217 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                     self.assertEqual(worker_calls, ["remove_repo"])
                     self.assertEqual(mock_pause.await_count, 0)
 
-                    # 5b) Uninstalling an ACTIVE dict-addon removes files, clears enabledAddons, and triggers full Rime workspace redeploy + reconcile_ibus!
+                    # 5b) Uninstalling an ACTIVE dict-addon stages removal, runs Rime workspace redeploy, purges staged dir on commit, and reconciles IBus!
                     worker_calls.clear()
                     await plugin.uninstall_repo("mw2fcitx-moegirl")
-                    self.assertEqual(
-                        worker_calls,
-                        ["remove_repo", "assemble_rime_workspace", "run_rime_deploy_subprocess"],
-                    )
+                    self.assertIn("assemble_rime_workspace", worker_calls)
+                    self.assertIn("run_rime_deploy_subprocess", worker_calls)
+                    self.assertIn("_purge_path", worker_calls)
+                    self.assertFalse((paths.repos_dir / "mw2fcitx-moegirl").exists())
                     self.assertEqual(mock_pause.await_count, 1)
                     self.assertEqual(mock_reconcile.await_count, 1)
                     self.assertEqual(load_state(paths)["enabledAddons"], [])
+
+        asyncio.run(scenario())
+
+
+    def test_omp_astra_security_and_transactional_invariants(self) -> None:
+        from unittest.mock import AsyncMock, patch
+        from keyboard_buddy import rpc_lexicon
+        from keyboard_buddy.paths import load_state, save_state
+        from keyboard_buddy.repos import assemble_rime_workspace
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp) / "kb-omp"
+                plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+                paths = plugin._host.paths()
+
+                # --- (A) User custom files in rime-user/ (my_custom.custom.yaml + lua/user.lua) survive 100% across assemble & full Rime uninstall ---
+                (paths.repos_dir / "rime-ice" / "lua").mkdir(parents=True, exist_ok=True)
+                (paths.repos_dir / "rime-ice" / "rime_ice.schema.yaml").write_text(
+                    "schema:\n  schema_id: rime_ice\ntranslator:\n  dictionary: rime_ice\n",
+                    encoding="utf-8",
+                )
+                (paths.repos_dir / "rime-ice" / "rime_ice.dict.yaml").write_text(
+                    "---\nname: rime_ice\nversion: \"1.0\"\n...\n测试\tce shi\t100\n",
+                    encoding="utf-8",
+                )
+                (paths.repos_dir / "rime-ice" / "lua" / "rime_ice_Managed.lua").write_text(
+                    "-- plugin managed lua\n",
+                    encoding="utf-8",
+                )
+                paths.repos_state_file.write_text('{"rime-ice":{"installedAt":1,"kind":"schema-pack"}}', encoding="utf-8")
+                paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                paths.librime_so.write_bytes(b"\x7fELFmock")
+
+                # User manually creates my_custom.custom.yaml and lua/user.lua inside rime-user/
+                (paths.rime_user_dir / "lua").mkdir(parents=True, exist_ok=True)
+                user_custom_yaml = paths.rime_user_dir / "my_custom.custom.yaml"
+                user_lua_script = paths.rime_user_dir / "lua" / "user.lua"
+                user_custom_yaml.write_text("patch:\n  switches/@0/reset: 1\n", encoding="utf-8")
+                user_lua_script.write_text("return function(input) end\n", encoding="utf-8")
+                paths.custom_phrase_file.write_text("用户短语\tyhdy\t100000\n", encoding="utf-8")
+
+                save_state(paths, {"enabled": True, "activeRepoId": "rime-ice", "activeSchema": "rime_ice"})
+                assemble_rime_workspace(REPO_ROOT, paths)
+                (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
+                (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list: []\n", encoding="utf-8")
+
+                # Both managed and user files exist right after workspace assembly
+                self.assertTrue((paths.rime_user_dir / "lua" / "rime_ice_Managed.lua").is_file())
+                self.assertTrue(user_custom_yaml.is_file())
+                self.assertTrue(user_lua_script.is_file())
+
+                # Execute full 1-click Rime Core + Repos uninstall
+                await plugin.remove_rime_core_assets()
+                self.assertFalse(paths.runtime_dir.exists())
+                self.assertFalse(paths.repos_dir.exists())
+                self.assertFalse((paths.rime_user_dir / "build").exists())
+                self.assertFalse((paths.rime_user_dir / "rime_ice.schema.yaml").exists())
+                self.assertFalse((paths.rime_user_dir / "default.custom.yaml").exists())
+                self.assertFalse((paths.rime_user_dir / "lua" / "rime_ice_Managed.lua").exists())
+                # User custom files & custom_phrase.txt MUST survive 100% intact!
+                self.assertTrue(user_custom_yaml.is_file(), "my_custom.custom.yaml must survive full Rime uninstall")
+                self.assertEqual(user_custom_yaml.read_text(encoding="utf-8"), "patch:\n  switches/@0/reset: 1\n")
+                self.assertTrue(user_lua_script.is_file(), "lua/user.lua must survive full Rime uninstall")
+                self.assertEqual(user_lua_script.read_text(encoding="utf-8"), "return function(input) end\n")
+                self.assertTrue(paths.custom_phrase_file.is_file())
+
+                # --- (B) Path traversal & unknown repo_id security boundary on uninstall_repo ---
+                outside_victim = Path(tmp) / "outside-victim"
+                outside_victim.mkdir(parents=True, exist_ok=True)
+                (outside_victim / "precious.txt").write_text("do-not-delete", encoding="utf-8")
+                for malicious_id in (
+                    "../outside-victim",
+                    "../../etc",
+                    "rime-ice/../outside-victim",
+                    "unknown-unlisted-repo",
+                    ".hidden",
+                    "",
+                ):
+                    with self.assertRaises(ValueError):
+                        await plugin.uninstall_repo(malicious_id)
+                self.assertTrue((outside_victim / "precious.txt").is_file())
+
+                # Symlink inside repos_dir pointing outside must only unlink the symlink, NEVER delete target contents!
+                paths.repos_dir.mkdir(parents=True, exist_ok=True)
+                symlink_repo = paths.repos_dir / "zhwiktionary"
+                symlink_repo.symlink_to(outside_victim, target_is_directory=True)
+                await plugin.uninstall_repo("zhwiktionary")
+                self.assertFalse(symlink_repo.exists() or symlink_repo.is_symlink())
+                self.assertTrue((outside_victim / "precious.txt").is_file(), "External symlink target must NEVER be deleted")
+
+                # --- (C) remove_runtime_bundle resets activeSchema from Shuangpin back to primary repo's Full-Pinyin defaultSchema ---
+                paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                paths.librime_so.write_bytes(b"\x7fELFmock")
+                (paths.repos_dir / "rime-wanxiang").mkdir(parents=True, exist_ok=True)
+                save_state(
+                    paths,
+                    {
+                        "enabled": True,
+                        "activeRepoId": "rime-wanxiang",
+                        "activeSchema": "double_pinyin_flypy",
+                        "shuangpin": {"enabled": True, "scheme": "flypy", "keycapHints": True, "keycapHintsPref": True},
+                    },
+                )
+                st_rt_removed = await plugin.remove_runtime_bundle()
+                self.assertFalse(st_rt_removed["shuangpin"]["enabled"])
+                self.assertEqual(
+                    load_state(paths)["activeSchema"],
+                    "wanxiang",
+                    "Runtime-only removal must reset activeSchema to primary repo's Full-Pinyin defaultSchema",
+                )
+                self.assertEqual(st_rt_removed["activeSchema"], "wanxiang")
+
+                # --- (D) Transactional rollback when active dict-addon uninstall fails during Rime deploy ---
+                paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                paths.librime_so.write_bytes(b"\x7fELFmock")
+                (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
+                (paths.repos_dir / "rime-ice" / "rime_ice.schema.yaml").write_text(
+                    "schema:\n  schema_id: rime_ice\ntranslator:\n  dictionary: rime_ice\n",
+                    encoding="utf-8",
+                )
+                (paths.repos_dir / "rime-ice" / "rime_ice.dict.yaml").write_text(
+                    "---\nname: rime_ice\nversion: \"1.0\"\n...\n词\tci\t10\n",
+                    encoding="utf-8",
+                )
+                addon_dir = paths.repos_dir / "mw2fcitx-moegirl"
+                addon_dir.mkdir(parents=True, exist_ok=True)
+                (addon_dir / "moegirl.dict.yaml").write_text(
+                    "---\nname: moegirl\nversion: \"1.0\"\n...\n萌娘\tmeng niang\t99\n",
+                    encoding="utf-8",
+                )
+                paths.repos_state_file.write_text(
+                    '{"rime-ice":{"installedAt":1,"kind":"schema-pack"},"mw2fcitx-moegirl":{"installedAt":2,"kind":"dict-addon"}}',
+                    encoding="utf-8",
+                )
+                save_state(
+                    paths,
+                    {
+                        "enabled": True,
+                        "activeRepoId": "rime-ice",
+                        "activeSchema": "rime_ice",
+                        "enabledAddons": ["mw2fcitx-moegirl"],
+                    },
+                )
+                assemble_rime_workspace(REPO_ROOT, paths)
+                (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
+                (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list: [rime_ice]\n", encoding="utf-8")
+                (paths.rime_user_dir / "build" / "rime_ice.table.bin").write_bytes(b"GOOD_COMPILED_TABLE")
+
+                orig_ephemeral = rpc_lexicon.run_ephemeral_worker
+
+                async def failing_deploy_worker(fn, *w_args):
+                    if fn.__name__ == "run_rime_deploy_subprocess":
+                        raise RuntimeError("Simulated librime deploy crash")
+                    return await orig_ephemeral(fn, *w_args)
+
+                with (
+                    patch.object(rpc_lexicon, "run_ephemeral_worker", side_effect=failing_deploy_worker),
+                    patch.object(plugin._host, "reconcile_ibus", new=AsyncMock(return_value=True)) as mock_rollback_reconcile,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "Simulated librime deploy crash"):
+                        await plugin.uninstall_repo("mw2fcitx-moegirl")
+                    self.assertEqual(mock_rollback_reconcile.await_count, 1)
+
+                # Verify 100% atomic rollback: addon repo dir, build/rime_ice.table.bin, enabledAddons, and repos-installed.json are all intact!
+                self.assertTrue((addon_dir / "moegirl.dict.yaml").is_file(), "Rolled-back addon repo must still exist")
+                self.assertEqual(
+                    (paths.rime_user_dir / "build" / "rime_ice.table.bin").read_bytes(),
+                    b"GOOD_COMPILED_TABLE",
+                    "Previous working build/ artifacts must be restored on deploy failure",
+                )
+                self.assertEqual(load_state(paths)["enabledAddons"], ["mw2fcitx-moegirl"])
+                self.assertIn("mw2fcitx-moegirl", json.loads(paths.repos_state_file.read_text(encoding="utf-8")))
+
+                # --- (E) Removing voice-zh-offline while voice.mode == "online" keeps voice.enabled=True & skips force_restart ---
+                vdir = paths.bundles_dir / "voice-zh-offline"
+                (vdir / "paraformer").mkdir(parents=True, exist_ok=True)
+                for rel in (
+                    "libonnxruntime.so",
+                    "firered_stream_vad.aicv",
+                    "lexicon.aicl",
+                    "bert_mlm.aicb",
+                    "firered_punc.aicb",
+                    "paraformer/model.int8.ort",
+                    "paraformer/tokens.txt",
+                ):
+                    (vdir / rel).write_bytes(b"stub")
+                paths.voice_secret_file.write_text('{"apiKey":"sk-online-valid-1234"}', encoding="utf-8")
+                save_state(
+                    paths,
+                    {
+                        "enabledBundles": ["voice-zh-offline"],
+                        "voice": {"enabled": True, "mode": "online", "provider": "openai_compat"},
+                    },
+                )
+                with patch.object(plugin._host, "reconcile_ibus", new=AsyncMock(return_value=True)) as mock_online_reconcile:
+                    st_online_after = await plugin.remove_bundle("voice-zh-offline")
+                    mock_online_reconcile.assert_awaited_once_with(paths, force_restart=False)
+                self.assertFalse(vdir.exists())
+                self.assertTrue(st_online_after["voice"]["enabled"], "Online voice must remain enabled when offline bundle is deleted")
+                self.assertEqual(st_online_after["voice"]["mode"], "online")
 
         asyncio.run(scenario())
 

@@ -8,9 +8,11 @@ import { DiagnosticsPanel, StorageUsagePanel, UpdatePanel } from "./MaintenanceP
 
 export function LicensesPage({
   state,
+  actionBusy = false,
   runAction,
 }: {
   state?: PluginState | null;
+  actionBusy?: boolean;
   runAction?: (action: () => Promise<PluginState | void>) => Promise<void>;
 } = {}) {
   const [info, setInfo] = useState<LicenseInfo | null>(null);
@@ -50,7 +52,7 @@ export function LicensesPage({
   return (
     <>
       <UpdatePanel />
-      <StorageUsagePanel state={state} runAction={runAction} />
+      <StorageUsagePanel state={state} actionBusy={actionBusy} runAction={runAction} />
       <DiagnosticsPanel />
 
       {runAction && (

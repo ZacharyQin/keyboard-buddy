@@ -433,3 +433,71 @@ test("Zero background RPC polling in OskAppearanceController & 3-strike RPC circ
     await app.dispose();
   }
 });
+
+
+test("Stale background get_state poll never overwrites newer uninstall mutation and failed runAction preserves error banner", async () => {
+  const slowPollGate = Effect.runSync(Deferred.make());
+  let pollCallIdx = 0;
+
+  const { layer } = makeTestLayer({
+    getState: () =>
+      Effect.suspend(() => {
+        pollCallIdx += 1;
+        if (pollCallIdx === 1) {
+          return Effect.succeed(makeMockPluginState({ enabled: true }));
+        }
+        if (pollCallIdx === 2) {
+          // Slow background poll captured BEFORE uninstall committed: resolves stale enabled=true AFTER uninstall!
+          return Deferred.await(slowPollGate).pipe(
+            Effect.as(makeMockPluginState({ enabled: true })),
+          );
+        }
+        return Effect.succeed(makeMockPluginState({ enabled: false, activeRepoId: null, deployed: false }));
+      }),
+  });
+
+  const app = createKeyboardBuddyApp(layer, {
+    pollMs: 5000,
+    appearanceDebounceMs: 30,
+    triggerThresholdDebounceMs: 20,
+    triggerHeartbeatMs: 5000,
+  });
+
+  try {
+    // 1. Initial state: enabled === true
+    await app.refreshNow();
+    assert.equal(app.getEffectiveState()?.enabled, true);
+
+    // 2. Start slow background refresh (pollCallIdx = 2, stuck on slowPollGate)
+    const stalePollPromise = app.refreshNow();
+    await sleep(10);
+
+    // 3. Uninstall action completes and commits authoritative enabled=false state
+    await app.runAction(async () =>
+      makeMockPluginState({ enabled: false, activeRepoId: null, deployed: false }),
+    );
+    assert.equal(app.getEffectiveState()?.enabled, false);
+
+    // 4. Release stale poll -> mutationEpoch guard MUST drop the stale enabled=true snapshot!
+    Effect.runSync(Deferred.succeed(slowPollGate, undefined));
+    await stalePollPromise;
+    assert.equal(
+      app.getEffectiveState()?.enabled,
+      false,
+      "Stale in-flight get_state poll must never overwrite a newer committed uninstall state",
+    );
+
+    // 5. Failed runAction must preserve its error message even after post-error state refresh succeeds
+    const res = await app.runAction(async () => {
+      throw new Error("Rime redeploy failed: disk full");
+    });
+    assert.equal(res, undefined);
+    assert.match(
+      app.getStore().error,
+      /Rime redeploy failed: disk full/,
+      "Post-error refreshNow(true) must NOT wipe out the action error banner",
+    );
+  } finally {
+    await app.dispose();
+  }
+});

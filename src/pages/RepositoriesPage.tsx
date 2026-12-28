@@ -216,12 +216,19 @@ export function RepositoriesPage({
   };
 
   const renderSchema = (repo: RepoItem) => {
-    const sizeText = repo.estimatedSize ? formatCompactSize(repo.estimatedSize) : "";
+    const sizeBytes = (repo.diskBytes && repo.diskBytes > 0 ? repo.diskBytes : repo.estimatedSize) || 0;
+    const sizeText = sizeBytes ? formatCompactSize(sizeBytes) : "";
     const isThisBusy = taskRunning && (pendingTarget === repo.id || state.task.message.includes(repo.name));
+    const isPrimarySelected = repo.id === state.activeRepoId || repo.active;
     const confirmRemove = () =>
       confirmDestructive({
-        title: t("repoConfirmTitle"),
-        description: t("repoConfirmDesc"),
+        title: isPrimarySelected ? t("storageRepoPrimaryRemoveTitleFmt", { name: repo.name }) : t("repoConfirmTitle"),
+        description: isPrimarySelected
+          ? t("storageRepoPrimaryRemoveDescFmt", { id: repo.id })
+          : t("repoConfirmDesc"),
+        cascadeItems: isPrimarySelected
+          ? computeAssetUninstallPlan(state, "rime-runtime-only").cascadeKeys.map((k) => t(k))
+          : undefined,
         okText: t("commonDelete"),
         cancelText: t("commonCancel"),
         onConfirm: () => runTracked(repo.id, () => uninstallRepo(repo.id)),
@@ -259,13 +266,18 @@ export function RepositoriesPage({
               </ActionButton>
             ) : repo.active ? (
               <>
-                <StatusPill ok>{t("repoActive")}</StatusPill>
+                <StatusPill ok={Boolean(state.enabled)}>
+                  {state.enabled ? t("repoActive") : t("commonDisabled")}
+                </StatusPill>
                 <ActionButton
                   variant="ghost"
                   disabled={taskRunning}
                   onClick={() => runTracked(repo.id, () => updateRepo(repo.id))}
                 >
                   <FaSyncAlt aria-hidden="true" /> {isThisBusy ? t("repoUpdatingBtn") : t("repoUpdateShortBtn")}
+                </ActionButton>
+                <ActionButton variant="danger" disabled={taskRunning} onClick={confirmRemove} ariaLabel={t("assetDeleteBtn")}>
+                  <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
                 </ActionButton>
               </>
             ) : (

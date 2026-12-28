@@ -93,8 +93,15 @@ async def import_local_runtime(host: HostContext, archive_path: str) -> None:
             raise
 
 
-def _build_rime_disable_cascade(paths: Any, st: dict[str, Any], clear_repos: bool) -> dict[str, Any]:
+def _build_rime_disable_cascade(
+    plugin_dir: Path,
+    paths: Any,
+    st: dict[str, Any],
+    clear_repos: bool,
+) -> dict[str, Any]:
     from .feature_gates import is_en_swipe_lexicon_active
+    from .repos import load_recommended_repos
+    from .shuangpin import resolve_effective_rime_schema
 
     sp_raw = st.get("shuangpin")
     sp_next = dict(sp_raw) if isinstance(sp_raw, dict) else {}
@@ -113,6 +120,11 @@ def _build_rime_disable_cascade(paths: Any, st: dict[str, Any], clear_repos: boo
         updates["activeRepoId"] = None
         updates["activeSchema"] = "rime_ice"
         updates["enabledAddons"] = []
+    else:
+        active_repo = str(st.get("activeRepoId") or "").strip()
+        catalog = {str(r.get("id") or ""): r for r in load_recommended_repos(plugin_dir)}
+        base_default = str((catalog.get(active_repo) or {}).get("defaultSchema") or "rime_ice")
+        updates["activeSchema"] = resolve_effective_rime_schema(base_default, {"shuangpin": sp_next})
     if not is_en_swipe_lexicon_active(paths, st) and st.get("swipeEnabled"):
         updates["swipeEnabled"] = False
     return updates
@@ -126,10 +138,8 @@ async def remove_runtime_bundle(host: HostContext) -> None:
         st = load_state(paths)
         await host.pause_core_before_rime_deploy(paths)
         await run_ephemeral_worker(remove_runtime, paths)
-        save_state(paths, _build_rime_disable_cascade(paths, st, clear_repos=False))
-        await host.notify_core_reload(paths)
+        save_state(paths, _build_rime_disable_cascade(host.plugin_dir, paths, st, clear_repos=False))
         await host.reconcile_ibus(paths, force_restart=True)
-        await host.notify_core_reload(paths)
 
 
 async def remove_rime_core_assets(host: HostContext) -> None:
@@ -140,10 +150,8 @@ async def remove_rime_core_assets(host: HostContext) -> None:
         st = load_state(paths)
         await host.pause_core_before_rime_deploy(paths)
         await run_ephemeral_worker(remove_rime_core_and_repos, paths)
-        save_state(paths, _build_rime_disable_cascade(paths, st, clear_repos=True))
-        await host.notify_core_reload(paths)
+        save_state(paths, _build_rime_disable_cascade(host.plugin_dir, paths, st, clear_repos=True))
         await host.reconcile_ibus(paths, force_restart=True)
-        await host.notify_core_reload(paths)
 
 
 async def bootstrap_core_engine(host: HostContext, repo_id: str = "rime-ice") -> None:
@@ -364,37 +372,127 @@ async def update_repo(host: HostContext, repo_id: str) -> None:
             raise
 
 
+def _snapshot_tree(src: Path, dst: Path) -> None:
+    import shutil
+
+    if dst.exists() or dst.is_symlink():
+        if dst.is_symlink() or not dst.is_dir():
+            dst.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(dst)
+    if src.is_dir() and not src.is_symlink():
+        shutil.copytree(src, dst, symlinks=True)
+
+
+def _purge_path(target: Path) -> None:
+    import shutil
+
+    if target.exists() or target.is_symlink():
+        if target.is_symlink() or not target.is_dir():
+            target.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(target)
+
+
 async def uninstall_repo(host: HostContext, repo_id: str) -> None:
-    from .repos import assemble_rime_workspace, load_recommended_repos, remove_repo, run_rime_deploy_subprocess
+    import os
+    from .paths import atomic_write_json
+    from .repos import (
+        assemble_rime_workspace,
+        clean_managed_rime_user_entries,
+        load_installed_repos,
+        remove_repo,
+        resolve_safe_repo_path,
+        run_rime_deploy_subprocess,
+        save_installed_repos,
+        validate_repo_id,
+    )
 
     async with host.lock():
         paths = host.paths()
+        meta = validate_repo_id(host.plugin_dir, repo_id)
+        safe_id = str(meta["id"])
+        kind = str(meta.get("kind") or "")
+        label = str(meta.get("name") or safe_id)
         st_before = load_state(paths)
-        was_enabled_addon = repo_id in set(st_before.get("enabledAddons") or [])
-        catalog = {r["id"]: r for r in load_recommended_repos(host.plugin_dir)}
-        meta = catalog.get(repo_id) or {}
-        label = str(meta.get("name") or repo_id)
 
-        await run_ephemeral_worker(remove_repo, host.plugin_dir, paths, repo_id)
+        # Case A: Uninstalling the currently selected primary schema-pack (active or paused)
+        if kind == "schema-pack" and st_before.get("activeRepoId") == safe_id:
+            await host.pause_core_before_rime_deploy(paths)
+            await run_ephemeral_worker(remove_repo, host.plugin_dir, paths, safe_id, True)
+            await run_ephemeral_worker(clean_managed_rime_user_entries, paths, True)
+            cascade = _build_rime_disable_cascade(host.plugin_dir, paths, st_before, clear_repos=False)
+            cascade["activeRepoId"] = None
+            cascade["activeSchema"] = "rime_ice"
+            save_state(paths, cascade)
+            await host.reconcile_ibus(paths, force_restart=True)
+            return
 
-        st_now = load_state(paths)
+        # Case B: Uninstalling an enabled dict-addon while an active primary schema & librime are ready -> transactional stage + rollback!
+        prev_addons = [str(a) for a in (st_before.get("enabledAddons") or []) if isinstance(a, str)]
+        was_enabled_addon = safe_id in prev_addons
+        active_primary = str(st_before.get("activeRepoId") or "").strip()
         needs_redeploy = (
             was_enabled_addon
-            and bool(st_now.get("activeRepoId"))
+            and bool(active_primary)
             and paths.librime_so.is_file()
-            and (paths.repos_dir / str(st_now.get("activeRepoId"))).is_dir()
+            and (paths.repos_dir / active_primary).is_dir()
         )
-        if needs_redeploy:
-            host.set_task("running", "deploying", f"正在卸载 {label} 并重新编译 Rime 工作区...", 62)
+        if not needs_redeploy:
+            await run_ephemeral_worker(remove_repo, host.plugin_dir, paths, safe_id, False)
+            return
+
+        repo_target = resolve_safe_repo_path(paths, safe_id)
+        stage_token = f"{os.getpid()}"
+        staged_repo = paths.repos_dir / f".removing-{safe_id}-{stage_token}"
+        backup_rime_user = paths.data_dir / f".rime-user-tx-{stage_token}"
+        prev_installed = load_installed_repos(paths)
+
+        host.set_task("running", "deploying", f"正在卸载 {label} 并重新编译 Rime 工作区...", 62)
+        await host.pause_core_before_rime_deploy(paths)
+
+        moved_repo = False
+        if repo_target.exists() or repo_target.is_symlink():
+            _purge_path(staged_repo)
+            repo_target.rename(staged_repo)
+            moved_repo = True
+
+        had_rime_user = paths.rime_user_dir.is_dir() and not paths.rime_user_dir.is_symlink()
+        if had_rime_user:
+            await run_ephemeral_worker(_snapshot_tree, paths.rime_user_dir, backup_rime_user)
+
+        next_addons = [a for a in prev_addons if a != safe_id]
+        save_state(paths, {"enabledAddons": next_addons})
+
+        try:
+            await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
+            await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
+        except Exception as e:
+            # Transactional Rollback: restore repo dir, rime-user (including build/), state.json, and restart daemon!
             try:
-                await host.pause_core_before_rime_deploy(paths)
-                await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
-                await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
+                if moved_repo and (staged_repo.exists() or staged_repo.is_symlink()):
+                    _purge_path(repo_target)
+                    staged_repo.rename(repo_target)
+                if had_rime_user and backup_rime_user.is_dir():
+                    await run_ephemeral_worker(_purge_path, paths.rime_user_dir)
+                    backup_rime_user.rename(paths.rime_user_dir)
+                atomic_write_json(paths.state_file, st_before, paths.user)
+                save_installed_repos(paths, prev_installed)
+            finally:
+                await run_ephemeral_worker(_purge_path, backup_rime_user)
                 await host.reconcile_ibus(paths, force_restart=True)
-                host.set_task("idle", "done", f"{label} 已卸载并完成重编译", 100)
-            except Exception as e:
-                host.set_task("error", "error", str(e), 0)
-                raise
+            host.set_task("error", "error", str(e), 0)
+            raise
+
+        # Commit transaction: purge staged repo + workspace backup, update repos-installed.json, and reconcile IBus
+        await run_ephemeral_worker(_purge_path, staged_repo)
+        await run_ephemeral_worker(_purge_path, backup_rime_user)
+        if safe_id in prev_installed:
+            next_inst = dict(prev_installed)
+            next_inst.pop(safe_id, None)
+            save_installed_repos(paths, next_inst)
+        await host.reconcile_ibus(paths, force_restart=True)
+        host.set_task("idle", "done", f"{label} 已卸载并完成重编译", 100)
 
 
 async def redeploy_rime(host: HostContext) -> None:

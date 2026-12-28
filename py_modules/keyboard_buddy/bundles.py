@@ -136,6 +136,25 @@ def _read_receipt(bundle_dir: Path) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+def _measure_dir_bytes(path: Path) -> int:
+    if not path.exists() or path.is_symlink():
+        return 0
+    if path.is_file():
+        try:
+            return int(path.stat().st_size)
+        except OSError:
+            return 0
+    if not path.is_dir():
+        return 0
+    total = 0
+    try:
+        for entry in path.iterdir():
+            total += _measure_dir_bytes(entry)
+    except OSError:
+        pass
+    return total
+
+
 def get_bundle_statuses(plugin_dir: Path, paths: KBPaths) -> list[dict[str, Any]]:
     """Return manifest metadata combined with each local installation receipt."""
     entries = _manifest_bundles(Path(plugin_dir))
@@ -144,16 +163,21 @@ def get_bundle_statuses(plugin_dir: Path, paths: KBPaths) -> list[dict[str, Any]
     statuses: list[dict[str, Any]] = []
     for bundle_id, entry in entries.items():
         bundle_dir = _bundle_path(paths, bundle_id)
-        receipt = _read_receipt(bundle_dir) if bundle_dir.is_dir() else {}
-        # A payload on disk is the installation signal. The receipt enriches
-        # status and update checks but does not hide a payload when it is
-        # damaged or absent.
+        dir_present = bundle_dir.exists() or bundle_dir.is_symlink()
+        receipt = _read_receipt(bundle_dir) if (bundle_dir.is_dir() and not bundle_dir.is_symlink()) else {}
         if bundle_id == "voice-zh-offline":
             installed = is_voice_offline_bundle_ready(bundle_dir)
         else:
             payload_name = "libkb_swipe_ctc.so" if bundle_id == "swipe-ctc-encoder" else "en.json"
             payload_path = bundle_dir / payload_name
-            installed = bool(bundle_dir.is_dir() and payload_path.is_file() and not payload_path.is_symlink())
+            installed = bool(
+                bundle_dir.is_dir()
+                and not bundle_dir.is_symlink()
+                and payload_path.is_file()
+                and not payload_path.is_symlink()
+            )
+        disk_bytes = _measure_dir_bytes(bundle_dir) if dir_present else 0
+        has_residue = bool(dir_present and not installed)
         installed_sha = str(receipt.get("sha256") or "").strip().lower() if installed else ""
         expected_sha = str(entry.get("sha256") or "").strip().lower()
         statuses.append(
@@ -165,6 +189,9 @@ def get_bundle_statuses(plugin_dir: Path, paths: KBPaths) -> list[dict[str, Any]
                 "license": str(entry.get("license") or ""),
                 "source": str(entry.get("source") or ""),
                 "installed": installed,
+                "hasResidue": has_residue,
+                "diskBytes": disk_bytes,
+                "unpackedSize": int(entry.get("unpackedSize") or 0),
                 "enabled": bundle_id in enabled,
                 "version": str(receipt.get("version") or "") if installed else "",
                 "installedSha256": installed_sha,
