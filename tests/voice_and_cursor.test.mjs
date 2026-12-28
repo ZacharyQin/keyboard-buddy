@@ -1182,10 +1182,35 @@ test("VoiceController releases Gamepad A (button=1) PTT cleanly, ignores D-pad o
 
   const docTarget = makeTarget();
   const panelTarget = makeTarget();
+  let fakeClockOffsetMs = 0;
+  let computedVisibility = "visible";
+  let computedDisplay = "block";
+  let lastRafCb = null;
+  const mutationCallbacks = new Set();
+  class MockMutationObserver {
+    constructor(cb) {
+      this._cb = cb;
+    }
+    observe() {
+      mutationCallbacks.add(this._cb);
+    }
+    disconnect() {
+      mutationCallbacks.delete(this._cb);
+    }
+  }
   const mockWin = {
-    performance: { now: () => Date.now() },
-    getComputedStyle: () => ({ borderRadius: "10px" }),
-    requestAnimationFrame: () => 1,
+    MutationObserver: MockMutationObserver,
+    performance: { now: () => Date.now() + fakeClockOffsetMs },
+    getComputedStyle: () => ({
+      borderRadius: "10px",
+      visibility: computedVisibility,
+      display: computedDisplay,
+      opacity: "1",
+    }),
+    requestAnimationFrame: (cb) => {
+      lastRafCb = cb;
+      return 1;
+    },
     cancelAnimationFrame: () => {},
   };
 
@@ -1354,6 +1379,112 @@ test("VoiceController releases Gamepad A (button=1) PTT cleanly, ignores D-pad o
   await sleep(20);
   assert.equal(rpcCalls.filter((c) => c.op === "cancel").length, 1, "OSK hide mid-hold must cancel PTT");
   assert.equal(panel.getAttribute("data-kb-voice-active"), null, "OSK hide must clear stuck data-kb-voice-active");
+
+  // 4. [B07] PTT released into transcribing phase (pttHeld === false, inFlightTranscribing === true) -> OSK hide MUST send voiceCancel!
+  let injectedVirtualText = [];
+  binding.manager.HandleVirtualKeyDown = (txt) => {
+    injectedVirtualText.push(txt);
+  };
+  vkmShowing = true;
+  panelRect = { width: 640, height: 260, left: 100, top: 240, right: 740, bottom: 500 };
+  for (const fn of vkmListeners) fn();
+  await sleep(10);
+
+  nextStopResponse = { ok: true, sessionId: 3, stopping: true };
+  panelTarget.dispatch(makeVgpEvent("vgp_onbuttondown", 1, 1));
+  await sleep(VOICE_KEY_HOLD_MS + 35);
+  assert.equal(rpcCalls.filter((c) => c.op === "start").length, 3);
+
+  // User releases PTT normally -> voiceStop enters in-flight transcribing phase (pttHeld === false)
+  docTarget.dispatch(makeVgpEvent("vgp_onbuttonup", 1, 1, panel));
+  await sleep(20);
+  assert.equal(rpcCalls.filter((c) => c.op === "stop").length, 2, "releasing PTT enters transcribing");
+  app.emitVoiceStateForTest?.({ phase: "transcribing", sessionId: 3, durationMs: 420 });
+  await sleep(10);
+  assert.equal(rpcCalls.filter((c) => c.op === "cancel").length, 1, "no cancel yet while OSK remains visible");
+
+  // Now OSK hides/collapses while transcribing is still in flight -> MUST unconditionally fire voiceCancel!
+  vkmShowing = false;
+  panelRect = { width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 };
+  for (const fn of vkmListeners) fn();
+  await sleep(20);
+  assert.equal(
+    rpcCalls.filter((c) => c.op === "cancel").length,
+    2,
+    "OSK hide during post-release transcribing phase MUST send voiceCancel RPC",
+  );
+  assert.equal(panel.getAttribute("data-kb-voice-active"), null);
+
+  // Even if a stale committed frame arrived while panel is hidden, HandleVirtualKeyDown must never fire!
+  app.emitVoiceStateForTest?.({
+    phase: "committed",
+    sessionId: 3,
+    text: "隐藏后残影",
+    committedViaIbus: false,
+  });
+  await sleep(10);
+  assert.deepEqual(injectedVirtualText, [], "hidden OSK must never inject committed text via HandleVirtualKeyDown");
+
+  // 5. [B07 Round-2] Waveform 35s `onAutoReset` safety timeout while active MUST emit `voiceCancel` RPC!
+  vkmShowing = true;
+  computedVisibility = "visible";
+  computedDisplay = "block";
+  panelRect = { width: 640, height: 260, left: 100, top: 240, right: 740, bottom: 500 };
+  for (const fn of vkmListeners) fn();
+  await sleep(10);
+
+  nextStopResponse = { ok: true, sessionId: 4, stopping: true };
+  panelTarget.dispatch(makeVgpEvent("vgp_onbuttondown", 1, 1));
+  await sleep(VOICE_KEY_HOLD_MS + 35);
+  assert.equal(rpcCalls.filter((c) => c.op === "start").length, 4);
+  docTarget.dispatch(makeVgpEvent("vgp_onbuttonup", 1, 1, panel));
+  await sleep(20);
+  assert.equal(rpcCalls.filter((c) => c.op === "stop").length, 3);
+  app.emitVoiceStateForTest?.({ phase: "transcribing", sessionId: 4, durationMs: 450 });
+  await sleep(10);
+  const cancelsBeforeAutoReset = rpcCalls.filter((c) => c.op === "cancel").length;
+  // Advance fake performance.now() by 36,000ms (>= VOICE_STALE_TRANSCRIBING_MS = 35,000ms) and tick waveform rAF
+  fakeClockOffsetMs += 36_000;
+  assert.equal(typeof lastRafCb, "function", "waveform rAF loop must be scheduled during transcribing");
+  lastRafCb(mockWin.performance.now());
+  await sleep(20);
+  assert.equal(
+    rpcCalls.filter((c) => c.op === "cancel").length,
+    cancelsBeforeAutoReset + 1,
+    "B07: 35s waveform onAutoReset during active transcribing MUST emit voiceCancel RPC to keep backend synchronized",
+  );
+
+  // 6. [B07 Round-2] CSS `visibility: hidden` (even when VKM showing=true & bounding rect is non-zero!) MUST trigger `voiceCancel`!
+  nextStopResponse = { ok: true, sessionId: 5, stopping: true };
+  panelTarget.dispatch(makeVgpEvent("vgp_onbuttondown", 1, 1));
+  await sleep(VOICE_KEY_HOLD_MS + 35);
+  assert.equal(rpcCalls.filter((c) => c.op === "start").length, 5);
+  docTarget.dispatch(makeVgpEvent("vgp_onbuttonup", 1, 1, panel));
+  await sleep(20);
+  app.emitVoiceStateForTest?.({ phase: "transcribing", sessionId: 5, durationMs: 500 });
+  await sleep(10);
+  const cancelsBeforeCssHide = rpcCalls.filter((c) => c.op === "cancel").length;
+
+  // Panel keeps non-zero bounding rect & vkmShowing === true, but CSS computed/inline visibility becomes "hidden"
+  computedVisibility = "hidden";
+  panel.style.visibility = "hidden";
+  for (const cb of mutationCallbacks) cb([]);
+  await sleep(20);
+  assert.equal(
+    rpcCalls.filter((c) => c.op === "cancel").length,
+    cancelsBeforeCssHide + 1,
+    "B07: CSS visibility:hidden panel hide during active voice session MUST fire voiceCancel RPC",
+  );
+
+  // Stale committed frame while visibility:hidden must ALSO be blocked from HandleVirtualKeyDown
+  app.emitVoiceStateForTest?.({
+    phase: "committed",
+    sessionId: 5,
+    text: "CSS隐藏后绝不上屏",
+    committedViaIbus: false,
+  });
+  await sleep(10);
+  assert.deepEqual(injectedVirtualText, [], "CSS visibility:hidden panel must block HandleVirtualKeyDown");
 
   vc.dispose();
   await app.dispose();

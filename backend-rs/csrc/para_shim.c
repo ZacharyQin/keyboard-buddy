@@ -32,6 +32,15 @@
  * `session.use_ort_model_bytes_for_initializers = "1"`,
  * `session.disable_prepacking = "1"`, `DisableCpuMemArena`, `DisableMemPattern`),
  * slashing dirty anonymous heap RAM from ~412 MiB down to ~28 MiB.
+ *
+ * Process-level ORT singleton contract (`--voice-worker`):
+ * - `dlopen(..., RTLD_NOW | RTLD_LOCAL)`, `OrtApi`, and `OrtEnv` are initialized
+ *   at most once per worker process (`Unloaded -> Ready | Failed`) under mutex.
+ * - `dlclose` and `ReleaseEnv` are never called at runtime; bundle upgrades
+ *   switch cleanly by restarting `--voice-worker`.
+ * - `kb_para_destroy` enforces a strict 6-step release sequence so `munmap` of
+ *   `model.int8.ort` never executes until all in-flight `OrtRun`s have returned,
+ *   all `OrtValue`/`OrtRunOptions` are released, and `ReleaseSession` completes.
  */
 
 typedef struct OrtEnv OrtEnv;
@@ -84,6 +93,7 @@ enum {
     ORT_SLOT_RUN = 9,
     ORT_SLOT_CREATE_SESSION_OPTIONS = 10,
     ORT_SLOT_SET_OPT_MODEL_PATH = 11,
+    ORT_SLOT_SET_EXECUTION_MODE = 13,
     ORT_SLOT_DISABLE_MEM_PATTERN = 17,
     ORT_SLOT_DISABLE_CPU_MEM_ARENA = 19,
     ORT_SLOT_SET_GRAPH_OPT_LEVEL = 23,
@@ -112,11 +122,15 @@ enum {
 #define ORT_CALL(vt, slot, fn_type) ((fn_type)((vt)[(slot)]))
 
 #define ORT_LOG_ERROR 3
+#define ORT_EXEC_SEQUENTIAL 0
 #define ORT_OPT_DISABLE_ALL 0
 #define ORT_OPT_ENABLE_BASIC 1
 #define ORT_OPT_ENABLE_EXTENDED 2
 #define ORT_TENSOR_FLOAT 1
 #define ORT_TENSOR_INT32 6
+
+#define PARA_GAMING_INTRA_THREADS 1
+#define PARA_GAMING_INTER_THREADS 1
 
 #define PARA_NFFT 512
 #define PARA_WIN_LEN 400
@@ -124,8 +138,34 @@ enum {
 #define PARA_NUM_BINS 80
 #define PARA_MAX_MEL_WEIGHTS 2048
 
+enum {
+    KB_ORT_SINGLETON_UNLOADED = 0,
+    KB_ORT_SINGLETON_READY = 1,
+    KB_ORT_SINGLETON_FAILED = 2
+};
+
+typedef struct KbOrtSingleton {
+    int32_t state;
+    int32_t dlopen_calls;
+    dev_t so_dev;
+    ino_t so_ino;
+    char so_path[1024];
+    void *dl_handle;
+    void *const *vt;
+    const char *ort_ver;
+    OrtEnv *env;
+} KbOrtSingleton;
+
+static pthread_mutex_t g_ort_mu = PTHREAD_MUTEX_INITIALIZER;
+static KbOrtSingleton g_ort = {
+    KB_ORT_SINGLETON_UNLOADED, 0, 0, 0, {0}, NULL, NULL, NULL, NULL
+};
+
 typedef struct KbParaHandle {
-    void *ort_dl;
+    pthread_mutex_t run_mu;
+    int run_mu_ready;
+    int destroying;
+
     void *const *vt;
     OrtEnv *env;
     OrtSession *sess;
@@ -161,6 +201,108 @@ static int ort_ok(void *const *vt, OrtStatus *st) {
     if (!st) return 1;
     ORT_CALL(vt, ORT_SLOT_RELEASE_STATUS, ort_release_t)(st);
     return 0;
+}
+
+int32_t kb_para_ort_dlopen_count(void) {
+    pthread_mutex_lock(&g_ort_mu);
+    int32_t n = g_ort.dlopen_calls;
+    pthread_mutex_unlock(&g_ort_mu);
+    return n;
+}
+
+int32_t kb_para_ort_singleton_state(void) {
+    pthread_mutex_lock(&g_ort_mu);
+    int32_t s = g_ort.state;
+    pthread_mutex_unlock(&g_ort_mu);
+    return s;
+}
+
+static int acquire_ort_singleton(
+    const char *ort_so_path,
+    void *const **out_vt,
+    OrtEnv **out_env,
+    const char **out_ver
+) {
+    struct stat so_st;
+    if (!ort_so_path || stat(ort_so_path, &so_st) != 0 || !S_ISREG(so_st.st_mode)) {
+        return 0;
+    }
+
+    pthread_mutex_lock(&g_ort_mu);
+    if (g_ort.state == KB_ORT_SINGLETON_FAILED) {
+        pthread_mutex_unlock(&g_ort_mu);
+        return 0;
+    }
+    if (g_ort.state == KB_ORT_SINGLETON_READY) {
+        int same_file = (so_st.st_dev == g_ort.so_dev && so_st.st_ino == g_ort.so_ino)
+            || strcmp(ort_so_path, g_ort.so_path) == 0;
+        if (!same_file) {
+            /* Asset changed; caller must restart `--voice-worker` rather than loading a second ORT DSO. */
+            pthread_mutex_unlock(&g_ort_mu);
+            return 0;
+        }
+        *out_vt = g_ort.vt;
+        *out_env = g_ort.env;
+        *out_ver = g_ort.ort_ver;
+        pthread_mutex_unlock(&g_ort_mu);
+        return 1;
+    }
+
+    /* Transition from Unloaded -> Ready | Failed (never calls dlclose at runtime) */
+    g_ort.dlopen_calls += 1;
+    void *dl = dlopen(ort_so_path, RTLD_NOW | RTLD_LOCAL);
+    if (!dl) {
+        g_ort.state = KB_ORT_SINGLETON_FAILED;
+        pthread_mutex_unlock(&g_ort_mu);
+        return 0;
+    }
+    fn_ort_get_api_base_t get_base = (fn_ort_get_api_base_t)dlsym(dl, "OrtGetApiBase");
+    const OrtApiBase *base = get_base ? get_base() : NULL;
+    const OrtApi *api = (base && base->GetApi) ? base->GetApi(20) : NULL;
+    if (!api && base && base->GetApi) api = base->GetApi(17);
+    if (!api && base && base->GetApi) api = base->GetApi(14);
+    if (!api) {
+        g_ort.dl_handle = dl;
+        g_ort.state = KB_ORT_SINGLETON_FAILED;
+        pthread_mutex_unlock(&g_ort_mu);
+        return 0;
+    }
+
+    void *const *vt = (void *const *)api;
+    OrtEnv *env = NULL;
+    if (!ort_ok(vt, ORT_CALL(vt, ORT_SLOT_CREATE_ENV, ort_create_env_t)(ORT_LOG_ERROR, "kb_para", &env)) || !env) {
+        g_ort.dl_handle = dl;
+        g_ort.state = KB_ORT_SINGLETON_FAILED;
+        pthread_mutex_unlock(&g_ort_mu);
+        return 0;
+    }
+
+    const char *ver = (base && base->GetVersionString) ? base->GetVersionString() : "1";
+    g_ort.dl_handle = dl;
+    g_ort.vt = vt;
+    g_ort.ort_ver = ver ? ver : "1";
+    g_ort.env = env;
+    g_ort.so_dev = so_st.st_dev;
+    g_ort.so_ino = so_st.st_ino;
+    snprintf(g_ort.so_path, sizeof(g_ort.so_path), "%s", ort_so_path);
+    g_ort.state = KB_ORT_SINGLETON_READY;
+
+    *out_vt = g_ort.vt;
+    *out_env = g_ort.env;
+    *out_ver = g_ort.ort_ver;
+    pthread_mutex_unlock(&g_ort_mu);
+    return 1;
+}
+
+static void configure_gaming_session_options(void *const *vt, OrtSessionOptions *opts) {
+    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_SET_EXECUTION_MODE, ort_set_opt_int_t)(opts, ORT_EXEC_SEQUENTIAL));
+    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_SET_INTRA_THREADS, ort_set_opt_int_t)(opts, PARA_GAMING_INTRA_THREADS));
+    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_SET_INTER_THREADS, ort_set_opt_int_t)(opts, PARA_GAMING_INTER_THREADS));
+    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_DISABLE_CPU_MEM_ARENA, ort_disable_opt_t)(opts));
+    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_DISABLE_MEM_PATTERN, ort_disable_opt_t)(opts));
+    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_ADD_SESSION_CONFIG_ENTRY, ort_add_config_entry_t)(opts, "session.disable_prepacking", "1"));
+    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_ADD_SESSION_CONFIG_ENTRY, ort_add_config_entry_t)(opts, "session.intra_op.allow_spinning", "0"));
+    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_ADD_SESSION_CONFIG_ENTRY, ort_add_config_entry_t)(opts, "session.inter_op.allow_spinning", "0"));
 }
 
 static void init_kaldi_hamming_dsp(KbParaHandle *h) {
@@ -397,8 +539,7 @@ static int ensure_on_device_ort_cache(
     const char *onnx_path,
     const char *ort_path,
     const char *meta_path,
-    const char *ort_ver,
-    int32_t threads
+    const char *ort_ver
 ) {
     struct stat onnx_st;
     if (stat(onnx_path, &onnx_st) != 0 || onnx_st.st_size <= 0) {
@@ -437,15 +578,10 @@ static int ensure_on_device_ort_cache(
     if (!ort_ok(vt, ORT_CALL(vt, ORT_SLOT_CREATE_SESSION_OPTIONS, ort_create_session_options_t)(&co))) {
         return 0;
     }
-    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_SET_INTRA_THREADS, ort_set_opt_int_t)(co, threads));
-    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_SET_INTER_THREADS, ort_set_opt_int_t)(co, 1));
-    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_DISABLE_CPU_MEM_ARENA, ort_disable_opt_t)(co));
-    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_DISABLE_MEM_PATTERN, ort_disable_opt_t)(co));
+    configure_gaming_session_options(vt, co);
     (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_SET_GRAPH_OPT_LEVEL, ort_set_opt_int_t)(co, ORT_OPT_ENABLE_EXTENDED));
     (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_SET_OPT_MODEL_PATH, ort_set_opt_model_path_t)(co, tmp_ort));
     (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_ADD_SESSION_CONFIG_ENTRY, ort_add_config_entry_t)(co, "session.save_model_format", "ORT"));
-    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_ADD_SESSION_CONFIG_ENTRY, ort_add_config_entry_t)(co, "session.disable_prepacking", "1"));
-    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_ADD_SESSION_CONFIG_ENTRY, ort_add_config_entry_t)(co, "session.intra_op.allow_spinning", "0"));
 
     OrtSession *cs = NULL;
     int ok = ort_ok(vt, ORT_CALL(vt, ORT_SLOT_CREATE_SESSION, ort_create_session_t)(env, onnx_path, co, &cs));
@@ -488,44 +624,33 @@ KbParaHandle *kb_para_create(
     int32_t num_threads
 ) {
     (void)sherpa_so_path;
+    (void)num_threads;
     if (!ort_so_path || !model_onnx_path || !tokens_txt_path) {
         return NULL;
     }
-    void *ort_dl = dlopen(ort_so_path, RTLD_NOW | RTLD_LOCAL);
-    if (!ort_dl) {
+
+    void *const *vt = NULL;
+    OrtEnv *env = NULL;
+    const char *ort_ver = NULL;
+    if (!acquire_ort_singleton(ort_so_path, &vt, &env, &ort_ver) || !vt || !env) {
         return NULL;
     }
-    fn_ort_get_api_base_t get_base = (fn_ort_get_api_base_t)dlsym(ort_dl, "OrtGetApiBase");
-    if (!get_base) {
-        return NULL;
-    }
-    const OrtApiBase *base = get_base();
-    if (!base || !base->GetApi) {
-        return NULL;
-    }
-    const OrtApi *api = base->GetApi(20);
-    if (!api) api = base->GetApi(17);
-    if (!api) api = base->GetApi(14);
-    if (!api) {
-        return NULL;
-    }
-    const char *ort_ver = base->GetVersionString ? base->GetVersionString() : "1";
-    void *const *vt = (void *const *)api;
-    int32_t threads = num_threads > 0 ? num_threads : 4;
 
     KbParaHandle *h = (KbParaHandle *)calloc(1, sizeof(KbParaHandle));
     if (!h) {
         return NULL;
     }
-    h->ort_dl = ort_dl;
-    h->vt = vt;
-    init_kaldi_hamming_dsp(h);
-
-    if (!load_tokens_table(h, tokens_txt_path)) {
+    if (pthread_mutex_init(&h->run_mu, NULL) != 0) {
         free(h);
         return NULL;
     }
-    if (!ort_ok(vt, ORT_CALL(vt, ORT_SLOT_CREATE_ENV, ort_create_env_t)(ORT_LOG_ERROR, "kb_para", &h->env))) {
+    h->run_mu_ready = 1;
+    h->destroying = 0;
+    h->vt = vt;
+    h->env = env;
+    init_kaldi_hamming_dsp(h);
+
+    if (!load_tokens_table(h, tokens_txt_path)) {
         kb_para_destroy(h);
         return NULL;
     }
@@ -537,23 +662,18 @@ KbParaHandle *kb_para_create(
 
     int use_ort_mmap = already_ort
         ? 1
-        : ensure_on_device_ort_cache(vt, h->env, model_onnx_path, ort_path, meta_path, ort_ver, threads);
+        : ensure_on_device_ort_cache(vt, h->env, model_onnx_path, ort_path, meta_path, ort_ver);
 
     OrtSessionOptions *ro = NULL;
     if (!ort_ok(vt, ORT_CALL(vt, ORT_SLOT_CREATE_SESSION_OPTIONS, ort_create_session_options_t)(&ro))) {
         kb_para_destroy(h);
         return NULL;
     }
-    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_SET_INTRA_THREADS, ort_set_opt_int_t)(ro, threads));
-    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_SET_INTER_THREADS, ort_set_opt_int_t)(ro, 1));
-    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_DISABLE_CPU_MEM_ARENA, ort_disable_opt_t)(ro));
-    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_DISABLE_MEM_PATTERN, ort_disable_opt_t)(ro));
-    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_ADD_SESSION_CONFIG_ENTRY, ort_add_config_entry_t)(ro, "session.disable_prepacking", "1"));
-    (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_ADD_SESSION_CONFIG_ENTRY, ort_add_config_entry_t)(ro, "session.intra_op.allow_spinning", "0"));
+    configure_gaming_session_options(vt, ro);
 
     int sess_ok = 0;
     if (use_ort_mmap) {
-        int fd = open(ort_path, O_RDONLY);
+        int fd = open(ort_path, O_RDONLY | O_CLOEXEC);
         struct stat sb;
         if (fd >= 0 && fstat(fd, &sb) == 0 && sb.st_size > 0) {
             void *mp = mmap(NULL, (size_t)sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -574,13 +694,22 @@ KbParaHandle *kb_para_create(
     }
 
     if (!sess_ok && !already_ort) {
+        if (h->sess) {
+            ORT_CALL(vt, ORT_SLOT_RELEASE_SESSION, ort_release_t)(h->sess);
+            h->sess = NULL;
+        }
         if (h->ort_mmap) {
             munmap(h->ort_mmap, h->ort_mmap_len);
             h->ort_mmap = NULL;
             h->ort_mmap_len = 0;
         }
-        (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_SET_GRAPH_OPT_LEVEL, ort_set_opt_int_t)(ro, ORT_OPT_ENABLE_BASIC));
-        sess_ok = ort_ok(vt, ORT_CALL(vt, ORT_SLOT_CREATE_SESSION, ort_create_session_t)(h->env, model_onnx_path, ro, &h->sess));
+        OrtSessionOptions *fb_ro = NULL;
+        if (ort_ok(vt, ORT_CALL(vt, ORT_SLOT_CREATE_SESSION_OPTIONS, ort_create_session_options_t)(&fb_ro))) {
+            configure_gaming_session_options(vt, fb_ro);
+            (void)ort_ok(vt, ORT_CALL(vt, ORT_SLOT_SET_GRAPH_OPT_LEVEL, ort_set_opt_int_t)(fb_ro, ORT_OPT_ENABLE_BASIC));
+            sess_ok = ort_ok(vt, ORT_CALL(vt, ORT_SLOT_CREATE_SESSION, ort_create_session_t)(h->env, model_onnx_path, fb_ro, &h->sess));
+            ORT_CALL(vt, ORT_SLOT_RELEASE_SESSION_OPTIONS, ort_release_t)(fb_ro);
+        }
     }
     ORT_CALL(vt, ORT_SLOT_RELEASE_SESSION_OPTIONS, ort_release_t)(ro);
     if (!sess_ok || !h->sess) {
@@ -645,40 +774,81 @@ KbParaHandle *kb_para_create(
 
 void kb_para_destroy(KbParaHandle *h) {
     if (!h) return;
+
+    /* Step 1: Drain & fence any in-flight OrtRun (guaranteeing all OrtValue/OrtRunOptions are freed). */
+    if (h->run_mu_ready) {
+        pthread_mutex_lock(&h->run_mu);
+        h->destroying = 1;
+    }
+
     void *const *vt = h->vt;
     if (vt) {
-        if (h->sess) ORT_CALL(vt, ORT_SLOT_RELEASE_SESSION, ort_release_t)(h->sess);
-        if (h->mem_info) ORT_CALL(vt, ORT_SLOT_RELEASE_MEMORY_INFO, ort_release_t)(h->mem_info);
-        if (h->env) ORT_CALL(vt, ORT_SLOT_RELEASE_ENV, ort_release_t)(h->env);
+        /* Step 2: ReleaseSession BEFORE unmapping zero-copy ORT model bytes. */
+        if (h->sess) {
+            ORT_CALL(vt, ORT_SLOT_RELEASE_SESSION, ort_release_t)(h->sess);
+            h->sess = NULL;
+        }
+        /* Step 3: Release session-scoped OrtMemoryInfo (OrtEnv & dlopen stay in process singleton). */
+        if (h->mem_info) {
+            ORT_CALL(vt, ORT_SLOT_RELEASE_MEMORY_INFO, ort_release_t)(h->mem_info);
+            h->mem_info = NULL;
+        }
     }
+
+    /* Step 4: Only after ReleaseSession returns, munmap the read-only model.int8.ort mapping. */
     if (h->ort_mmap && h->ort_mmap_len > 0) {
         munmap(h->ort_mmap, h->ort_mmap_len);
+        h->ort_mmap = NULL;
+        h->ort_mmap_len = 0;
+    }
+
+    /* Step 5: Unlock/destroy run mutex and free handle buffers. */
+    if (h->run_mu_ready) {
+        pthread_mutex_unlock(&h->run_mu);
+        pthread_mutex_destroy(&h->run_mu);
+        h->run_mu_ready = 0;
     }
     free(h->neg_mean);
     free(h->inv_std);
     free((void *)h->vocab);
     free(h->vocab_blob);
     free(h);
+
+    /* Step 6: Trim glibc heap arenas back to the OS. */
     (void)malloc_trim(0);
 }
 
 intptr_t kb_para_decode_f32(
-    const KbParaHandle *h,
+    const KbParaHandle *h_const,
     const float *samples,
     int32_t n_samples,
     char *out_buf,
     size_t out_cap
 ) {
-    if (!h || !h->sess || !h->vt || (!samples && n_samples > 0)) {
+    KbParaHandle *h = (KbParaHandle *)h_const;
+    if (!h || !h->vt || (!samples && n_samples > 0)) {
         return -1;
     }
     if (n_samples < PARA_WIN_LEN) {
         if (out_buf && out_cap > 0) out_buf[0] = 0;
         return 0;
     }
+    if (h->run_mu_ready) {
+        pthread_mutex_lock(&h->run_mu);
+    }
+    if (h->destroying || !h->sess) {
+        if (h->run_mu_ready) {
+            pthread_mutex_unlock(&h->run_mu);
+        }
+        return -1;
+    }
+
     const int32_t n_frames = 1 + (n_samples - PARA_WIN_LEN) / PARA_HOP_LEN;
     float *fbank = (float *)malloc((size_t)n_frames * PARA_NUM_BINS * sizeof(float));
-    if (!fbank) return -1;
+    if (!fbank) {
+        if (h->run_mu_ready) pthread_mutex_unlock(&h->run_mu);
+        return -1;
+    }
 
     float re[PARA_NFFT];
     float im[PARA_NFFT];
@@ -730,6 +900,7 @@ intptr_t kb_para_decode_f32(
     float *lfr = (float *)malloc((size_t)out_frames * (size_t)feat_dim * sizeof(float));
     if (!lfr) {
         free(fbank);
+        if (h->run_mu_ready) pthread_mutex_unlock(&h->run_mu);
         return -1;
     }
 
@@ -764,6 +935,7 @@ intptr_t kb_para_decode_f32(
         if (ins[0]) ORT_CALL(vt, ORT_SLOT_RELEASE_VALUE, ort_release_t)(ins[0]);
         if (ins[1]) ORT_CALL(vt, ORT_SLOT_RELEASE_VALUE, ort_release_t)(ins[1]);
         free(lfr);
+        if (h->run_mu_ready) pthread_mutex_unlock(&h->run_mu);
         return -1;
     }
 
@@ -779,6 +951,7 @@ intptr_t kb_para_decode_f32(
     if (!run_ok || !outs[0]) {
         if (outs[0]) ORT_CALL(vt, ORT_SLOT_RELEASE_VALUE, ort_release_t)(outs[0]);
         if (outs[1]) ORT_CALL(vt, ORT_SLOT_RELEASE_VALUE, ort_release_t)(outs[1]);
+        if (h->run_mu_ready) pthread_mutex_unlock(&h->run_mu);
         return -1;
     }
 
@@ -791,6 +964,7 @@ intptr_t kb_para_decode_f32(
         if (tsi) ORT_CALL(vt, ORT_SLOT_RELEASE_TYPE_AND_SHAPE, ort_release_t)(tsi);
         ORT_CALL(vt, ORT_SLOT_RELEASE_VALUE, ort_release_t)(outs[0]);
         if (outs[1]) ORT_CALL(vt, ORT_SLOT_RELEASE_VALUE, ort_release_t)(outs[1]);
+        if (h->run_mu_ready) pthread_mutex_unlock(&h->run_mu);
         return -1;
     }
     ORT_CALL(vt, ORT_SLOT_RELEASE_TYPE_AND_SHAPE, ort_release_t)(tsi);
@@ -802,6 +976,7 @@ intptr_t kb_para_decode_f32(
     if (!text) {
         ORT_CALL(vt, ORT_SLOT_RELEASE_VALUE, ort_release_t)(outs[0]);
         if (outs[1]) ORT_CALL(vt, ORT_SLOT_RELEASE_VALUE, ort_release_t)(outs[1]);
+        if (h->run_mu_ready) pthread_mutex_unlock(&h->run_mu);
         return -1;
     }
     size_t tlen = 0;
@@ -834,6 +1009,7 @@ intptr_t kb_para_decode_f32(
                 free(text);
                 ORT_CALL(vt, ORT_SLOT_RELEASE_VALUE, ort_release_t)(outs[0]);
                 if (outs[1]) ORT_CALL(vt, ORT_SLOT_RELEASE_VALUE, ort_release_t)(outs[1]);
+                if (h->run_mu_ready) pthread_mutex_unlock(&h->run_mu);
                 return -1;
             }
             text = nb;
@@ -872,6 +1048,9 @@ intptr_t kb_para_decode_f32(
 
     ORT_CALL(vt, ORT_SLOT_RELEASE_VALUE, ort_release_t)(outs[0]);
     if (outs[1]) ORT_CALL(vt, ORT_SLOT_RELEASE_VALUE, ort_release_t)(outs[1]);
+    if (h->run_mu_ready) {
+        pthread_mutex_unlock(&h->run_mu);
+    }
 
     const char *start = text;
     while (*start == 32) {

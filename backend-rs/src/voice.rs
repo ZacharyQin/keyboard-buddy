@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 pub const VOICE_SAMPLE_RATE: u32 = 16_000;
 pub const VOICE_CHUNK_SAMPLES: usize = 512; // 32ms @ 16kHz
 pub const VOICE_MAX_SECONDS: usize = 60;
-pub const VOICE_MIN_DURATION_MS: u64 = 160;
+pub const VOICE_MIN_DURATION_MS: u64 = 300;
 
 const PA_STREAM_RECORD: c_int = 2;
 const PA_SAMPLE_S16LE: c_int = 3;
@@ -398,228 +398,56 @@ pub fn normalize_voice_text_for_context(raw: &str, ctx: VoiceInputContext) -> St
     }
 }
 
-#[allow(dead_code)]
-type OfflineCreateFn = unsafe extern "C" fn(*const u8, usize, usize) -> *mut c_void;
-type OfflineDestroyFn = unsafe extern "C" fn(*mut c_void);
-type OfflineTranscribeFn = unsafe extern "C" fn(*const c_void, *const i16, usize, *mut u8, usize) -> isize;
-type OfflineTranscribeExFn =
-    unsafe extern "C" fn(*const c_void, *const i16, usize, u32, *mut u8, usize) -> isize;
-type OfflineSelfTestFn = unsafe extern "C" fn(*const c_void, *mut u8, usize) -> isize;
-
-#[allow(dead_code)]
-struct OfflineVoiceRuntime {
-    bundle_dir: PathBuf,
-    so_stamp: (i64, i64),
-    lib_handle: *mut c_void,
-    engine_handle: *mut c_void,
-    destroy_fn: OfflineDestroyFn,
-    transcribe_fn: OfflineTranscribeFn,
-    transcribe_ex_fn: Option<OfflineTranscribeExFn>,
-    self_test_fn: OfflineSelfTestFn,
+pub fn is_dev_recording_allowed_by_env() -> bool {
+    std::env::var("KB_ALLOW_DEV_RECORDING")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
 }
 
-unsafe impl Send for OfflineVoiceRuntime {}
-
-impl Drop for OfflineVoiceRuntime {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.engine_handle.is_null() {
-                (self.destroy_fn)(self.engine_handle);
-                self.engine_handle = std::ptr::null_mut();
-            }
-            if !self.lib_handle.is_null() {
-                libc::dlclose(self.lib_handle);
-                self.lib_handle = std::ptr::null_mut();
-            }
-        }
+/// Rewrites `state.json` under `.state.lock` to clamp `voice.devRecordingEnabled = false`.
+pub fn reset_legacy_dev_recording_in_state_forced(paths: &KBPaths) -> bool {
+    if !paths.state_file().is_file() {
+        return false;
     }
+    let cur = load_state(paths);
+    let was_true = cur
+        .get("voice")
+        .and_then(Value::as_object)
+        .and_then(|v| v.get("devRecordingEnabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !was_true {
+        return false;
+    }
+    crate::paths::with_state_flock(paths, || {
+        let mut st = load_state(paths);
+        let need_fix = st
+            .get("voice")
+            .and_then(Value::as_object)
+            .and_then(|v| v.get("devRecordingEnabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !need_fix {
+            return Ok(false);
+        }
+        if let Some(vobj) = st.get_mut("voice").and_then(Value::as_object_mut) {
+            vobj.insert("devRecordingEnabled".to_string(), Value::Bool(false));
+        }
+        let mut payload = serde_json::to_vec_pretty(&Value::Object(st))
+            .map_err(|e| format!("Failed serializing state.json: {e}"))?;
+        payload.push(b'\n');
+        crate::paths::write_bytes_anchored_in_dir(&paths.data_dir, "state.json", &payload, 0o600)
+            .map_err(|e| format!("Failed writing state.json: {e}"))?;
+        Ok(true)
+    })
+    .unwrap_or(false)
 }
 
-#[allow(dead_code)]
-impl OfflineVoiceRuntime {
-    fn load(bundle_dir: &Path) -> Result<Self, String> {
-        let so_path = bundle_dir.join("libkb_voice_offline.so");
-        let meta = fs::metadata(&so_path)
-            .map_err(|e| format!("无法读取离线语音引擎 {}: {e}", so_path.display()))?;
-        let so_stamp = (meta.mtime(), meta.mtime_nsec());
-        let c_so = CString::new(so_path.to_string_lossy().as_bytes())
-            .map_err(|_| "离线语音库路径含非法字符".to_string())?;
-
-        unsafe {
-            let lib = libc::dlopen(c_so.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-            if lib.is_null() {
-                let err_ptr = libc::dlerror();
-                let detail = if err_ptr.is_null() {
-                    "dlopen returned null".to_string()
-                } else {
-                    std::ffi::CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
-                };
-                return Err(format!("加载离线语音引擎失败: {detail}"));
-            }
-
-            let load_sym = |sym_name: &str| -> Result<*mut c_void, String> {
-                let cs = CString::new(sym_name).unwrap();
-                let p = libc::dlsym(lib, cs.as_ptr());
-                if p.is_null() {
-                    Err(format!("离线语音引擎缺少符号 {sym_name}"))
-                } else {
-                    Ok(p)
-                }
-            };
-
-            let create_p = match load_sym("kb_offline_voice_create") {
-                Ok(p) => p,
-                Err(e) => {
-                    libc::dlclose(lib);
-                    return Err(e);
-                }
-            };
-            let destroy_p = match load_sym("kb_offline_voice_destroy") {
-                Ok(p) => p,
-                Err(e) => {
-                    libc::dlclose(lib);
-                    return Err(e);
-                }
-            };
-            let transcribe_p = match load_sym("kb_offline_voice_transcribe_pcm16") {
-                Ok(p) => p,
-                Err(e) => {
-                    libc::dlclose(lib);
-                    return Err(e);
-                }
-            };
-            let self_test_p = match load_sym("kb_offline_voice_self_test") {
-                Ok(p) => p,
-                Err(e) => {
-                    libc::dlclose(lib);
-                    return Err(e);
-                }
-            };
-
-            let ex_cname = CString::new("kb_offline_voice_transcribe_pcm16_ex").unwrap();
-            let ex_p = libc::dlsym(lib, ex_cname.as_ptr());
-            let transcribe_ex_fn: Option<OfflineTranscribeExFn> = if ex_p.is_null() {
-                None
-            } else {
-                Some(std::mem::transmute(ex_p))
-            };
-
-            let create_fn: OfflineCreateFn = std::mem::transmute(create_p);
-            let destroy_fn: OfflineDestroyFn = std::mem::transmute(destroy_p);
-            let transcribe_fn: OfflineTranscribeFn = std::mem::transmute(transcribe_p);
-            let self_test_fn: OfflineSelfTestFn = std::mem::transmute(self_test_p);
-
-            let dir_str = bundle_dir.to_string_lossy();
-            let eng = create_fn(dir_str.as_bytes().as_ptr(), dir_str.len(), 2);
-            if eng.is_null() {
-                libc::dlclose(lib);
-                return Err("初始化本地离线五级语音流水线失败，请检查离线资产包完整性".to_string());
-            }
-
-            Ok(Self {
-                bundle_dir: bundle_dir.to_path_buf(),
-                so_stamp,
-                lib_handle: lib,
-                engine_handle: eng,
-                destroy_fn,
-                transcribe_fn,
-                transcribe_ex_fn,
-                self_test_fn,
-            })
-        }
+pub fn reset_legacy_dev_recording_in_state(paths: &KBPaths) -> bool {
+    if is_dev_recording_allowed_by_env() {
+        return false;
     }
-
-    fn matches(&self, bundle_dir: &Path) -> bool {
-        if self.bundle_dir != bundle_dir {
-            return false;
-        }
-        let Ok(meta) = fs::metadata(bundle_dir.join("libkb_voice_offline.so")) else {
-            return false;
-        };
-        (meta.mtime(), meta.mtime_nsec()) == self.so_stamp
-    }
-
-    fn invoke_transcribe_raw(&self, samples: &[i16], flags: u32, out_ptr: *mut u8, out_cap: usize) -> isize {
-        unsafe {
-            if let Some(ex_fn) = self.transcribe_ex_fn {
-                ex_fn(
-                    self.engine_handle,
-                    samples.as_ptr(),
-                    samples.len(),
-                    flags,
-                    out_ptr,
-                    out_cap,
-                )
-            } else {
-                (self.transcribe_fn)(
-                    self.engine_handle,
-                    samples.as_ptr(),
-                    samples.len(),
-                    out_ptr,
-                    out_cap,
-                )
-            }
-        }
-    }
-
-    fn transcribe_pcm16(&self, samples: &[i16], skip_punc: bool) -> Result<String, String> {
-        let flags = if skip_punc { KB_VOICE_FLAG_SKIP_PUNC } else { 0 };
-        let mut buf = vec![0u8; 32768];
-        let n = self.invoke_transcribe_raw(samples, flags, buf.as_mut_ptr(), buf.len());
-        if n == -2 {
-            let needed = self.invoke_transcribe_raw(samples, flags, std::ptr::null_mut(), 0);
-            if needed <= 0 {
-                return Ok(String::new());
-            }
-            let mut big = vec![0u8; (needed as usize) + 16];
-            let n2 = self.invoke_transcribe_raw(samples, flags, big.as_mut_ptr(), big.len());
-            if n2 < 0 {
-                return Err("本地离线语音识别执行失败".to_string());
-            }
-            return Ok(String::from_utf8_lossy(&big[..n2 as usize]).trim().to_string());
-        }
-        if n < 0 {
-            return Err("本地离线语音识别执行失败".to_string());
-        }
-        Ok(String::from_utf8_lossy(&buf[..n as usize]).trim().to_string())
-    }
-
-    fn run_self_test(&self) -> Result<Value, String> {
-        let mut buf = vec![0u8; 16384];
-        let n = unsafe { (self.self_test_fn)(self.engine_handle, buf.as_mut_ptr(), buf.len()) };
-        if n <= 0 {
-            return Err("本地离线语音自检未返回有效结果".to_string());
-        }
-        let s = String::from_utf8_lossy(&buf[..n as usize]);
-        serde_json::from_str::<Value>(&s).map_err(|e| format!("解析离线自检响应失败: {e}"))
-    }
-}
-
-#[allow(dead_code)]
-fn with_offline_runtime<T, F>(
-    slot: &Mutex<Option<OfflineVoiceRuntime>>,
-    paths: &KBPaths,
-    f: F,
-) -> Result<T, String>
-where
-    F: FnOnce(&OfflineVoiceRuntime) -> Result<T, String>,
-{
-    if !is_offline_voice_bundle_ready(paths) {
-        if let Ok(mut guard) = slot.lock() {
-            *guard = None;
-        }
-        return Err("本地离线语音工作流尚未下载安装".to_string());
-    }
-    let bundle_dir = offline_voice_bundle_dir(paths);
-    let mut guard = slot.lock().map_err(|_| "离线语音引擎锁异常".to_string())?;
-    let need_reload = guard.as_ref().map(|rt| !rt.matches(&bundle_dir)).unwrap_or(true);
-    if need_reload {
-        *guard = None;
-        let loaded = OfflineVoiceRuntime::load(&bundle_dir)?;
-        *guard = Some(loaded);
-    }
-    let rt = guard.as_ref().ok_or_else(|| "离线语音引擎未就绪".to_string())?;
-    f(rt)
+    reset_legacy_dev_recording_in_state_forced(paths)
 }
 
 #[derive(Clone, Debug)]
@@ -854,6 +682,17 @@ impl ResolvedVoiceConfig {
             api_key,
             hotword_prompt,
         }
+    }
+
+    pub fn load_runtime(
+        paths: &KBPaths,
+        override_obj: Option<&serde_json::Map<String, Value>>,
+    ) -> Self {
+        let mut cfg = Self::load(paths, override_obj);
+        if !is_dev_recording_allowed_by_env() {
+            cfg.dev_recording_enabled = false;
+        }
+        cfg
     }
 
     pub fn is_engine_ready(&self, paths: &KBPaths) -> bool {
@@ -1827,54 +1666,2575 @@ pub fn clear_dev_voice_recordings(paths: &KBPaths) -> Value {
     json!({"ok": true})
 }
 
+pub const VOICE_MIN_DURATION_SAMPLES: usize =
+    (VOICE_SAMPLE_RATE as usize * VOICE_MIN_DURATION_MS as usize) / 1000; // 4,800 samples (300ms @ 16kHz)
+pub const VOICE_MAX_PCM_SAMPLES: usize = VOICE_SAMPLE_RATE as usize * VOICE_MAX_SECONDS; // 960,000
+pub const VOICE_MAX_PCM_BYTES: usize = VOICE_MAX_PCM_SAMPLES * 2; // 1,920,000 B (60s @ 16kHz PCM16)
+pub const VOICE_PREWARM_DELAY_MS: u64 = 300;
+pub const VOICE_CANCEL_GRACE_MS: u64 = 1_500;
+pub const VOICE_WORKER_IDLE_TIMEOUT_MS: i32 = 30_000;
+pub const VOICE_TEST_DEFAULT_TIMEOUT_MS: u64 = 12_000;
+pub const VOICE_DICTATION_DEFAULT_TIMEOUT_MS: u64 = 30_000;
+pub const VOICE_CIRCUIT_WINDOW_SECS: u64 = 60;
+pub const VOICE_CIRCUIT_MAX_CRASHES: usize = 2;
+pub const VOICE_CIRCUIT_OPEN_CODE: &str = "VOICE_WORKER_CIRCUIT_OPEN";
+pub const VOICE_WORKER_CRASH_CODE: &str = "VOICE_WORKER_CRASHED";
+pub const VOICE_TEST_TIMEOUT_CODE: &str = "VOICE_TEST_TIMEOUT";
+pub const VOICE_WORKER_TIMEOUT_CODE: &str = "VOICE_WORKER_TIMEOUT";
+
+const MAX_SEQPACKET_FRAME_BYTES: usize = 131_072;
+const OP_MASK_PREWARM: u8 = 1 << 0;
+const OP_MASK_TRANSCRIBE: u8 = 1 << 1;
+
+#[cfg(target_arch = "x86_64")]
+const LINUX_SYS_CLOSE_RANGE: libc::c_long = 436;
+
+/// Async-signal-safe descriptor allowlist used inside `pre_exec` right after `fork()`:
+/// closes every descriptor `>= 3` except `keep_fd` via `SYS_close_range` (with bounded loop fallback).
+unsafe fn close_fds_except_async_signal_safe(keep_fd: c_int) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut ok = true;
+        if keep_fd > 3 {
+            let rc1 = unsafe {
+                libc::syscall(
+                    LINUX_SYS_CLOSE_RANGE,
+                    3 as libc::c_uint,
+                    (keep_fd - 1) as libc::c_uint,
+                    0 as libc::c_uint,
+                )
+            };
+            if rc1 != 0 {
+                ok = false;
+            }
+        }
+        let first_hi = if keep_fd >= 3 {
+            (keep_fd as libc::c_uint).saturating_add(1)
+        } else {
+            3 as libc::c_uint
+        };
+        let rc2 = unsafe {
+            libc::syscall(
+                LINUX_SYS_CLOSE_RANGE,
+                first_hi,
+                libc::c_uint::MAX,
+                0 as libc::c_uint,
+            )
+        };
+        if rc2 == 0 && ok {
+            return;
+        }
+    }
+    for fd in 3..4096 {
+        if fd != keep_fd {
+            unsafe {
+                let _ = libc::close(fd);
+            }
+        }
+    }
+}
+
+/// Strict startup fd allowlist at `--voice-worker` entry BEFORE initializing any threads or ORT:
+/// closes all `fd >= 3` except `keep_fd` via `SYS_close_range` AND `/proc/self/fd` verification scan.
+pub fn sanitize_worker_fds_strict(keep_fd: c_int) {
+    unsafe {
+        close_fds_except_async_signal_safe(keep_fd);
+    }
+    if let Ok(rd) = fs::read_dir("/proc/self/fd") {
+        let mut extra_fds: Vec<c_int> = Vec::new();
+        for entry in rd.flatten() {
+            if let Some(s) = entry.file_name().to_str()
+                && let Ok(fd) = s.parse::<c_int>()
+                && fd >= 3
+                && fd != keep_fd
+            {
+                extra_fds.push(fd);
+            }
+        }
+        for fd in extra_fds {
+            unsafe {
+                let _ = libc::close(fd);
+            }
+        }
+    }
+    if keep_fd >= 3 {
+        unsafe {
+            let fdflags = libc::fcntl(keep_fd, libc::F_GETFD);
+            if fdflags >= 0 {
+                let _ = libc::fcntl(keep_fd, libc::F_SETFD, fdflags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
+#[repr(C)]
+union SeqpacketCmsgBuf {
+    hdr: libc::cmsghdr,
+    buf: [u8; 32],
+}
+
+fn configure_seqpacket_socket(fd: c_int) {
+    unsafe {
+        let buf_sz: c_int = 262_144;
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            &buf_sz as *const c_int as *const c_void,
+            std::mem::size_of::<c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &buf_sz as *const c_int as *const c_void,
+            std::mem::size_of::<c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+fn send_seqpacket_frame(sock_fd: c_int, json_val: &Value, attach_fd: Option<c_int>) -> Result<(), String> {
+    if sock_fd < 0 {
+        return Err("voice-worker IPC 通道已关闭".to_string());
+    }
+    let payload = serde_json::to_vec(json_val)
+        .map_err(|e| format!("序列化 voice-worker 控制帧失败: {e}"))?;
+    if payload.is_empty() || payload.len() > MAX_SEQPACKET_FRAME_BYTES {
+        return Err(format!("voice-worker 控制帧大小越界: {} B", payload.len()));
+    }
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr() as *mut c_void,
+        iov_len: payload.len(),
+    };
+    let mut cmsg_storage = SeqpacketCmsgBuf { buf: [0u8; 32] };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+
+    if let Some(fd_to_send) = attach_fd {
+        unsafe {
+            let space = libc::CMSG_SPACE(std::mem::size_of::<c_int>() as u32) as usize;
+            if space > cmsg_storage.buf.len() {
+                return Err("SCM_RIGHTS 缓冲区不足".to_string());
+            }
+            msg.msg_control = cmsg_storage.buf.as_mut_ptr() as *mut c_void;
+            msg.msg_controllen = space;
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null() {
+                return Err("初始化 SCM_RIGHTS 头部失败".to_string());
+            }
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<c_int>() as u32) as usize;
+            let data_ptr = libc::CMSG_DATA(cmsg) as *mut c_int;
+            std::ptr::write_unaligned(data_ptr, fd_to_send);
+        }
+    }
+
+    loop {
+        let n = unsafe { libc::sendmsg(sock_fd, &msg, libc::MSG_NOSIGNAL) };
+        if n >= 0 {
+            if (n as usize) != payload.len() {
+                return Err("voice-worker IPC 帧写入不完整".to_string());
+            }
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(format!("发送 voice-worker IPC 帧失败: {err}"));
+    }
+}
+
+enum RecvFrameOutcome {
+    Eof,
+    Message(Value, Option<std::os::unix::io::OwnedFd>),
+    ProtocolError(String),
+}
+
+fn recv_seqpacket_frame(sock_fd: c_int) -> RecvFrameOutcome {
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+
+    if sock_fd < 0 {
+        return RecvFrameOutcome::Eof;
+    }
+    let mut buf = vec![0u8; MAX_SEQPACKET_FRAME_BYTES];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut c_void,
+        iov_len: buf.len(),
+    };
+    let mut cmsg_storage = SeqpacketCmsgBuf { buf: [0u8; 32] };
+    loop {
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = unsafe { cmsg_storage.buf.as_mut_ptr() as *mut c_void };
+        msg.msg_controllen = unsafe { cmsg_storage.buf.len() };
+
+        let n = unsafe { libc::recvmsg(sock_fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n == 0 {
+            return RecvFrameOutcome::Eof;
+        }
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return RecvFrameOutcome::Eof;
+        }
+
+        let mut received_fd: Option<OwnedFd> = None;
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let data_len = (*cmsg)
+                        .cmsg_len
+                        .saturating_sub(libc::CMSG_LEN(0) as usize);
+                    let fd_count = data_len / std::mem::size_of::<c_int>();
+                    let data_ptr = libc::CMSG_DATA(cmsg) as *const c_int;
+                    for idx in 0..fd_count {
+                        let raw_fd = std::ptr::read_unaligned(data_ptr.add(idx));
+                        if raw_fd >= 0 {
+                            if received_fd.is_none() {
+                                received_fd = Some(OwnedFd::from_raw_fd(raw_fd));
+                            } else {
+                                libc::close(raw_fd);
+                            }
+                        }
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+
+        if (msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC)) != 0 {
+            return RecvFrameOutcome::ProtocolError("voice-worker IPC 控制帧截断".to_string());
+        }
+        match serde_json::from_slice::<Value>(&buf[..n as usize]) {
+            Ok(v) => return RecvFrameOutcome::Message(v, received_fd),
+            Err(e) => {
+                return RecvFrameOutcome::ProtocolError(format!(
+                    "解析 voice-worker JSON 帧失败: {e}"
+                ));
+            }
+        }
+    }
+}
+
+fn create_pcm16_memfd(samples: &[i16]) -> Result<(std::os::unix::io::OwnedFd, usize), String> {
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    if samples.len() > VOICE_MAX_PCM_SAMPLES {
+        return Err(format!(
+            "音频时长超出 60 秒上限 ({} samples > {})",
+            samples.len(),
+            VOICE_MAX_PCM_SAMPLES
+        ));
+    }
+    let byte_len = samples.len() * 2;
+    if byte_len > VOICE_MAX_PCM_BYTES {
+        return Err(format!("PCM16 缓冲区超出硬上限: {byte_len} B"));
+    }
+    let name = CString::new("kb_voice_pcm").unwrap();
+    let raw_fd = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            name.as_ptr(),
+            libc::MFD_CLOEXEC as libc::c_uint,
+        ) as c_int
+    };
+    if raw_fd < 0 {
+        return Err(format!(
+            "创建音频匿名内存描述符 memfd 失败: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    if byte_len > 0 {
+        let raw_bytes =
+            unsafe { std::slice::from_raw_parts(samples.as_ptr() as *const u8, byte_len) };
+        let mut written = 0usize;
+        while written < byte_len {
+            let rc = unsafe {
+                libc::write(
+                    owned.as_raw_fd(),
+                    raw_bytes[written..].as_ptr() as *const c_void,
+                    byte_len - written,
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("写入音频 memfd 失败: {err}"));
+            }
+            if rc == 0 {
+                return Err("写入音频 memfd 提前返回 0".to_string());
+            }
+            written += rc as usize;
+        }
+        unsafe {
+            let _ = libc::lseek(owned.as_raw_fd(), 0, libc::SEEK_SET);
+        }
+    }
+    Ok((owned, byte_len))
+}
+
+fn read_pcm16_from_memfd(
+    fd: std::os::unix::io::OwnedFd,
+    expected_bytes: usize,
+) -> Result<Vec<i16>, String> {
+    use std::os::unix::io::AsRawFd;
+
+    if expected_bytes > VOICE_MAX_PCM_BYTES || expected_bytes % 2 != 0 {
+        return Err(format!(
+            "非法 PCM16 字节长度: {expected_bytes} (上限 {VOICE_MAX_PCM_BYTES})"
+        ));
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(format!(
+            "读取音频 memfd 元数据失败: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if st.st_size < 0
+        || (st.st_size as usize) != expected_bytes
+        || (st.st_size as usize) > VOICE_MAX_PCM_BYTES
+    {
+        return Err(format!(
+            "音频 memfd 长度不匹配: fstat={} expected={expected_bytes}",
+            st.st_size
+        ));
+    }
+    if expected_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    unsafe {
+        let _ = libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET);
+    }
+    let sample_len = expected_bytes / 2;
+    let mut out = vec![0i16; sample_len];
+    let dst_bytes =
+        unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, expected_bytes) };
+    let mut off = 0usize;
+    while off < expected_bytes {
+        let rc = unsafe {
+            libc::read(
+                fd.as_raw_fd(),
+                dst_bytes[off..].as_mut_ptr() as *mut c_void,
+                expected_bytes - off,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("读取音频 memfd 失败: {err}"));
+        }
+        if rc == 0 {
+            return Err("音频 memfd 提前 EOF".to_string());
+        }
+        off += rc as usize;
+    }
+    Ok(out)
+}
+
+pub fn compute_offline_bundle_fingerprint(bundle_dir: &Path) -> String {
+    let mut acc = String::with_capacity(256);
+    if let Ok(dm) = fs::symlink_metadata(bundle_dir) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut acc, "dir:{}:{};", dm.dev(), dm.ino());
+    }
+    for rel in [
+        "manifest.json",
+        "libonnxruntime.so",
+        "firered_stream_vad.aicv",
+        "lexicon.aicl",
+        "bert_mlm.aicb",
+        "firered_punc.aicb",
+        "paraformer/model.int8.ort",
+        "paraformer/model.int8.onnx",
+        "model.int8.ort",
+        "model.int8.onnx",
+        "paraformer/tokens.txt",
+        "tokens.txt",
+    ] {
+        if let Ok(m) = fs::symlink_metadata(bundle_dir.join(rel))
+            && m.file_type().is_file()
+        {
+            use std::fmt::Write as _;
+            let _ = write!(
+                &mut acc,
+                "{rel}:{}:{}:{}:{};",
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec()
+            );
+        }
+    }
+    acc
+}
+
+enum SubprocessJob {
+    Prewarm {
+        request_id: u64,
+        bundle_dir: PathBuf,
+        fault_mode: Option<String>,
+        cancel_flag: Arc<AtomicBool>,
+    },
+    Transcribe {
+        request_id: u64,
+        bundle_dir: PathBuf,
+        pcm_fd: std::os::unix::io::OwnedFd,
+        pcm_bytes: usize,
+        skip_punc: bool,
+        is_self_test: bool,
+        fault_mode: Option<String>,
+        cancel_flag: Arc<AtomicBool>,
+    },
+}
+
+pub fn find_inherited_seqpacket_fd() -> Option<c_int> {
+    for fd in 3..512 {
+        unsafe {
+            let mut stype: c_int = 0;
+            let mut slen: libc::socklen_t = std::mem::size_of::<c_int>() as libc::socklen_t;
+            if libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                &mut stype as *mut c_int as *mut c_void,
+                &mut slen,
+            ) == 0
+                && stype == libc::SOCK_SEQPACKET
+            {
+                let mut dom: c_int = 0;
+                let mut dlen: libc::socklen_t = std::mem::size_of::<c_int>() as libc::socklen_t;
+                if libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_DOMAIN,
+                    &mut dom as *mut c_int as *mut c_void,
+                    &mut dlen,
+                ) == 0
+                    && dom == libc::AF_UNIX
+                {
+                    return Some(fd);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Entry point for `keyboard-buddy-core --voice-worker` subprocess.
+pub fn run_voice_worker_from_env_or_fd(fd_arg: Option<c_int>) -> i32 {
+    let sock_fd = fd_arg
+        .or_else(|| {
+            std::env::var("KB_VOICE_WORKER_FD")
+                .ok()
+                .and_then(|s| s.trim().parse::<c_int>().ok())
+        })
+        .or_else(find_inherited_seqpacket_fd)
+        .unwrap_or(-1);
+    if sock_fd < 0 {
+        eprintln!("[keyboard-buddy-core --voice-worker] missing --worker-fd");
+        return 2;
+    }
+    // B05.2: Immediately close ALL file descriptors >= 3 except `sock_fd` before spawning any thread!
+    sanitize_worker_fds_strict(sock_fd);
+    run_voice_worker_loop(sock_fd, VOICE_WORKER_IDLE_TIMEOUT_MS)
+}
+
+fn run_voice_worker_loop(sock_fd: c_int, mut idle_timeout_ms: i32) -> i32 {
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+    }
+    configure_seqpacket_socket(sock_fd);
+
+    let worker_boot = Instant::now();
+    let prewarm_slot: crate::offline_voice::ParaPrewarmSlot = Arc::new(Mutex::new(None));
+    let send_mu = Arc::new(Mutex::new(sock_fd));
+    let busy_count = Arc::new(AtomicU64::new(0));
+    let last_idle_ms = Arc::new(AtomicU64::new(0));
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let cancel_map: Arc<Mutex<std::collections::HashMap<u64, Arc<AtomicBool>>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    // B02.2: Strictly bounded capacity=1 channel inside `--voice-worker`!
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<SubprocessJob>(1);
+
+    let prewarm_for_exec = Arc::clone(&prewarm_slot);
+    let send_for_exec = Arc::clone(&send_mu);
+    let busy_for_exec = Arc::clone(&busy_count);
+    let idle_ms_for_exec = Arc::clone(&last_idle_ms);
+    let shutdown_for_exec = Arc::clone(&shutdown_flag);
+    let cancel_map_for_exec = Arc::clone(&cancel_map);
+
+    let send_reply = move |mu: &Mutex<c_int>, val: &Value| -> bool {
+        if let Ok(g) = mu.lock()
+            && *g >= 0
+        {
+            send_seqpacket_frame(*g, val, None).is_ok()
+        } else {
+            false
+        }
+    };
+
+    let exec_handle = std::thread::spawn(move || {
+        while let Ok(job) = job_rx.recv() {
+            if shutdown_for_exec.load(Ordering::Acquire) {
+                busy_for_exec.fetch_sub(1, Ordering::AcqRel);
+                break;
+            }
+            match job {
+                SubprocessJob::Prewarm {
+                    request_id,
+                    bundle_dir,
+                    fault_mode,
+                    cancel_flag,
+                } => {
+                    if let Some(ref fm) = fault_mode {
+                        match fm.as_str() {
+                            "prewarm_crash_sigkill" => unsafe {
+                                let _ = crate::offline_voice::BundleLeaseGuard::acquire(&bundle_dir);
+                                libc::raise(libc::SIGKILL);
+                            },
+                            "prewarm_exit_nonzero" => {
+                                std::process::exit(139);
+                            }
+                            "prewarm_mock_ok" | "mock_ok" | "crash_sigkill_self" | "exit_nonzero" | "hang_on_cancel" => {
+                                let ok = crate::offline_voice::BundleLeaseGuard::acquire(&bundle_dir).is_ok();
+                                let _ = send_reply(
+                                    &send_for_exec,
+                                    &json!({
+                                        "type": "prewarm_done",
+                                        "requestId": request_id,
+                                        "ok": ok,
+                                    }),
+                                );
+                                idle_ms_for_exec
+                                    .store(worker_boot.elapsed().as_millis() as u64, Ordering::Release);
+                                busy_for_exec.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let res = crate::offline_voice::prewarm_para_in_slot(
+                        &prewarm_for_exec,
+                        &bundle_dir,
+                        &cancel_flag,
+                    );
+                    if cancel_flag.load(Ordering::Acquire) {
+                        crate::offline_voice::clear_prewarm_slot(&prewarm_for_exec);
+                        let _ = send_reply(
+                            &send_for_exec,
+                            &json!({"type": "canceled", "requestId": request_id, "op": "prewarm"}),
+                        );
+                        if let Ok(mut cm) = cancel_map_for_exec.lock() {
+                            cm.remove(&request_id);
+                        }
+                    } else {
+                        let ok = res.as_ref().copied().unwrap_or(false);
+                        let err_msg = res.err();
+                        let _ = send_reply(
+                            &send_for_exec,
+                            &json!({
+                                "type": "prewarm_done",
+                                "requestId": request_id,
+                                "ok": ok,
+                                "error": err_msg,
+                            }),
+                        );
+                    }
+                    idle_ms_for_exec
+                        .store(worker_boot.elapsed().as_millis() as u64, Ordering::Release);
+                    busy_for_exec.fetch_sub(1, Ordering::AcqRel);
+                }
+                SubprocessJob::Transcribe {
+                    request_id,
+                    bundle_dir,
+                    pcm_fd,
+                    pcm_bytes,
+                    skip_punc,
+                    is_self_test,
+                    fault_mode,
+                    cancel_flag,
+                } => {
+                    if let Some(ref fm) = fault_mode {
+                        match fm.as_str() {
+                            "crash_sigkill_self" => unsafe {
+                                let _ = crate::offline_voice::BundleLeaseGuard::acquire(&bundle_dir);
+                                libc::raise(libc::SIGKILL);
+                            },
+                            "exit_nonzero" => {
+                                std::process::exit(139);
+                            }
+                            "bad_protocol" => {
+                                if let Ok(g) = send_for_exec.lock()
+                                    && *g >= 0
+                                {
+                                    let broken = b"{not-valid-json";
+                                    unsafe {
+                                        let _ = libc::send(
+                                            *g,
+                                            broken.as_ptr() as *const c_void,
+                                            broken.len(),
+                                            libc::MSG_NOSIGNAL,
+                                        );
+                                    }
+                                }
+                                std::process::exit(1);
+                            }
+                            "hang_on_cancel" => {
+                                let _lease =
+                                    crate::offline_voice::BundleLeaseGuard::acquire(&bundle_dir);
+                                let _ = send_reply(
+                                    &send_for_exec,
+                                    &json!({
+                                        "type": "telemetry",
+                                        "requestId": request_id,
+                                        "pipeline": {"runKind": if is_self_test { "self_test" } else { "dictation" }, "activeStage": 2, "released": false},
+                                    }),
+                                );
+                                std::thread::sleep(Duration::from_secs(15));
+                            }
+                            "slow_mock_ok" => {
+                                drop(pcm_fd);
+                                let _lease =
+                                    crate::offline_voice::BundleLeaseGuard::acquire(&bundle_dir);
+                                for stg in 1..=3 {
+                                    if cancel_flag.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    let _ = send_reply(
+                                        &send_for_exec,
+                                        &json!({
+                                            "type": "telemetry",
+                                            "requestId": request_id,
+                                            "pipeline": {"runKind": if is_self_test { "self_test" } else { "dictation" }, "activeStage": stg, "released": false},
+                                        }),
+                                    );
+                                    std::thread::sleep(Duration::from_millis(80));
+                                }
+                                let snap = json!({"runKind": if is_self_test { "self_test" } else { "dictation" }, "activeStage": 0, "released": true, "totalDurationMs": 240.0, "stages": []});
+                                if cancel_flag.load(Ordering::Acquire) {
+                                    let _ = send_reply(
+                                        &send_for_exec,
+                                        &json!({"type": "canceled", "requestId": request_id, "op": "transcribe"}),
+                                    );
+                                } else {
+                                    let _ = send_reply(
+                                        &send_for_exec,
+                                        &json!({"type": "telemetry", "requestId": request_id, "pipeline": snap}),
+                                    );
+                                    let _ = send_reply(
+                                        &send_for_exec,
+                                        &json!({"type": "ok", "requestId": request_id, "text": "Steam Deck 异步自检通过", "pipeline": snap}),
+                                    );
+                                }
+                                if let Ok(mut cm) = cancel_map_for_exec.lock() {
+                                    cm.remove(&request_id);
+                                }
+                                idle_ms_for_exec
+                                    .store(worker_boot.elapsed().as_millis() as u64, Ordering::Release);
+                                busy_for_exec.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+                            "mock_ok" | "prewarm_mock_ok" => {
+                                drop(pcm_fd);
+                                let lease_res =
+                                    crate::offline_voice::BundleLeaseGuard::acquire(&bundle_dir);
+                                match lease_res {
+                                    Err(e) => {
+                                        let _ = send_reply(
+                                            &send_for_exec,
+                                            &json!({"type": "err", "requestId": request_id, "error": e}),
+                                        );
+                                    }
+                                    Ok(_lease) => {
+                                        let snap = json!({"runKind": if is_self_test { "self_test" } else { "dictation" }, "activeStage": 0, "released": true, "totalDurationMs": 5.0, "stages": []});
+                                        let _ = send_reply(
+                                            &send_for_exec,
+                                            &json!({"type": "telemetry", "requestId": request_id, "pipeline": snap}),
+                                        );
+                                        let _ = send_reply(
+                                            &send_for_exec,
+                                            &json!({"type": "ok", "requestId": request_id, "text": "Steam Deck 离线恢复验证", "pipeline": snap}),
+                                        );
+                                    }
+                                }
+                                if let Ok(mut cm) = cancel_map_for_exec.lock() {
+                                    cm.remove(&request_id);
+                                }
+                                idle_ms_for_exec
+                                    .store(worker_boot.elapsed().as_millis() as u64, Ordering::Release);
+                                busy_for_exec.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if cancel_flag.load(Ordering::Acquire) {
+                        drop(pcm_fd);
+                        crate::offline_voice::clear_prewarm_slot(&prewarm_for_exec);
+                        let _ = send_reply(
+                            &send_for_exec,
+                            &json!({"type": "canceled", "requestId": request_id, "op": "transcribe"}),
+                        );
+                        if let Ok(mut cm) = cancel_map_for_exec.lock() {
+                            cm.remove(&request_id);
+                        }
+                        idle_ms_for_exec
+                            .store(worker_boot.elapsed().as_millis() as u64, Ordering::Release);
+                        busy_for_exec.fetch_sub(1, Ordering::AcqRel);
+                        continue;
+                    }
+
+                    let samples_res = read_pcm16_from_memfd(pcm_fd, pcm_bytes);
+                    match samples_res {
+                        Err(e) => {
+                            crate::offline_voice::clear_prewarm_slot(&prewarm_for_exec);
+                            let _ = send_reply(
+                                &send_for_exec,
+                                &json!({
+                                    "type": "err",
+                                    "requestId": request_id,
+                                    "error": e,
+                                }),
+                            );
+                        }
+                        Ok(samples) => {
+                            let send_telem_mu = Arc::clone(&send_for_exec);
+                            let mut emit_stage = |snap: Value| {
+                                if let Ok(g) = send_telem_mu.lock()
+                                    && *g >= 0
+                                {
+                                    let _ = send_seqpacket_frame(
+                                        *g,
+                                        &json!({
+                                            "type": "telemetry",
+                                            "requestId": request_id,
+                                            "pipeline": snap,
+                                        }),
+                                        None,
+                                    );
+                                }
+                            };
+                            let pipe_res =
+                                crate::offline_voice::execute_offline_5stage_pipeline_cancellable(
+                                    &bundle_dir,
+                                    &prewarm_for_exec,
+                                    &samples,
+                                    skip_punc,
+                                    is_self_test,
+                                    Some(&cancel_flag),
+                                    &mut emit_stage,
+                                );
+                            drop(samples);
+                            crate::offline_voice::trim_heap_memory();
+
+                            match pipe_res {
+                                Ok((txt, snap)) => {
+                                    if cancel_flag.load(Ordering::Acquire) {
+                                        let _ = send_reply(
+                                            &send_for_exec,
+                                            &json!({"type": "canceled", "requestId": request_id, "op": "transcribe"}),
+                                        );
+                                    } else {
+                                        let _ = send_reply(
+                                            &send_for_exec,
+                                            &json!({
+                                                "type": "ok",
+                                                "requestId": request_id,
+                                                "text": txt,
+                                                "pipeline": snap,
+                                            }),
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    crate::offline_voice::clear_prewarm_slot(&prewarm_for_exec);
+                                    if err == crate::offline_voice::OFFLINE_CANCELED_ERR
+                                        || cancel_flag.load(Ordering::Acquire)
+                                    {
+                                        let _ = send_reply(
+                                            &send_for_exec,
+                                            &json!({"type": "canceled", "requestId": request_id, "op": "transcribe"}),
+                                        );
+                                    } else {
+                                        let _ = send_reply(
+                                            &send_for_exec,
+                                            &json!({
+                                                "type": "err",
+                                                "requestId": request_id,
+                                                "error": err,
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Ok(mut cm) = cancel_map_for_exec.lock() {
+                        cm.remove(&request_id);
+                    }
+                    idle_ms_for_exec
+                        .store(worker_boot.elapsed().as_millis() as u64, Ordering::Release);
+                    busy_for_exec.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        }
+        crate::offline_voice::clear_prewarm_slot(&prewarm_for_exec);
+        crate::offline_voice::trim_heap_memory();
+    });
+
+    let signal_worker_shutdown = || {
+        shutdown_flag.store(true, Ordering::Release);
+        if let Ok(cm) = cancel_map.lock() {
+            for f in cm.values() {
+                f.store(true, Ordering::Release);
+            }
+        }
+    };
+
+    let mut exit_code = 0i32;
+    loop {
+        let max_slice_ms = (idle_timeout_ms / 3).clamp(25, 250);
+        let is_busy = busy_count.load(Ordering::Acquire) > 0;
+        let wait_ms = if is_busy {
+            last_idle_ms.store(worker_boot.elapsed().as_millis() as u64, Ordering::Release);
+            max_slice_ms
+        } else {
+            let now_ms = worker_boot.elapsed().as_millis() as u64;
+            let idle_since = last_idle_ms.load(Ordering::Acquire);
+            let elapsed_idle = now_ms.saturating_sub(idle_since);
+            if elapsed_idle >= (idle_timeout_ms as u64) {
+                signal_worker_shutdown();
+                break;
+            }
+            ((idle_timeout_ms as u64) - elapsed_idle).clamp(1, max_slice_ms as u64) as i32
+        };
+
+        let mut pfd = libc::pollfd {
+            fd: sock_fd,
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        if prc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            exit_code = 1;
+            signal_worker_shutdown();
+            break;
+        }
+        if prc == 0 {
+            if busy_count.load(Ordering::Acquire) > 0 {
+                last_idle_ms.store(worker_boot.elapsed().as_millis() as u64, Ordering::Release);
+            }
+            continue;
+        }
+
+        match recv_seqpacket_frame(sock_fd) {
+            RecvFrameOutcome::Eof => {
+                signal_worker_shutdown();
+                break;
+            }
+            RecvFrameOutcome::ProtocolError(_) => {
+                exit_code = 2;
+                signal_worker_shutdown();
+                break;
+            }
+            RecvFrameOutcome::Message(msg, attached_fd) => {
+                last_idle_ms.store(worker_boot.elapsed().as_millis() as u64, Ordering::Release);
+                let cmd = msg.get("cmd").and_then(Value::as_str).unwrap_or("");
+                let req_id = msg.get("requestId").and_then(Value::as_u64).unwrap_or(0);
+                match cmd {
+                    "init" => {
+                        if let Some(ms) = msg.get("idleTimeoutMs").and_then(Value::as_i64)
+                            && (50..=600_000).contains(&ms)
+                        {
+                            idle_timeout_ms = ms as i32;
+                        }
+                        if msg.get("faultMode").and_then(Value::as_str) == Some("idle_crash_nonzero") {
+                            std::process::exit(134);
+                        }
+                    }
+                    "shutdown" => {
+                        signal_worker_shutdown();
+                        break;
+                    }
+                    "cancel" => {
+                        crate::offline_voice::clear_prewarm_slot(&prewarm_slot);
+                        let mut found = false;
+                        if let Ok(mut cm) = cancel_map.lock() {
+                            if req_id == 0 {
+                                for flag in cm.values() {
+                                    flag.store(true, Ordering::Release);
+                                    found = true;
+                                }
+                            } else if let Some(flag) = cm.get(&req_id) {
+                                flag.store(true, Ordering::Release);
+                                found = true;
+                            } else {
+                                cm.insert(req_id, Arc::new(AtomicBool::new(true)));
+                            }
+                        }
+                        if !found && busy_count.load(Ordering::Acquire) == 0 {
+                            if let Ok(g) = send_mu.lock()
+                                && *g >= 0
+                            {
+                                let _ = send_seqpacket_frame(
+                                    *g,
+                                    &json!({"type": "canceled", "requestId": req_id, "op": "idle"}),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    "prewarm" => {
+                        if busy_count.load(Ordering::Acquire) > 0 {
+                            if let Ok(g) = send_mu.lock()
+                                && *g >= 0
+                            {
+                                let _ = send_seqpacket_frame(
+                                    *g,
+                                    &json!({"type": "prewarm_done", "requestId": req_id, "ok": false}),
+                                    None,
+                                );
+                            }
+                            continue;
+                        }
+                        let bdir = msg
+                            .get("bundleDir")
+                            .and_then(Value::as_str)
+                            .map(PathBuf::from)
+                            .unwrap_or_default();
+                        let fault_mode = msg
+                            .get("faultMode")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let cflag = if let Ok(mut cm) = cancel_map.lock() {
+                            Arc::clone(
+                                cm.entry(req_id)
+                                    .or_insert_with(|| Arc::new(AtomicBool::new(false))),
+                            )
+                        } else {
+                            Arc::new(AtomicBool::new(false))
+                        };
+                        busy_count.fetch_add(1, Ordering::AcqRel);
+                        match job_tx.try_send(SubprocessJob::Prewarm {
+                            request_id: req_id,
+                            bundle_dir: bdir,
+                            fault_mode,
+                            cancel_flag: cflag,
+                        }) {
+                            Ok(()) => {}
+                            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                                busy_count.fetch_sub(1, Ordering::AcqRel);
+                                if let Ok(g) = send_mu.lock()
+                                    && *g >= 0
+                                {
+                                    let _ = send_seqpacket_frame(
+                                        *g,
+                                        &json!({"type": "prewarm_done", "requestId": req_id, "ok": false}),
+                                        None,
+                                    );
+                                }
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                busy_count.fetch_sub(1, Ordering::AcqRel);
+                                break;
+                            }
+                        }
+                    }
+                    "transcribe" => {
+                        let Some(pcm_fd) = attached_fd else {
+                            if let Ok(g) = send_mu.lock()
+                                && *g >= 0
+                            {
+                                let _ = send_seqpacket_frame(
+                                    *g,
+                                    &json!({
+                                        "type": "err",
+                                        "requestId": req_id,
+                                        "error": "缺少音频 memfd 描述符",
+                                    }),
+                                    None,
+                                );
+                            }
+                            continue;
+                        };
+                        let bdir = msg
+                            .get("bundleDir")
+                            .and_then(Value::as_str)
+                            .map(PathBuf::from)
+                            .unwrap_or_default();
+                        let pcm_bytes = msg.get("pcmBytes").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let skip_punc = msg.get("skipPunc").and_then(Value::as_bool).unwrap_or(false);
+                        let is_self_test = msg
+                            .get("isSelfTest")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let fault_mode = msg
+                            .get("faultMode")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let cflag = if let Ok(mut cm) = cancel_map.lock() {
+                            Arc::clone(
+                                cm.entry(req_id)
+                                    .or_insert_with(|| Arc::new(AtomicBool::new(false))),
+                            )
+                        } else {
+                            Arc::new(AtomicBool::new(false))
+                        };
+                        busy_count.fetch_add(1, Ordering::AcqRel);
+                        match job_tx.try_send(SubprocessJob::Transcribe {
+                            request_id: req_id,
+                            bundle_dir: bdir,
+                            pcm_fd,
+                            pcm_bytes,
+                            skip_punc,
+                            is_self_test,
+                            fault_mode,
+                            cancel_flag: cflag,
+                        }) {
+                            Ok(()) => {}
+                            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                                busy_count.fetch_sub(1, Ordering::AcqRel);
+                                if let Ok(g) = send_mu.lock()
+                                    && *g >= 0
+                                {
+                                    let _ = send_seqpacket_frame(
+                                        *g,
+                                        &json!({
+                                            "type": "err",
+                                            "requestId": req_id,
+                                            "error": "voice-worker 有界队列已满",
+                                        }),
+                                        None,
+                                    );
+                                }
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                busy_count.fetch_sub(1, Ordering::AcqRel);
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    drop(job_tx);
+    let _ = exec_handle.join();
+    if let Ok(mut g) = send_mu.lock()
+        && *g >= 0
+    {
+        unsafe {
+            libc::close(*g);
+        }
+        *g = -1;
+    }
+    exit_code
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KillReason {
+    CleanShutdown,
+    UserCancelGraceTimeout,
+    UserCancelSupersede,
+    VoiceTestTimeout,
+    DictationTimeout,
+    ProtocolBreak,
+}
+
+#[derive(Clone, Debug)]
+enum WorkerExecFailure {
+    Canceled,
+    Logical(String),
+}
+
+struct WorkerFlightState {
+    in_flight_ops: std::collections::HashMap<u64, u8>,
+    cancelling_reqs: std::collections::HashSet<u64>,
+    user_canceled_reqs: std::collections::HashSet<u64>,
+    telemetry: std::collections::VecDeque<(u64, Value)>,
+    completed: std::collections::HashMap<u64, Result<(String, Value), WorkerExecFailure>>,
+    peer_closed: bool,
+    reaped_and_accounted: bool,
+    protocol_error: Option<String>,
+    abnormal_outcome: Option<(String, String, bool)>,
+}
+
+impl WorkerFlightState {
+    fn add_op(&mut self, rid: u64, mask: u8) {
+        let entry = self.in_flight_ops.entry(rid).or_insert(0);
+        *entry |= mask;
+    }
+
+    fn clear_op(&mut self, rid: u64, mask: u8) {
+        if let Some(cur) = self.in_flight_ops.get_mut(&rid) {
+            *cur &= !mask;
+            if *cur == 0 {
+                self.in_flight_ops.remove(&rid);
+                self.cancelling_reqs.remove(&rid);
+            }
+        } else {
+            self.cancelling_reqs.remove(&rid);
+        }
+    }
+}
+
+struct WorkerConnection {
+    generation: u64,
+    pid: u32,
+    bundle_fingerprint: String,
+    sock_fd: c_int,
+    write_open: Mutex<bool>,
+    child_mu: Mutex<Option<std::process::Child>>,
+    exit_status: Mutex<Option<std::process::ExitStatus>>,
+    kill_reason: Mutex<Option<KillReason>>,
+    accounted: AtomicBool,
+    state_mu: Mutex<WorkerFlightState>,
+    state_cv: std::sync::Condvar,
+}
+
+impl WorkerConnection {
+    fn spawn(
+        generation: u64,
+        bundle_fingerprint: String,
+        idle_timeout_ms: i32,
+        init_fault_mode: Option<String>,
+        circuit_mu: Arc<Mutex<CircuitBreakerState>>,
+        conn_slot: Arc<Mutex<Option<Arc<WorkerConnection>>>>,
+    ) -> Result<Arc<Self>, String> {
+        use std::os::unix::process::CommandExt;
+
+        static SPAWN_INHERIT_FD_LOCK: Mutex<()> = Mutex::new(());
+        let _spawn_guard = SPAWN_INHERIT_FD_LOCK
+            .lock()
+            .map_err(|_| "voice-worker 进程派生锁异常".to_string())?;
+
+        let mut fds = [-1i32; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "创建 voice-worker socketpair 失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let parent_fd = fds[0];
+        let child_fd = fds[1];
+        configure_seqpacket_socket(parent_fd);
+        configure_seqpacket_socket(child_fd);
+
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe {
+                    libc::close(parent_fd);
+                    libc::close(child_fd);
+                }
+                return Err(format!("无法解析当前可执行文件路径: {e}"));
+            }
+        };
+
+        let mut cmd = Command::new(&exe);
+        let is_test_harness_bin = cfg!(test)
+            && exe
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("keyboard_buddy_core-"));
+        if is_test_harness_bin {
+            cmd.args([
+                "--exact",
+                "native_tests::__kb_voice_worker_entry_shim",
+                "--nocapture",
+                "--test-threads=1",
+            ]);
+        } else {
+            cmd.args(["--voice-worker", "--worker-fd", &child_fd.to_string()]);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+
+        // B05.2: Async-signal-safe `pre_exec` strictly closes every `fd >= 3` except `child_fd`
+        // via `SYS_close_range` immediately after `fork()` and clears `FD_CLOEXEC` only on `child_fd`!
+        unsafe {
+            cmd.pre_exec(move || {
+                close_fds_except_async_signal_safe(child_fd);
+                let flags = libc::fcntl(child_fd, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(child_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let child = match cmd.spawn() {
+            Ok(c) => {
+                unsafe {
+                    libc::close(child_fd);
+                }
+                if idle_timeout_ms != VOICE_WORKER_IDLE_TIMEOUT_MS
+                    || init_fault_mode.as_deref() == Some("idle_crash_nonzero")
+                {
+                    let _ = send_seqpacket_frame(
+                        parent_fd,
+                        &json!({
+                            "cmd": "init",
+                            "idleTimeoutMs": idle_timeout_ms,
+                            "faultMode": init_fault_mode,
+                        }),
+                        None,
+                    );
+                }
+                c
+            }
+            Err(e) => {
+                unsafe {
+                    libc::close(parent_fd);
+                    libc::close(child_fd);
+                }
+                return Err(format!("拉起 --voice-worker 子进程失败: {e}"));
+            }
+        };
+
+        let pid = child.id();
+        let conn = Arc::new(Self {
+            generation,
+            pid,
+            bundle_fingerprint,
+            sock_fd: parent_fd,
+            write_open: Mutex::new(true),
+            child_mu: Mutex::new(Some(child)),
+            exit_status: Mutex::new(None),
+            kill_reason: Mutex::new(None),
+            accounted: AtomicBool::new(false),
+            state_mu: Mutex::new(WorkerFlightState {
+                in_flight_ops: std::collections::HashMap::new(),
+                cancelling_reqs: std::collections::HashSet::new(),
+                user_canceled_reqs: std::collections::HashSet::new(),
+                telemetry: std::collections::VecDeque::new(),
+                completed: std::collections::HashMap::new(),
+                peer_closed: false,
+                reaped_and_accounted: false,
+                protocol_error: None,
+                abnormal_outcome: None,
+            }),
+            state_cv: std::sync::Condvar::new(),
+        });
+
+        let rx_conn = Arc::clone(&conn);
+        std::thread::spawn(move || {
+            let mut saw_proto_break = false;
+            loop {
+                match recv_seqpacket_frame(rx_conn.sock_fd) {
+                    RecvFrameOutcome::Eof => {
+                        break;
+                    }
+                    RecvFrameOutcome::ProtocolError(pe) => {
+                        saw_proto_break = true;
+                        if let Ok(mut st) = rx_conn.state_mu.lock() {
+                            st.protocol_error = Some(pe);
+                        }
+                        break;
+                    }
+                    RecvFrameOutcome::Message(msg, _fd) => {
+                        let mtype = msg.get("type").and_then(Value::as_str).unwrap_or("");
+                        let rid = msg.get("requestId").and_then(Value::as_u64).unwrap_or(0);
+                        if let Ok(mut st) = rx_conn.state_mu.lock() {
+                            match mtype {
+                                "prewarm_done" => {
+                                    st.clear_op(rid, OP_MASK_PREWARM);
+                                    rx_conn.state_cv.notify_all();
+                                }
+                                "telemetry" => {
+                                    if let Some(p) = msg.get("pipeline").cloned() {
+                                        st.telemetry.push_back((rid, p));
+                                        rx_conn.state_cv.notify_all();
+                                    }
+                                }
+                                "ok" => {
+                                    let txt = msg
+                                        .get("text")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let pipe = msg.get("pipeline").cloned().unwrap_or(Value::Null);
+                                    st.clear_op(rid, OP_MASK_PREWARM | OP_MASK_TRANSCRIBE);
+                                    st.completed.insert(rid, Ok((txt, pipe)));
+                                    rx_conn.state_cv.notify_all();
+                                }
+                                "err" => {
+                                    let err = msg
+                                        .get("error")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("本地离线语音识别失败")
+                                        .to_string();
+                                    st.clear_op(rid, OP_MASK_PREWARM | OP_MASK_TRANSCRIBE);
+                                    st.completed
+                                        .insert(rid, Err(WorkerExecFailure::Logical(err)));
+                                    rx_conn.state_cv.notify_all();
+                                }
+                                "canceled" => {
+                                    let op = msg
+                                        .get("op")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("all");
+                                    match op {
+                                        "prewarm" => st.clear_op(rid, OP_MASK_PREWARM),
+                                        "transcribe" => {
+                                            st.clear_op(rid, OP_MASK_TRANSCRIBE);
+                                            st.completed
+                                                .entry(rid)
+                                                .or_insert(Err(WorkerExecFailure::Canceled));
+                                        }
+                                        _ => {
+                                            let had_tx = st
+                                                .in_flight_ops
+                                                .get(&rid)
+                                                .copied()
+                                                .unwrap_or(0)
+                                                & OP_MASK_TRANSCRIBE
+                                                != 0;
+                                            st.clear_op(rid, OP_MASK_PREWARM | OP_MASK_TRANSCRIBE);
+                                            if had_tx {
+                                                st.completed
+                                                    .entry(rid)
+                                                    .or_insert(Err(WorkerExecFailure::Canceled));
+                                            }
+                                        }
+                                    }
+                                    rx_conn.state_cv.notify_all();
+                                }
+                                other => {
+                                    saw_proto_break = true;
+                                    st.protocol_error =
+                                        Some(format!("未知 voice-worker 消息类型: {other}"));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Ok(mut w) = rx_conn.write_open.lock() {
+                *w = false;
+            }
+            if saw_proto_break {
+                rx_conn.set_kill_reason_if_unset(KillReason::ProtocolBreak);
+                rx_conn.kill_child_now();
+            }
+
+            // B04: Always deterministically reap Child (`waitpid`) within <= 300ms (escalating to SIGKILL + wait if stuck),
+            // leaving 0 zombie processes even if no voice method is ever called again!
+            let status = rx_conn.reap_with_deadline(Duration::from_millis(300));
+
+            // Detach this generation from active supervisor slot before publishing final state.
+            if let Ok(mut slot) = conn_slot.lock()
+                && slot.as_ref().is_some_and(|c| c.generation == rx_conn.generation)
+            {
+                *slot = None;
+            }
+
+            // B03: Unified atomic once-per-generation circuit-breaker accounting across Prewarm, Transcribe, voice_test, and Idle!
+            rx_conn.account_exit_once(status, &circuit_mu);
+
+            unsafe {
+                libc::close(rx_conn.sock_fd);
+            }
+            if let Ok(mut st) = rx_conn.state_mu.lock() {
+                st.cancelling_reqs.clear();
+                st.peer_closed = true;
+                st.reaped_and_accounted = true;
+                rx_conn.state_cv.notify_all();
+            }
+        });
+
+        Ok(conn)
+    }
+
+    fn set_kill_reason_if_unset(&self, reason: KillReason) {
+        if let Ok(mut kr) = self.kill_reason.lock()
+            && kr.is_none()
+        {
+            *kr = Some(reason);
+        }
+    }
+
+    fn account_exit_once(
+        &self,
+        status: Option<std::process::ExitStatus>,
+        circuit_mu: &Mutex<CircuitBreakerState>,
+    ) {
+        use std::os::unix::process::ExitStatusExt;
+
+        if self.accounted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let kr = self.kill_reason.lock().ok().and_then(|g| *g);
+        let (had_uncanceled_work, proto_err) = if let Ok(st) = self.state_mu.lock() {
+            let uncanceled = st
+                .in_flight_ops
+                .keys()
+                .any(|rid| !st.user_canceled_reqs.contains(rid));
+            (uncanceled, st.protocol_error.clone())
+        } else {
+            (false, None)
+        };
+
+        let abnormal_detail: Option<String> = match kr {
+            Some(KillReason::UserCancelGraceTimeout | KillReason::UserCancelSupersede) => None,
+            Some(KillReason::CleanShutdown) => {
+                // B03: Even when tagged `CleanShutdown`, ONLY exempt genuine clean `exit(0)` (`status.success()`)!
+                // Any crash signal, non-zero exit code, protocol break, or uncanceled in-flight drop MUST count!
+                if proto_err.is_some() {
+                    Some(describe_exit_status(status, proto_err.as_deref()))
+                } else if status.and_then(|s| s.signal()).is_some() {
+                    Some(describe_exit_status(status, None))
+                } else if !status.is_some_and(|s| s.success()) {
+                    Some(describe_exit_status(status, None))
+                } else if had_uncanceled_work {
+                    Some("在途推理或预热未完成时子进程提前关闭通道".to_string())
+                } else {
+                    None
+                }
+            }
+            Some(KillReason::VoiceTestTimeout) => {
+                Some("voice_test 超时无响应被强制回收".to_string())
+            }
+            Some(KillReason::DictationTimeout) => {
+                Some("离线语音推理超时卡死被强制回收".to_string())
+            }
+            Some(KillReason::ProtocolBreak) => Some(describe_exit_status(
+                status,
+                proto_err.as_deref().or(Some("IPC 帧格式非法")),
+            )),
+            None => {
+                if proto_err.is_some() {
+                    Some(describe_exit_status(status, proto_err.as_deref()))
+                } else if status.and_then(|s| s.signal()).is_some() {
+                    Some(describe_exit_status(status, None))
+                } else if !status.is_some_and(|s| s.success()) {
+                    Some(describe_exit_status(status, None))
+                } else if had_uncanceled_work {
+                    Some("在途推理或预热未完成时子进程提前关闭通道".to_string())
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(detail) = abnormal_detail {
+            let outcome = circuit_mu
+                .lock()
+                .map(|mut cb| cb.record_abnormal_exit(&self.bundle_fingerprint, &detail))
+                .unwrap_or_else(|_| (VOICE_WORKER_CRASH_CODE.to_string(), detail, false));
+            if let Ok(mut st) = self.state_mu.lock() {
+                st.abnormal_outcome = Some(outcome);
+            }
+        }
+    }
+
+    fn send_command(&self, val: &Value, attach_fd: Option<c_int>) -> Result<(), String> {
+        let g = self
+            .write_open
+            .lock()
+            .map_err(|_| "voice-worker 写锁异常".to_string())?;
+        if !*g {
+            return Err("voice-worker IPC 已断开".to_string());
+        }
+        send_seqpacket_frame(self.sock_fd, val, attach_fd)
+    }
+
+    fn is_child_running(&self) -> bool {
+        if let Ok(es) = self.exit_status.lock()
+            && es.is_some()
+        {
+            return false;
+        }
+        if let Ok(mut cm) = self.child_mu.lock()
+            && let Some(ref mut child) = *cm
+        {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if let Ok(mut es) = self.exit_status.lock() {
+                        *es = Some(status);
+                    }
+                    let _ = cm.take();
+                    return false;
+                }
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// B02.1: A connection with ANY unacknowledged `cancelling` request is STRICTLY non-reusable!
+    fn is_reusable_for(&self, bundle_fp: &str) -> bool {
+        if self.bundle_fingerprint != bundle_fp {
+            return false;
+        }
+        if self.kill_reason.lock().ok().is_some_and(|kr| kr.is_some()) {
+            return false;
+        }
+        if let Ok(st) = self.state_mu.lock() {
+            if st.peer_closed || st.reaped_and_accounted || !st.cancelling_reqs.is_empty() {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        self.is_child_running()
+    }
+
+    fn is_cancelling(&self) -> bool {
+        self.state_mu
+            .lock()
+            .map(|st| !st.peer_closed && !st.cancelling_reqs.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn kill_child_now(&self) {
+        if let Ok(mut cm) = self.child_mu.lock()
+            && let Some(ref mut child) = *cm
+        {
+            let _ = child.kill();
+        }
+    }
+
+    fn reap_with_deadline(&self, grace: Duration) -> Option<std::process::ExitStatus> {
+        if let Ok(es) = self.exit_status.lock()
+            && es.is_some()
+        {
+            return *es;
+        }
+        let deadline = Instant::now() + grace;
+        loop {
+            if let Ok(es) = self.exit_status.lock()
+                && es.is_some()
+            {
+                return *es;
+            }
+            let mut still_has_child = false;
+            if let Ok(mut cm) = self.child_mu.lock()
+                && let Some(ref mut child) = *cm
+            {
+                still_has_child = true;
+                if let Ok(Some(status)) = child.try_wait() {
+                    if let Ok(mut es) = self.exit_status.lock() {
+                        *es = Some(status);
+                    }
+                    let _ = cm.take();
+                    return Some(status);
+                }
+            }
+            if !still_has_child {
+                return self.exit_status.lock().ok().and_then(|g| *g);
+            }
+            if Instant::now() >= deadline {
+                let taken = self.child_mu.lock().ok().and_then(|mut cm| cm.take());
+                if let Some(mut child) = taken {
+                    let _ = child.kill();
+                    if let Ok(status) = child.wait() {
+                        if let Ok(mut es) = self.exit_status.lock() {
+                            *es = Some(status);
+                        }
+                        return Some(status);
+                    }
+                }
+                return self.exit_status.lock().ok().and_then(|g| *g);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn shutdown_socket_wake(&self) {
+        if let Ok(mut w) = self.write_open.lock()
+            && *w
+        {
+            *w = false;
+            unsafe {
+                let _ = libc::shutdown(self.sock_fd, libc::SHUT_RDWR);
+            }
+        }
+    }
+
+    fn wait_until_accounted(&self, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        if let Ok(mut st) = self.state_mu.lock() {
+            while !st.reaped_and_accounted {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let Ok((next_st, _)) = self.state_cv.wait_timeout(st, deadline - now) else {
+                    break;
+                };
+                st = next_st;
+            }
+        }
+    }
+
+    fn force_sigkill_and_reap(&self, reason: KillReason) {
+        self.set_kill_reason_if_unset(reason);
+        self.shutdown_socket_wake();
+        let taken = self.child_mu.lock().ok().and_then(|mut cm| cm.take());
+        if let Some(mut child) = taken {
+            let _ = child.kill();
+            if let Ok(status) = child.wait()
+                && let Ok(mut es) = self.exit_status.lock()
+            {
+                *es = Some(status);
+            }
+        }
+        if let Ok(mut st) = self.state_mu.lock() {
+            st.peer_closed = true;
+            self.state_cv.notify_all();
+        }
+        self.wait_until_accounted(Duration::from_millis(300));
+    }
+
+    fn graceful_shutdown(&self) {
+        // B03: Check `try_wait()` via `is_child_running()` FIRST — if the child has ALREADY exited
+        // (e.g. crash signal or non-zero exit code), NEVER stamp `CleanShutdown`; let `account_exit_once`
+        // account its true `ExitStatus`!
+        if self.is_child_running() {
+            self.set_kill_reason_if_unset(KillReason::CleanShutdown);
+            let _ = self.send_command(&json!({"cmd": "shutdown"}), None);
+        }
+        self.shutdown_socket_wake();
+        let _ = self.reap_with_deadline(Duration::from_millis(300));
+        self.wait_until_accounted(Duration::from_millis(300));
+    }
+}
+
+struct CircuitBreakerState {
+    bundle_fingerprint: String,
+    crash_times: std::collections::VecDeque<Instant>,
+    tripped_fingerprint: Option<String>,
+}
+
+impl CircuitBreakerState {
+    fn new() -> Self {
+        Self {
+            bundle_fingerprint: String::new(),
+            crash_times: std::collections::VecDeque::new(),
+            tripped_fingerprint: None,
+        }
+    }
+
+    fn sync_bundle(&mut self, fp: &str) {
+        if self.bundle_fingerprint != fp {
+            self.bundle_fingerprint = fp.to_string();
+            self.crash_times.clear();
+            if self.tripped_fingerprint.as_deref() != Some(fp) {
+                self.tripped_fingerprint = None;
+            }
+        }
+    }
+
+    fn check(&mut self, fp: &str) -> Result<(), (String, String)> {
+        self.sync_bundle(fp);
+        if self.tripped_fingerprint.as_deref() == Some(fp) {
+            return Err((
+                VOICE_CIRCUIT_OPEN_CODE.to_string(),
+                format!(
+                    "[{VOICE_CIRCUIT_OPEN_CODE}] 离线语音子进程在 60 秒内连续异常退出 2 次，当前离线语音资产版本已触发安全熔断；请重新下载或更新离线语音包后再试"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_success(&mut self, fp: &str) {
+        self.sync_bundle(fp);
+        self.crash_times.clear();
+    }
+
+    fn record_abnormal_exit(&mut self, fp: &str, detail: &str) -> (String, String, bool) {
+        self.sync_bundle(fp);
+        let now = Instant::now();
+        let win = Duration::from_secs(VOICE_CIRCUIT_WINDOW_SECS);
+        while let Some(&front) = self.crash_times.front() {
+            if now.saturating_duration_since(front) > win {
+                self.crash_times.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.crash_times.push_back(now);
+        if self.crash_times.len() >= VOICE_CIRCUIT_MAX_CRASHES {
+            self.tripped_fingerprint = Some(fp.to_string());
+            (
+                VOICE_CIRCUIT_OPEN_CODE.to_string(),
+                format!(
+                    "[{VOICE_CIRCUIT_OPEN_CODE}] 离线语音子进程在 60 秒内连续异常退出 {} 次（{}），已触发当前资产版本安全熔断",
+                    self.crash_times.len(),
+                    detail
+                ),
+                true,
+            )
+        } else {
+            (
+                VOICE_WORKER_CRASH_CODE.to_string(),
+                format!(
+                    "[{VOICE_WORKER_CRASH_CODE}] 本地离线语音子进程异常退出（{}），已自动隔离故障",
+                    detail
+                ),
+                false,
+            )
+        }
+    }
+}
+
+fn describe_exit_status(
+    status_opt: Option<std::process::ExitStatus>,
+    proto_err: Option<&str>,
+) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(pe) = proto_err {
+        return format!("IPC 协议断裂: {pe}");
+    }
+    match status_opt {
+        Some(st) => {
+            if let Some(sig) = st.signal() {
+                format!("signal={sig}")
+            } else if let Some(code) = st.code() {
+                format!("exit_code={code}")
+            } else {
+                "进程未知终止".to_string()
+            }
+        }
+        None => "IPC 通道意外断开".to_string(),
+    }
+}
+
+struct PendingSlotGuard<'a> {
+    counter: &'a std::sync::atomic::AtomicUsize,
+}
+
+impl<'a> Drop for PendingSlotGuard<'a> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct SerialOpGuard<'a> {
+    lock: &'a (Mutex<bool>, std::sync::Condvar),
+}
+
+impl<'a> Drop for SerialOpGuard<'a> {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.lock.0.lock() {
+            *busy = false;
+            self.lock.1.notify_all();
+        }
+    }
+}
+
+struct VoiceWorkerSupervisor {
+    serial_lock: (Mutex<bool>, std::sync::Condvar),
+    queued_or_active_reqs: std::sync::atomic::AtomicUsize,
+    active_voice_tests: std::sync::atomic::AtomicUsize,
+    conn_mu: Arc<Mutex<Option<Arc<WorkerConnection>>>>,
+    circuit_mu: Arc<Mutex<CircuitBreakerState>>,
+    cancel_monitor_spawns: AtomicU64,
+    next_generation: AtomicU64,
+    spawn_count: AtomicU64,
+    prewarm_count: AtomicU64,
+    idle_timeout_ms: std::sync::atomic::AtomicI32,
+    voice_test_timeout_ms: AtomicU64,
+    dictation_timeout_ms: AtomicU64,
+    #[cfg(test)]
+    fault_injection: Mutex<Option<String>>,
+}
+
+impl VoiceWorkerSupervisor {
+    fn new() -> Self {
+        Self {
+            serial_lock: (Mutex::new(false), std::sync::Condvar::new()),
+            queued_or_active_reqs: std::sync::atomic::AtomicUsize::new(0),
+            active_voice_tests: std::sync::atomic::AtomicUsize::new(0),
+            conn_mu: Arc::new(Mutex::new(None)),
+            circuit_mu: Arc::new(Mutex::new(CircuitBreakerState::new())),
+            cancel_monitor_spawns: AtomicU64::new(0),
+            next_generation: AtomicU64::new(1),
+            spawn_count: AtomicU64::new(0),
+            prewarm_count: AtomicU64::new(0),
+            idle_timeout_ms: std::sync::atomic::AtomicI32::new(VOICE_WORKER_IDLE_TIMEOUT_MS),
+            voice_test_timeout_ms: AtomicU64::new(VOICE_TEST_DEFAULT_TIMEOUT_MS),
+            dictation_timeout_ms: AtomicU64::new(VOICE_DICTATION_DEFAULT_TIMEOUT_MS),
+            #[cfg(test)]
+            fault_injection: Mutex::new(None),
+        }
+    }
+
+    fn try_acquire_serial_op(&self) -> Option<SerialOpGuard<'_>> {
+        let mut busy = self.serial_lock.0.lock().ok()?;
+        if *busy {
+            return None;
+        }
+        *busy = true;
+        Some(SerialOpGuard {
+            lock: &self.serial_lock,
+        })
+    }
+
+    /// B01: Bounded deadline-aware wait for the serial worker lock.
+    /// If an in-flight dictation/prewarm wedges `OrtRun` past our `hard_deadline`,
+    /// deterministically SIGKILL + `waitpid`-reap the wedged worker and account its abnormal timeout
+    /// instead of waiting forever on `op_mu.lock()`!
+    fn acquire_serial_op_until(
+        &self,
+        hard_deadline: Instant,
+        is_self_test: bool,
+        cancel_flag: Option<&AtomicBool>,
+        bundle_dir: &Path,
+    ) -> Result<SerialOpGuard<'_>, (Option<String>, String, bool)> {
+        let mut busy = self
+            .serial_lock
+            .0
+            .lock()
+            .map_err(|_| (None, "离线语音串行调度锁异常".to_string(), false))?;
+        while *busy {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return Err((
+                    None,
+                    crate::offline_voice::OFFLINE_CANCELED_ERR.to_string(),
+                    false,
+                ));
+            }
+            let now = Instant::now();
+            if now >= hard_deadline {
+                drop(busy);
+                let wedged = self.conn_mu.lock().ok().and_then(|mut g| g.take());
+                if let Some(conn) = wedged {
+                    conn.force_sigkill_and_reap(if is_self_test {
+                        KillReason::VoiceTestTimeout
+                    } else {
+                        KillReason::DictationTimeout
+                    });
+                }
+                let open = self.is_circuit_open(bundle_dir);
+                let code = if is_self_test {
+                    VOICE_TEST_TIMEOUT_CODE
+                } else {
+                    VOICE_WORKER_TIMEOUT_CODE
+                };
+                return Err((
+                    Some(code.to_string()),
+                    format!(
+                        "[{code}] 等待前序离线语音操作超时，已强制终止并回收卡死的 --voice-worker 子进程"
+                    ),
+                    open,
+                ));
+            }
+            let slice = hard_deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(50));
+            let Ok((next_busy, _)) = self.serial_lock.1.wait_timeout(busy, slice) else {
+                return Err((None, "离线语音串行条件变量异常".to_string(), false));
+            };
+            busy = next_busy;
+        }
+        *busy = true;
+        Ok(SerialOpGuard {
+            lock: &self.serial_lock,
+        })
+    }
+
+    fn try_acquire_bounded_request_slot(&self) -> Result<PendingSlotGuard<'_>, (Option<String>, String, bool)> {
+        // B02.2: Max 1 active request + at most 1 waiting request (e.g. rapid cancel-and-repress superseding old);
+        // any unbounded pile-up is rejected fail-fast!
+        loop {
+            let cur = self.queued_or_active_reqs.load(Ordering::Acquire);
+            if cur >= 2 {
+                return Err((None, "离线语音工作流请求队列已满，请稍后重试".to_string(), false));
+            }
+            if self
+                .queued_or_active_reqs
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(PendingSlotGuard {
+                    counter: &self.queued_or_active_reqs,
+                });
+            }
+        }
+    }
+
+    fn check_circuit_for_bundle(&self, bundle_dir: &Path) -> Result<String, (String, String)> {
+        let fp = compute_offline_bundle_fingerprint(bundle_dir);
+        let mut cb = self
+            .circuit_mu
+            .lock()
+            .map_err(|_| (VOICE_WORKER_CRASH_CODE.to_string(), "熔断器锁异常".to_string()))?;
+        cb.check(&fp)?;
+        Ok(fp)
+    }
+
+    fn is_circuit_open(&self, bundle_dir: &Path) -> bool {
+        self.check_circuit_for_bundle(bundle_dir).is_err()
+    }
+
+    fn detach_if_generation(&self, gen_id: u64) {
+        if let Ok(mut g) = self.conn_mu.lock()
+            && g.as_ref().is_some_and(|cur| cur.generation == gen_id)
+        {
+            *g = None;
+        }
+    }
+
+    fn ensure_worker(&self, bundle_fp: &str) -> Result<Arc<WorkerConnection>, (String, String)> {
+        {
+            let mut cb = self
+                .circuit_mu
+                .lock()
+                .map_err(|_| (VOICE_WORKER_CRASH_CODE.to_string(), "熔断器锁异常".to_string()))?;
+            cb.check(bundle_fp)?;
+        }
+
+        let mut stale: Option<(Arc<WorkerConnection>, bool)> = None;
+        if let Ok(mut g) = self.conn_mu.lock() {
+            if let Some(existing) = g.as_ref() {
+                if existing.is_reusable_for(bundle_fp) {
+                    return Ok(Arc::clone(existing));
+                }
+                let was_cancelling = existing.is_cancelling();
+                if let Some(old) = g.take() {
+                    stale = Some((old, was_cancelling));
+                }
+            }
+        }
+
+        // B02.1: If the previous worker generation is STILL `cancelling` (unacknowledged cancel),
+        // deterministically SIGKILL + waitpid-reap it BEFORE spawning the new generation!
+        if let Some((old, was_cancelling)) = stale {
+            if was_cancelling {
+                old.force_sigkill_and_reap(KillReason::UserCancelSupersede);
+            } else {
+                old.graceful_shutdown();
+            }
+        }
+
+        // Re-check circuit breaker in case the previous worker died abnormally right before replacement!
+        {
+            let mut cb = self
+                .circuit_mu
+                .lock()
+                .map_err(|_| (VOICE_WORKER_CRASH_CODE.to_string(), "熔断器锁异常".to_string()))?;
+            cb.check(bundle_fp)?;
+        }
+
+        let gen_id = self.next_generation.fetch_add(1, Ordering::AcqRel);
+        let idle_ms = self.idle_timeout_ms.load(Ordering::Acquire);
+        #[cfg(test)]
+        let init_fault = self.fault_injection.lock().ok().and_then(|g| g.clone());
+        #[cfg(not(test))]
+        let init_fault: Option<String> = None;
+
+        let conn = WorkerConnection::spawn(
+            gen_id,
+            bundle_fp.to_string(),
+            idle_ms,
+            init_fault,
+            Arc::clone(&self.circuit_mu),
+            Arc::clone(&self.conn_mu),
+        )
+        .map_err(|e| (VOICE_WORKER_CRASH_CODE.to_string(), e))?;
+        self.spawn_count.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut g) = self.conn_mu.lock() {
+            *g = Some(Arc::clone(&conn));
+        }
+        Ok(conn)
+    }
+
+    fn request_prewarm(&self, request_id: u64, bundle_dir: &Path, cancel_flag: &AtomicBool) {
+        if cancel_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(_serial) = self.try_acquire_serial_op() else {
+            return;
+        };
+        if cancel_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(fp) = self.check_circuit_for_bundle(bundle_dir) else {
+            return;
+        };
+
+        // B02: Retry loop atomically re-verifies `!peer_closed && cancelling_reqs.is_empty()` inside `conn.state_mu`
+        // when registering `OP_MASK_PREWARM`; if a cancel intervened between `ensure_worker` and `state_mu.lock()`,
+        // force-kill & supersede the old generation immediately!
+        let mut attempts = 0usize;
+        let conn = loop {
+            attempts += 1;
+            if attempts > 4 {
+                return;
+            }
+            let Ok(candidate) = self.ensure_worker(&fp) else {
+                return;
+            };
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
+            let (registered, supersede_due_to_cancel) = {
+                let Ok(mut st) = candidate.state_mu.lock() else {
+                    return;
+                };
+                if st.user_canceled_reqs.contains(&request_id)
+                    || cancel_flag.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                if st.peer_closed || st.reaped_and_accounted || !st.cancelling_reqs.is_empty() {
+                    (false, !st.cancelling_reqs.is_empty())
+                } else {
+                    st.add_op(request_id, OP_MASK_PREWARM);
+                    (true, false)
+                }
+            };
+            if registered {
+                break candidate;
+            }
+            self.detach_if_generation(candidate.generation);
+            if supersede_due_to_cancel {
+                candidate.force_sigkill_and_reap(KillReason::UserCancelSupersede);
+            } else {
+                candidate.graceful_shutdown();
+            }
+        };
+
+        #[cfg(test)]
+        let fault_mode = self.fault_injection.lock().ok().and_then(|g| g.clone());
+        #[cfg(not(test))]
+        let fault_mode: Option<String> = None;
+
+        if conn
+            .send_command(
+                &json!({
+                    "cmd": "prewarm",
+                    "requestId": request_id,
+                    "bundleDir": bundle_dir.to_string_lossy(),
+                    "faultMode": fault_mode,
+                }),
+                None,
+            )
+            .is_ok()
+        {
+            self.prewarm_count.fetch_add(1, Ordering::AcqRel);
+        } else {
+            if let Ok(mut st) = conn.state_mu.lock() {
+                st.clear_op(request_id, OP_MASK_PREWARM);
+            }
+            self.detach_if_generation(conn.generation);
+            conn.shutdown_socket_wake();
+            conn.wait_until_accounted(Duration::from_millis(300));
+        }
+    }
+
+    fn cancel_request_async(self: &Arc<Self>, request_id: u64) {
+        let conn_opt = self.conn_mu.lock().ok().and_then(|g| g.clone());
+        let Some(conn) = conn_opt else {
+            return;
+        };
+        let target_gen = conn.generation;
+        // B02: Idempotent cancel — ONLY when `cancelling_reqs.insert(request_id)` returns `true`
+        // (first transition into cancelling) do we spawn 1 monitor thread; repeated `cancel` calls
+        // for an already-canceled request return immediately with 0 extra monitor threads!
+        let (first_cancel_send, spawn_single_watcher) = if let Ok(mut st) = conn.state_mu.lock() {
+            let newly_marked = st.user_canceled_reqs.insert(request_id);
+            let still_in_flight = st.in_flight_ops.contains_key(&request_id) && !st.peer_closed;
+            let newly_watching = if still_in_flight {
+                st.cancelling_reqs.insert(request_id)
+            } else {
+                false
+            };
+            if newly_marked || newly_watching {
+                conn.state_cv.notify_all();
+            }
+            (newly_marked || newly_watching, newly_watching)
+        } else {
+            (false, false)
+        };
+
+        if !first_cancel_send && !spawn_single_watcher {
+            return;
+        }
+
+        let send_ok = conn
+            .send_command(
+                &json!({
+                    "cmd": "cancel",
+                    "requestId": request_id,
+                }),
+                None,
+            )
+            .is_ok();
+        if !spawn_single_watcher {
+            return;
+        }
+        if !send_ok {
+            self.detach_if_generation(target_gen);
+            conn.force_sigkill_and_reap(KillReason::UserCancelGraceTimeout);
+            return;
+        }
+
+        self.cancel_monitor_spawns.fetch_add(1, Ordering::AcqRel);
+        let sup = Arc::clone(self);
+        std::thread::spawn(move || {
+            let grace = Duration::from_millis(VOICE_CANCEL_GRACE_MS);
+            let deadline = Instant::now() + grace;
+            let mut timed_out = false;
+            if let Ok(mut st) = conn.state_mu.lock() {
+                loop {
+                    // B02.1: Strictly check THIS generation's exact `in_flight_ops` for `request_id`!
+                    let drained = st.reaped_and_accounted
+                        || st.peer_closed
+                        || !st.in_flight_ops.contains_key(&request_id);
+                    if drained {
+                        st.cancelling_reqs.remove(&request_id);
+                        break;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        timed_out = true;
+                        break;
+                    }
+                    let Ok((next_st, _)) = conn.state_cv.wait_timeout(st, deadline - now) else {
+                        return;
+                    };
+                    st = next_st;
+                }
+            }
+            if timed_out {
+                sup.detach_if_generation(target_gen);
+                conn.force_sigkill_and_reap(KillReason::UserCancelGraceTimeout);
+            }
+        });
+    }
+
+    fn transcribe_with_deadline(
+        &self,
+        request_id: u64,
+        bundle_dir: &Path,
+        samples: &[i16],
+        skip_punc: bool,
+        is_self_test: bool,
+        cancel_flag: Option<&AtomicBool>,
+        hard_deadline: Option<Instant>,
+        on_telemetry: &mut dyn FnMut(Value),
+    ) -> Result<(String, Value), (Option<String>, String, bool)> {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err((
+                None,
+                crate::offline_voice::OFFLINE_CANCELED_ERR.to_string(),
+                false,
+            ));
+        }
+
+        let effective_deadline = hard_deadline.unwrap_or_else(|| {
+            let ms = if is_self_test {
+                self.voice_test_timeout_ms.load(Ordering::Acquire)
+            } else {
+                self.dictation_timeout_ms.load(Ordering::Acquire)
+            };
+            Instant::now() + Duration::from_millis(ms)
+        });
+        let timeout_code = if is_self_test {
+            VOICE_TEST_TIMEOUT_CODE
+        } else {
+            VOICE_WORKER_TIMEOUT_CODE
+        };
+
+        let _pending_slot = self.try_acquire_bounded_request_slot()?;
+        let _serial = self.acquire_serial_op_until(
+            effective_deadline,
+            is_self_test,
+            cancel_flag,
+            bundle_dir,
+        )?;
+
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err((
+                None,
+                crate::offline_voice::OFFLINE_CANCELED_ERR.to_string(),
+                false,
+            ));
+        }
+        if Instant::now() >= effective_deadline {
+            return Err((
+                Some(timeout_code.to_string()),
+                format!("[{timeout_code}] 本地离线语音操作在调度前已超时"),
+                self.is_circuit_open(bundle_dir),
+            ));
+        }
+
+        let bundle_fp = self
+            .check_circuit_for_bundle(bundle_dir)
+            .map_err(|(code, msg)| (Some(code), msg, true))?;
+
+        let (memfd, pcm_bytes) =
+            create_pcm16_memfd(samples).map_err(|e| (None, e, false))?;
+
+        #[cfg(test)]
+        let fault_mode = self.fault_injection.lock().ok().and_then(|g| g.clone());
+        #[cfg(not(test))]
+        let fault_mode: Option<String> = None;
+
+        // B02: Atomically re-verify `!st.peer_closed && st.cancelling_reqs.is_empty()` inside `conn.state_mu`
+        // when registering `OP_MASK_TRANSCRIBE`; if a concurrent cancel raced into `cancelling_reqs`,
+        // immediately force-kill & supersede the old generation and spawn a fresh generation!
+        let mut conn_attempts = 0usize;
+        let conn = loop {
+            conn_attempts += 1;
+            if conn_attempts > 4 {
+                return Err((
+                    Some(VOICE_WORKER_CRASH_CODE.to_string()),
+                    "离线语音子进程连接切换超出上限".to_string(),
+                    self.is_circuit_open(bundle_dir),
+                ));
+            }
+            let candidate = self.ensure_worker(&bundle_fp).map_err(|(code, msg)| {
+                let open = code == VOICE_CIRCUIT_OPEN_CODE;
+                (Some(code), msg, open)
+            })?;
+            let (registered, supersede_due_to_cancel) = {
+                let mut st = candidate
+                    .state_mu
+                    .lock()
+                    .map_err(|_| (None, "voice-worker 状态锁异常".to_string(), false))?;
+                if st.user_canceled_reqs.contains(&request_id)
+                    || cancel_flag.is_some_and(|f| f.load(Ordering::Acquire))
+                {
+                    return Err((
+                        None,
+                        crate::offline_voice::OFFLINE_CANCELED_ERR.to_string(),
+                        false,
+                    ));
+                }
+                if st.peer_closed || st.reaped_and_accounted || !st.cancelling_reqs.is_empty() {
+                    (false, !st.cancelling_reqs.is_empty())
+                } else {
+                    st.add_op(request_id, OP_MASK_TRANSCRIBE);
+                    st.telemetry.retain(|(rid, _)| *rid != request_id);
+                    st.completed.remove(&request_id);
+                    (true, false)
+                }
+            };
+            if registered {
+                break candidate;
+            }
+            self.detach_if_generation(candidate.generation);
+            if supersede_due_to_cancel {
+                candidate.force_sigkill_and_reap(KillReason::UserCancelSupersede);
+            } else {
+                candidate.graceful_shutdown();
+            }
+        };
+
+        use std::os::unix::io::AsRawFd;
+        let send_res = conn.send_command(
+            &json!({
+                "cmd": "transcribe",
+                "requestId": request_id,
+                "bundleDir": bundle_dir.to_string_lossy(),
+                "pcmBytes": pcm_bytes,
+                "skipPunc": skip_punc,
+                "isSelfTest": is_self_test,
+                "faultMode": fault_mode,
+            }),
+            Some(memfd.as_raw_fd()),
+        );
+        drop(memfd);
+
+        if let Err(send_err) = send_res {
+            self.detach_if_generation(conn.generation);
+            conn.shutdown_socket_wake();
+            conn.wait_until_accounted(Duration::from_millis(300));
+            let recorded = conn
+                .state_mu
+                .lock()
+                .ok()
+                .and_then(|st| st.abnormal_outcome.clone());
+            if let Some((code, msg, open)) = recorded {
+                return Err((Some(code), msg, open));
+            }
+            let open = self.is_circuit_open(bundle_dir);
+            return Err((Some(VOICE_WORKER_CRASH_CODE.to_string()), send_err, open));
+        }
+
+        loop {
+            let mut pending_snaps: Vec<Value> = Vec::new();
+            let mut finished: Option<Result<(String, Value), WorkerExecFailure>> = None;
+            let mut peer_done = false;
+            let mut recorded_abnormal: Option<(String, String, bool)> = None;
+            let mut was_user_canceled = false;
+            let mut hit_deadline = false;
+
+            {
+                let mut st = conn
+                    .state_mu
+                    .lock()
+                    .map_err(|_| (None, "voice-worker 状态锁异常".to_string(), false))?;
+                let mut kept = std::collections::VecDeque::with_capacity(st.telemetry.len());
+                while let Some((rid, snap)) = st.telemetry.pop_front() {
+                    if rid == request_id {
+                        pending_snaps.push(snap);
+                    } else {
+                        kept.push_back((rid, snap));
+                    }
+                }
+                st.telemetry = kept;
+
+                if pending_snaps.is_empty() {
+                    if st.user_canceled_reqs.contains(&request_id)
+                        || cancel_flag.is_some_and(|f| f.load(Ordering::Acquire))
+                    {
+                        was_user_canceled = true;
+                    } else if let Some(res) = st.completed.remove(&request_id) {
+                        finished = Some(res);
+                    } else if st.reaped_and_accounted {
+                        peer_done = true;
+                        recorded_abnormal = st.abnormal_outcome.clone();
+                    } else if Instant::now() >= effective_deadline {
+                        hit_deadline = true;
+                    } else {
+                        let max_wait = effective_deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(200));
+                        let Ok((next_st, _)) = conn.state_cv.wait_timeout(st, max_wait) else {
+                            return Err((None, "voice-worker 条件变量异常".to_string(), false));
+                        };
+                        drop(next_st);
+                        continue;
+                    }
+                }
+            }
+
+            for snap in pending_snaps {
+                on_telemetry(snap);
+            }
+
+            if was_user_canceled {
+                return Err((
+                    None,
+                    crate::offline_voice::OFFLINE_CANCELED_ERR.to_string(),
+                    false,
+                ));
+            }
+
+            if hit_deadline {
+                self.detach_if_generation(conn.generation);
+                conn.force_sigkill_and_reap(if is_self_test {
+                    KillReason::VoiceTestTimeout
+                } else {
+                    KillReason::DictationTimeout
+                });
+                let open = self.is_circuit_open(bundle_dir);
+                let label = if is_self_test {
+                    "本地离线语音自检超时"
+                } else {
+                    "本地离线语音推理超时"
+                };
+                return Err((
+                    Some(timeout_code.to_string()),
+                    format!("[{timeout_code}] {label}，已强制终止并回收 --voice-worker 子进程"),
+                    open,
+                ));
+            }
+
+            if let Some(res) = finished {
+                match res {
+                    Ok(ok_pair) => {
+                        if let Ok(mut cb) = self.circuit_mu.lock() {
+                            cb.record_success(&bundle_fp);
+                        }
+                        return Ok(ok_pair);
+                    }
+                    Err(WorkerExecFailure::Canceled) => {
+                        return Err((
+                            None,
+                            crate::offline_voice::OFFLINE_CANCELED_ERR.to_string(),
+                            false,
+                        ));
+                    }
+                    Err(WorkerExecFailure::Logical(e)) => {
+                        return Err((None, e, false));
+                    }
+                }
+            }
+
+            if peer_done {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    return Err((
+                        None,
+                        crate::offline_voice::OFFLINE_CANCELED_ERR.to_string(),
+                        false,
+                    ));
+                }
+                if let Some((code, msg, open)) = recorded_abnormal {
+                    return Err((Some(code), msg, open));
+                }
+                let open = self.is_circuit_open(bundle_dir);
+                return Err((
+                    Some(VOICE_WORKER_CRASH_CODE.to_string()),
+                    format!("[{VOICE_WORKER_CRASH_CODE}] 本地离线语音子进程连接关闭"),
+                    open,
+                ));
+            }
+        }
+    }
+
+    fn active_pid(&self) -> Option<u32> {
+        let g = self.conn_mu.lock().ok()?;
+        let conn = g.as_ref()?;
+        if conn.is_child_running() {
+            Some(conn.pid)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    fn last_spawned_pid_without_reap(&self) -> Option<u32> {
+        let g = self.conn_mu.lock().ok()?;
+        g.as_ref().map(|c| c.pid)
+    }
+
+    fn shutdown(&self) {
+        let old = self.conn_mu.lock().ok().and_then(|mut g| g.take());
+        if let Some(conn) = old {
+            conn.graceful_shutdown();
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum VoiceWorkerEvent {
     Listening {
+        request_id: u64,
         session_id: u64,
         level: f32,
         bands: [f32; 8],
         duration_ms: u64,
     },
     Transcribing {
+        request_id: u64,
         session_id: u64,
         duration_ms: u64,
     },
     OfflineTelemetry {
+        request_id: u64,
         session_id: u64,
         pipeline: Value,
     },
     Completed {
+        request_id: u64,
         session_id: u64,
         text: String,
         latency_ms: u64,
         offline_pipeline: Option<Value>,
     },
     Error {
+        request_id: u64,
         session_id: u64,
         error: String,
+        error_code: Option<String>,
+        circuit_open: bool,
     },
     Idle {
+        request_id: u64,
         session_id: u64,
         offline_pipeline: Option<Value>,
+    },
+    SelfTestTelemetry {
+        pipeline: Value,
     },
 }
 
 struct ActiveSessionControl {
+    request_id: u64,
     session_id: u64,
+    released_at: Arc<Mutex<Option<Instant>>>,
     stop_flag: Arc<AtomicBool>,
     cancel_flag: Arc<AtomicBool>,
+    hold_cv: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl ActiveSessionControl {
+    fn signal_stop(&self) {
+        let now = Instant::now();
+        if let Ok(mut rel) = self.released_at.lock()
+            && rel.is_none()
+        {
+            *rel = Some(now);
+        }
+        self.stop_flag.store(true, Ordering::Release);
+        if let Ok(mut g) = self.hold_cv.0.lock() {
+            *g = true;
+            self.hold_cv.1.notify_all();
+        }
+    }
+
+    fn signal_cancel(&self) {
+        let now = Instant::now();
+        if let Ok(mut rel) = self.released_at.lock()
+            && rel.is_none()
+        {
+            *rel = Some(now);
+        }
+        self.cancel_flag.store(true, Ordering::Release);
+        self.stop_flag.store(true, Ordering::Release);
+        if let Ok(mut g) = self.hold_cv.0.lock() {
+            *g = true;
+            self.hold_cv.1.notify_all();
+        }
+    }
 }
 
 pub struct VoiceEngine {
     wake_read_fd: c_int,
-    wake_write_fd: c_int,
+    wake_write_fd: Arc<Mutex<c_int>>,
     queue: Arc<Mutex<Vec<VoiceWorkerEvent>>>,
-    offline_rt: Arc<Mutex<Option<OfflineVoiceRuntime>>>,
-    para_prewarm: crate::offline_voice::ParaPrewarmSlot,
-    next_session_id: AtomicU64,
+    supervisor: Arc<VoiceWorkerSupervisor>,
+    next_session_id: Arc<AtomicU64>,
+    next_request_id: Arc<AtomicU64>,
+    canceled_requests: Arc<Mutex<std::collections::VecDeque<u64>>>,
     active: Option<ActiveSessionControl>,
     pub phase: &'static str,
     pub current_session_id: u64,
+    pub current_request_id: u64,
     last_stage_session_id: u64,
 }
 
@@ -1903,14 +4263,16 @@ impl VoiceEngine {
         }
         Self {
             wake_read_fd: fds[0],
-            wake_write_fd: fds[1],
+            wake_write_fd: Arc::new(Mutex::new(fds[1])),
             queue: Arc::new(Mutex::new(Vec::new())),
-            offline_rt: Arc::new(Mutex::new(None)),
-            para_prewarm: Arc::new(Mutex::new(None)),
-            next_session_id: AtomicU64::new(1),
+            supervisor: Arc::new(VoiceWorkerSupervisor::new()),
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            next_request_id: Arc::new(AtomicU64::new(1)),
+            canceled_requests: Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(64))),
             active: None,
             phase: "idle",
             current_session_id: 0,
+            current_request_id: 0,
             last_stage_session_id: 0,
         }
     }
@@ -1920,6 +4282,126 @@ impl VoiceEngine {
             Some(self.wake_read_fd)
         } else {
             None
+        }
+    }
+
+    pub fn has_pending_events(&self) -> bool {
+        self.queue
+            .lock()
+            .map(|q| !q.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn record_canceled_request(&self, request_id: u64) {
+        if request_id == 0 {
+            return;
+        }
+        if let Ok(mut cq) = self.canceled_requests.lock() {
+            if !cq.contains(&request_id) {
+                if cq.len() >= 128 {
+                    cq.pop_front();
+                }
+                cq.push_back(request_id);
+            }
+        }
+    }
+
+    pub fn is_request_uncanceled(&self, request_id: u64) -> bool {
+        if request_id == 0 {
+            return false;
+        }
+        if let Ok(cq) = self.canceled_requests.lock() {
+            !cq.contains(&request_id)
+        } else {
+            false
+        }
+    }
+
+    pub fn active_worker_pid(&self) -> Option<u32> {
+        self.supervisor.active_pid()
+    }
+
+    #[cfg(test)]
+    pub fn peek_worker_pid_without_reap_for_test(&self) -> Option<u32> {
+        self.supervisor.last_spawned_pid_without_reap()
+    }
+
+    pub fn worker_spawn_count(&self) -> u64 {
+        self.supervisor.spawn_count.load(Ordering::Acquire)
+    }
+
+    pub fn prewarm_dispatch_count(&self) -> u64 {
+        self.supervisor.prewarm_count.load(Ordering::Acquire)
+    }
+
+    pub fn is_circuit_breaker_open(&self, paths: &KBPaths) -> bool {
+        if !is_offline_voice_bundle_ready(paths) {
+            return false;
+        }
+        self.supervisor
+            .is_circuit_open(&offline_voice_bundle_dir(paths))
+    }
+
+    pub fn shutdown_worker(&self) {
+        self.supervisor.shutdown();
+    }
+
+    #[cfg(test)]
+    pub fn set_worker_fault_injection_for_test(&self, mode: Option<String>) {
+        if let Ok(mut g) = self.supervisor.fault_injection.lock() {
+            *g = mode;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_worker_idle_timeout_ms_for_test(&self, ms: i32) {
+        self.supervisor
+            .idle_timeout_ms
+            .store(ms.max(50), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn set_voice_test_timeout_ms_for_test(&self, ms: u64) {
+        self.supervisor
+            .voice_test_timeout_ms
+            .store(ms.max(50), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn set_dictation_timeout_ms_for_test(&self, ms: u64) {
+        self.supervisor
+            .dictation_timeout_ms
+            .store(ms.max(50), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn cancel_monitor_spawn_count_for_test(&self) -> u64 {
+        self.supervisor.cancel_monitor_spawns.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn spawn_idle_worker_for_test(&self, paths: &KBPaths) -> Result<u32, String> {
+        let bdir = offline_voice_bundle_dir(paths);
+        let fp = self
+            .supervisor
+            .check_circuit_for_bundle(&bdir)
+            .map_err(|(_, msg)| msg)?;
+        let conn = self.supervisor.ensure_worker(&fp).map_err(|(_, msg)| msg)?;
+        Ok(conn.pid)
+    }
+
+    #[cfg(test)]
+    pub fn enqueue_worker_event_for_test(&self, ev: VoiceWorkerEvent) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.push(ev);
+        }
+        if let Ok(g) = self.wake_write_fd.lock()
+            && *g >= 0
+        {
+            let b = [1u8; 1];
+            unsafe {
+                let _ = libc::write(*g, b.as_ptr() as *const c_void, 1);
+            }
         }
     }
 
@@ -1942,34 +4424,64 @@ impl VoiceEngine {
         };
         for ev in &events {
             match ev {
-                VoiceWorkerEvent::Listening { session_id, .. } => {
-                    if *session_id >= self.current_session_id {
+                VoiceWorkerEvent::Listening {
+                    request_id,
+                    session_id,
+                    ..
+                } => {
+                    if *request_id >= self.current_request_id
+                        && *session_id >= self.current_session_id
+                        && self.is_request_uncanceled(*request_id)
+                    {
                         self.phase = "listening";
                     }
                 }
-                VoiceWorkerEvent::Transcribing { session_id, .. }
-                | VoiceWorkerEvent::OfflineTelemetry { session_id, .. } => {
-                    if *session_id >= self.current_session_id && self.phase != "idle" {
+                VoiceWorkerEvent::Transcribing {
+                    request_id,
+                    session_id,
+                    ..
+                }
+                | VoiceWorkerEvent::OfflineTelemetry {
+                    request_id,
+                    session_id,
+                    ..
+                } => {
+                    if *request_id >= self.current_request_id
+                        && *session_id >= self.current_session_id
+                        && self.phase != "idle"
+                        && self.is_request_uncanceled(*request_id)
+                    {
                         self.phase = "transcribing";
                     }
                 }
-                VoiceWorkerEvent::Completed { session_id, .. }
-                | VoiceWorkerEvent::Error { session_id, .. }
-                | VoiceWorkerEvent::Idle { session_id, .. } => {
-                    if *session_id >= self.current_session_id {
+                VoiceWorkerEvent::Completed {
+                    request_id,
+                    session_id,
+                    ..
+                }
+                | VoiceWorkerEvent::Error {
+                    request_id,
+                    session_id,
+                    ..
+                }
+                | VoiceWorkerEvent::Idle {
+                    request_id,
+                    session_id,
+                    ..
+                } => {
+                    if *request_id >= self.current_request_id
+                        && *session_id >= self.current_session_id
+                    {
                         self.phase = "idle";
-                        if self.active.as_ref().map(|a| a.session_id) == Some(*session_id) {
+                        if self.active.as_ref().map(|a| a.request_id) == Some(*request_id) {
                             self.active = None;
                         }
                     }
                 }
+                VoiceWorkerEvent::SelfTestTelemetry { .. } => {}
             }
         }
         events
-    }
-
-    pub fn para_prewarm_handle(&self) -> crate::offline_voice::ParaPrewarmSlot {
-        Arc::clone(&self.para_prewarm)
     }
 
     pub fn is_stage_session(&self, session_id: u64) -> bool {
@@ -1997,66 +4509,138 @@ impl VoiceEngine {
         if sensitive {
             return json!({"ok": false, "error": "Voice dictation disabled in password/sensitive fields"});
         }
-        let cfg = ResolvedVoiceConfig::load(paths, None);
+        let cfg = ResolvedVoiceConfig::load_runtime(paths, None);
         if !cfg.enabled {
             return json!({"ok": false, "error": "Voice input is disabled"});
         }
-        if cfg.mode == "local" && !is_offline_voice_bundle_ready(paths) {
-            return json!({"ok": false, "error": "本地离线语音工作流尚未下载安装"});
+        if cfg.mode == "local" {
+            if !is_offline_voice_bundle_ready(paths) {
+                return json!({"ok": false, "error": "本地离线语音工作流尚未下载安装"});
+            }
+            let bdir = offline_voice_bundle_dir(paths);
+            if let Err((code, msg)) = self.supervisor.check_circuit_for_bundle(&bdir) {
+                return json!({
+                    "ok": false,
+                    "error": msg,
+                    "errorCode": code,
+                    "circuitBreakerOpen": true,
+                });
+            }
         }
 
-        // Cancel any older active capture first
         if let Some(prev) = self.active.take() {
-            prev.cancel_flag.store(true, Ordering::Relaxed);
-            prev.stop_flag.store(true, Ordering::Relaxed);
+            self.record_canceled_request(prev.request_id);
+            prev.signal_cancel();
+            self.supervisor.cancel_request_async(prev.request_id);
         }
 
         let sid = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let rid = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         if stage_only {
             self.last_stage_session_id = sid;
         }
+        let press_started_at = Instant::now();
+        let released_at = Arc::new(Mutex::new(None));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let hold_cv = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let captured_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         self.current_session_id = sid;
+        self.current_request_id = rid;
         self.phase = "listening";
         self.active = Some(ActiveSessionControl {
+            request_id: rid,
             session_id: sid,
+            released_at: Arc::clone(&released_at),
             stop_flag: Arc::clone(&stop_flag),
             cancel_flag: Arc::clone(&cancel_flag),
+            hold_cv: Arc::clone(&hold_cv),
         });
 
-        let queue = Arc::clone(&self.queue);
-        let _offline_slot = Arc::clone(&self.offline_rt);
-        let para_prewarm = Arc::clone(&self.para_prewarm);
-        if cfg.mode == "local" {
-            crate::offline_voice::spawn_para_prewarm(
-                Arc::clone(&para_prewarm),
-                offline_voice_bundle_dir(paths),
-                Arc::clone(&cancel_flag),
-            );
+        // B09 & Spec 5: Delay Stage 2 ORT prewarm until >= 300ms continuous PTT hold AND >= 300ms (4800 samples) eligible audio!
+        // If synthetic_pcm total length is < 4800 samples (< 300ms), skip spawning the prewarm timer altogether -> 0 worker spawns!
+        let eligible_for_prewarm = cfg.mode == "local"
+            && synthetic_pcm
+                .as_ref()
+                .map(|s| s.len() >= VOICE_MIN_DURATION_SAMPLES)
+                .unwrap_or(true);
+        if eligible_for_prewarm {
+            let sup_pw = Arc::clone(&self.supervisor);
+            let bdir_pw = offline_voice_bundle_dir(paths);
+            let stop_pw = Arc::clone(&stop_flag);
+            let cancel_pw = Arc::clone(&cancel_flag);
+            let cv_pw = Arc::clone(&hold_cv);
+            let rel_pw = Arc::clone(&released_at);
+            let cap_cnt_pw = Arc::clone(&captured_count);
+            let has_synth = synthetic_pcm.is_some();
+            std::thread::spawn(move || {
+                let deadline = press_started_at + Duration::from_millis(VOICE_PREWARM_DELAY_MS);
+                if let Ok(mut stopped) = cv_pw.0.lock() {
+                    while !*stopped
+                        && !stop_pw.load(Ordering::Acquire)
+                        && !cancel_pw.load(Ordering::Acquire)
+                    {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let Ok((next_g, _)) = cv_pw.1.wait_timeout(stopped, deadline - now) else {
+                            return;
+                        };
+                        stopped = next_g;
+                    }
+                    if *stopped
+                        || stop_pw.load(Ordering::Acquire)
+                        || cancel_pw.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                }
+                if rel_pw.lock().ok().is_some_and(|r| r.is_some()) {
+                    return;
+                }
+                if Instant::now().saturating_duration_since(press_started_at)
+                    < Duration::from_millis(VOICE_MIN_DURATION_MS)
+                {
+                    return;
+                }
+                if has_synth && cap_cnt_pw.load(Ordering::Acquire) < VOICE_MIN_DURATION_SAMPLES {
+                    return;
+                }
+                sup_pw.request_prewarm(rid, &bdir_pw, &cancel_pw);
+            });
         }
+
+        let queue = Arc::clone(&self.queue);
+        let sup_work = Arc::clone(&self.supervisor);
         let paths_clone = paths.clone();
-        let wake_w = self.wake_write_fd;
+        let wake_w = Arc::clone(&self.wake_write_fd);
         let runtime_dir = paths.ibus_socket_dir();
+        let cv_cap = Arc::clone(&hold_cv);
+        let rel_work = Arc::clone(&released_at);
+        let cap_cnt_work = Arc::clone(&captured_count);
 
         let push_ev = move |ev: VoiceWorkerEvent| {
             if let Ok(mut q) = queue.lock() {
                 q.push(ev);
             }
-            if wake_w >= 0 {
+            if let Ok(g) = wake_w.lock()
+                && *g >= 0
+            {
                 let b = [1u8; 1];
                 unsafe {
-                    let _ = libc::write(wake_w, b.as_ptr() as *const c_void, 1);
+                    let _ = libc::write(*g, b.as_ptr() as *const c_void, 1);
                 }
             }
         };
 
         std::thread::spawn(move || {
             let started = Instant::now();
-            let max_samples = VOICE_SAMPLE_RATE as usize * VOICE_MAX_SECONDS;
+            let max_samples = VOICE_MAX_PCM_SAMPLES;
             let mut captured: Vec<i16> = Vec::with_capacity(VOICE_SAMPLE_RATE as usize * 8);
 
             push_ev(VoiceWorkerEvent::Listening {
+                request_id: rid,
                 session_id: sid,
                 level: 0.0,
                 bands: [0.0; 8],
@@ -2064,13 +4648,16 @@ impl VoiceEngine {
             });
 
             if let Some(synth) = synthetic_pcm {
-                for chunk in synth.chunks(VOICE_CHUNK_SAMPLES) {
-                    if stop_flag.load(Ordering::Relaxed) || cancel_flag.load(Ordering::Relaxed) {
+                let capped_len = synth.len().min(max_samples);
+                for chunk in synth[..capped_len].chunks(VOICE_CHUNK_SAMPLES) {
+                    if stop_flag.load(Ordering::Acquire) || cancel_flag.load(Ordering::Acquire) {
                         break;
                     }
                     captured.extend_from_slice(chunk);
+                    cap_cnt_work.store(captured.len(), Ordering::Release);
                     let (level, bands) = compute_voice_spectrum(chunk);
                     push_ev(VoiceWorkerEvent::Listening {
+                        request_id: rid,
                         session_id: sid,
                         level,
                         bands,
@@ -2078,33 +4665,36 @@ impl VoiceEngine {
                     });
                     std::thread::sleep(Duration::from_millis(12));
                 }
-                while !stop_flag.load(Ordering::Relaxed)
-                    && !cancel_flag.load(Ordering::Relaxed)
+                while !stop_flag.load(Ordering::Acquire)
+                    && !cancel_flag.load(Ordering::Acquire)
                     && started.elapsed() < Duration::from_secs(3)
                 {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             } else if let Some(mut pulse) = PulseRecorder::open() {
                 let mut chunk = [0i16; VOICE_CHUNK_SAMPLES];
-                while !stop_flag.load(Ordering::Relaxed)
-                    && !cancel_flag.load(Ordering::Relaxed)
+                while !stop_flag.load(Ordering::Acquire)
+                    && !cancel_flag.load(Ordering::Acquire)
                     && captured.len() < max_samples
                 {
                     if !pulse.read_chunk(&mut chunk) {
                         break;
                     }
-                    captured.extend_from_slice(&chunk);
-                    let (level, bands) = compute_voice_spectrum(&chunk);
+                    let remain = max_samples - captured.len();
+                    let take_n = chunk.len().min(remain);
+                    captured.extend_from_slice(&chunk[..take_n]);
+                    cap_cnt_work.store(captured.len(), Ordering::Release);
+                    let (level, bands) = compute_voice_spectrum(&chunk[..take_n]);
                     push_ev(VoiceWorkerEvent::Listening {
+                        request_id: rid,
                         session_id: sid,
                         level,
                         bands,
                         duration_ms: started.elapsed().as_millis() as u64,
                     });
                 }
-                drop(pulse); // Immediately close microphone handle when user releases PTT!
+                drop(pulse);
             } else {
-                // Fallback to parecord raw stdout pipe if libpulse-simple.so.0 is unavailable
                 let mut child = match Command::new("parecord")
                     .args(["--raw", "--format=s16le", "--rate=16000", "--channels=1"])
                     .stdin(Stdio::null())
@@ -2114,9 +4704,16 @@ impl VoiceEngine {
                 {
                     Ok(c) => c,
                     Err(e) => {
+                        if let Ok(mut g) = cv_cap.0.lock() {
+                            *g = true;
+                            cv_cap.1.notify_all();
+                        }
                         push_ev(VoiceWorkerEvent::Error {
+                            request_id: rid,
                             session_id: sid,
                             error: format!("Microphone unavailable: {e}"),
+                            error_code: None,
+                            circuit_open: false,
                         });
                         return;
                     }
@@ -2124,8 +4721,8 @@ impl VoiceEngine {
                 if let Some(mut out) = child.stdout.take() {
                     let mut raw_buf = [0u8; VOICE_CHUNK_SAMPLES * 2];
                     let mut pcm_chunk = [0i16; VOICE_CHUNK_SAMPLES];
-                    while !stop_flag.load(Ordering::Relaxed)
-                        && !cancel_flag.load(Ordering::Relaxed)
+                    while !stop_flag.load(Ordering::Acquire)
+                        && !cancel_flag.load(Ordering::Acquire)
                         && captured.len() < max_samples
                     {
                         if out.read_exact(&mut raw_buf).is_err() {
@@ -2134,9 +4731,13 @@ impl VoiceEngine {
                         for i in 0..VOICE_CHUNK_SAMPLES {
                             pcm_chunk[i] = i16::from_le_bytes([raw_buf[i * 2], raw_buf[i * 2 + 1]]);
                         }
-                        captured.extend_from_slice(&pcm_chunk);
-                        let (level, bands) = compute_voice_spectrum(&pcm_chunk);
+                        let remain = max_samples - captured.len();
+                        let take_n = pcm_chunk.len().min(remain);
+                        captured.extend_from_slice(&pcm_chunk[..take_n]);
+                        cap_cnt_work.store(captured.len(), Ordering::Release);
+                        let (level, bands) = compute_voice_spectrum(&pcm_chunk[..take_n]);
                         push_ev(VoiceWorkerEvent::Listening {
+                            request_id: rid,
                             session_id: sid,
                             level,
                             bands,
@@ -2148,17 +4749,41 @@ impl VoiceEngine {
                 let _ = child.wait();
             }
 
+            if let Ok(mut g) = cv_cap.0.lock() {
+                *g = true;
+                cv_cap.1.notify_all();
+            }
+
+            // B09: Strictly require BOTH monotonic wall-clock hold duration >= 300ms
+            // (`released_at - press_started_at >= 300ms`) AND `captured_samples >= 4800`!
+            let effective_release = rel_work
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .unwrap_or_else(Instant::now);
+            let wall_press_duration =
+                effective_release.saturating_duration_since(press_started_at);
             let audio_ms = ((captured.len() as u64) * 1000) / (VOICE_SAMPLE_RATE as u64);
-            if cancel_flag.load(Ordering::Relaxed) || audio_ms < VOICE_MIN_DURATION_MS {
-                crate::offline_voice::clear_prewarm_slot(&para_prewarm);
-                push_ev(VoiceWorkerEvent::Idle {
-                    session_id: sid,
-                    offline_pipeline: None,
-                });
+            if cancel_flag.load(Ordering::Acquire)
+                || wall_press_duration < Duration::from_millis(VOICE_MIN_DURATION_MS)
+                || captured.len() < VOICE_MIN_DURATION_SAMPLES
+                || audio_ms < VOICE_MIN_DURATION_MS
+            {
+                if cfg.mode == "local" {
+                    sup_work.cancel_request_async(rid);
+                }
+                if !cancel_flag.load(Ordering::Acquire) {
+                    push_ev(VoiceWorkerEvent::Idle {
+                        request_id: rid,
+                        session_id: sid,
+                        offline_pipeline: None,
+                    });
+                }
                 return;
             }
 
             push_ev(VoiceWorkerEvent::Transcribing {
+                request_id: rid,
                 session_id: sid,
                 duration_ms: audio_ms,
             });
@@ -2172,24 +4797,28 @@ impl VoiceEngine {
 
             let t_req = Instant::now();
             let mut final_offline_snap: Option<Value> = None;
-            let raw_result = if cfg.mode == "local" {
-                unsafe {
-                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
-                }
+            let raw_result: Result<String, (Option<String>, String, bool)> = if cfg.mode == "local" {
                 let skip_punc = input_ctx.skips_offline_punc();
                 let bdir = offline_voice_bundle_dir(&paths_clone);
                 let mut emit_stage = |snap: Value| {
-                    push_ev(VoiceWorkerEvent::OfflineTelemetry {
-                        session_id: sid,
-                        pipeline: snap,
-                    });
+                    if !cancel_flag.load(Ordering::Acquire) {
+                        push_ev(VoiceWorkerEvent::OfflineTelemetry {
+                            request_id: rid,
+                            session_id: sid,
+                            pipeline: snap,
+                        });
+                    }
                 };
-                let res = crate::offline_voice::execute_offline_5stage_pipeline(
+                let dict_timeout_ms = sup_work.dictation_timeout_ms.load(Ordering::Acquire);
+                let dict_deadline = Some(t_req + Duration::from_millis(dict_timeout_ms));
+                let res = sup_work.transcribe_with_deadline(
+                    rid,
                     &bdir,
-                    &para_prewarm,
                     &captured,
                     skip_punc,
                     false,
+                    Some(&cancel_flag),
+                    dict_deadline,
                     &mut emit_stage,
                 );
                 drop(captured);
@@ -2198,20 +4827,33 @@ impl VoiceEngine {
                         final_offline_snap = Some(snap);
                         Ok(txt)
                     }
-                    Err(e) => {
-                        crate::offline_voice::clear_prewarm_slot(&para_prewarm);
-                        Err(e)
-                    }
+                    Err(e) => Err(e),
                 }
             } else {
                 drop(captured);
                 let wav_ref = dev_wav.as_deref().unwrap_or(&[]);
                 transcribe_wav_http(&cfg, &runtime_dir, sid, wav_ref)
+                    .map_err(|e| (None, e, false))
             };
-            let result = raw_result.map(|txt| normalize_voice_text_for_context(&txt, input_ctx));
-            let latency_ms = t_req.elapsed().as_millis() as u64;
 
-            if let Some(wav_bytes) = dev_wav.as_deref() {
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
+            if let Err((_, ref e, _)) = raw_result
+                && e == crate::offline_voice::OFFLINE_CANCELED_ERR
+            {
+                return;
+            }
+
+            let latency_ms = t_req.elapsed().as_millis() as u64;
+            let norm_for_trace = raw_result
+                .as_ref()
+                .map(|txt| normalize_voice_text_for_context(txt, input_ctx))
+                .map_err(|(_, e, _)| e.clone());
+
+            if cfg.dev_recording_enabled
+                && let Some(wav_bytes) = dev_wav.as_deref()
+            {
                 record_dev_voice_utterance(
                     &paths_clone,
                     &cfg,
@@ -2221,23 +4863,28 @@ impl VoiceEngine {
                     sample_count,
                     wav_bytes,
                     latency_ms,
-                    &result,
+                    &norm_for_trace,
                 );
             }
 
-            match result {
-                Ok(text) => {
+            match raw_result {
+                Ok(raw_txt) => {
+                    let text = normalize_voice_text_for_context(&raw_txt, input_ctx);
                     push_ev(VoiceWorkerEvent::Completed {
+                        request_id: rid,
                         session_id: sid,
                         text,
                         latency_ms,
                         offline_pipeline: final_offline_snap,
                     });
                 }
-                Err(err) => {
+                Err((error_code, err, circuit_open)) => {
                     push_ev(VoiceWorkerEvent::Error {
+                        request_id: rid,
                         session_id: sid,
                         error: err,
+                        error_code,
+                        circuit_open,
                     });
                 }
             }
@@ -2245,6 +4892,7 @@ impl VoiceEngine {
 
         json!({
             "ok": true,
+            "requestId": rid,
             "sessionId": sid,
             "phase": "listening",
             "inputContext": input_ctx.as_str(),
@@ -2252,22 +4900,17 @@ impl VoiceEngine {
     }
 
     pub fn on_reload_state(&self, paths: &KBPaths) {
-        let cfg = ResolvedVoiceConfig::load(paths, None);
+        reset_legacy_dev_recording_in_state(paths);
+        let cfg = ResolvedVoiceConfig::load_runtime(paths, None);
         let ready = is_offline_voice_bundle_ready(paths);
         if cfg.mode != "local" || !ready {
-            crate::offline_voice::clear_prewarm_slot(&self.para_prewarm);
-        }
-        if let Ok(mut guard) = self.offline_rt.try_lock() {
-            *guard = None;
+            self.supervisor.shutdown();
         }
     }
 
-    pub fn test_offline_workflow(&self, paths: &KBPaths) -> Value {
-        self.test_offline_workflow_with_telemetry(paths, &mut |_| {})
-    }
-
-    pub fn test_offline_workflow_with_telemetry(
-        &self,
+    fn execute_offline_self_test_with_supervisor(
+        supervisor: &VoiceWorkerSupervisor,
+        next_request_id: &AtomicU64,
         paths: &KBPaths,
         on_telemetry: &mut dyn FnMut(Value),
     ) -> Value {
@@ -2286,13 +4929,18 @@ impl VoiceEngine {
             let ph = (i as f32) * 0.095;
             *slot = ((ph.sin() * 0.6 + (ph * 2.1).cos() * 0.4) * 3200.0) as i16;
         }
+        let rid = next_request_id.fetch_add(1, Ordering::Relaxed);
         let t0 = Instant::now();
-        match crate::offline_voice::execute_offline_5stage_pipeline(
+        let timeout_ms = supervisor.voice_test_timeout_ms.load(Ordering::Acquire);
+        let deadline = Some(t0 + Duration::from_millis(timeout_ms));
+        match supervisor.transcribe_with_deadline(
+            rid,
             &bdir,
-            &self.para_prewarm,
             &synth,
             false,
             true,
+            None,
+            deadline,
             on_telemetry,
         ) {
             Ok((sample_out, snap)) => {
@@ -2310,48 +4958,189 @@ impl VoiceEngine {
                     "offlinePipeline": snap,
                 })
             }
-            Err(err) => json!({
-                "ok": false,
-                "status": 0,
-                "latencyMs": t0.elapsed().as_millis() as u64,
-                "message": err,
-                "models": [],
-            }),
+            Err((err_code, err, circuit_open)) => {
+                let timed_out = err_code.as_deref() == Some(VOICE_TEST_TIMEOUT_CODE);
+                json!({
+                    "ok": false,
+                    "status": if timed_out { 504 } else { 0 },
+                    "timedOut": timed_out,
+                    "latencyMs": t0.elapsed().as_millis() as u64,
+                    "message": err,
+                    "errorCode": err_code,
+                    "circuitBreakerOpen": circuit_open,
+                    "models": [],
+                })
+            }
         }
+    }
+
+    /// B01: Non-blocking asynchronous `voice_test` dispatcher for the Unix IPC event loop.
+    /// Enforces a bounded single in-flight self-test slot, runs offline/online self-test off the main thread
+    /// under a 12s hard timeout (< Python's 15s IPC timeout), streams live 5-stage telemetry via `wake_fd`,
+    /// and writes + flushes the JSON line directly onto `client_stream` on the background thread (0ms main-loop write!).
+    pub fn dispatch_voice_test_async(
+        &self,
+        paths: KBPaths,
+        cfg: ResolvedVoiceConfig,
+        mut client_stream: std::os::unix::net::UnixStream,
+    ) {
+        let sup = Arc::clone(&self.supervisor);
+        if sup
+            .active_voice_tests
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // B02: Bounded single `voice_test` slot — reject concurrent duplicate self-tests
+            // with non-blocking socket write (0ms main-loop stall, 0 extra background threads!).
+            let _ = client_stream.set_nonblocking(true);
+            let busy_resp = json!({
+                "ok": false,
+                "status": 429,
+                "busy": true,
+                "latencyMs": 0,
+                "message": "已有离线语音自检正在运行，请等待当前自检完成后再试",
+                "models": [],
+            });
+            if let Ok(mut bytes) = serde_json::to_vec(&busy_resp) {
+                bytes.push(b'\n');
+                let _ = client_stream.write_all(&bytes);
+            }
+            return;
+        }
+
+        let next_rid = Arc::clone(&self.next_request_id);
+        let queue = Arc::clone(&self.queue);
+        let wake_w = Arc::clone(&self.wake_write_fd);
+
+        let push_ev = move |ev: VoiceWorkerEvent| {
+            if let Ok(mut q) = queue.lock() {
+                q.push(ev);
+            }
+            if let Ok(g) = wake_w.lock()
+                && *g >= 0
+            {
+                let b = [1u8; 1];
+                unsafe {
+                    let _ = libc::write(*g, b.as_ptr() as *const c_void, 1);
+                }
+            }
+        };
+
+        std::thread::spawn(move || {
+            let _vt_slot = PendingSlotGuard {
+                counter: &sup.active_voice_tests,
+            };
+            let _ = client_stream.set_nonblocking(false);
+            let _ = client_stream.set_write_timeout(Some(Duration::from_millis(2_000)));
+            let resp = if cfg.mode == "local" {
+                let push_telem = push_ev.clone();
+                Self::execute_offline_self_test_with_supervisor(
+                    &sup,
+                    &next_rid,
+                    &paths,
+                    &mut |snap| {
+                        push_telem(VoiceWorkerEvent::SelfTestTelemetry { pipeline: snap });
+                    },
+                )
+            } else {
+                test_voice_endpoint_http(&cfg)
+            };
+            if let Ok(mut bytes) = serde_json::to_vec(&resp) {
+                bytes.push(b'\n');
+                let _ = client_stream.write_all(&bytes);
+                let _ = client_stream.flush();
+            }
+        });
+    }
+
+    pub fn test_offline_workflow(&self, paths: &KBPaths) -> Value {
+        self.test_offline_workflow_with_telemetry(paths, &mut |_| {})
+    }
+
+    pub fn test_offline_workflow_with_telemetry(
+        &self,
+        paths: &KBPaths,
+        on_telemetry: &mut dyn FnMut(Value),
+    ) -> Value {
+        Self::execute_offline_self_test_with_supervisor(
+            &self.supervisor,
+            &self.next_request_id,
+            paths,
+            on_telemetry,
+        )
     }
 
     pub fn stop_session(&mut self) -> Value {
         if let Some(act) = self.active.as_ref() {
-            act.stop_flag.store(true, Ordering::Relaxed);
-            return json!({"ok": true, "sessionId": act.session_id, "stopping": true});
+            act.signal_stop();
+            return json!({
+                "ok": true,
+                "requestId": act.request_id,
+                "sessionId": act.session_id,
+                "stopping": true,
+            });
         }
-        json!({"ok": true, "sessionId": 0, "stopping": false})
+        json!({"ok": true, "requestId": 0, "sessionId": 0, "stopping": false})
     }
 
     pub fn cancel_session(&mut self) -> Value {
-        crate::offline_voice::clear_prewarm_slot(&self.para_prewarm);
-        if let Some(act) = self.active.take() {
-            act.cancel_flag.store(true, Ordering::Relaxed);
-            act.stop_flag.store(true, Ordering::Relaxed);
-            self.phase = "idle";
-            return json!({"ok": true, "sessionId": act.session_id, "canceled": true});
+        let target_rid = self
+            .active
+            .as_ref()
+            .map(|a| a.request_id)
+            .unwrap_or(self.current_request_id);
+        if target_rid != 0 {
+            self.record_canceled_request(target_rid);
+            // B07.1: Purge any already-queued events for `target_rid` so a same-turn Completed can NEVER commit!
+            if let Ok(mut q) = self.queue.lock() {
+                q.retain(|ev| match ev {
+                    VoiceWorkerEvent::Listening { request_id, .. }
+                    | VoiceWorkerEvent::Transcribing { request_id, .. }
+                    | VoiceWorkerEvent::OfflineTelemetry { request_id, .. }
+                    | VoiceWorkerEvent::Completed { request_id, .. }
+                    | VoiceWorkerEvent::Idle { request_id, .. } => *request_id != target_rid,
+                    VoiceWorkerEvent::Error { .. }
+                    | VoiceWorkerEvent::SelfTestTelemetry { .. } => true,
+                });
+            }
         }
-        json!({"ok": true, "sessionId": 0, "canceled": false})
+        if let Some(act) = self.active.take() {
+            act.signal_cancel();
+            self.supervisor.cancel_request_async(act.request_id);
+            self.phase = "idle";
+            return json!({
+                "ok": true,
+                "requestId": act.request_id,
+                "sessionId": act.session_id,
+                "canceled": true,
+            });
+        }
+        if target_rid != 0 {
+            self.supervisor.cancel_request_async(target_rid);
+            self.phase = "idle";
+        }
+        json!({"ok": true, "requestId": target_rid, "sessionId": self.current_session_id, "canceled": target_rid != 0})
     }
 }
 
 impl Drop for VoiceEngine {
     fn drop(&mut self) {
         if let Some(act) = self.active.take() {
-            act.cancel_flag.store(true, Ordering::Relaxed);
-            act.stop_flag.store(true, Ordering::Relaxed);
+            self.record_canceled_request(act.request_id);
+            act.signal_cancel();
+            self.supervisor.cancel_request_async(act.request_id);
         }
+        self.supervisor.shutdown();
         unsafe {
+            if let Ok(mut g) = self.wake_write_fd.lock()
+                && *g >= 0
+            {
+                libc::close(*g);
+                *g = -1;
+            }
             if self.wake_read_fd >= 0 {
                 libc::close(self.wake_read_fd);
-            }
-            if self.wake_write_fd >= 0 {
-                libc::close(self.wake_write_fd);
+                self.wake_read_fd = -1;
             }
         }
     }

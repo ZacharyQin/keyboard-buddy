@@ -30,6 +30,43 @@ pub const MOD_MOD1_MASK: u32 = 1 << 3;
 pub const MOD_SUPER_MASK: u32 = 1 << 26;
 pub const MOD_RELEASE_MASK: u32 = 1 << 30;
 
+pub const IBUS_PURPOSE_PASSWORD: u32 = 8;
+pub const IBUS_PURPOSE_PIN: u32 = 9;
+
+#[inline]
+pub fn is_password_or_pin_purpose(purpose: u32) -> bool {
+    purpose == IBUS_PURPOSE_PASSWORD || purpose == IBUS_PURPOSE_PIN
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusedEngineKind {
+    None,
+    Pinyin,
+    English,
+}
+
+impl FocusedEngineKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Pinyin => "pinyin",
+            Self::English => "en",
+        }
+    }
+}
+
+/// Six-tuple focus commit gate snapshot `(request_id, session_id, engine_kind, engine_id, focus_epoch, purpose)`
+/// recorded atomically on the main event loop at PTT start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceFocusSnapshot {
+    pub request_id: u64,
+    pub session_id: u64,
+    pub engine_kind: FocusedEngineKind,
+    pub engine_id: u32,
+    pub focus_epoch: u64,
+    pub purpose: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiAction {
     HidePreedit,

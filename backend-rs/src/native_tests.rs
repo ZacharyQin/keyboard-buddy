@@ -983,6 +983,7 @@ fn lan_input_v2_pin_pairing_lockdown_and_safe_config_isolation() {
 
 #[test]
 fn lan_input_fixed_port_and_bookmark_persistence_across_sessions() {
+    let _fork_port_guard = TEST_SUBPROCESS_PORT_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     use crate::paths::{KBPaths, load_state};
     use crate::server::CoreDaemon;
     use serde_json::json;
@@ -1973,4 +1974,2047 @@ fn test_swipe_decode_only_epoch_fence_and_safe_token_rollback() {
     );
 
     let _ = fs::remove_dir_all(&td);
+}
+
+// ============================================================================
+// Worker A Public Distribution Hardening Regression Suite:
+// 1. `--voice-worker` subprocess fault isolation, SIGKILL survival, recovery,
+//    2-consecutive-crash-in-60s circuit breaker, 1.5s cancel grace SIGKILL reap,
+//    30s idle auto-exit, and `.lease` flock(LOCK_SH) lifecycle.
+// 2. `para_shim.c` process-level ORT singleton (single dlopen) & 6-step munmap.
+// 3. Six-tuple focus commit gate (FocusOut, engine switch, PASSWORD/PIN, Reset,
+//    OSK collapse, cancel-1-start-2 late-1 arrival) & legacy devRecording reset.
+// 4. Stage 2 FireRedVAD silence-valley zero-overlap chunking (18s+1 .. 60s).
+// 5. `< 160ms` short press zero ORT prewarm + `BertScratch` bit/token equivalence (<= 20 MiB).
+// ============================================================================
+
+static TEST_SUBPROCESS_PORT_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn __kb_voice_worker_entry_shim() {
+    let explicit_worker_invocation = std::env::args()
+        .any(|a| a == "native_tests::__kb_voice_worker_entry_shim")
+        || std::env::var("KB_VOICE_WORKER_FD")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+    if explicit_worker_invocation
+        && let Some(fd) = crate::voice::find_inherited_seqpacket_fd()
+    {
+        let code = crate::voice::run_voice_worker_from_env_or_fd(Some(fd));
+        std::process::exit(code);
+    }
+}
+
+fn locate_staged_offline_v2_bundle_for_test() -> Option<std::path::PathBuf> {
+    for cand in [
+        "/var/tmp/kb-voice-offline-v2-stage",
+        "/tmp/kb-voice-offline-v2-stage",
+        "/tmp/kb-voice-offline-bundle",
+    ] {
+        let p = std::path::Path::new(cand);
+        if p.join("libonnxruntime.so").is_file()
+            && p.join("bert_mlm.aicb").is_file()
+            && p.join("firered_punc.aicb").is_file()
+            && p.join("lexicon.aicl").is_file()
+            && p.join("firered_stream_vad.aicv").is_file()
+        {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+fn make_isolated_test_root_matching_fs(anchor: Option<&std::path::Path>, tag: &str) -> std::path::PathBuf {
+    let base = if anchor.is_some_and(|p| p.starts_with("/var/tmp")) && std::path::Path::new("/var/tmp").is_dir() {
+        std::path::PathBuf::from("/var/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = base.join(format!("kb-{tag}-{}-{nanos}", unsafe { libc::getpid() }));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn populate_mock_or_real_offline_bundle(
+    paths: &KBPaths,
+    staged_real: Option<&std::path::Path>,
+) -> bool {
+    let dst = paths.bundles_dir().join("voice-zh-offline");
+    std::fs::create_dir_all(dst.join("paraformer")).unwrap();
+    if let Some(staged) = staged_real {
+        for rel in [
+            "libonnxruntime.so",
+            "firered_stream_vad.aicv",
+            "lexicon.aicl",
+            "bert_mlm.aicb",
+            "firered_punc.aicb",
+            "paraformer/model.int8.ort",
+            "paraformer/model.int8.onnx",
+            "paraformer/tokens.txt",
+        ] {
+            let s = staged.join(rel);
+            if !s.is_file() {
+                continue;
+            }
+            let d = dst.join(rel);
+            if std::fs::hard_link(&s, &d).is_err() {
+                std::fs::copy(&s, &d).unwrap();
+            }
+        }
+        true
+    } else {
+        for rel in [
+            "libonnxruntime.so",
+            "firered_stream_vad.aicv",
+            "lexicon.aicl",
+            "bert_mlm.aicb",
+            "firered_punc.aicb",
+            "paraformer/model.int8.ort",
+            "paraformer/tokens.txt",
+        ] {
+            std::fs::write(dst.join(rel), b"mock-offline-asset").unwrap();
+        }
+        false
+    }
+}
+
+#[test]
+fn test_voice_worker_isolation_sigkill_recovery_circuit_breaker_and_lease_lock() {
+    let _fork_port_guard = TEST_SUBPROCESS_PORT_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    use crate::offline_voice::BundleLeaseGuard;
+    use crate::server::CoreDaemon;
+    use crate::voice::{
+        VOICE_CIRCUIT_OPEN_CODE, VOICE_WORKER_CRASH_CODE, is_offline_voice_bundle_ready,
+        offline_voice_bundle_dir,
+    };
+    use std::os::unix::io::AsRawFd;
+
+    let staged = locate_staged_offline_v2_bundle_for_test();
+    let root = make_isolated_test_root_matching_fs(staged.as_deref(), "voice-worker-iso");
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, root.join("_home"), root.clone());
+    let has_real_bundle = populate_mock_or_real_offline_bundle(&paths, staged.as_deref());
+    assert!(is_offline_voice_bundle_ready(&paths));
+
+    // Configure local offline mode AND also write a dummy apiKey to prove local failures NEVER fall back to cloud ASR!
+    std::fs::write(
+        paths.voice_secret_file(),
+        r#"{"apiKey":"sk-should-never-be-called-in-local-mode"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        paths.state_file(),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "enabled": true,
+            "voice": {
+                "enabled": true,
+                "mode": "local",
+                "baseUrl": "http://127.0.0.1:9/v1"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bdir = offline_voice_bundle_dir(&paths);
+
+    // 1. Verify BundleLeaseGuard (.lease flock(LOCK_SH)) blocks LOCK_EX|LOCK_NB and refuses symlinks
+    {
+        let lease_guard = BundleLeaseGuard::acquire(&bdir).expect("acquire .lease LOCK_SH");
+        let lease_path = bdir.join(".lease");
+        assert!(lease_path.is_file());
+        let probe_f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lease_path)
+            .unwrap();
+        let ex_rc = unsafe { libc::flock(probe_f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_ne!(ex_rc, 0, "LOCK_EX|LOCK_NB must be blocked while BundleLeaseGuard holds LOCK_SH");
+
+        drop(lease_guard);
+        let ex_ok = unsafe { libc::flock(probe_f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(ex_ok, 0, "LOCK_EX|LOCK_NB must succeed immediately after BundleLeaseGuard drops");
+        unsafe {
+            let _ = libc::flock(probe_f.as_raw_fd(), libc::LOCK_UN);
+        }
+
+        // Symlinked .lease must be rejected with ELOOP / non-symlink refusal
+        std::fs::remove_file(&lease_path).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &lease_path).unwrap();
+        assert!(
+            BundleLeaseGuard::acquire(&bdir).is_err(),
+            "symlinked .lease must be rejected by O_NOFOLLOW"
+        );
+        std::fs::remove_file(&lease_path).unwrap();
+    }
+
+    let mut daemon = CoreDaemon::new(paths.clone(), true);
+    let _py_id = daemon.attach_mock_pinyin_engine_for_test();
+    let en_id = daemon.attach_mock_english_engine_for_test();
+
+    // 2. Spawn real `--voice-worker` subprocess holding `.lease` LOCK_SH, then send external `SIGKILL`!
+    daemon
+        .voice
+        .set_worker_fault_injection_for_test(Some("hang_on_cancel".to_string()));
+    let synth_320ms = vec![1800i16; 5600]; // 350ms >= 160ms
+    let start1 = daemon.handle_ipc_request(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": synth_320ms,
+    }));
+    assert_eq!(start1["ok"], true);
+    std::thread::sleep(std::time::Duration::from_millis(320));
+    let _ = daemon.handle_ipc_request(&serde_json::json!({"action": "voice_stop"}));
+
+    // Wait for `--voice-worker` subprocess to enter active stage & acquire `.lease` LOCK_SH
+    let mut worker_pid: Option<u32> = None;
+    let wait_t0 = std::time::Instant::now();
+    while wait_t0.elapsed() < std::time::Duration::from_secs(4) {
+        daemon.pump_voice_events();
+        if let Some(pid) = daemon.voice.active_worker_pid() {
+            let probe_lease = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(bdir.join(".lease"))
+                .unwrap();
+            let rc = unsafe { libc::flock(probe_lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                worker_pid = Some(pid);
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let pid1 = worker_pid.expect("expected live --voice-worker holding .lease LOCK_SH");
+    assert_ne!(pid1, unsafe { libc::getpid() } as u32, "--voice-worker must be an isolated child OS process");
+
+    // External SIGKILL against `--voice-worker`!
+    assert_eq!(unsafe { libc::kill(pid1 as i32, libc::SIGKILL) }, 0);
+
+    // Wait for supervisor to detect EOF, reap child, and emit structured crash event
+    let mut saw_crash1_err = false;
+    let t_crash1 = std::time::Instant::now();
+    while t_crash1.elapsed() < std::time::Duration::from_secs(3) {
+        daemon.pump_voice_events();
+        for ev in daemon.take_broadcast_events_for_test() {
+            if ev["phase"] == "error" {
+                assert_eq!(ev["errorCode"], VOICE_WORKER_CRASH_CODE);
+                assert_eq!(ev["circuitBreakerOpen"], false);
+                saw_crash1_err = true;
+            }
+        }
+        if saw_crash1_err {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(saw_crash1_err, "expected structured VOICE_WORKER_CRASHED event after SIGKILL");
+
+    // Kernel must have automatically released `.lease` LOCK_SH upon worker SIGKILL!
+    {
+        let probe_lease = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(bdir.join(".lease"))
+            .unwrap();
+        let rc = unsafe { libc::flock(probe_lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0, "kernel must release .lease LOCK_SH immediately when --voice-worker is SIGKILLed");
+        unsafe {
+            let _ = libc::flock(probe_lease.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+
+    // Main `--ibus` daemon must remain 100% healthy for ping & regular keyboard input!
+    let ping_after = daemon.handle_ipc_request(&serde_json::json!({"action": "ping"}));
+    assert_eq!(ping_after["ok"], true);
+    daemon.set_mock_english_pending_for_test(en_id, &["steam".to_string(), "deck".to_string()], None);
+    assert!(daemon.simulate_english_key_for_test(en_id, crate::engine_state::KEY_SPACE, 65, 0));
+    assert_eq!(daemon.mock_english_pending_word(en_id), "");
+    let commit_after = daemon.handle_ipc_request(&serde_json::json!({"action": "commit_text", "text": "拼音存活"}));
+    assert_eq!(commit_after["ok"], true);
+    assert!(!daemon.voice.is_circuit_breaker_open(&paths), "1 crash must not open circuit breaker yet");
+
+    // 3. Recovery after single crash (real 5-stage self-test when v2 bundle staged, or mock_ok worker run in CI!)
+    if has_real_bundle {
+        daemon.voice.set_worker_fault_injection_for_test(None);
+    } else {
+        daemon.voice.set_worker_fault_injection_for_test(Some("mock_ok".to_string()));
+    }
+    {
+        let spawns_before = daemon.voice.worker_spawn_count();
+        let st_recover = daemon.handle_ipc_request(&serde_json::json!({"action": "voice_test"}));
+        assert_eq!(st_recover["ok"], true, "next request after single crash must respawn worker and recover: {st_recover}");
+        assert!(daemon.voice.worker_spawn_count() > spawns_before);
+        let sample = st_recover["sampleOut"].as_str().unwrap_or("");
+        assert!(sample.contains("Steam Deck"), "recovered worker output={sample}");
+    }
+
+    // 4. Two consecutive abnormal exits within 60s MUST open circuit breaker for current asset bundle!
+    for (idx, fault) in ["crash_sigkill_self", "exit_nonzero"].iter().enumerate() {
+        daemon
+            .voice
+            .set_worker_fault_injection_for_test(Some((*fault).to_string()));
+        let s = daemon.handle_ipc_request(&serde_json::json!({
+            "action": "voice_start",
+            "source": "osk",
+            "syntheticPcm": vec![1600i16; 5600],
+        }));
+        assert_eq!(s["ok"], true);
+        std::thread::sleep(std::time::Duration::from_millis(320));
+        let _ = daemon.handle_ipc_request(&serde_json::json!({"action": "voice_stop"}));
+
+        let mut err_ev: Option<serde_json::Value> = None;
+        let t_w = std::time::Instant::now();
+        while t_w.elapsed() < std::time::Duration::from_secs(3) {
+            daemon.pump_voice_events();
+            for ev in daemon.take_broadcast_events_for_test() {
+                if ev["phase"] == "error" {
+                    err_ev = Some(ev);
+                }
+            }
+            if err_ev.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let got = err_ev.expect("expected error event on consecutive worker crash");
+        if idx == 0 {
+            assert_eq!(got["errorCode"], VOICE_WORKER_CRASH_CODE);
+            assert_eq!(got["circuitBreakerOpen"], false);
+        } else {
+            assert_eq!(got["errorCode"], VOICE_CIRCUIT_OPEN_CODE);
+            assert_eq!(got["circuitBreakerOpen"], true);
+        }
+    }
+    assert!(daemon.voice.is_circuit_breaker_open(&paths));
+
+    // Subsequent local request while circuit is open MUST fail fast with 0 new worker spawns & 0 cloud fallback!
+    daemon.voice.set_worker_fault_injection_for_test(None);
+    let spawns_tripped = daemon.voice.worker_spawn_count();
+    let blocked_by_cb = daemon.handle_ipc_request(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![1600i16; 5600],
+    }));
+    assert_eq!(blocked_by_cb["ok"], false);
+    assert_eq!(blocked_by_cb["errorCode"], VOICE_CIRCUIT_OPEN_CODE);
+    assert_eq!(blocked_by_cb["circuitBreakerOpen"], true);
+    assert_eq!(
+        daemon.voice.worker_spawn_count(),
+        spawns_tripped,
+        "tripped circuit breaker must not spawn another --voice-worker"
+    );
+
+    // 5. Updating asset bundle version lifts circuit breaker; verify 1.5s cancel grace -> SIGKILL + waitpid reap!
+    {
+        let tok_path = bdir.join("paraformer/tokens.txt");
+        let mut tok_bytes = std::fs::read(&tok_path).unwrap();
+        tok_bytes.push(b'\n');
+        let tmp_tok = bdir.join("paraformer/tokens.txt.upd");
+        std::fs::write(&tmp_tok, &tok_bytes).unwrap();
+        std::fs::rename(&tmp_tok, &tok_path).unwrap();
+    }
+    assert!(
+        !daemon.voice.is_circuit_breaker_open(&paths),
+        "updated bundle fingerprint must reset asset circuit breaker"
+    );
+
+    daemon
+        .voice
+        .set_worker_fault_injection_for_test(Some("hang_on_cancel".to_string()));
+    let s_hang = daemon.handle_ipc_request(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![1600i16; 5600],
+    }));
+    assert_eq!(s_hang["ok"], true);
+    std::thread::sleep(std::time::Duration::from_millis(320));
+    let _ = daemon.handle_ipc_request(&serde_json::json!({"action": "voice_stop"}));
+
+    let mut hung_pid: Option<u32> = None;
+    let mut saw_stage2_hang = false;
+    let t_h = std::time::Instant::now();
+    while t_h.elapsed() < std::time::Duration::from_secs(3) {
+        daemon.pump_voice_events();
+        for ev in daemon.take_broadcast_events_for_test() {
+            if ev["offlinePipeline"]["activeStage"] == 2 {
+                saw_stage2_hang = true;
+            }
+        }
+        if saw_stage2_hang
+            && let Some(p) = daemon.voice.active_worker_pid()
+        {
+            hung_pid = Some(p);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let hpid = hung_pid.expect("expected hung --voice-worker pid");
+    let t_cancel = std::time::Instant::now();
+    let cancel_resp = daemon.handle_ipc_request(&serde_json::json!({"action": "voice_cancel"}));
+    assert_eq!(cancel_resp["ok"], true);
+    assert_eq!(cancel_resp["canceled"], true);
+    assert!(
+        t_cancel.elapsed() < std::time::Duration::from_millis(100),
+        "PTT cancel on main state machine must be non-blocking (<100ms)"
+    );
+    assert_eq!(daemon.voice.phase, "idle");
+
+    // Wait past 1.5s grace period and verify hung worker PID was SIGKILLed and waitpid-reaped (no zombie!)
+    let mut reaped = false;
+    while t_cancel.elapsed() < std::time::Duration::from_millis(2600) {
+        if daemon.voice.active_worker_pid().is_none()
+            && unsafe { libc::kill(hpid as i32, 0) } != 0
+        {
+            reaped = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    assert!(
+        reaped,
+        "hung --voice-worker (pid={hpid}) must be SIGKILLed and waitpid-reaped after 1.5s cancel grace"
+    );
+
+    // 6. Verify clean idle auto-exit (exit code 0, zero crash recorded) regardless of real vs CI mock bundle!
+    if has_real_bundle {
+        daemon.voice.set_worker_fault_injection_for_test(None);
+    } else {
+        daemon.voice.set_worker_fault_injection_for_test(Some("mock_ok".to_string()));
+    }
+    daemon.voice.set_worker_idle_timeout_ms_for_test(180);
+    {
+        let st_idle_run = daemon.handle_ipc_request(&serde_json::json!({"action": "voice_test"}));
+        assert_eq!(st_idle_run["ok"], true);
+        let t_idle_wait = std::time::Instant::now();
+        while t_idle_wait.elapsed() < std::time::Duration::from_millis(1500) {
+            if daemon.voice.active_worker_pid().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            daemon.voice.active_worker_pid().is_none(),
+            "--voice-worker must cleanly auto-exit after idle timeout"
+        );
+        assert!(
+            !daemon.voice.is_circuit_breaker_open(&paths),
+            "clean idle auto-exit must never count as an abnormal crash"
+        );
+    }
+
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_para_shim_ort_singleton_single_dlopen_and_6step_munmap() {
+    use crate::offline_voice::{ParaRecognizer, para_ort_dlopen_count, para_ort_singleton_state};
+
+    let Some(staged) = locate_staged_offline_v2_bundle_for_test() else {
+        return;
+    };
+    let mut synth = vec![0i16; 6400];
+    for (i, slot) in synth.iter_mut().enumerate() {
+        let ph = (i as f32) * 0.095;
+        *slot = ((ph.sin() * 0.6 + (ph * 2.1).cos() * 0.4) * 3200.0) as i16;
+    }
+
+    let dlopen_before = para_ort_dlopen_count();
+    for round in 0..3 {
+        let rec = ParaRecognizer::load(&staged, 1).expect("load ParaRecognizer via para_shim.c");
+        assert_eq!(para_ort_singleton_state(), 1, "ORT singleton must be READY (1)");
+        let out = rec.decode_pcm16(&synth).expect("decode_pcm16");
+        assert!(!out.is_empty(), "round {round} decode should succeed");
+        drop(rec); // Exercises 6-step ReleaseSession -> ReleaseMemoryInfo -> munmap(ort_mmap) -> malloc_trim(0)
+    }
+    let dlopen_after = para_ort_dlopen_count();
+    assert_eq!(
+        dlopen_after,
+        1,
+        "para_shim.c process singleton must dlopen libonnxruntime.so at most once (before={dlopen_before}, after={dlopen_after})"
+    );
+}
+
+#[test]
+fn test_six_tuple_focus_commit_gate_and_privacy_dev_recording_reset() {
+    use crate::engine_state::{IBUS_PURPOSE_PASSWORD, IBUS_PURPOSE_PIN, UiAction};
+    use crate::paths::load_state;
+    use crate::server::CoreDaemon;
+    use crate::voice::{ResolvedVoiceConfig, VoiceWorkerEvent, is_dev_recording_allowed_by_env};
+
+    let root = make_isolated_test_root_matching_fs(None, "six-tuple-focus-gate");
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, root.join("_home"), root.clone());
+    populate_mock_or_real_offline_bundle(&paths, None);
+
+    // Seed legacy `devRecordingEnabled: true` in state.json to verify automatic privacy reset!
+    std::fs::write(
+        paths.state_file(),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "enabled": true,
+            "voice": {
+                "enabled": true,
+                "mode": "local",
+                "devRecordingEnabled": true
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut daemon = CoreDaemon::new(paths.clone(), true);
+    if !is_dev_recording_allowed_by_env() {
+        let persisted = load_state(&paths);
+        assert_eq!(
+            persisted["voice"]["devRecordingEnabled"],
+            serde_json::Value::Bool(false),
+            "daemon startup without KB_ALLOW_DEV_RECORDING=1 must reset legacy persisted devRecordingEnabled to false"
+        );
+        let rt_cfg = ResolvedVoiceConfig::load_runtime(
+            &paths,
+            serde_json::json!({"devRecordingEnabled": true}).as_object(),
+        );
+        assert!(
+            !rt_cfg.dev_recording_enabled,
+            "load_runtime must clamp dev_recording_enabled=false unless KB_ALLOW_DEV_RECORDING=1"
+        );
+    }
+
+    let py1 = daemon.attach_mock_pinyin_engine_for_test();
+    let py2 = daemon.attach_mock_pinyin_engine_for_test();
+    let _en3 = daemon.attach_mock_english_engine_for_test();
+    let _ = daemon.take_recorded_ui_actions_for_test();
+    let _ = daemon.take_broadcast_events_for_test();
+
+    let count_commits = |acts: &[(String, UiAction)]| -> Vec<(String, String)> {
+        acts.iter()
+            .filter_map(|(ep, a)| match a {
+                UiAction::CommitText(t) => Some((ep.clone(), t.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Case A: Exact 6-tuple match -> commits cleanly onto py1!
+    daemon.focus_mock_pinyin_engine_for_test(py1);
+    let r_ok = daemon.handle_ipc_request(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![0i16; 6400],
+    }));
+    assert_eq!(r_ok["ok"], true);
+    let rid1 = r_ok["requestId"].as_u64().unwrap();
+    let sid1 = r_ok["sessionId"].as_u64().unwrap();
+    daemon.voice.enqueue_worker_event_for_test(VoiceWorkerEvent::Completed {
+        request_id: rid1,
+        session_id: sid1,
+        text: "六元组匹配正常上屏".to_string(),
+        latency_ms: 42,
+        offline_pipeline: None,
+    });
+    daemon.pump_voice_events();
+    let commits_a = count_commits(&daemon.take_recorded_ui_actions_for_test());
+    assert_eq!(
+        commits_a,
+        vec![(format!("/org/freedesktop/IBus/Engine/{py1}"), "六元组匹配正常上屏".to_string())]
+    );
+    let evs_a = daemon.take_broadcast_events_for_test();
+    let ca = evs_a.iter().find(|e| e["phase"] == "committed").expect("committed event");
+    assert_eq!(ca["committedViaIbus"], true);
+    let _ = daemon.voice.cancel_session();
+
+    // Case B: FocusOut mid-flight -> strictly blocked (0 CommitText, text=="", commitBlockedReason=="engine_focus_changed")
+    daemon.focus_mock_pinyin_engine_for_test(py1);
+    let r_fo = daemon.handle_ipc_request(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![0i16; 6400],
+    }));
+    let (rid2, sid2) = (r_fo["requestId"].as_u64().unwrap(), r_fo["sessionId"].as_u64().unwrap());
+    daemon.simulate_focus_out_for_test(py1);
+    let _ = daemon.take_broadcast_events_for_test();
+    daemon.voice.enqueue_worker_event_for_test(VoiceWorkerEvent::Completed {
+        request_id: rid2,
+        session_id: sid2,
+        text: "失焦绝不串窗".to_string(),
+        latency_ms: 35,
+        offline_pipeline: None,
+    });
+    daemon.pump_voice_events();
+    assert!(count_commits(&daemon.take_recorded_ui_actions_for_test()).is_empty());
+    let ev_fo = daemon
+        .take_broadcast_events_for_test()
+        .into_iter()
+        .find(|e| e["commitBlocked"] == true)
+        .expect("expected commitBlocked event on FocusOut");
+    assert_eq!(ev_fo["committedViaIbus"], false);
+    assert_eq!(ev_fo["text"], "");
+    assert_eq!(ev_fo["commitBlockedReason"], "engine_focus_changed");
+    let _ = daemon.voice.cancel_session();
+
+    // Case C: FocusOut then FocusIn back to SAME engine py1 (focus_epoch bumped) -> strictly blocked!
+    daemon.focus_mock_pinyin_engine_for_test(py1);
+    let r_re = daemon.handle_ipc_request(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![0i16; 6400],
+    }));
+    let (rid3, sid3) = (r_re["requestId"].as_u64().unwrap(), r_re["sessionId"].as_u64().unwrap());
+    daemon.simulate_focus_out_for_test(py1);
+    daemon.focus_mock_pinyin_engine_for_test(py1);
+    let _ = daemon.take_broadcast_events_for_test();
+    daemon.voice.enqueue_worker_event_for_test(VoiceWorkerEvent::Completed {
+        request_id: rid3,
+        session_id: sid3,
+        text: "切出再切回同引擎也必须拦截".to_string(),
+        latency_ms: 30,
+        offline_pipeline: None,
+    });
+    daemon.pump_voice_events();
+    assert!(count_commits(&daemon.take_recorded_ui_actions_for_test()).is_empty());
+    let ev_re = daemon
+        .take_broadcast_events_for_test()
+        .into_iter()
+        .find(|e| e["commitBlocked"] == true)
+        .expect("expected commitBlocked on focus_epoch change");
+    assert_eq!(ev_re["commitBlockedReason"], "focus_epoch_changed");
+    let _ = daemon.voice.cancel_session();
+
+    // Case D: Focus switched from py1 to py2 -> strictly blocked on BOTH py1 and py2!
+    daemon.focus_mock_pinyin_engine_for_test(py1);
+    let r_sw = daemon.handle_ipc_request(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![0i16; 6400],
+    }));
+    let (rid4, sid4) = (r_sw["requestId"].as_u64().unwrap(), r_sw["sessionId"].as_u64().unwrap());
+    daemon.focus_mock_pinyin_engine_for_test(py2);
+    let _ = daemon.take_broadcast_events_for_test();
+    daemon.voice.enqueue_worker_event_for_test(VoiceWorkerEvent::Completed {
+        request_id: rid4,
+        session_id: sid4,
+        text: "跨窗口串窗拦截".to_string(),
+        latency_ms: 31,
+        offline_pipeline: None,
+    });
+    daemon.pump_voice_events();
+    assert!(count_commits(&daemon.take_recorded_ui_actions_for_test()).is_empty());
+    let ev_sw = daemon
+        .take_broadcast_events_for_test()
+        .into_iter()
+        .find(|e| e["commitBlocked"] == true)
+        .expect("expected commitBlocked on engine switch");
+    assert_eq!(ev_sw["commitBlockedReason"], "engine_focus_changed");
+    let _ = daemon.voice.cancel_session();
+
+    // Case E: SetContentType changed to PASSWORD (8) and PIN (9) mid-flight -> strictly blocked!
+    for &sens_purpose in &[IBUS_PURPOSE_PASSWORD, IBUS_PURPOSE_PIN] {
+        daemon.simulate_set_content_type_for_test(py2, 0, 0);
+        daemon.focus_mock_pinyin_engine_for_test(py2);
+        let r_pw = daemon.handle_ipc_request(&serde_json::json!({
+            "action": "voice_start",
+            "source": "osk",
+            "syntheticPcm": vec![0i16; 6400],
+        }));
+        assert_eq!(r_pw["ok"], true);
+        let (rid_p, sid_p) = (r_pw["requestId"].as_u64().unwrap(), r_pw["sessionId"].as_u64().unwrap());
+        daemon.simulate_set_content_type_for_test(py2, sens_purpose, 0);
+        let _ = daemon.take_broadcast_events_for_test();
+        daemon.voice.enqueue_worker_event_for_test(VoiceWorkerEvent::Completed {
+            request_id: rid_p,
+            session_id: sid_p,
+            text: "绝不能进密码或PIN框".to_string(),
+            latency_ms: 28,
+            offline_pipeline: None,
+        });
+        daemon.pump_voice_events();
+        assert!(
+            count_commits(&daemon.take_recorded_ui_actions_for_test()).is_empty(),
+            "PASSWORD/PIN purpose={sens_purpose} MUST block CommitText"
+        );
+        let ev_pw = daemon
+            .take_broadcast_events_for_test()
+            .into_iter()
+            .find(|e| e["commitBlocked"] == true)
+            .expect("expected commitBlocked on PASSWORD/PIN");
+        assert_eq!(ev_pw["committedViaIbus"], false);
+        assert_eq!(ev_pw["text"], "");
+        assert_eq!(ev_pw["commitBlockedReason"], "sensitive_input_purpose");
+        let _ = daemon.voice.cancel_session();
+    }
+    daemon.simulate_set_content_type_for_test(py2, 0, 0);
+
+    // Case F: Reset & OSK collapse mid-flight -> strictly blocked!
+    for use_osk_collapse in [false, true] {
+        daemon.focus_mock_pinyin_engine_for_test(py1);
+        let r_rs = daemon.handle_ipc_request(&serde_json::json!({
+            "action": "voice_start",
+            "source": "osk",
+            "syntheticPcm": vec![0i16; 6400],
+        }));
+        let (rid_r, sid_r) = (r_rs["requestId"].as_u64().unwrap(), r_rs["sessionId"].as_u64().unwrap());
+        if use_osk_collapse {
+            let _ = daemon.handle_ipc_request(&serde_json::json!({"action": "osk_collapsed"}));
+        } else {
+            daemon.simulate_reset_for_test(py1);
+        }
+        let _ = daemon.take_broadcast_events_for_test();
+        daemon.voice.enqueue_worker_event_for_test(VoiceWorkerEvent::Completed {
+            request_id: rid_r,
+            session_id: sid_r,
+            text: "收起软键盘或Reset后拦截".to_string(),
+            latency_ms: 25,
+            offline_pipeline: None,
+        });
+        daemon.pump_voice_events();
+        assert!(count_commits(&daemon.take_recorded_ui_actions_for_test()).is_empty());
+        let ev_rs = daemon
+            .take_broadcast_events_for_test()
+            .into_iter()
+            .find(|e| e["commitBlocked"] == true)
+            .expect("expected commitBlocked on Reset / OSK collapse");
+        assert_eq!(ev_rs["commitBlockedReason"], "focus_epoch_changed");
+        let _ = daemon.voice.cancel_session();
+    }
+
+    // Case G: Cancel request 1, start request 2, late request 1 Completed arrives BEFORE request 2!
+    daemon.focus_mock_pinyin_engine_for_test(py1);
+    let r_a = daemon.handle_ipc_request(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![0i16; 6400],
+    }));
+    let (rid_a, sid_a) = (r_a["requestId"].as_u64().unwrap(), r_a["sessionId"].as_u64().unwrap());
+    let _ = daemon.handle_ipc_request(&serde_json::json!({"action": "voice_cancel"}));
+
+    let r_b = daemon.handle_ipc_request(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![0i16; 6400],
+    }));
+    let (rid_b, sid_b) = (r_b["requestId"].as_u64().unwrap(), r_b["sessionId"].as_u64().unwrap());
+    assert!(rid_b > rid_a);
+    let _ = daemon.take_recorded_ui_actions_for_test();
+    let _ = daemon.take_broadcast_events_for_test();
+
+    // Late request A arrives first -> MUST be blocked without disturbing request B!
+    daemon.voice.enqueue_worker_event_for_test(VoiceWorkerEvent::Completed {
+        request_id: rid_a,
+        session_id: sid_a,
+        text: "已取消旧请求迟到结果".to_string(),
+        latency_ms: 90,
+        offline_pipeline: None,
+    });
+    daemon.pump_voice_events();
+    assert!(
+        count_commits(&daemon.take_recorded_ui_actions_for_test()).is_empty(),
+        "canceled late request A must NEVER commit"
+    );
+    let ev_late_a = daemon
+        .take_broadcast_events_for_test()
+        .into_iter()
+        .find(|e| e["requestId"] == rid_a && e["commitBlocked"] == true)
+        .expect("expected commitBlocked diagnostic for late request A");
+    assert_eq!(ev_late_a["committedViaIbus"], false);
+    assert_eq!(ev_late_a["commitBlockedReason"], "request_canceled");
+    assert_eq!(
+        ev_late_a["telemetryOnly"],
+        true,
+        "blocked late request A while B is active must mark telemetryOnly=true so B's waveform stays alive"
+    );
+
+    // Now active request B completes -> commits cleanly!
+    daemon.voice.enqueue_worker_event_for_test(VoiceWorkerEvent::Completed {
+        request_id: rid_b,
+        session_id: sid_b,
+        text: "新请求精准上屏".to_string(),
+        latency_ms: 48,
+        offline_pipeline: None,
+    });
+    daemon.pump_voice_events();
+    let commits_b = count_commits(&daemon.take_recorded_ui_actions_for_test());
+    assert_eq!(
+        commits_b,
+        vec![(format!("/org/freedesktop/IBus/Engine/{py1}"), "新请求精准上屏".to_string())]
+    );
+    let _ = daemon.voice.cancel_session();
+
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_stage2_firered_vad_silence_valley_chunking_invariants_18s_to_60s() {
+    use crate::offline_voice::{
+        OFFLINE_CANCELED_ERR, STAGE2_FAST_MAX_SAMPLES, STAGE2_MAX_RUNS,
+        STAGE2_MIN_SEARCH_SAMPLES, STAGE2_MIN_TAIL_SAMPLES, VAD_HOP_SAMPLES,
+        decode_stage2_chunks_atomic, plan_vad_silence_chunks, vad_frame_center_in_trimmed,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    let assert_chunk_invariants = |total_len: usize, windows: &[(usize, usize)]| {
+        assert!(!windows.is_empty() && windows.len() <= STAGE2_MAX_RUNS, "len={total_len} windows={windows:?}");
+        assert_eq!(windows[0].0, 0);
+        assert_eq!(windows.last().unwrap().1, total_len);
+        for (i, &(s, e)) in windows.iter().enumerate() {
+            assert!(e > s, "empty window at {i}: {windows:?}");
+            let wlen = e - s;
+            assert!(
+                wlen <= STAGE2_FAST_MAX_SAMPLES,
+                "window {i} exceeds 18.0s cap: {wlen} > {STAGE2_FAST_MAX_SAMPLES} (total={total_len})"
+            );
+            if total_len > STAGE2_FAST_MAX_SAMPLES {
+                if i + 1 < windows.len() {
+                    assert!(
+                        wlen >= STAGE2_MIN_SEARCH_SAMPLES,
+                        "non-final window {i} shorter than 8.0s: {wlen} (total={total_len})"
+                    );
+                } else {
+                    assert!(
+                        wlen >= STAGE2_MIN_TAIL_SAMPLES,
+                        "tail window shorter than 4.0s: {wlen} < {STAGE2_MIN_TAIL_SAMPLES} (total={total_len})"
+                    );
+                }
+            }
+            if i > 0 {
+                assert_eq!(
+                    windows[i - 1].1,
+                    s,
+                    "adjacent windows must be strictly contiguous half-open [start, end) with 0 overlap"
+                );
+            }
+        }
+    };
+
+    // 1. <= 18.0s fast path
+    for fast_len in [1_600usize, 192_000, 288_000] {
+        let probs = vec![0.1f32; fast_len / VAD_HOP_SAMPLES + 4];
+        let w = plan_vad_silence_chunks(fast_len, 0, &probs);
+        assert_eq!(w, vec![(0, fast_len)]);
+    }
+
+    // 2. Boundary & dense sweep from 18s+1 (288,001) to 60s (960,000) across Tier 1, Tier 2, and forced non-stop cuts
+    let mut test_lengths = vec![
+        288_001usize,
+        288_002,
+        289_600,
+        351_999,
+        352_000,
+        352_001,
+        384_000,
+        480_000,
+        576_000,
+        576_001,
+        640_000,
+        768_000,
+        864_000,
+        959_999,
+        960_000,
+    ];
+    for step_s in (19..=60).step_by(1) {
+        test_lengths.push(step_s * 16_000 - 1);
+        test_lengths.push(step_s * 16_000);
+    }
+
+    for &tlen in &test_lengths {
+        if tlen > 960_000 {
+            continue;
+        }
+        let n_frames = tlen / VAD_HOP_SAMPLES + 40;
+
+        // (a) Non-stop continuous speech (p = 0.92 everywhere, periodic local dips)
+        let mut continuous_probs = vec![0.92f32; n_frames];
+        for f in (500..n_frames).step_by(733) {
+            for d in 0..10 {
+                if f + d < n_frames {
+                    continuous_probs[f + d] = 0.62;
+                }
+            }
+        }
+        let w_cont = plan_vad_silence_chunks(tlen, 0, &continuous_probs);
+        assert_chunk_invariants(tlen, &w_cont);
+
+        // (b) Non-zero trim_start_sample offset
+        let trim_off = 35 * VAD_HOP_SAMPLES;
+        let w_off = plan_vad_silence_chunks(tlen, trim_off, &continuous_probs);
+        assert_chunk_invariants(tlen, &w_off);
+
+        // (c) Tier 1 (>= 24 frames p <= 0.25) valleys every ~11.8s
+        let mut tier1_probs = vec![0.88f32; n_frames];
+        for valley_sec in [11.8f64, 23.6, 35.4, 47.2] {
+            let center_frame = ((valley_sec * 16_000.0) as usize) / VAD_HOP_SAMPLES;
+            for f in center_frame.saturating_sub(15)..=(center_frame + 15) {
+                if f < n_frames {
+                    tier1_probs[f] = 0.10;
+                }
+            }
+        }
+        let w_t1 = plan_vad_silence_chunks(tlen, 0, &tier1_probs);
+        assert_chunk_invariants(tlen, &w_t1);
+
+        // (d) Tier 2 (14 frames p = 0.34 <= 0.40, no Tier 1 valley)
+        let mut tier2_probs = vec![0.88f32; n_frames];
+        for valley_sec in [12.2f64, 24.4, 36.6, 48.8] {
+            let center_frame = ((valley_sec * 16_000.0) as usize) / VAD_HOP_SAMPLES;
+            for f in center_frame.saturating_sub(7)..(center_frame + 7) {
+                if f < n_frames {
+                    tier2_probs[f] = 0.34;
+                }
+            }
+        }
+        let w_t2 = plan_vad_silence_chunks(tlen, 0, &tier2_probs);
+        assert_chunk_invariants(tlen, &w_t2);
+    }
+
+    // B08: Independent hand-calculated sample constants verifying exact `160 * i + 200 - trim_start` (clamped to [0, trimmed_len])!
+    assert_eq!(vad_frame_center_in_trimmed(0, 0, 384_000), 200);
+    assert_eq!(vad_frame_center_in_trimmed(4, 0, 384_000), 840);
+    assert_eq!(vad_frame_center_in_trimmed(1250, 0, 384_000), 200_200);
+    assert_eq!(vad_frame_center_in_trimmed(0, 5_600, 384_000), 0);
+    assert_eq!(vad_frame_center_in_trimmed(35, 5_600, 384_000), 200);
+    assert_eq!(vad_frame_center_in_trimmed(1250, 5_600, 384_000), 194_600);
+    assert_eq!(vad_frame_center_in_trimmed(3000, 0, 384_000), 384_000);
+
+    // Exact 24-frame Tier 1 valley (f=1188..=1211, trim_start=0):
+    // Hand math: v_lo = 160*1188 + 200 - 80 = 190_200; v_hi = 160*1211 + 200 + 80 = 194_040;
+    // margin = 12*160 = 1_920 -> core = [192_120, 192_120] -> cut MUST equal 192_120!
+    {
+        let tlen = 24 * 16_000;
+        let mut probs = vec![0.95f32; tlen / 160 + 10];
+        for f in 1188..=1211 {
+            probs[f] = 0.20;
+        }
+        let w = plan_vad_silence_chunks(tlen, 0, &probs);
+        assert_eq!(w, vec![(0, 192_120), (192_120, tlen)]);
+    }
+
+    // Exact 12-frame Tier 2 valley (f=1194..=1205, p=0.38 <= 0.40, trim_start=0):
+    // Hand math: v_lo = 160*1194 + 120 = 191_160; v_hi = 160*1205 + 280 = 193_080;
+    // margin = 6*160 = 960 -> core = [192_120, 192_120] -> cut MUST equal 192_120!
+    {
+        let tlen = 24 * 16_000;
+        let mut probs = vec![0.95f32; tlen / 160 + 10];
+        for f in 1194..=1205 {
+            probs[f] = 0.38;
+        }
+        let w = plan_vad_silence_chunks(tlen, 0, &probs);
+        assert_eq!(w, vec![(0, 192_120), (192_120, tlen)]);
+    }
+
+    // Non-zero trim_start_sample = 5_600 (35 frames) with 24-frame Tier 1 valley at raw frames f=1223..=1246:
+    // Hand math: v_lo = 160*1223 + 120 - 5_600 = 190_200; v_hi = 160*1246 + 280 - 5_600 = 194_040 -> cut MUST equal 192_120!
+    {
+        let tlen = 24 * 16_000;
+        let trim_start = 5_600usize;
+        let mut probs = vec![0.95f32; (tlen + trim_start) / 160 + 10];
+        for f in 1223..=1246 {
+            probs[f] = 0.15;
+        }
+        let w = plan_vad_silence_chunks(tlen, trim_start, &probs);
+        assert_eq!(w, vec![(0, 192_120), (192_120, tlen)]);
+    }
+
+    // 30-frame Tier 1 valley at f=1250..1280 (hand math: v_lo = 200_120, v_hi = 204_920, margin = 1_920 -> [202_040, 203_000]):
+    // Closest point to 192_000 in [202_040, 203_000] is 202_040!
+    {
+        let tlen = 24 * 16_000;
+        let mut probs = vec![0.95f32; tlen / 160 + 10];
+        for f in 1250..1280 {
+            probs[f] = 0.05;
+        }
+        let w = plan_vad_silence_chunks(tlen, 0, &probs);
+        assert_eq!(w, vec![(0, 202_040), (202_040, tlen)]);
+    }
+
+    // 3. Whole-utterance atomicity: mid-window error or cancel discards ALL partial transcripts!
+    let dummy_pcm = vec![100i16; 40 * 16_000]; // 40.0s -> 4 chunks
+    let dummy_probs = vec![0.85f32; dummy_pcm.len() / VAD_HOP_SAMPLES + 8];
+    let mut calls = 0usize;
+    let err_res = decode_stage2_chunks_atomic(&dummy_pcm, 0, &dummy_probs, None, |_slice| {
+        calls += 1;
+        if calls == 2 {
+            Err("ORT Stage 2 chunk #2 failed".to_string())
+        } else {
+            Ok(format!("片段{calls}"))
+        }
+    });
+    assert!(err_res.is_err(), "failure on chunk 2 MUST abort entire utterance atomically");
+    assert_eq!(calls, 2, "must stop immediately on failing sub-window");
+
+    let cancel_flag = AtomicBool::new(false);
+    let mut c_calls = 0usize;
+    let cancel_res = decode_stage2_chunks_atomic(
+        &dummy_pcm,
+        0,
+        &dummy_probs,
+        Some(&cancel_flag),
+        |_slice| {
+            c_calls += 1;
+            if c_calls == 1 {
+                cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok("半截残句".to_string())
+        },
+    );
+    assert_eq!(cancel_res.unwrap_err(), OFFLINE_CANCELED_ERR);
+    assert_eq!(c_calls, 1);
+}
+
+fn build_synthetic_aicb_v1_model_bytes(kind: u32, n_layers: usize, vocab_size: usize, out_dim: usize) -> Vec<u8> {
+    let align64 = |x: usize| (x + 63) & !63;
+    let d = 768usize;
+    let heads = 12usize;
+    let ff = 3072usize;
+    let max_pos = 512usize;
+    let type_vocab = 2usize;
+
+    let mut buf = vec![0u8; 64];
+    buf[..8].copy_from_slice(b"AICB\x01\x00\x00\x00");
+    let put_u32 = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    let put_f32 = |b: &mut [u8], off: usize, v: f32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    put_u32(&mut buf, 8, kind);
+    put_u32(&mut buf, 12, vocab_size as u32);
+    put_u32(&mut buf, 16, max_pos as u32);
+    put_u32(&mut buf, 20, type_vocab as u32);
+    put_u32(&mut buf, 24, d as u32);
+    put_u32(&mut buf, 28, heads as u32);
+    put_u32(&mut buf, 32, ff as u32);
+    put_u32(&mut buf, 36, n_layers as u32);
+    put_u32(&mut buf, 40, out_dim as u32);
+    put_f32(&mut buf, 44, 0.02);
+    put_f32(&mut buf, 48, 0.015);
+    put_f32(&mut buf, 52, 0.01);
+    buf[56] = 128;
+    buf[57] = 128;
+    buf[58] = 128;
+
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u8 = || -> u8 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed & 0xff) as u8
+    };
+
+    let push_blk_i8 = |b: &mut Vec<u8>, bytes: usize, rng: &mut dyn FnMut() -> u8| {
+        let pad = align64(b.len()) - b.len();
+        b.resize(b.len() + pad, 0);
+        b.reserve(bytes);
+        for _ in 0..bytes {
+            let v = ((rng() % 31) as i16 - 15) as i8;
+            b.push(v as u8);
+        }
+    };
+    let push_blk_u8 = |b: &mut Vec<u8>, bytes: usize, rng: &mut dyn FnMut() -> u8| {
+        let pad = align64(b.len()) - b.len();
+        b.resize(b.len() + pad, 0);
+        b.reserve(bytes);
+        for _ in 0..bytes {
+            b.push(112 + (rng() % 32));
+        }
+    };
+    let push_blk_f32 = |b: &mut Vec<u8>, count: usize, val_fn: &dyn Fn(usize) -> f32| {
+        let pad = align64(b.len()) - b.len();
+        b.resize(b.len() + pad, 0);
+        b.reserve(count * 4);
+        for i in 0..count {
+            b.extend_from_slice(&val_fn(i).to_le_bytes());
+        }
+    };
+    let push_qlin = |b: &mut Vec<u8>, rows: usize, cols: usize, rng: &mut dyn FnMut() -> u8| {
+        push_blk_i8(b, rows * cols, rng);
+        push_blk_f32(b, rows, &|i| 0.003 + ((i % 7) as f32) * 0.0004);
+        push_blk_f32(b, rows, &|i| ((i as isize % 5) - 2) as f32 * 0.01);
+    };
+
+    push_blk_u8(&mut buf, vocab_size * d, &mut next_u8);
+    push_blk_u8(&mut buf, max_pos * d, &mut next_u8);
+    push_blk_u8(&mut buf, type_vocab * d, &mut next_u8);
+    push_blk_f32(&mut buf, d, &|_| 1.0);
+    push_blk_f32(&mut buf, d, &|_| 0.0);
+
+    for _ in 0..n_layers {
+        push_qlin(&mut buf, d, d, &mut next_u8); // wq
+        push_qlin(&mut buf, d, d, &mut next_u8); // wk
+        push_qlin(&mut buf, d, d, &mut next_u8); // wv
+        push_qlin(&mut buf, d, d, &mut next_u8); // wo
+        push_qlin(&mut buf, ff, d, &mut next_u8); // ff1
+        push_qlin(&mut buf, d, ff, &mut next_u8); // ff2
+        push_blk_f32(&mut buf, d, &|_| 1.0);
+        push_blk_f32(&mut buf, d, &|_| 0.0);
+        push_blk_f32(&mut buf, d, &|_| 1.0);
+        push_blk_f32(&mut buf, d, &|_| 0.0);
+    }
+
+    if kind == 1 {
+        push_qlin(&mut buf, d, d, &mut next_u8);
+        push_blk_f32(&mut buf, d, &|_| 1.0);
+        push_blk_f32(&mut buf, d, &|_| 0.0);
+        push_qlin(&mut buf, out_dim, d, &mut next_u8);
+    } else {
+        push_qlin(&mut buf, out_dim, d, &mut next_u8);
+    }
+    buf
+}
+
+#[test]
+fn test_short_ptt_under_160ms_triggers_zero_prewarm_and_bert_scratch_equivalence_under_20mb() {
+    use crate::offline_voice::bert_clean::{
+        BERT_SCRATCH_MAX_BYTES, BERT_SCRATCH_MAX_PACKED_ROWS, BertModel, BertScratch, SpeechCleaner,
+    };
+    use crate::voice::{VoiceEngine, VoiceInputContext};
+
+    let staged = locate_staged_offline_v2_bundle_for_test();
+    let root = make_isolated_test_root_matching_fs(staged.as_deref(), "prewarm-and-bert-scratch");
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, root.join("_home"), root.clone());
+    let has_real = populate_mock_or_real_offline_bundle(&paths, staged.as_deref());
+
+    // Part A: `< 160ms` short press + release AND `< 160ms` short press + cancel -> 0 ORT prewarms, 0 worker spawns!
+    {
+        let mut eng = VoiceEngine::new();
+        // 1) 80ms synthetic capture + immediate stop_session (< 160ms)
+        let s1 = eng.start_session(
+            &paths,
+            false,
+            VoiceInputContext::Prose,
+            Some(vec![900i16; 1280]), // 80ms < 160ms
+        );
+        assert_eq!(s1["ok"], true);
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let _ = eng.stop_session();
+
+        // 2) Short press + cancel at 50ms (< 160ms)
+        let s2 = eng.start_session(
+            &paths,
+            false,
+            VoiceInputContext::Prose,
+            Some(vec![900i16; 8000]),
+        );
+        assert_eq!(s2["ok"], true);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = eng.cancel_session();
+
+        // Wait past the 300ms delayed prewarm window to ensure zero late timer dispatch!
+        std::thread::sleep(std::time::Duration::from_millis(360));
+        let _ = eng.drain_events();
+        assert_eq!(
+            eng.prewarm_dispatch_count(),
+            0,
+            "< 160ms short press + stop/cancel must trigger 0 ORT prewarm dispatches"
+        );
+        assert_eq!(
+            eng.worker_spawn_count(),
+            0,
+            "< 160ms short press + stop/cancel must spawn 0 --voice-worker processes"
+        );
+        assert!(eng.active_worker_pid().is_none());
+    }
+
+    // Part B1: Synthetic AICB v1 INT8 bit-for-bit `BertScratch` equivalence & <= 20 MiB peak footprint (even at 512 tokens!)
+    {
+        let synth_mlm_path = root.join("synth_mlm.aicb");
+        let aicb_bytes = build_synthetic_aicb_v1_model_bytes(1, 2, 128, 128);
+        std::fs::write(&synth_mlm_path, &aicb_bytes).unwrap();
+        let model = BertModel::load(&synth_mlm_path).expect("load synthetic AICB v1 model");
+
+        let synth_1l_path = root.join("synth_mlm_1l.aicb");
+        std::fs::write(&synth_1l_path, build_synthetic_aicb_v1_model_bytes(1, 1, 128, 128)).unwrap();
+        let model_1l = BertModel::load(&synth_1l_path).expect("load 1-layer synthetic AICB v1 model");
+
+        let mut scratch = BertScratch::new();
+        // Multi-sequence 2-layer packed batch + full 512-row stress test on the SAME reused BertScratch!
+        let seq1: Vec<u16> = (0..11u16).map(|i| (i * 7 + 3) % 120).collect();
+        let seq2: Vec<u16> = (0..17u16).map(|i| (i * 5 + 11) % 120).collect();
+        let seq3: Vec<u16> = (0..23u16).map(|i| (i * 3 + 17) % 120).collect();
+        let packed_a: [&[u16]; 3] = [&seq1[..], &seq2[..], &seq3[..]];
+
+        let (ref_a, ref_offs_a) = model.encode_packed_unbuffered_reference(&packed_a);
+        let rows_a = model.encode_packed_into(&packed_a, &mut scratch);
+        assert_eq!(ref_offs_a, scratch.offsets);
+        assert_eq!(ref_a.len(), rows_a * 768);
+        assert_eq!(ref_a.len(), scratch.hidden.len());
+        for (idx, (&r, &s)) in ref_a.iter().zip(scratch.hidden.iter()).enumerate() {
+            assert_eq!(
+                r.to_bits(),
+                s.to_bits(),
+                "BertScratch output diverged at index {idx}: ref={r} scratch={s}"
+            );
+        }
+
+        // Reuse the exact same scratch on a max-capacity 512-token batch and verify <= 20 MiB cap!
+        let seq_max: Vec<u16> = (0..BERT_SCRATCH_MAX_PACKED_ROWS)
+            .map(|i| ((i * 13 + 5) % 120) as u16)
+            .collect();
+        let packed_max: [&[u16]; 1] = [&seq_max[..]];
+        let (ref_max, ref_offs_max) = model_1l.encode_packed_unbuffered_reference(&packed_max);
+        let rows_max = model_1l.encode_packed_into(&packed_max, &mut scratch);
+        assert_eq!(ref_offs_max, scratch.offsets);
+        assert_eq!(ref_max.len(), rows_max * 768);
+        assert_eq!(ref_max.len(), scratch.hidden.len());
+        for (idx, (&r, &s)) in ref_max.iter().zip(scratch.hidden.iter()).enumerate() {
+            assert_eq!(
+                r.to_bits(),
+                s.to_bits(),
+                "512-row BertScratch output diverged at index {idx}: ref={r} scratch={s}"
+            );
+        }
+        assert!(
+            scratch.allocated_bytes() <= BERT_SCRATCH_MAX_BYTES,
+            "BertScratch allocated_bytes={} exceeds 20 MiB cap ({})",
+            scratch.allocated_bytes(),
+            BERT_SCRATCH_MAX_BYTES
+        );
+        assert!(
+            scratch.peak_allocated_bytes() <= BERT_SCRATCH_MAX_BYTES,
+            "BertScratch peak_allocated_bytes={} exceeds 20 MiB cap ({})",
+            scratch.peak_allocated_bytes(),
+            BERT_SCRATCH_MAX_BYTES
+        );
+    }
+
+    // Part B2: Real 12-layer AICB v1 MLM + FireRedPunc token-for-token & bit-for-bit equivalence when staged!
+    if has_real {
+        let bdir = paths.bundles_dir().join("voice-zh-offline");
+        let real_mlm = BertModel::load(&bdir.join("bert_mlm.aicb")).expect("load real bert_mlm.aicb");
+        let mut scratch = BertScratch::new();
+        let sample_ids: Vec<u16> = vec![101, 2769, 3221, 103, 4638, 6821, 702, 3300, 3857, 102];
+        let packed: [&[u16]; 1] = [&sample_ids[..]];
+        let (ref_h, _) = real_mlm.encode_packed_unbuffered_reference(&packed);
+        real_mlm.encode_packed_into(&packed, &mut scratch);
+        for (idx, (&r, &s)) in ref_h.iter().zip(scratch.hidden.iter()).enumerate() {
+            assert_eq!(r.to_bits(), s.to_bits(), "real 12-layer MLM bit mismatch at {idx}");
+        }
+
+        let cleaner = SpeechCleaner::load_stage4(
+            &bdir.join("lexicon.aicl"),
+            &bdir.join("bert_mlm.aicb"),
+            Some(bdir.join("firered_punc.aicb")),
+        )
+        .expect("load real SpeechCleaner");
+        for utterance in [
+            "今天在 steam deck 上测试本地离线语音转写和标点恢复",
+            "请帮我打开设置检查 wifi 连接状态然后开始推理",
+        ] {
+            let baseline_out = cleaner.clean(utterance);
+            let reused_out = cleaner.clean_with_scratch(utterance, true, &mut scratch);
+            assert_eq!(
+                baseline_out, reused_out,
+                "SpeechCleaner::clean_with_scratch must be 100% token-identical to baseline"
+            );
+        }
+        assert!(scratch.peak_allocated_bytes() <= BERT_SCRATCH_MAX_BYTES);
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_b01_b07_async_voice_test_nonblocking_timeout_and_same_turn_control_priority() {
+    let _fork_port_guard = TEST_SUBPROCESS_PORT_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    use crate::engine_state::UiAction;
+    use crate::server::CoreDaemon;
+    use crate::voice::{VOICE_TEST_TIMEOUT_CODE, VoiceWorkerEvent};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let root = make_isolated_test_root_matching_fs(None, "b01-b07-async-eventloop");
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, root.join("_home"), root.clone());
+    populate_mock_or_real_offline_bundle(&paths, None);
+    std::fs::write(
+        paths.state_file(),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "enabled": true,
+            "voice": { "enabled": true, "mode": "local" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Part 1: B07.1 — Verify `set_trigger_watch(active=false)` bumps `focus_epoch` even when hidraw was NOT open,
+    // AND verify `voice_cancel` purges any already-queued `Completed` event so zero CommitText occurs!
+    {
+        let mut daemon = CoreDaemon::new(paths.clone(), true);
+        let py_id = daemon.attach_mock_pinyin_engine_for_test();
+        assert!(!daemon.trigger.is_open());
+        let ep0 = daemon.focus_epoch;
+        let tw_resp = daemon.handle_ipc_request(&serde_json::json!({
+            "action": "set_trigger_watch",
+            "active": false,
+        }));
+        assert_eq!(tw_resp["ok"], true);
+        assert!(
+            daemon.focus_epoch > ep0,
+            "B07.1: set_trigger_watch(active=false) MUST increment focus_epoch even when hidraw is not open"
+        );
+
+        // Start a session, enqueue Completed BEFORE voice_cancel, then call voice_cancel BEFORE pump_voice_events
+        daemon.focus_mock_pinyin_engine_for_test(py_id);
+        let st = daemon.handle_ipc_request(&serde_json::json!({
+            "action": "voice_start",
+            "source": "osk",
+            "syntheticPcm": vec![0i16; 6400],
+        }));
+        let rid = st["requestId"].as_u64().unwrap();
+        let sid = st["sessionId"].as_u64().unwrap();
+        let _ = daemon.take_recorded_ui_actions_for_test();
+        daemon.voice.enqueue_worker_event_for_test(VoiceWorkerEvent::Completed {
+            request_id: rid,
+            session_id: sid,
+            text: "同轮取消前已入队的Completed绝不能上屏".to_string(),
+            latency_ms: 12,
+            offline_pipeline: None,
+        });
+        let _ = daemon.handle_ipc_request(&serde_json::json!({"action": "voice_cancel"}));
+        daemon.pump_voice_events();
+        let commits: Vec<_> = daemon
+            .take_recorded_ui_actions_for_test()
+            .into_iter()
+            .filter(|(_, a)| matches!(a, UiAction::CommitText(_)))
+            .collect();
+        assert!(
+            commits.is_empty(),
+            "B07.1: same-turn voice_cancel before pump_voice_events MUST block/purge queued Completed!"
+        );
+    }
+
+    // Part 2: B01 — Live `run_event_loop` over real Unix IPC socket:
+    // While `voice_test` is hung inside `--voice-worker`, concurrent `ping` & `commit_text` IPC calls
+    // MUST return in < 80ms (zero main-loop stall), and `voice_test` MUST hard-timeout, SIGKILL+reap
+    // the hung worker, and count toward the 2-strike abnormal circuit breaker (B03)!
+    let sock_path = paths.ibus_socket_file();
+    let listener = CoreDaemon::bind_ipc_socket(&sock_path, true).expect("bind_ipc_socket");
+    let mut daemon = CoreDaemon::new(paths.clone(), true);
+    let _py_id = daemon.attach_mock_pinyin_engine_for_test();
+    daemon
+        .voice
+        .set_worker_fault_injection_for_test(Some("hang_on_cancel".to_string()));
+    daemon.voice.set_voice_test_timeout_ms_for_test(750);
+
+    let loop_handle = std::thread::spawn(move || {
+        daemon.run_event_loop(listener);
+        daemon
+    });
+
+    let send_ipc = |req: &serde_json::Value| -> serde_json::Value {
+        let mut s = UnixStream::connect(&sock_path).expect("connect ipc");
+        s.set_read_timeout(Some(std::time::Duration::from_secs(4))).unwrap();
+        let mut line = serde_json::to_vec(req).unwrap();
+        line.push(b'\n');
+        s.write_all(&line).unwrap();
+        let mut r = BufReader::new(s);
+        let mut out = String::new();
+        r.read_line(&mut out).unwrap();
+        serde_json::from_str(out.trim()).expect("valid json ipc reply")
+    };
+
+    // Wait for `run_event_loop` initial trie warmup to finish entering `poll()` loop
+    assert_eq!(send_ipc(&serde_json::json!({"action": "ping"}))["ok"], true);
+
+    // Launch slow/hung `voice_test` #1 (750ms timeout) on a client socket WITHOUT blocking on its read yet
+    let mut vt_stream1 = UnixStream::connect(&sock_path).expect("connect voice_test #1");
+    vt_stream1
+        .set_read_timeout(Some(std::time::Duration::from_secs(4)))
+        .unwrap();
+    vt_stream1
+        .write_all(b"{\"action\":\"voice_test\"}\n")
+        .unwrap();
+
+    // Give event loop 40ms to accept & dispatch `voice_test` to `--voice-worker`
+    std::thread::sleep(std::time::Duration::from_millis(40));
+
+    // Prove main event loop is 100% responsive while `voice_test` is hung in `--voice-worker`!
+    let t_ping = std::time::Instant::now();
+    let ping_reply = send_ipc(&serde_json::json!({"action": "ping"}));
+    let ping_ms = t_ping.elapsed().as_millis();
+    assert_eq!(ping_reply["ok"], true);
+    assert!(
+        ping_ms < 120,
+        "B01: ping during hung voice_test took {ping_ms}ms (main event loop must NOT block on voice_test!)"
+    );
+
+    let t_commit = std::time::Instant::now();
+    let commit_reply = send_ipc(&serde_json::json!({"action": "commit_text", "text": "主循环不卡死"}));
+    assert_eq!(commit_reply["ok"], true);
+    assert!(t_commit.elapsed().as_millis() < 120);
+
+    // Now read `voice_test` #1 completion -> structured hard-timeout JSON!
+    let mut vt_out1 = String::new();
+    BufReader::new(vt_stream1).read_line(&mut vt_out1).unwrap();
+    let vt_json1: serde_json::Value = serde_json::from_str(vt_out1.trim()).unwrap();
+    assert_eq!(vt_json1["ok"], false, "vt_json1={vt_json1}");
+    assert_eq!(vt_json1["timedOut"], true);
+    assert_eq!(vt_json1["errorCode"], VOICE_TEST_TIMEOUT_CODE);
+    assert_eq!(vt_json1["circuitBreakerOpen"], false);
+
+    // B03: A 2nd consecutive `voice_test` hard-timeout within 60s MUST open the circuit breaker!
+    let vt_json2 = send_ipc(&serde_json::json!({"action": "voice_test"}));
+    assert_eq!(vt_json2["ok"], false);
+    assert_eq!(vt_json2["timedOut"], true);
+    assert_eq!(vt_json2["errorCode"], VOICE_TEST_TIMEOUT_CODE);
+    assert_eq!(
+        vt_json2["circuitBreakerOpen"],
+        true,
+        "B03: 2nd consecutive voice_test timeout within 60s must trip circuit breaker: {vt_json2}"
+    );
+
+    let quit_reply = send_ipc(&serde_json::json!({"action": "shutdown"}));
+    assert_eq!(quit_reply["ok"], true);
+    let finished_daemon = loop_handle.join().expect("join daemon loop");
+    assert!(finished_daemon.voice.is_circuit_breaker_open(&paths));
+    drop(finished_daemon);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_b02_b03_b04_b05_b06_cancelling_nonreuse_prewarm_circuit_zombie_free_fd_allowlist_and_lease_strict() {
+    let _fork_port_guard = TEST_SUBPROCESS_PORT_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    use crate::offline_voice::BundleLeaseGuard;
+    use crate::server::CoreDaemon;
+    use crate::voice::{VOICE_CIRCUIT_OPEN_CODE, offline_voice_bundle_dir};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let root = make_isolated_test_root_matching_fs(None, "b02-b06-hardening");
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, root.join("_home"), root.clone());
+    populate_mock_or_real_offline_bundle(&paths, None);
+    std::fs::write(
+        paths.state_file(),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "enabled": true,
+            "voice": { "enabled": true, "mode": "local" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bdir = offline_voice_bundle_dir(&paths);
+
+    // 1. [B06] Strict `.lease` regular-file-only + O_NONBLOCK FIFO non-blocking refusal + read-only fail-closed!
+    {
+        let lease_p = bdir.join(".lease");
+        let _ = std::fs::remove_file(&lease_p);
+
+        // Named pipe (FIFO) at `.lease` MUST NOT block `openat` (thanks to O_NONBLOCK) and MUST fail-closed (`!S_ISREG`)!
+        let c_fifo = std::ffi::CString::new(lease_p.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let t_fifo = std::time::Instant::now();
+        let fifo_res = BundleLeaseGuard::acquire(&bdir);
+        assert!(fifo_res.is_err(), "B06: FIFO .lease must fail-closed");
+        assert!(
+            t_fifo.elapsed() < std::time::Duration::from_millis(100),
+            "B06: O_NONBLOCK must prevent FIFO openat from blocking"
+        );
+        std::fs::remove_file(&lease_p).unwrap();
+
+        if unsafe { libc::geteuid() } != 0 {
+            // Even when `.installed.json` exists, a read-only `0o555` bundle dir WITHOUT `.lease` MUST fail-closed
+            // (NEVER fall back to locking `.installed.json` or the directory fd)!
+            std::fs::write(bdir.join(".installed.json"), b"{}").unwrap();
+            std::fs::set_permissions(&bdir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_missing = BundleLeaseGuard::acquire(&bdir);
+            assert!(
+                ro_missing.is_err(),
+                "B06: read-only bundle dir without .lease MUST fail-closed instead of locking .installed.json/dir"
+            );
+
+            // Restore 0o755 to pre-create `.lease`, then chmod 0o555 -> read-only fallback opens the SAME `.lease` inode!
+            std::fs::set_permissions(&bdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(&lease_p, b"").unwrap();
+            std::fs::set_permissions(&bdir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_ok = BundleLeaseGuard::acquire(&bdir).expect("B06: pre-existing .lease in 0o555 dir must lock");
+            let probe = std::fs::OpenOptions::new().read(true).open(&lease_p).unwrap();
+            let ex_rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            assert_ne!(ex_rc, 0, "B06: read-only fallback must hold flock on the exact .lease inode");
+            drop(ro_ok);
+            std::fs::set_permissions(&bdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    let mut daemon = CoreDaemon::new(paths.clone(), true);
+    let _py_id = daemon.attach_mock_pinyin_engine_for_test();
+
+    // 2. [B05.2 & B02] Open an intentional non-CLOEXEC pipe fd >= 3 in parent, start Request A (`hang_on_cancel`),
+    // verify `--voice-worker` closed the leaked fd (`fd >= 3` strict allowlist), then immediately cancel A and
+    // start Request B within 50ms (< 1.5s grace!) -> verify A's worker is NOT reused and is deterministically SIGKILL+reaped!
+    let mut extra_pipe = [-1i32; 2];
+    assert_eq!(unsafe { libc::pipe(extra_pipe.as_mut_ptr()) }, 0);
+    // Explicitly clear FD_CLOEXEC on `extra_pipe[0]` to simulate a leaked third-party descriptor!
+    unsafe {
+        let _ = libc::fcntl(extra_pipe[0], libc::F_SETFD, 0);
+        let _ = libc::fcntl(extra_pipe[1], libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let leaked_fd_num = extra_pipe[0];
+    assert!(leaked_fd_num >= 3);
+
+    daemon
+        .voice
+        .set_worker_fault_injection_for_test(Some("hang_on_cancel".to_string()));
+    let sa = daemon.handle_ipc_request(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![1800i16; 5600],
+    }));
+    assert_eq!(sa["ok"], true);
+    std::thread::sleep(std::time::Duration::from_millis(320));
+    let _ = daemon.handle_ipc_request(&serde_json::json!({"action": "voice_stop"}));
+
+    let mut pid_a_opt: Option<u32> = None;
+    let mut entered_hung_transcribe = false;
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < std::time::Duration::from_secs(3) {
+        daemon.pump_voice_events();
+        for ev in daemon.take_broadcast_events_for_test() {
+            if ev["offlinePipeline"]["activeStage"] == 2 {
+                entered_hung_transcribe = true;
+            }
+        }
+        if entered_hung_transcribe
+            && let Some(p) = daemon.voice.active_worker_pid()
+        {
+            pid_a_opt = Some(p);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let pid_a = pid_a_opt.expect("worker A pid");
+
+    // B05.2: Inspect `/proc/<pid_a>/fd` and verify `leaked_fd_num` was closed (or replaced only if it happened to be worker_fd,
+    // which is impossible because `extra_pipe[0]` was already open in parent when `socketpair` allocated higher fds)!
+    let proc_fd_dir = format!("/proc/{pid_a}/fd");
+    if let Ok(rd) = std::fs::read_dir(&proc_fd_dir) {
+        let mut child_fds: Vec<i32> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+            .collect();
+        child_fds.sort_unstable();
+        assert!(
+            !child_fds.contains(&leaked_fd_num),
+            "B05.2: leaked non-CLOEXEC fd {leaked_fd_num} MUST be closed in --voice-worker! open fds={child_fds:?}"
+        );
+        for fd in child_fds.into_iter().filter(|&f| f >= 3) {
+            if let Ok(target) = std::fs::read_link(format!("/proc/{pid_a}/fd/{fd}")) {
+                let ts = target.to_string_lossy();
+                let allowed = ts.starts_with("socket:[")
+                    || ts.contains("kb_voice_pcm")
+                    || ts.ends_with("/.lease");
+                assert!(
+                    allowed,
+                    "B05.2: unexpected descriptor fd={fd} -> {ts} inside --voice-worker!"
+                );
+            }
+        }
+    }
+    unsafe {
+        libc::close(extra_pipe[0]);
+        libc::close(extra_pipe[1]);
+    }
+
+    // B02: Cancel Request A, and IMMEDIATELY (40ms << 1500ms) start Request B (`mock_ok`)!
+    let _ = daemon.handle_ipc_request(&serde_json::json!({"action": "voice_cancel"}));
+    std::thread::sleep(std::time::Duration::from_millis(40));
+
+    daemon
+        .voice
+        .set_worker_fault_injection_for_test(Some("mock_ok".to_string()));
+    let sb = daemon.handle_ipc_request(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![1800i16; 5600],
+    }));
+    assert_eq!(sb["ok"], true);
+    let rid_b = sb["requestId"].as_u64().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(320));
+    let _ = daemon.handle_ipc_request(&serde_json::json!({"action": "voice_stop"}));
+
+    let mut b_completed = false;
+    let tb = std::time::Instant::now();
+    while tb.elapsed() < std::time::Duration::from_secs(3) {
+        daemon.pump_voice_events();
+        for ev in daemon.take_broadcast_events_for_test() {
+            if ev["requestId"] == rid_b && ev["phase"] == "committed" {
+                b_completed = true;
+            }
+        }
+        if b_completed {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(b_completed, "B02: Request B must succeed on a fresh generation worker");
+    let pid_b = daemon.voice.active_worker_pid();
+    assert_ne!(pid_b, Some(pid_a), "B02: cancelling worker A must NEVER be reused by B");
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid_a}/stat")).exists(),
+        "B02: wedged worker A (pid={pid_a}) MUST be deterministically SIGKILL+waitpid reaped, never escaping SIGKILL!"
+    );
+
+    // 3. [B04] Zero-zombie idle auto-exit verified directly via `/proc/<pid>/stat` WITHOUT calling `active_worker_pid()`!
+    daemon.voice.shutdown_worker();
+    daemon.voice.set_worker_fault_injection_for_test(None);
+    daemon.voice.set_worker_idle_timeout_ms_for_test(120);
+    let idle_pid = daemon
+        .voice
+        .spawn_idle_worker_for_test(&paths)
+        .expect("spawn idle worker");
+    assert!(std::path::Path::new(&format!("/proc/{idle_pid}/stat")).exists());
+
+    // Do NOT call `active_worker_pid()` or any `VoiceEngine` method — poll `/proc/<idle_pid>/stat` directly!
+    let t_z = std::time::Instant::now();
+    let mut vanished_cleanly = false;
+    while t_z.elapsed() < std::time::Duration::from_millis(1200) {
+        let stat_path = format!("/proc/{idle_pid}/stat");
+        match std::fs::read_to_string(&stat_path) {
+            Err(_) => {
+                vanished_cleanly = true;
+                break;
+            }
+            Ok(stat_line) => {
+                // If state is 'Z', wait briefly for kb-voice-ipc-rx reaper; it must disappear completely!
+                let _ = stat_line;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        vanished_cleanly,
+        "B04: idle-exited --voice-worker (pid={idle_pid}) left a zombie in /proc/{idle_pid}/stat!"
+    );
+    assert!(!daemon.voice.is_circuit_breaker_open(&paths));
+
+    // 4. [B03] Two consecutive Prewarm crashes (hold >= 320ms then cancel!) MUST trip circuit breaker!
+    daemon.voice.set_worker_idle_timeout_ms_for_test(30_000);
+    for fault in ["prewarm_crash_sigkill", "prewarm_exit_nonzero"] {
+        daemon
+            .voice
+            .set_worker_fault_injection_for_test(Some(fault.to_string()));
+        let sp = daemon.handle_ipc_request(&serde_json::json!({
+            "action": "voice_start",
+            "source": "osk",
+            "syntheticPcm": vec![1800i16; 16_000], // 1.0s synthetic buffer
+        }));
+        assert_eq!(sp["ok"], true);
+        // Hold >= 360ms so delayed 300ms Prewarm dispatches and crashes inside `--voice-worker`, then cancel PTT!
+        std::thread::sleep(std::time::Duration::from_millis(420));
+        let _ = daemon.handle_ipc_request(&serde_json::json!({"action": "voice_cancel"}));
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    assert!(
+        daemon.voice.is_circuit_breaker_open(&paths),
+        "B03: 2 consecutive Prewarm crashes within 60s MUST open circuit breaker!"
+    );
+    let blocked_after_prewarm_cb = daemon.handle_ipc_request(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![1800i16; 5600],
+    }));
+    assert_eq!(blocked_after_prewarm_cb["ok"], false);
+    assert_eq!(blocked_after_prewarm_cb["errorCode"], VOICE_CIRCUIT_OPEN_CODE);
+
+    // Bump bundle fingerprint -> lift circuit breaker -> verify 2 consecutive IDLE crashes also open circuit breaker!
+    {
+        let tok_path = bdir.join("paraformer/tokens.txt");
+        let mut b = std::fs::read(&tok_path).unwrap();
+        b.push(b'\n');
+        std::fs::write(&tok_path, &b).unwrap();
+    }
+    assert!(!daemon.voice.is_circuit_breaker_open(&paths));
+    daemon
+        .voice
+        .set_worker_fault_injection_for_test(Some("idle_crash_nonzero".to_string()));
+    for _ in 0..2 {
+        let _ = daemon.voice.spawn_idle_worker_for_test(&paths);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    assert!(
+        daemon.voice.is_circuit_breaker_open(&paths),
+        "B03: 2 consecutive idle abnormal worker exits within 60s MUST open circuit breaker!"
+    );
+
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_b09_and_hardening_300ms_threshold_sweep_and_bert_scratch_release_cap() {
+    let _fork_port_guard = TEST_SUBPROCESS_PORT_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    use crate::offline_voice::bert_clean::{
+        BERT_SCRATCH_MAX_BYTES, BERT_SCRATCH_MAX_PACKED_ROWS, BertModel, BertScratch,
+    };
+    use crate::voice::{VOICE_MIN_DURATION_MS, VoiceEngine, VoiceInputContext, VoiceWorkerEvent};
+
+    assert_eq!(VOICE_MIN_DURATION_MS, 300, "B09: minimum voice duration must be unified at 300ms");
+
+    let root = make_isolated_test_root_matching_fs(None, "b09-300ms-and-10b");
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, root.join("_home"), root.clone());
+    populate_mock_or_real_offline_bundle(&paths, None);
+
+    // 1. [B09] Sub-300ms boundary sweep: 159ms, 160ms, 224ms, 299ms MUST produce 0 worker spawns & 0 prewarms!
+    let mut eng = VoiceEngine::new();
+    eng.set_worker_fault_injection_for_test(Some("mock_ok".to_string()));
+    for sub_ms in [159u64, 160, 224, 299] {
+        let n_samples = (sub_ms as usize) * 16; // 2544, 2560, 3584, 4784 (< 4800)
+        let res = eng.start_session(
+            &paths,
+            false,
+            VoiceInputContext::Prose,
+            Some(vec![1500i16; n_samples]),
+        );
+        assert_eq!(res["ok"], true);
+        std::thread::sleep(std::time::Duration::from_millis(sub_ms.min(240)));
+        let _ = eng.stop_session();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let _ = eng.drain_events();
+        assert_eq!(
+            eng.worker_spawn_count(),
+            0,
+            "B09: {sub_ms}ms (< 300ms) release MUST spawn 0 --voice-worker processes!"
+        );
+        assert_eq!(
+            eng.prewarm_dispatch_count(),
+            0,
+            "B09: {sub_ms}ms (< 300ms) release MUST trigger 0 ORT prewarms!"
+        );
+    }
+
+    // Wait past 300ms timer window to verify zero delayed timers remain
+    std::thread::sleep(std::time::Duration::from_millis(220));
+    assert_eq!(eng.worker_spawn_count(), 0);
+
+    // 2. [B09] >= 300ms boundary sweep: 300ms (4800 samples) and 320ms (5120 samples) MUST spawn/run worker cleanly!
+    for valid_ms in [300u64, 320] {
+        let n_samples = (valid_ms as usize) * 16; // 4800, 5120 (>= 4800)
+        let res = eng.start_session(
+            &paths,
+            false,
+            VoiceInputContext::Prose,
+            Some(vec![1500i16; n_samples]),
+        );
+        assert_eq!(res["ok"], true);
+        let rid = res["requestId"].as_u64().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(valid_ms + 30));
+        let _ = eng.stop_session();
+
+        let mut saw_completed = false;
+        let t_w = std::time::Instant::now();
+        while t_w.elapsed() < std::time::Duration::from_secs(3) {
+            for ev in eng.drain_events() {
+                if let VoiceWorkerEvent::Completed { request_id, text, .. } = ev
+                    && request_id == rid
+                {
+                    assert!(text.contains("Steam Deck"));
+                    saw_completed = true;
+                }
+            }
+            if saw_completed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            saw_completed,
+            "B09: {valid_ms}ms (>= 300ms) MUST execute transcription via --voice-worker!"
+        );
+    }
+    assert!(eng.worker_spawn_count() >= 1);
+    drop(eng);
+
+    // 3. [10b] BertScratch release-mode hard cap (<= 512 rows, <= 20 MiB) even on oversized direct public API inputs!
+    {
+        let punc_path = root.join("synth_punc_1l.aicb");
+        std::fs::write(&punc_path, build_synthetic_aicb_v1_model_bytes(0, 0, 128, 5)).unwrap();
+        let punc_model = BertModel::load(&punc_path).expect("load synthetic Punc model");
+
+        let mut scratch = BertScratch::new();
+        let w200: Vec<u16> = (0..200u16).map(|i| (i % 110) + 1).collect();
+        let oversized_windows: [&[u16]; 6] = [&w200, &w200, &w200, &w200, &w200, &w200]; // 1200 > 512!
+        let encoded_rows = punc_model.encode_packed_into(&oversized_windows, &mut scratch);
+        assert_eq!(
+            encoded_rows, BERT_SCRATCH_MAX_PACKED_ROWS,
+            "10b: encode_packed_into must enforce hard 512-row ceiling in release & test builds"
+        );
+        assert!(scratch.peak_allocated_bytes() <= BERT_SCRATCH_MAX_BYTES);
+
+        // Multi-batch predict_punc_with_scratch on 700 tokens (> 512): punctuates all 699 body tokens within <= 20 MiB!
+        let long_seq: Vec<u16> = (0..700u16).map(|i| (i % 110) + 1).collect();
+        let punc_tags = punc_model.predict_punc_with_scratch(&long_seq, &mut scratch);
+        assert_eq!(punc_tags.len(), 699);
+        assert!(
+            scratch.peak_allocated_bytes() <= BERT_SCRATCH_MAX_BYTES,
+            "10b: multi-batch predict_punc_with_scratch peak={} exceeds 20 MiB!",
+            scratch.peak_allocated_bytes()
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+
+#[test]
+fn test_round2_audit_b01_b02_b03_b09_and_bert_scratch_empty_windows() {
+    let _fork_port_guard = TEST_SUBPROCESS_PORT_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    use crate::offline_voice::bert_clean::{
+        BERT_SCRATCH_MAX_BYTES, BERT_SCRATCH_MAX_PACKED_ROWS, BertModel, BertScratch,
+    };
+    use crate::server::CoreDaemon;
+    use crate::voice::{
+        VOICE_CIRCUIT_OPEN_CODE, VOICE_DICTATION_DEFAULT_TIMEOUT_MS, VOICE_TEST_DEFAULT_TIMEOUT_MS,
+        VOICE_TEST_TIMEOUT_CODE, VOICE_WORKER_TIMEOUT_CODE, VoiceEngine, VoiceInputContext,
+    };
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    // 1. [B01] Verify default timeout constants: `VOICE_TEST_DEFAULT_TIMEOUT_MS == 12_000` (< Python 15s IPC timeout)
+    //    and `VOICE_DICTATION_DEFAULT_TIMEOUT_MS == 30_000`!
+    assert_eq!(
+        VOICE_TEST_DEFAULT_TIMEOUT_MS, 12_000,
+        "B01: voice_test default timeout must be 12_000ms (< 15_000ms Python IPC timeout)"
+    );
+    assert_eq!(VOICE_DICTATION_DEFAULT_TIMEOUT_MS, 30_000);
+
+    let root = make_isolated_test_root_matching_fs(None, "round2-audit-closures");
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, root.join("_home"), root.clone());
+    populate_mock_or_real_offline_bundle(&paths, None);
+    std::fs::write(
+        paths.state_file(),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "enabled": true,
+            "voice": { "enabled": true, "mode": "local" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 2. [B09] Full 16,000-sample (1.0s >> 4800 samples!) synthetic buffer stopped at 224ms and 290ms (< 300ms):
+    //    MUST record `released_at` atomically on `stop_session()` and enforce `wall_press_duration >= 300ms`,
+    //    producing 0 worker spawns and 0 prewarms!
+    {
+        let mut eng = VoiceEngine::new();
+        eng.set_worker_fault_injection_for_test(Some("mock_ok".to_string()));
+        for hold_ms in [224u64, 290u64] {
+            let s = eng.start_session(
+                &paths,
+                false,
+                VoiceInputContext::Prose,
+                Some(vec![1800i16; 16_000]), // 16,000 samples = 1.0s!
+            );
+            assert_eq!(s["ok"], true);
+            std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+            let stop_res = eng.stop_session();
+            assert_eq!(stop_res["ok"], true);
+            std::thread::sleep(std::time::Duration::from_millis(140));
+            let _ = eng.drain_events();
+            assert_eq!(
+                eng.worker_spawn_count(),
+                0,
+                "B09: 16,000-sample stream stopped at {hold_ms}ms (< 300ms wall press) MUST spawn 0 workers!"
+            );
+            assert_eq!(
+                eng.prewarm_dispatch_count(),
+                0,
+                "B09: 16,000-sample stream stopped at {hold_ms}ms (< 300ms wall press) MUST dispatch 0 prewarms!"
+            );
+        }
+    }
+
+    // 3. [Hardening ②] BertScratch pre-allocation clamp on 10,000,000 empty windows & > 512 MLM masks:
+    //    MUST clamp BEFORE reserving `offsets`/`q` and keep `allocated_bytes() <= 20 MiB`!
+    {
+        let mlm_path = root.join("synth_mlm_empty_cap.aicb");
+        std::fs::write(&mlm_path, build_synthetic_aicb_v1_model_bytes(1, 1, 128, 128)).unwrap();
+        let mlm_model = BertModel::load(&mlm_path).expect("load synthetic MLM model");
+        let mut scratch = BertScratch::new();
+
+        // 2,000,000 empty windows: without pre-reserve clamp, `offsets` alone would allocate > 16 MB (or 10M -> 80 MB > 20 MiB!)
+        let empty_slice: &[u16] = &[];
+        let huge_empty_windows: Vec<&[u16]> = vec![empty_slice; 3_000_000]; // 3M * 8B = 24 MB if unclamped!
+        let rows0 = mlm_model.encode_packed_into(&huge_empty_windows, &mut scratch);
+        assert_eq!(rows0, 0);
+        assert!(
+            scratch.offsets.capacity() <= BERT_SCRATCH_MAX_PACKED_ROWS + 16,
+            "Hardening ②: scratch.offsets capacity={} must be clamped before reserve!",
+            scratch.offsets.capacity()
+        );
+        assert!(
+            scratch.allocated_bytes() <= BERT_SCRATCH_MAX_BYTES,
+            "Hardening ②: empty-window flood allocated {} > 20 MiB!",
+            scratch.allocated_bytes()
+        );
+
+        // Oversized MLM `total_masks` (900 mask positions > 512 in a single job): must clamp <= 512 before resizing `scratch.q`!
+        let seq64: Vec<u16> = (0..64u16).map(|i| (i % 100) + 1).collect();
+        let masks_900: Vec<usize> = (0..900usize).map(|i| i % 64).collect();
+        let cands_900: Vec<Vec<u16>> = vec![vec![1, 2, 3]; 900];
+        let jobs = vec![(seq64, masks_900, cands_900)];
+        let mlm_scores = mlm_model.score_masked_batch_with_scratch(&jobs, &mut scratch);
+        assert_eq!(mlm_scores.len(), 1);
+        assert_eq!(mlm_scores[0].len(), BERT_SCRATCH_MAX_PACKED_ROWS);
+        assert!(
+            scratch.peak_allocated_bytes() <= BERT_SCRATCH_MAX_BYTES,
+            "Hardening ②: oversized MLM mask batch peak={} > 20 MiB!",
+            scratch.peak_allocated_bytes()
+        );
+    }
+
+    // 4. [B03] Already-crashed worker replaced via `ensure_worker` -> `graceful_shutdown` MUST NOT be
+    //    exempted as `CleanShutdown`! Two crashed workers replaced sequentially MUST trip circuit breaker!
+    {
+        let daemon = CoreDaemon::new(paths.clone(), true);
+        daemon
+            .voice
+            .set_worker_fault_injection_for_test(Some("idle_crash_nonzero".to_string()));
+        let pid1 = daemon.voice.spawn_idle_worker_for_test(&paths).expect("spawn crash #1");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        // Even calling `shutdown_worker()` (which calls `graceful_shutdown()`) on an already-exited crash child
+        // MUST NOT erase its non-zero exit code!
+        daemon.voice.shutdown_worker();
+        assert!(!std::path::Path::new(&format!("/proc/{pid1}/stat")).exists());
+
+        let pid2 = daemon.voice.spawn_idle_worker_for_test(&paths).expect("spawn crash #2");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        daemon.voice.shutdown_worker();
+        assert!(!std::path::Path::new(&format!("/proc/{pid2}/stat")).exists());
+
+        assert!(
+            daemon.voice.is_circuit_breaker_open(&paths),
+            "B03: graceful_shutdown() on already-crashed workers MUST NOT exempt them as CleanShutdown!"
+        );
+    }
+
+    // Bump bundle fingerprint so circuit breaker resets cleanly for B01 & B02 live IPC tests
+    {
+        let tok_path = paths.bundles_dir().join("voice-zh-offline/paraformer/tokens.txt");
+        let mut b = std::fs::read(&tok_path).unwrap();
+        b.push(b'\n');
+        std::fs::write(&tok_path, &b).unwrap();
+    }
+
+    // 5. [B01 + B02] Live `run_event_loop` test covering:
+    //    (a) Repeated `voice_cancel` x6 on a wedged dictation spawns AT MOST 1 cancel monitor thread (`cancel_monitor_spawn_count == 1`);
+    //    (b) Uncanceled wedged dictation holding `serial_lock` does NOT block `voice_test` forever: `voice_test`'s bounded lock wait
+    //        times out, SIGKILL+reaps the wedged worker, counts toward circuit breaker, and writes response directly off main loop;
+    //    (c) Concurrent 2nd `voice_test` while 1st `voice_test` is in flight fast-rejects (`busy: true, status: 429`) without blocking main loop!
+    let sock_path = paths.ibus_socket_file();
+    let listener = CoreDaemon::bind_ipc_socket(&sock_path, true).expect("bind_ipc_socket");
+    let mut daemon = CoreDaemon::new(paths.clone(), true);
+    let _py_id = daemon.attach_mock_pinyin_engine_for_test();
+    daemon
+        .voice
+        .set_worker_fault_injection_for_test(Some("hang_on_cancel".to_string()));
+    daemon.voice.set_voice_test_timeout_ms_for_test(650);
+    daemon.voice.set_dictation_timeout_ms_for_test(1_200);
+
+    let loop_handle = std::thread::spawn(move || {
+        daemon.run_event_loop(listener);
+        daemon
+    });
+
+    let send_ipc = |req: &serde_json::Value| -> serde_json::Value {
+        let mut s = UnixStream::connect(&sock_path).expect("connect ipc");
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut line = serde_json::to_vec(req).unwrap();
+        line.push(b'\n');
+        s.write_all(&line).unwrap();
+        let mut r = BufReader::new(s);
+        let mut out = String::new();
+        r.read_line(&mut out).unwrap();
+        serde_json::from_str(out.trim()).expect("valid json ipc reply")
+    };
+
+    assert_eq!(send_ipc(&serde_json::json!({"action": "ping"}))["ok"], true);
+
+    // (a) Start dictation #1 (`hang_on_cancel`), hold >= 320ms, stop so it enters wedged transcribe,
+    //     then spam `voice_cancel` 6 times within 1.5s -> verify idempotent single monitor thread!
+    let d1 = send_ipc(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![1800i16; 5600],
+    }));
+    assert_eq!(d1["ok"], true);
+    std::thread::sleep(std::time::Duration::from_millis(330));
+    let _ = send_ipc(&serde_json::json!({"action": "voice_stop"}));
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    for _ in 0..6 {
+        let cr = send_ipc(&serde_json::json!({"action": "voice_cancel"}));
+        assert_eq!(cr["ok"], true);
+    }
+
+    // Wait for the 1.5s grace monitor to SIGKILL & reap dictation #1 (user cancel does NOT trip circuit breaker)
+    std::thread::sleep(std::time::Duration::from_millis(1_650));
+
+    // (b) Start dictation #2 (`hang_on_cancel`, UNCANCELED, dictation_timeout=1200ms) so it holds `serial_lock`!
+    let d2 = send_ipc(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![1800i16; 5600],
+    }));
+    assert_eq!(d2["ok"], true);
+    std::thread::sleep(std::time::Duration::from_millis(330));
+    let _ = send_ipc(&serde_json::json!({"action": "voice_stop"}));
+    std::thread::sleep(std::time::Duration::from_millis(80));
+
+    // While dictation #2 is wedged inside `OrtRun` holding `serial_lock`, launch `voice_test` #1 (timeout=650ms)
+    // AND simultaneously launch a duplicate `voice_test` #2!
+    let mut vt1 = UnixStream::connect(&sock_path).unwrap();
+    vt1.set_read_timeout(Some(std::time::Duration::from_secs(4))).unwrap();
+    vt1.write_all(b"{\"action\":\"voice_test\"}\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    // Duplicate concurrent `voice_test` #2 MUST immediately return `busy: true` (`status: 429`)!
+    let vt_dup = send_ipc(&serde_json::json!({"action": "voice_test"}));
+    assert_eq!(vt_dup["ok"], false);
+    assert_eq!(vt_dup["busy"], true, "B02: concurrent voice_test must be bounded & fast-rejected: {vt_dup}");
+    assert_eq!(vt_dup["status"], 429);
+
+    // Main loop `ping` stays < 80ms throughout!
+    let t_ping = std::time::Instant::now();
+    assert_eq!(send_ipc(&serde_json::json!({"action": "ping"}))["ok"], true);
+    assert!(t_ping.elapsed().as_millis() < 80);
+
+    // `voice_test` #1 MUST NOT hang forever on `serial_lock`: at ~650ms it force-SIGKILLs the wedged worker
+    // and writes structured `VOICE_TEST_TIMEOUT` directly from the background thread!
+    let mut vt1_line = String::new();
+    BufReader::new(vt1).read_line(&mut vt1_line).unwrap();
+    let vt1_json: serde_json::Value = serde_json::from_str(vt1_line.trim()).unwrap();
+    assert_eq!(vt1_json["ok"], false, "vt1_json={vt1_json}");
+    assert_eq!(vt1_json["timedOut"], true);
+    assert_eq!(vt1_json["errorCode"], VOICE_TEST_TIMEOUT_CODE);
+
+    // Verify a standalone wedged dictation ALSO hits its own `VOICE_WORKER_TIMEOUT` (`dictation_timeout_ms`)
+    // and trips the 2nd strike of the circuit breaker!
+    let d3 = send_ipc(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![1800i16; 5600],
+    }));
+    assert_eq!(d3["ok"], true);
+    std::thread::sleep(std::time::Duration::from_millis(330));
+    let _ = send_ipc(&serde_json::json!({"action": "voice_stop"}));
+    std::thread::sleep(std::time::Duration::from_millis(1_450));
+
+    // Next start must now report `VOICE_WORKER_CIRCUIT_OPEN`!
+    let d4 = send_ipc(&serde_json::json!({
+        "action": "voice_start",
+        "source": "osk",
+        "syntheticPcm": vec![1800i16; 5600],
+    }));
+    assert_eq!(
+        d4["ok"], false,
+        "B01+B03: voice_test lock-wait timeout + dictation hard timeout must trip 2-strike circuit breaker: {d4}"
+    );
+    assert_eq!(d4["errorCode"], VOICE_CIRCUIT_OPEN_CODE);
+    let _ = VOICE_WORKER_TIMEOUT_CODE;
+
+    assert_eq!(send_ipc(&serde_json::json!({"action": "shutdown"}))["ok"], true);
+    let finished_daemon = loop_handle.join().expect("join daemon");
+    assert_eq!(
+        finished_daemon.voice.cancel_monitor_spawn_count_for_test(),
+        1,
+        "B02: 6 repeated voice_cancel calls for the same request MUST spawn exactly 1 cancel monitor thread!"
+    );
+    drop(finished_daemon);
+    let _ = std::fs::remove_dir_all(&root);
 }
