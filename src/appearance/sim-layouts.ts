@@ -127,10 +127,11 @@ export function buildCompactSymbolRows(page: CompactSymbolPageId, pasteLabel = "
   ];
 
   if (page === "sym2") {
+    // Layer 2 (#+=): 38 extended symbols with ZERO overlap against Layer 1 (?123)
     return [
       [
-        lit("~"), lit("`"), lit("#"), lit("$"), lit("%"),
-        lit("^"), lit("&"), lit("*"), lit("("), lit(")"),
+        lit("{"), lit("}"), lit("<"), lit(">"), lit("\u300a"),
+        lit("\u300b"), lit("\u3010"), lit("\u3011"), lit("\u300c"), lit("\u300d"),
         {
           id: "Backspace",
           label: "Backspace",
@@ -141,12 +142,12 @@ export function buildCompactSymbolRows(page: CompactSymbolPageId, pasteLabel = "
         },
       ],
       [
-        lit("+"), lit("="), lit("["), lit("]"), lit("{"),
-        lit("}"), lit("\\"), lit("|"), lit("<"), lit(">"),
+        lit("\u00b1"), lit("\u00d7"), lit("\u00f7"), lit("\u2260"), lit("\u2248"),
+        lit("\u2264"), lit("\u2265"), lit("\u00b0"), lit("\u221e"), lit("\u221a"),
       ],
       [
-        lit("\""), lit("'"), lit(":"), lit("/"), lit("-"),
-        lit("_"), lit("@"), lit("?"), lit("!"),
+        lit("\u00a5"), lit("\u20ac"), lit("\u00a3"), lit("\u00a2"), lit("\u20a9"),
+        lit("\u00a7"), lit("\u00a9"), lit("\u00ae"), lit("\u2122"),
         {
           id: "Enter",
           label: "Enter",
@@ -165,13 +166,14 @@ export function buildCompactSymbolRows(page: CompactSymbolPageId, pasteLabel = "
           widthPct: "11.8%",
           symAction: "page-123",
         },
-        lit(";"), lit(","), lit("."), lit("\u20ac"), lit("\u00a3"),
-        lit("\u00a5"), lit("\u00b0"), lit("\u00b1"), lit("\u00d7"),
+        lit("\u3001"), lit("\u00b7"), lit("\u2022"), lit("\u2014"), lit("\u2026"),
+        lit("\u2190"), lit("\u2192"), lit("\u2191"), lit("\u2193"),
       ],
       bottomRow,
     ];
   }
 
+  // Layer 1 (?123): Mainstream mobile muscle-memory layout (10 digits + 28 high-frequency mobile/URL/CLI ASCII symbols)
   return [
     [
       lit("1"), lit("2"), lit("3"), lit("4"), lit("5"),
@@ -186,12 +188,12 @@ export function buildCompactSymbolRows(page: CompactSymbolPageId, pasteLabel = "
       },
     ],
     [
-      lit(":"), lit("/"), lit("-"), lit("_"), lit("."),
-      lit("@"), lit("?"), lit("!"), lit(","), lit(";"),
+      lit("@"), lit("#"), lit("$"), lit("%"), lit("&"),
+      lit("-"), lit("+"), lit("("), lit(")"), lit("/"),
     ],
     [
-      lit("~"), lit("="), lit("+"), lit("&"), lit("#"),
-      lit("*"), lit("("), lit(")"), lit("\""),
+      lit("*"), lit("\""), lit("'"), lit(":"), lit(";"),
+      lit("!"), lit("?"), lit(","), lit("."),
       {
         id: "Enter",
         label: "Enter",
@@ -210,8 +212,8 @@ export function buildCompactSymbolRows(page: CompactSymbolPageId, pasteLabel = "
         widthPct: "11.8%",
         symAction: "page-sym2",
       },
-      lit("'"), lit("`"), lit("["), lit("]"), lit("{"),
-      lit("}"), lit("\\"), lit("|"), lit("$"),
+      lit("_"), lit("="), lit("~"), lit("`"), lit("\\"),
+      lit("|"), lit("["), lit("]"), lit("^"),
     ],
     bottomRow,
   ];

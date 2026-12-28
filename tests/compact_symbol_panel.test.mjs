@@ -521,17 +521,27 @@ test("1. 10-column compact symbol panel mounts ?123 trigger, switches ?123 <-> #
   assert.equal(compactEn[4][0].id, "CompactSym123");
   assert.equal(fullZh.flat().some((k) => k.id === "CompactSym123"), false, "14-col full layout must stay 100% stock");
 
-  // 1B. Exhaustive symbol coverage check across ?123 (page 123) and #+= (page sym2)
+  // 1B. Exhaustive zero-overlap symbol coverage check across ?123 (page 123) and #+= (page sym2)
   const page123 = buildCompactSymbolRows("123").flat();
   const pageSym2 = buildCompactSymbolRows("sym2").flat();
   const page123Ids = new Set(page123.map((k) => k.id));
   const pageSym2Ids = new Set(pageSym2.map((k) => k.id));
   const combinedIds = new Set([...page123Ids, ...pageSym2Ids]);
 
-  for (const requiredOn123 of ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", ":", "/", ".", "-", "_", "@", "?", "!", ",", ";"]) {
+  for (const requiredOn123 of [
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
+    "@", "#", "$", "%", "&", "-", "+", "(", ")", "/",
+    "*", "\"", "'", ":", ";", "!", "?", ",", ".",
+    "_", "=", "~", "`", "\\", "|", "[", "]", "^",
+  ]) {
     assert.equal(page123Ids.has(requiredOn123), true, `?123 page must directly expose "${requiredOn123}"`);
   }
-  for (const requiredOnSym2 of ["~", "`", "#", "$", "%", "^", "&", "*", "(", ")", "+", "=", "[", "]", "{", "}", "\\", "|", "<", ">", "\"", "'"]) {
+  for (const requiredOnSym2 of [
+    "{", "}", "<", ">", "\u300a", "\u300b", "\u3010", "\u3011", "\u300c", "\u300d",
+    "\u00b1", "\u00d7", "\u00f7", "\u2260", "\u2248", "\u2264", "\u2265", "\u00b0", "\u221e", "\u221a",
+    "\u00a5", "\u20ac", "\u00a3", "\u00a2", "\u20a9", "\u00a7", "\u00a9", "\u00ae", "\u2122",
+    "\u3001", "\u00b7", "\u2022", "\u2014", "\u2026", "\u2190", "\u2192", "\u2191", "\u2193",
+  ]) {
     assert.equal(pageSym2Ids.has(requiredOnSym2), true, `#+= page must expose "${requiredOnSym2}"`);
   }
   for (const highFreq of [":", "/", "-", ".", "@", "_", "~", "?", "=", "&", "#", "+", "*", "\"", "'", "(", ")", "[", "]", "\\"]) {
@@ -600,7 +610,7 @@ test("1. 10-column compact symbol panel mounts ?123 trigger, switches ?123 <-> #
   assert.equal(panel.getAttribute(COMPACT_SYM_PAGE_ATTR), "sym2");
 
   // Use Gamepad D-pad + A to type from #+= page!
-  // First D-pad press wakes focus at (row=1, col=0 -> "+"), press Right twice -> "[" (col=2), press A (OK=1)
+  // First D-pad press wakes focus at (row=1, col=0 -> "\u00b1"), press Right twice -> "\u00f7" (col=2), press A (OK=1)
   sym.handleGamepadButton(PAD_BTN_DIR_RIGHT, true, false);
   sym.handleGamepadButton(PAD_BTN_DIR_RIGHT, false, false);
   sym.handleGamepadButton(PAD_BTN_DIR_RIGHT, true, false);
@@ -628,7 +638,7 @@ test("1. 10-column compact symbol panel mounts ?123 trigger, switches ?123 <-> #
   assert.equal(sym.isOpen(), false);
   assert.equal(isCompactSymbolPanelOpen(kbRoot, panel), false);
   assert.equal(committed.includes("VKClose"), false, "B button in symbol panel must return to ABC, not close OSK");
-  assert.deepEqual(committed, [":", "/", "-", "["]);
+  assert.deepEqual(committed, [":", "/", "-", "\u00f7"]);
 
   // Native SwitchKeys_123 button inside compact panel also upgrades directly to ?123 symbol panel
   sym.handleGamepadButton(PAD_BTN_OK, false, false);
@@ -1853,12 +1863,12 @@ test("8. [Astra H11 + H12 + H13 + K10 + K11 + K13 + H15] Docked non-activation, 
     padUpCb(PAD_BTN_SELECT, 1, 0);
     assert.equal(panel.getAttribute(COMPACT_SYM_OPEN_ATTR), "1", "PAD_BTN_SELECT must open ?123 in passiveTouchFocus mode");
 
-    // Move D-pad Right (from ':' col 0 -> '/' col 1) and press A (OK=1) down+up
+    // Move D-pad Right (from '@' col 0 -> '#' col 1 on mainstream mobile Row 1) and press A (OK=1) down+up
     padDownCb(PAD_BTN_DIR_RIGHT, 1, 0, false);
     padUpCb(PAD_BTN_DIR_RIGHT, 1, 0);
     padDownCb(PAD_BTN_OK, 1, 0, false);
     padUpCb(PAD_BTN_OK, 1, 0);
-    assert.deepEqual(committed, ["/"]);
+    assert.deepEqual(committed, ["#"]);
 
     // Press B (CANCEL=2) down+up -> closes ?123 back to ABC cleanly
     padDownCb(PAD_BTN_CANCEL, 1, 0, false);
@@ -3749,4 +3759,175 @@ test("15. [Steam Deck OLED Hardware Visual Parity] Keycap & symbol font-weight (
   );
 
   sym.dispose();
+});
+
+test("16. [Zero-Overlap Mobile Symbol Layout & 0-Stutter Emoji Subpanel Height Lock] 38+38=76 disjoint literals, 100% 32-ASCII-punctuation coverage, --kb-std-body-height subpanel lock, and 0 redundant DOM style writes on repeated reconcileAll()", () => {
+  // 16A. Zero-overlap invariant between Layer 1 (?123) and Layer 2 (#+=) + 100% 32 printable ASCII punctuation coverage
+  const rows123 = buildCompactSymbolRows("123", "Paste");
+  const rowsSym2 = buildCompactSymbolRows("sym2", "Paste");
+  const lits123 = rows123.flat().filter((k) => (k.symAction ?? "literal") === "literal").map((k) => k.symValue ?? k.id);
+  const litsSym2 = rowsSym2.flat().filter((k) => (k.symAction ?? "literal") === "literal").map((k) => k.symValue ?? k.id);
+
+  assert.equal(lits123.length, 38, "?123 page must expose exactly 38 literal keys (10 digits + 28 mobile/CLI symbols)");
+  assert.equal(litsSym2.length, 38, "#+= page must expose exactly 38 extended literal keys");
+  const set123 = new Set(lits123);
+  const setSym2 = new Set(litsSym2);
+  assert.equal(set123.size, 38, "?123 page must have 0 intra-page duplicate literals");
+  assert.equal(setSym2.size, 38, "#+= page must have 0 intra-page duplicate literals");
+
+  const overlap = [...set123].filter((ch) => setSym2.has(ch));
+  assert.deepEqual(overlap, [], `Layer 1 (?123) and Layer 2 (#+=) must have 0 overlapping literals, found: ${overlap.join(", ")}`);
+  const union = new Set([...set123, ...setSym2]);
+  assert.equal(union.size, 76, "Combined two-layer symbol inventory must provide 76 unique literal characters");
+
+  // Verify mainstream mobile Row 1-2 ergonomics (Gboard / iOS muscle memory)
+  assert.deepEqual(
+    rows123[1].map((k) => k.id),
+    ["@", "#", "$", "%", "&", "-", "+", "(", ")", "/"],
+    "?123 Row 1 must follow mainstream Gboard/iOS muscle-memory ordering",
+  );
+  assert.deepEqual(
+    rows123[2].slice(0, 9).map((k) => k.id),
+    ["*", "\"", "'", ":", ";", "!", "?", ",", "."],
+    "?123 Row 2 must follow mainstream Gboard/iOS muscle-memory ordering before Enter",
+  );
+
+  // Verify 100% of all 32 printable ASCII punctuation characters (0x21..0x2F, 0x3A..0x40, 0x5B..0x60, 0x7B..0x7E)
+  const expectedAsciiPunct = [];
+  for (const [lo, hi] of [[0x21, 0x2f], [0x3a, 0x40], [0x5b, 0x60], [0x7b, 0x7e]]) {
+    for (let cp = lo; cp <= hi; cp++) {
+      expectedAsciiPunct.push(String.fromCharCode(cp));
+    }
+  }
+  assert.equal(expectedAsciiPunct.length, 32);
+  for (const punct of expectedAsciiPunct) {
+    assert.equal(union.has(punct), true, `Missing printable ASCII punctuation character: "${punct}"`);
+  }
+
+  // 16B. CSS height lock for floating non-standard subpanels (Emoji / SwitchKeys_Steam)
+  const css = buildOskStyleSheetText();
+  assert.match(
+    css,
+    /\[data-kb-floating="1"\] \[data-kb-osk-panel="1"\]:not\(\[data-kb-std-layout="1"\]\) \{[^}]*height:\s*var\(--kb-std-body-height\) !important;/,
+    "Floating non-standard subpanels (Emoji) must lock height to var(--kb-std-body-height) to prevent 5px ResizeObserver vertical jump",
+  );
+  assert.match(
+    css,
+    /\[data-kb-floating="1"\] \[data-kb-osk-panel="1"\]:not\(\[data-kb-std-layout="1"\]\) > \[data-kb-emoji-body="1"\] \{[^}]*flex:\s*1 1 auto !important;/,
+    "Emoji body inside locked floating panel must flex-fill remaining vertical space above Row_4",
+  );
+
+  // 16C. Idempotent OskAppearanceController.reconcileAll(): 0 redundant setProperty/setAttribute mutations & QAM SetBounds caching
+  const env = createMockDomEnv();
+  const { doc } = env;
+  const { kbRoot, panel } = buildMockSteamKeyboardDom(env);
+
+  let qamSetBoundsCalls = 0;
+  const qamEnv = createMockDomEnv();
+  qamEnv.doc.title = "QuickAccess_uid1";
+  const qamBasicUi = qamEnv.doc.createElement("div");
+  qamBasicUi.className = "BasicUI";
+  qamEnv.doc.body.appendChild(qamBasicUi);
+
+  const qamHost = doc.createElement("div");
+  qamHost.setRect({ left: 554, top: 40, width: 300, height: 454 });
+  const qamBrowser = {
+    SetBounds() {
+      qamSetBoundsCalls++;
+    },
+    SetWindowStackingOrder() {},
+  };
+  qamHost.__reactFiber$qam = {
+    memoizedProps: { browser: qamBrowser, ownerWindow: qamEnv.doc.defaultView },
+    sibling: null,
+    return: null,
+  };
+  doc.body.appendChild(qamHost);
+
+  const qamInput = qamEnv.doc.createElement("input");
+  qamEnv.doc.body.appendChild(qamInput);
+  qamEnv.doc.activeElement = qamInput;
+
+  const vkm = {
+    m_bIsVirtualKeyboardShowing: { Value: true, Subscribe: () => ({ Unsubscribe() {} }) },
+    m_bIsVirtualKeyboardModal: { Value: false, Set() {} },
+    m_currentVirtualKeyboardRef: { current: qamInput },
+    k_rgKeyboardLocations: ["center-bottom", "center-top"],
+    m_iKeyboardLocation: 0,
+    ShowVirtualKeyboard() {},
+  };
+  const steamInstance = {
+    BrowserWindow: { document: doc },
+    IsStandaloneKeyboardWindow: () => false,
+    IsDesktopOverlayWindow: () => false,
+    VirtualKeyboardManager: vkm,
+    MenuStore: {
+      GetOpenSideMenu: () => 2,
+      m_eOpenSideMenu: { Value: 2, Subscribe: () => ({ Unsubscribe() {} }) },
+    },
+  };
+
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  globalThis.window = {
+    ...doc.defaultView,
+    setInterval: (...args) => setInterval(...args),
+    clearInterval: (...args) => clearInterval(...args),
+    SteamUIStore: { WindowStore: { SteamUIWindows: [steamInstance] } },
+  };
+  globalThis.document = doc;
+
+  const ctrl = new OskAppearanceController();
+  try {
+    ctrl.setState({
+      enabled: true,
+      appearance: {
+        ...DEFAULT_APPEARANCE_CONFIG,
+        ...buildLayoutPresetPatch("phone-compact"),
+      },
+    });
+
+    // Verify exact 5-row standard body height variable on Steam Deck OLED phone-compact preset (42px keyHeight, 4px gap, 5px+6px pad = 239.32px -> ~239px)
+    assert.equal(kbRoot.style.getPropertyValue("--kb-std-body-height"), "239.32px");
+    assert.equal(qamSetBoundsCalls, 1, "Initial reconcileAll must apply QAM bounds once");
+
+    // Spy on setProperty / setAttribute across kbRoot, panel, and qamDoc before second identical reconcileAll()
+    let kbRootSetPropCalls = 0;
+    let panelSetPropCalls = 0;
+    let kbRootSetAttrCalls = 0;
+    let qamSetPropCalls = 0;
+
+    const origRootSetProp = kbRoot.style.setProperty.bind(kbRoot.style);
+    kbRoot.style.setProperty = (...args) => {
+      kbRootSetPropCalls++;
+      return origRootSetProp(...args);
+    };
+    const origPanelSetProp = panel.style.setProperty.bind(panel.style);
+    panel.style.setProperty = (...args) => {
+      panelSetPropCalls++;
+      return origPanelSetProp(...args);
+    };
+    const origRootSetAttr = kbRoot.setAttribute.bind(kbRoot);
+    kbRoot.setAttribute = (...args) => {
+      kbRootSetAttrCalls++;
+      return origRootSetAttr(...args);
+    };
+    const origQamSetProp = qamEnv.doc.documentElement.style.setProperty.bind(qamEnv.doc.documentElement.style);
+    qamEnv.doc.documentElement.style.setProperty = (...args) => {
+      qamSetPropCalls++;
+      return origQamSetProp(...args);
+    };
+
+    ctrl.reconcileAll();
+
+    assert.equal(kbRootSetPropCalls, 0, "Repeated reconcileAll() with unchanged config must perform 0 kbRoot.style.setProperty calls");
+    assert.equal(panelSetPropCalls, 0, "Repeated reconcileAll() with unchanged geometry must perform 0 panel.style.setProperty calls");
+    assert.equal(kbRootSetAttrCalls, 0, "Repeated reconcileAll() with unchanged config must perform 0 kbRoot.setAttribute calls");
+    assert.equal(qamSetPropCalls, 0, "Repeated reconcileAll() with unchanged QAM aperture must perform 0 qamDoc setProperty calls");
+    assert.equal(qamSetBoundsCalls, 1, "Repeated reconcileAll() with unchanged QAM host rect must not re-invoke qamBrowser.SetBounds");
+  } finally {
+    ctrl.dispose();
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+  }
 });

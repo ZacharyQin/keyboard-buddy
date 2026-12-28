@@ -899,6 +899,18 @@ function createIconSvgNode(doc: Document, kind: SimIconKind): Element | undefine
   return svg;
 }
 
+const SYMBOL_ARIA_LABELS: Readonly<Record<string, string>> = {
+  "\u2190": "Left Arrow Symbol",
+  "\u2192": "Right Arrow Symbol",
+  "\u2191": "Up Arrow Symbol",
+  "\u2193": "Down Arrow Symbol",
+  "\u2026": "Ellipsis",
+  "\u2014": "Em Dash",
+  "\u3001": "Ideographic Comma",
+  "\u00b7": "Middle Dot",
+  "\u2022": "Bullet",
+};
+
 function resolveAriaLabelForKey(spec: SimKeyDef): string {
   if (spec.symAction === "open-123" || spec.symAction === "page-123") return t("compactSymPage123Aria");
   if (spec.symAction === "page-sym2") return t("compactSymPageMoreAria");
@@ -910,7 +922,8 @@ function resolveAriaLabelForKey(spec: SimKeyDef): string {
   if (spec.symAction === "arrow-left") return "ArrowLeft";
   if (spec.symAction === "arrow-right") return "ArrowRight";
   if (spec.symAction === "dismiss") return "Close";
-  return spec.label || spec.id;
+  const raw = spec.label || spec.id;
+  return SYMBOL_ARIA_LABELS[raw] ?? raw;
 }
 
 type VgpLeaseSource = 0 | 5 | 6;
@@ -1302,7 +1315,7 @@ export function mountCompactSymbolPanel(
         } else {
           const span = doc.createElement("span");
           span.setAttribute("data-kb-key-label", "1");
-          // Symbol panel Row 0 keys ('1'..'0' & '~'..')') have NO top-right Shift sub-labels,
+          // Symbol panel Row 0 keys ('1'..'0' & paired brackets) have NO top-right Shift sub-labels,
           // so NEVER stamp `data-kb-num-main="1"` (which shrinks font & shifts 2px downward)!
           if (spec.meta) {
             span.setAttribute("data-kb-mod-label", "1");

@@ -41,6 +41,7 @@ export const KB_ROOT_VAR_NAMES = [
   "--kb-ime-primary-border",
   "--kb-panel-pad",
   "--kb-panel-pad-bottom",
+  "--kb-std-body-height",
   "--kb-wallpaper-url",
   "--kb-wallpaper-fit",
   "--kb-wallpaper-posy",
@@ -224,6 +225,37 @@ export function toggleAttr(el: Element, attr: string, on: boolean, val = "1"): v
   } else if (el.hasAttribute(attr)) {
     el.removeAttribute(attr);
   }
+}
+
+export function setStylePropIfChanged(
+  el: HTMLElement | undefined | null,
+  prop: string,
+  val: string,
+  priority = "",
+): boolean {
+  const style = el?.style;
+  if (!style) return false;
+  const curVal = style.getPropertyValue(prop);
+  const curPrio = typeof style.getPropertyPriority === "function" ? style.getPropertyPriority(prop) : priority;
+  if (curVal === val && curPrio === priority) {
+    return false;
+  }
+  if (priority) {
+    style.setProperty(prop, val, priority);
+  } else {
+    style.setProperty(prop, val);
+  }
+  return true;
+}
+
+export function removeStylePropIfPresent(el: HTMLElement | undefined | null, prop: string): boolean {
+  const style = el?.style;
+  if (!style) return false;
+  if (!style.getPropertyValue(prop)) {
+    return false;
+  }
+  style.removeProperty(prop);
+  return true;
 }
 
 function stampExtendedPopupContainer(extRow: HTMLElement, hostBtn?: HTMLElement): void {

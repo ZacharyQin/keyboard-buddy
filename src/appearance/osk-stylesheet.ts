@@ -696,6 +696,25 @@ body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
   min-width: 0 !important;
   box-sizing: border-box !important;
 }
+[data-kb-floating="1"] [data-kb-osk-panel="1"]:not([data-kb-std-layout="1"]) {
+  display: flex !important;
+  flex-direction: column !important;
+  height: var(--kb-std-body-height) !important;
+  min-height: var(--kb-std-body-height) !important;
+  max-height: var(--kb-std-body-height) !important;
+}
+[data-kb-floating="1"] [data-kb-osk-panel="1"]:not([data-kb-std-layout="1"]) > [data-kb-emoji-header="1"] {
+  flex: 0 0 auto !important;
+}
+[data-kb-floating="1"] [data-kb-osk-panel="1"]:not([data-kb-std-layout="1"]) > [data-kb-subpanel="1"],
+[data-kb-floating="1"] [data-kb-osk-panel="1"]:not([data-kb-std-layout="1"]) > [data-kb-emoji-body="1"] {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+}
+[data-kb-floating="1"] [data-kb-osk-panel="1"]:not([data-kb-std-layout="1"]) > [data-kb-row="4"] {
+  flex: 0 0 auto !important;
+  margin-top: auto !important;
+}
 
 /* Underlay Stack: Wallpaper -> Dimming Scrim -> Reserved Voice Waveform Light-Guide */
 [data-kb-styled="1"] .kb-osk-underlay-stack {
