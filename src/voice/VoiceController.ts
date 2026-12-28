@@ -159,10 +159,17 @@ export class VoiceController {
   }
 
   private handleWaveformAutoReset(): void {
+    const hadActiveWork = this.hasActiveVoiceWork;
     this.pttHeld = false;
     this.inFlightTranscribing = false;
     for (const entry of this.attached.values()) {
       entry.resetHolds(false);
+    }
+    if (hadActiveWork) {
+      this.pttGen += 1;
+      void this.app
+        .runRpc((rpc) => (rpc.voiceCancel ? rpc.voiceCancel() : Effect.succeed({ ok: false })))
+        .catch(() => {});
     }
   }
 
@@ -356,9 +363,35 @@ export class VoiceController {
     this.stampVoiceHoldKey(entry.panel);
   }
 
+  private isElementCssHidden(el: HTMLElement | undefined): boolean {
+    if (!el) return false;
+    if (el.hidden || el.getAttribute?.("hidden") !== null) return true;
+    const inlineDisplay = el.style?.display?.trim().toLowerCase();
+    const inlineVis = el.style?.visibility?.trim().toLowerCase();
+    const inlineOpacity = el.style?.opacity?.trim();
+    if (inlineDisplay === "none" || inlineVis === "hidden" || inlineVis === "collapse" || inlineOpacity === "0") {
+      return true;
+    }
+    try {
+      const cs = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+      if (cs) {
+        const compDisplay = cs.display?.trim().toLowerCase();
+        const compVis = cs.visibility?.trim().toLowerCase();
+        const compOpacity = cs.opacity?.trim();
+        if (compDisplay === "none" || compVis === "hidden" || compVis === "collapse" || compOpacity === "0") {
+          return true;
+        }
+      }
+    } catch {
+      /* synthetic test DOMs may omit defaultView.getComputedStyle */
+    }
+    return false;
+  }
+
   private isBindingVisible(panel: HTMLElement): boolean {
     if (!panel.isConnected) return false;
     if (panel.ownerDocument?.visibilityState === "hidden") return false;
+    if (this.isElementCssHidden(panel)) return false;
     const r = panel.getBoundingClientRect();
     return r.width > 40 && r.height > 40;
   }
@@ -372,6 +405,7 @@ export class VoiceController {
         : typeof vkmShowingObj?.Value === "boolean"
           ? !vkmShowingObj.Value
           : false;
+    if (binding.root !== panel && this.isElementCssHidden(binding.root)) return false;
     return !vkmExplicitlyHidden && this.isBindingVisible(panel);
   }
 

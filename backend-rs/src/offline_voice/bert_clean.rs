@@ -1026,14 +1026,22 @@ impl BertModel {
     /// Concatenates B variable-length windows (`total_rows <= 512`) into `[total_rows, 768]`
     /// with zero per-layer heap allocations across all 12 INT8 Transformer layers.
     pub fn encode_packed_into(&self, windows: &[&[u16]], scratch: &mut BertScratch) -> usize {
-        let need_offs = windows.len() + 1;
+        // Hardening ②: Pre-check & clamp window count BEFORE any `offsets` reserve/allocation,
+        // and verify `<= 20 MiB` watermark even on the `total_rows == 0` early-return path!
+        let capped_windows = &windows[..windows.len().min(BERT_SCRATCH_MAX_PACKED_ROWS)];
+        let need_offs = capped_windows.len() + 1;
+        assert!(
+            need_offs <= BERT_SCRATCH_MAX_PACKED_ROWS + 1,
+            "BertScratch need_offs={need_offs} exceeds hard window limit {}",
+            BERT_SCRATCH_MAX_PACKED_ROWS + 1
+        );
         if need_offs > scratch.offsets.capacity() {
             scratch.offsets.reserve_exact(need_offs - scratch.offsets.len());
         }
         scratch.offsets.clear();
         scratch.offsets.push(0usize);
         let mut rem_budget = BERT_SCRATCH_MAX_PACKED_ROWS;
-        for w in windows {
+        for w in capped_windows {
             let l = w.len().min(self.max_pos).min(rem_budget);
             rem_budget -= l;
             let next = scratch.offsets.last().copied().unwrap() + l;
@@ -1041,6 +1049,7 @@ impl BertModel {
         }
         let total_rows = *scratch.offsets.last().unwrap();
         if total_rows == 0 {
+            scratch.record_watermark();
             return 0;
         }
         assert!(
@@ -1053,7 +1062,7 @@ impl BertModel {
         let p_u8 = &self.mmap[self.p_emb_off..self.p_emb_off + self.max_pos * BERT_D];
         let t_u8 = &self.mmap[self.t_emb_off..self.t_emb_off + BERT_D];
 
-        for (wi, w) in windows.iter().enumerate() {
+        for (wi, w) in capped_windows.iter().enumerate() {
             let base = scratch.offsets[wi];
             let slen = scratch.offsets[wi + 1] - base;
             for (pos, &tid) in w[..slen].iter().enumerate() {
@@ -1222,12 +1231,22 @@ impl BertModel {
         while idx < jobs.len() {
             let mut end = idx;
             let mut packed_rows = 0usize;
+            let mut packed_masks = 0usize;
             while end < jobs.len() && (end - idx) < 16 {
                 let wlen = jobs[end].0.len().min(self.max_pos).min(BERT_SCRATCH_MAX_PACKED_ROWS);
-                if end > idx && packed_rows + wlen > BERT_SCRATCH_MAX_PACKED_ROWS {
+                let mlen = jobs[end]
+                    .1
+                    .len()
+                    .min(jobs[end].2.len())
+                    .min(BERT_SCRATCH_MAX_PACKED_ROWS);
+                if end > idx
+                    && (packed_rows + wlen > BERT_SCRATCH_MAX_PACKED_ROWS
+                        || packed_masks + mlen > BERT_SCRATCH_MAX_PACKED_ROWS)
+                {
                     break;
                 }
                 packed_rows += wlen;
+                packed_masks += mlen;
                 end += 1;
             }
             let chunk = &jobs[idx..end];
@@ -1237,10 +1256,42 @@ impl BertModel {
             for (ci, j) in chunk.iter().enumerate() {
                 win_refs[ci] = j.0.as_slice();
             }
-            let _total_rows = self.encode_packed_into(&win_refs[..chunk.len()], scratch);
+            let total_rows = self.encode_packed_into(&win_refs[..chunk.len()], scratch);
+            if total_rows == 0 {
+                scratch.record_watermark();
+                for _ in chunk {
+                    all_out.push(Vec::new());
+                }
+                continue;
+            }
 
-            let total_masks: usize = chunk.iter().map(|j| j.1.len()).sum();
+            // Hardening ②: Pre-count & clamp `total_masks <= BERT_SCRATCH_MAX_PACKED_ROWS` (512)
+            // BEFORE any `resize_exact_vec(&mut scratch.q, ...)` allocation!
+            let mut job_valid_counts: [usize; 16] = [0; 16];
+            let mut rem_mask_budget = BERT_SCRATCH_MAX_PACKED_ROWS;
+            for (ji, job) in chunk.iter().enumerate() {
+                let base = scratch.offsets[ji];
+                let slen = scratch.offsets[ji + 1].saturating_sub(base);
+                let pair_cap = job.1.len().min(job.2.len());
+                let mut valid_n = 0usize;
+                for &rel_pos in &job.1[..pair_cap] {
+                    if valid_n >= rem_mask_budget {
+                        break;
+                    }
+                    if rel_pos < slen {
+                        valid_n += 1;
+                    }
+                }
+                job_valid_counts[ji] = valid_n;
+                rem_mask_budget -= valid_n;
+            }
+            let total_masks: usize = job_valid_counts[..chunk.len()].iter().sum();
+            assert!(
+                total_masks <= BERT_SCRATCH_MAX_PACKED_ROWS,
+                "BertScratch total_masks={total_masks} exceeds hard limit {BERT_SCRATCH_MAX_PACKED_ROWS}"
+            );
             if total_masks == 0 {
+                scratch.record_watermark();
                 for _ in chunk {
                     all_out.push(Vec::new());
                 }
@@ -1252,11 +1303,21 @@ impl BertModel {
             let mut cursor = 0usize;
             for (ji, job) in chunk.iter().enumerate() {
                 let base = scratch.offsets[ji];
-                for &rel_pos in &job.1 {
-                    let row = base + rel_pos;
-                    scratch.q[cursor * BERT_D..(cursor + 1) * BERT_D]
-                        .copy_from_slice(&scratch.hidden[row * BERT_D..(row + 1) * BERT_D]);
-                    cursor += 1;
+                let slen = scratch.offsets[ji + 1].saturating_sub(base);
+                let pair_cap = job.1.len().min(job.2.len());
+                let mut taken = 0usize;
+                let need_n = job_valid_counts[ji];
+                for &rel_pos in &job.1[..pair_cap] {
+                    if taken >= need_n {
+                        break;
+                    }
+                    if rel_pos < slen {
+                        let row = base + rel_pos;
+                        scratch.q[cursor * BERT_D..(cursor + 1) * BERT_D]
+                            .copy_from_slice(&scratch.hidden[row * BERT_D..(row + 1) * BERT_D]);
+                        cursor += 1;
+                        taken += 1;
+                    }
                 }
             }
 
@@ -1273,9 +1334,20 @@ impl BertModel {
             let mut q_row = [0i8; BERT_D];
             let mut q_scale = 1.0f32;
             let mut m_idx = 0usize;
-            for job in chunk {
-                let mut job_scores = Vec::with_capacity(job.1.len());
-                for cands in &job.2 {
+            for (ji, job) in chunk.iter().enumerate() {
+                let base = scratch.offsets[ji];
+                let slen = scratch.offsets[ji + 1].saturating_sub(base);
+                let pair_cap = job.1.len().min(job.2.len());
+                let need_n = job_valid_counts[ji];
+                let mut taken = 0usize;
+                let mut job_scores = Vec::with_capacity(need_n);
+                for (mi, cands) in job.2[..pair_cap].iter().enumerate() {
+                    if taken >= need_n {
+                        break;
+                    }
+                    if job.1[mi] >= slen {
+                        continue;
+                    }
                     quantize_one_row(
                         &scratch.k[m_idx * BERT_D..(m_idx + 1) * BERT_D],
                         &mut q_row,
@@ -1283,13 +1355,14 @@ impl BertModel {
                     );
                     let mut scores = Vec::with_capacity(cands.len());
                     for &vid in cands {
-                        let v = vid as usize;
+                        let v = (vid as usize).min(decoder.rows.saturating_sub(1));
                         let w_row = &dec_w[v * BERT_D..(v + 1) * BERT_D];
                         let sum = dot_i8_1x1(&q_row, w_row);
                         scores.push((sum as f32) * q_scale * dec_s[v] + dec_b[v]);
                     }
                     job_scores.push(scores);
                     m_idx += 1;
+                    taken += 1;
                 }
                 all_out.push(job_scores);
             }

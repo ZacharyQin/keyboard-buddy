@@ -1673,12 +1673,14 @@ pub const VOICE_MAX_PCM_BYTES: usize = VOICE_MAX_PCM_SAMPLES * 2; // 1,920,000 B
 pub const VOICE_PREWARM_DELAY_MS: u64 = 300;
 pub const VOICE_CANCEL_GRACE_MS: u64 = 1_500;
 pub const VOICE_WORKER_IDLE_TIMEOUT_MS: i32 = 30_000;
-pub const VOICE_TEST_DEFAULT_TIMEOUT_MS: u64 = 15_000;
+pub const VOICE_TEST_DEFAULT_TIMEOUT_MS: u64 = 12_000;
+pub const VOICE_DICTATION_DEFAULT_TIMEOUT_MS: u64 = 30_000;
 pub const VOICE_CIRCUIT_WINDOW_SECS: u64 = 60;
 pub const VOICE_CIRCUIT_MAX_CRASHES: usize = 2;
 pub const VOICE_CIRCUIT_OPEN_CODE: &str = "VOICE_WORKER_CIRCUIT_OPEN";
 pub const VOICE_WORKER_CRASH_CODE: &str = "VOICE_WORKER_CRASHED";
 pub const VOICE_TEST_TIMEOUT_CODE: &str = "VOICE_TEST_TIMEOUT";
+pub const VOICE_WORKER_TIMEOUT_CODE: &str = "VOICE_WORKER_TIMEOUT";
 
 const MAX_SEQPACKET_FRAME_BYTES: usize = 131_072;
 const OP_MASK_PREWARM: u8 = 1 << 0;
@@ -2757,6 +2759,7 @@ enum KillReason {
     UserCancelGraceTimeout,
     UserCancelSupersede,
     VoiceTestTimeout,
+    DictationTimeout,
     ProtocolBreak,
 }
 
@@ -3109,13 +3112,27 @@ impl WorkerConnection {
         };
 
         let abnormal_detail: Option<String> = match kr {
-            Some(
-                KillReason::CleanShutdown
-                | KillReason::UserCancelGraceTimeout
-                | KillReason::UserCancelSupersede,
-            ) => None,
+            Some(KillReason::UserCancelGraceTimeout | KillReason::UserCancelSupersede) => None,
+            Some(KillReason::CleanShutdown) => {
+                // B03: Even when tagged `CleanShutdown`, ONLY exempt genuine clean `exit(0)` (`status.success()`)!
+                // Any crash signal, non-zero exit code, protocol break, or uncanceled in-flight drop MUST count!
+                if proto_err.is_some() {
+                    Some(describe_exit_status(status, proto_err.as_deref()))
+                } else if status.and_then(|s| s.signal()).is_some() {
+                    Some(describe_exit_status(status, None))
+                } else if !status.is_some_and(|s| s.success()) {
+                    Some(describe_exit_status(status, None))
+                } else if had_uncanceled_work {
+                    Some("在途推理或预热未完成时子进程提前关闭通道".to_string())
+                } else {
+                    None
+                }
+            }
             Some(KillReason::VoiceTestTimeout) => {
                 Some("voice_test 超时无响应被强制回收".to_string())
+            }
+            Some(KillReason::DictationTimeout) => {
+                Some("离线语音推理超时卡死被强制回收".to_string())
             }
             Some(KillReason::ProtocolBreak) => Some(describe_exit_status(
                 status,
@@ -3126,7 +3143,7 @@ impl WorkerConnection {
                     Some(describe_exit_status(status, proto_err.as_deref()))
                 } else if status.and_then(|s| s.signal()).is_some() {
                     Some(describe_exit_status(status, None))
-                } else if status.and_then(|s| s.code()) != Some(0) {
+                } else if !status.is_some_and(|s| s.success()) {
                     Some(describe_exit_status(status, None))
                 } else if had_uncanceled_work {
                     Some("在途推理或预热未完成时子进程提前关闭通道".to_string())
@@ -3308,8 +3325,13 @@ impl WorkerConnection {
     }
 
     fn graceful_shutdown(&self) {
-        self.set_kill_reason_if_unset(KillReason::CleanShutdown);
-        let _ = self.send_command(&json!({"cmd": "shutdown"}), None);
+        // B03: Check `try_wait()` via `is_child_running()` FIRST — if the child has ALREADY exited
+        // (e.g. crash signal or non-zero exit code), NEVER stamp `CleanShutdown`; let `account_exit_once`
+        // account its true `ExitStatus`!
+        if self.is_child_running() {
+            self.set_kill_reason_if_unset(KillReason::CleanShutdown);
+            let _ = self.send_command(&json!({"cmd": "shutdown"}), None);
+        }
         self.shutdown_socket_wake();
         let _ = self.reap_with_deadline(Duration::from_millis(300));
         self.wait_until_accounted(Duration::from_millis(300));
@@ -3427,16 +3449,32 @@ impl<'a> Drop for PendingSlotGuard<'a> {
     }
 }
 
+struct SerialOpGuard<'a> {
+    lock: &'a (Mutex<bool>, std::sync::Condvar),
+}
+
+impl<'a> Drop for SerialOpGuard<'a> {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.lock.0.lock() {
+            *busy = false;
+            self.lock.1.notify_all();
+        }
+    }
+}
+
 struct VoiceWorkerSupervisor {
-    op_mu: Mutex<()>,
+    serial_lock: (Mutex<bool>, std::sync::Condvar),
     queued_or_active_reqs: std::sync::atomic::AtomicUsize,
+    active_voice_tests: std::sync::atomic::AtomicUsize,
     conn_mu: Arc<Mutex<Option<Arc<WorkerConnection>>>>,
     circuit_mu: Arc<Mutex<CircuitBreakerState>>,
+    cancel_monitor_spawns: AtomicU64,
     next_generation: AtomicU64,
     spawn_count: AtomicU64,
     prewarm_count: AtomicU64,
     idle_timeout_ms: std::sync::atomic::AtomicI32,
     voice_test_timeout_ms: AtomicU64,
+    dictation_timeout_ms: AtomicU64,
     #[cfg(test)]
     fault_injection: Mutex<Option<String>>,
 }
@@ -3444,18 +3482,95 @@ struct VoiceWorkerSupervisor {
 impl VoiceWorkerSupervisor {
     fn new() -> Self {
         Self {
-            op_mu: Mutex::new(()),
+            serial_lock: (Mutex::new(false), std::sync::Condvar::new()),
             queued_or_active_reqs: std::sync::atomic::AtomicUsize::new(0),
+            active_voice_tests: std::sync::atomic::AtomicUsize::new(0),
             conn_mu: Arc::new(Mutex::new(None)),
             circuit_mu: Arc::new(Mutex::new(CircuitBreakerState::new())),
+            cancel_monitor_spawns: AtomicU64::new(0),
             next_generation: AtomicU64::new(1),
             spawn_count: AtomicU64::new(0),
             prewarm_count: AtomicU64::new(0),
             idle_timeout_ms: std::sync::atomic::AtomicI32::new(VOICE_WORKER_IDLE_TIMEOUT_MS),
             voice_test_timeout_ms: AtomicU64::new(VOICE_TEST_DEFAULT_TIMEOUT_MS),
+            dictation_timeout_ms: AtomicU64::new(VOICE_DICTATION_DEFAULT_TIMEOUT_MS),
             #[cfg(test)]
             fault_injection: Mutex::new(None),
         }
+    }
+
+    fn try_acquire_serial_op(&self) -> Option<SerialOpGuard<'_>> {
+        let mut busy = self.serial_lock.0.lock().ok()?;
+        if *busy {
+            return None;
+        }
+        *busy = true;
+        Some(SerialOpGuard {
+            lock: &self.serial_lock,
+        })
+    }
+
+    /// B01: Bounded deadline-aware wait for the serial worker lock.
+    /// If an in-flight dictation/prewarm wedges `OrtRun` past our `hard_deadline`,
+    /// deterministically SIGKILL + `waitpid`-reap the wedged worker and account its abnormal timeout
+    /// instead of waiting forever on `op_mu.lock()`!
+    fn acquire_serial_op_until(
+        &self,
+        hard_deadline: Instant,
+        is_self_test: bool,
+        cancel_flag: Option<&AtomicBool>,
+        bundle_dir: &Path,
+    ) -> Result<SerialOpGuard<'_>, (Option<String>, String, bool)> {
+        let mut busy = self
+            .serial_lock
+            .0
+            .lock()
+            .map_err(|_| (None, "离线语音串行调度锁异常".to_string(), false))?;
+        while *busy {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return Err((
+                    None,
+                    crate::offline_voice::OFFLINE_CANCELED_ERR.to_string(),
+                    false,
+                ));
+            }
+            let now = Instant::now();
+            if now >= hard_deadline {
+                drop(busy);
+                let wedged = self.conn_mu.lock().ok().and_then(|mut g| g.take());
+                if let Some(conn) = wedged {
+                    conn.force_sigkill_and_reap(if is_self_test {
+                        KillReason::VoiceTestTimeout
+                    } else {
+                        KillReason::DictationTimeout
+                    });
+                }
+                let open = self.is_circuit_open(bundle_dir);
+                let code = if is_self_test {
+                    VOICE_TEST_TIMEOUT_CODE
+                } else {
+                    VOICE_WORKER_TIMEOUT_CODE
+                };
+                return Err((
+                    Some(code.to_string()),
+                    format!(
+                        "[{code}] 等待前序离线语音操作超时，已强制终止并回收卡死的 --voice-worker 子进程"
+                    ),
+                    open,
+                ));
+            }
+            let slice = hard_deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(50));
+            let Ok((next_busy, _)) = self.serial_lock.1.wait_timeout(busy, slice) else {
+                return Err((None, "离线语音串行条件变量异常".to_string(), false));
+            };
+            busy = next_busy;
+        }
+        *busy = true;
+        Ok(SerialOpGuard {
+            lock: &self.serial_lock,
+        })
     }
 
     fn try_acquire_bounded_request_slot(&self) -> Result<PendingSlotGuard<'_>, (Option<String>, String, bool)> {
@@ -3568,7 +3683,7 @@ impl VoiceWorkerSupervisor {
         if cancel_flag.load(Ordering::Acquire) {
             return;
         }
-        let Ok(_serial) = self.op_mu.try_lock() else {
+        let Some(_serial) = self.try_acquire_serial_op() else {
             return;
         };
         if cancel_flag.load(Ordering::Acquire) {
@@ -3577,26 +3692,53 @@ impl VoiceWorkerSupervisor {
         let Ok(fp) = self.check_circuit_for_bundle(bundle_dir) else {
             return;
         };
-        let Ok(conn) = self.ensure_worker(&fp) else {
-            return;
+
+        // B02: Retry loop atomically re-verifies `!peer_closed && cancelling_reqs.is_empty()` inside `conn.state_mu`
+        // when registering `OP_MASK_PREWARM`; if a cancel intervened between `ensure_worker` and `state_mu.lock()`,
+        // force-kill & supersede the old generation immediately!
+        let mut attempts = 0usize;
+        let conn = loop {
+            attempts += 1;
+            if attempts > 4 {
+                return;
+            }
+            let Ok(candidate) = self.ensure_worker(&fp) else {
+                return;
+            };
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
+            let (registered, supersede_due_to_cancel) = {
+                let Ok(mut st) = candidate.state_mu.lock() else {
+                    return;
+                };
+                if st.user_canceled_reqs.contains(&request_id)
+                    || cancel_flag.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                if st.peer_closed || st.reaped_and_accounted || !st.cancelling_reqs.is_empty() {
+                    (false, !st.cancelling_reqs.is_empty())
+                } else {
+                    st.add_op(request_id, OP_MASK_PREWARM);
+                    (true, false)
+                }
+            };
+            if registered {
+                break candidate;
+            }
+            self.detach_if_generation(candidate.generation);
+            if supersede_due_to_cancel {
+                candidate.force_sigkill_and_reap(KillReason::UserCancelSupersede);
+            } else {
+                candidate.graceful_shutdown();
+            }
         };
-        if cancel_flag.load(Ordering::Acquire) {
-            return;
-        }
+
         #[cfg(test)]
         let fault_mode = self.fault_injection.lock().ok().and_then(|g| g.clone());
         #[cfg(not(test))]
         let fault_mode: Option<String> = None;
-
-        {
-            let Ok(mut st) = conn.state_mu.lock() else {
-                return;
-            };
-            if st.user_canceled_reqs.contains(&request_id) || !st.cancelling_reqs.is_empty() {
-                return;
-            }
-            st.add_op(request_id, OP_MASK_PREWARM);
-        }
 
         if conn
             .send_command(
@@ -3627,17 +3769,28 @@ impl VoiceWorkerSupervisor {
             return;
         };
         let target_gen = conn.generation;
-        let should_watch = if let Ok(mut st) = conn.state_mu.lock() {
-            st.user_canceled_reqs.insert(request_id);
+        // B02: Idempotent cancel — ONLY when `cancelling_reqs.insert(request_id)` returns `true`
+        // (first transition into cancelling) do we spawn 1 monitor thread; repeated `cancel` calls
+        // for an already-canceled request return immediately with 0 extra monitor threads!
+        let (first_cancel_send, spawn_single_watcher) = if let Ok(mut st) = conn.state_mu.lock() {
+            let newly_marked = st.user_canceled_reqs.insert(request_id);
             let still_in_flight = st.in_flight_ops.contains_key(&request_id) && !st.peer_closed;
-            if still_in_flight {
-                st.cancelling_reqs.insert(request_id);
+            let newly_watching = if still_in_flight {
+                st.cancelling_reqs.insert(request_id)
+            } else {
+                false
+            };
+            if newly_marked || newly_watching {
+                conn.state_cv.notify_all();
             }
-            conn.state_cv.notify_all();
-            still_in_flight
+            (newly_marked || newly_watching, newly_watching)
         } else {
-            false
+            (false, false)
         };
+
+        if !first_cancel_send && !spawn_single_watcher {
+            return;
+        }
 
         let send_ok = conn
             .send_command(
@@ -3648,7 +3801,7 @@ impl VoiceWorkerSupervisor {
                 None,
             )
             .is_ok();
-        if !should_watch {
+        if !spawn_single_watcher {
             return;
         }
         if !send_ok {
@@ -3657,6 +3810,7 @@ impl VoiceWorkerSupervisor {
             return;
         }
 
+        self.cancel_monitor_spawns.fetch_add(1, Ordering::AcqRel);
         let sup = Arc::clone(self);
         std::thread::spawn(move || {
             let grace = Duration::from_millis(VOICE_CANCEL_GRACE_MS);
@@ -3709,11 +3863,27 @@ impl VoiceWorkerSupervisor {
             ));
         }
 
+        let effective_deadline = hard_deadline.unwrap_or_else(|| {
+            let ms = if is_self_test {
+                self.voice_test_timeout_ms.load(Ordering::Acquire)
+            } else {
+                self.dictation_timeout_ms.load(Ordering::Acquire)
+            };
+            Instant::now() + Duration::from_millis(ms)
+        });
+        let timeout_code = if is_self_test {
+            VOICE_TEST_TIMEOUT_CODE
+        } else {
+            VOICE_WORKER_TIMEOUT_CODE
+        };
+
         let _pending_slot = self.try_acquire_bounded_request_slot()?;
-        let _serial = self
-            .op_mu
-            .lock()
-            .map_err(|_| (None, "离线语音串行调度锁异常".to_string(), false))?;
+        let _serial = self.acquire_serial_op_until(
+            effective_deadline,
+            is_self_test,
+            cancel_flag,
+            bundle_dir,
+        )?;
 
         if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
             return Err((
@@ -3722,12 +3892,10 @@ impl VoiceWorkerSupervisor {
                 false,
             ));
         }
-        if let Some(dl) = hard_deadline
-            && Instant::now() >= dl
-        {
+        if Instant::now() >= effective_deadline {
             return Err((
-                Some(VOICE_TEST_TIMEOUT_CODE.to_string()),
-                format!("[{VOICE_TEST_TIMEOUT_CODE}] 本地离线语音自检在调度前已超时"),
+                Some(timeout_code.to_string()),
+                format!("[{timeout_code}] 本地离线语音操作在调度前已超时"),
                 self.is_circuit_open(bundle_dir),
             ));
         }
@@ -3739,34 +3907,61 @@ impl VoiceWorkerSupervisor {
         let (memfd, pcm_bytes) =
             create_pcm16_memfd(samples).map_err(|e| (None, e, false))?;
 
-        let conn = self.ensure_worker(&bundle_fp).map_err(|(code, msg)| {
-            let open = code == VOICE_CIRCUIT_OPEN_CODE;
-            (Some(code), msg, open)
-        })?;
-
         #[cfg(test)]
         let fault_mode = self.fault_injection.lock().ok().and_then(|g| g.clone());
         #[cfg(not(test))]
         let fault_mode: Option<String> = None;
 
-        {
-            let mut st = conn
-                .state_mu
-                .lock()
-                .map_err(|_| (None, "voice-worker 状态锁异常".to_string(), false))?;
-            if st.user_canceled_reqs.contains(&request_id)
-                || cancel_flag.is_some_and(|f| f.load(Ordering::Acquire))
-            {
+        // B02: Atomically re-verify `!st.peer_closed && st.cancelling_reqs.is_empty()` inside `conn.state_mu`
+        // when registering `OP_MASK_TRANSCRIBE`; if a concurrent cancel raced into `cancelling_reqs`,
+        // immediately force-kill & supersede the old generation and spawn a fresh generation!
+        let mut conn_attempts = 0usize;
+        let conn = loop {
+            conn_attempts += 1;
+            if conn_attempts > 4 {
                 return Err((
-                    None,
-                    crate::offline_voice::OFFLINE_CANCELED_ERR.to_string(),
-                    false,
+                    Some(VOICE_WORKER_CRASH_CODE.to_string()),
+                    "离线语音子进程连接切换超出上限".to_string(),
+                    self.is_circuit_open(bundle_dir),
                 ));
             }
-            st.add_op(request_id, OP_MASK_TRANSCRIBE);
-            st.telemetry.retain(|(rid, _)| *rid != request_id);
-            st.completed.remove(&request_id);
-        }
+            let candidate = self.ensure_worker(&bundle_fp).map_err(|(code, msg)| {
+                let open = code == VOICE_CIRCUIT_OPEN_CODE;
+                (Some(code), msg, open)
+            })?;
+            let (registered, supersede_due_to_cancel) = {
+                let mut st = candidate
+                    .state_mu
+                    .lock()
+                    .map_err(|_| (None, "voice-worker 状态锁异常".to_string(), false))?;
+                if st.user_canceled_reqs.contains(&request_id)
+                    || cancel_flag.is_some_and(|f| f.load(Ordering::Acquire))
+                {
+                    return Err((
+                        None,
+                        crate::offline_voice::OFFLINE_CANCELED_ERR.to_string(),
+                        false,
+                    ));
+                }
+                if st.peer_closed || st.reaped_and_accounted || !st.cancelling_reqs.is_empty() {
+                    (false, !st.cancelling_reqs.is_empty())
+                } else {
+                    st.add_op(request_id, OP_MASK_TRANSCRIBE);
+                    st.telemetry.retain(|(rid, _)| *rid != request_id);
+                    st.completed.remove(&request_id);
+                    (true, false)
+                }
+            };
+            if registered {
+                break candidate;
+            }
+            self.detach_if_generation(candidate.generation);
+            if supersede_due_to_cancel {
+                candidate.force_sigkill_and_reap(KillReason::UserCancelSupersede);
+            } else {
+                candidate.graceful_shutdown();
+            }
+        };
 
         use std::os::unix::io::AsRawFd;
         let send_res = conn.send_command(
@@ -3832,17 +4027,12 @@ impl VoiceWorkerSupervisor {
                     } else if st.reaped_and_accounted {
                         peer_done = true;
                         recorded_abnormal = st.abnormal_outcome.clone();
-                    } else if let Some(dl) = hard_deadline
-                        && Instant::now() >= dl
-                    {
+                    } else if Instant::now() >= effective_deadline {
                         hit_deadline = true;
                     } else {
-                        let max_wait = if let Some(dl) = hard_deadline {
-                            dl.saturating_duration_since(Instant::now())
-                                .min(Duration::from_millis(200))
-                        } else {
-                            Duration::from_millis(200)
-                        };
+                        let max_wait = effective_deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(200));
                         let Ok((next_st, _)) = conn.state_cv.wait_timeout(st, max_wait) else {
                             return Err((None, "voice-worker 条件变量异常".to_string(), false));
                         };
@@ -3869,14 +4059,17 @@ impl VoiceWorkerSupervisor {
                 conn.force_sigkill_and_reap(if is_self_test {
                     KillReason::VoiceTestTimeout
                 } else {
-                    KillReason::UserCancelGraceTimeout
+                    KillReason::DictationTimeout
                 });
                 let open = self.is_circuit_open(bundle_dir);
+                let label = if is_self_test {
+                    "本地离线语音自检超时"
+                } else {
+                    "本地离线语音推理超时"
+                };
                 return Err((
-                    Some(VOICE_TEST_TIMEOUT_CODE.to_string()),
-                    format!(
-                        "[{VOICE_TEST_TIMEOUT_CODE}] 本地离线语音自检超时，已强制终止并回收 --voice-worker 子进程"
-                    ),
+                    Some(timeout_code.to_string()),
+                    format!("[{timeout_code}] {label}，已强制终止并回收 --voice-worker 子进程"),
                     open,
                 ));
             }
@@ -3988,15 +4181,12 @@ pub enum VoiceWorkerEvent {
     SelfTestTelemetry {
         pipeline: Value,
     },
-    SelfTestFinished {
-        client_stream: Arc<Mutex<Option<std::os::unix::net::UnixStream>>>,
-        response: Value,
-    },
 }
 
 struct ActiveSessionControl {
     request_id: u64,
     session_id: u64,
+    released_at: Arc<Mutex<Option<Instant>>>,
     stop_flag: Arc<AtomicBool>,
     cancel_flag: Arc<AtomicBool>,
     hold_cv: Arc<(Mutex<bool>, std::sync::Condvar)>,
@@ -4004,6 +4194,12 @@ struct ActiveSessionControl {
 
 impl ActiveSessionControl {
     fn signal_stop(&self) {
+        let now = Instant::now();
+        if let Ok(mut rel) = self.released_at.lock()
+            && rel.is_none()
+        {
+            *rel = Some(now);
+        }
         self.stop_flag.store(true, Ordering::Release);
         if let Ok(mut g) = self.hold_cv.0.lock() {
             *g = true;
@@ -4012,6 +4208,12 @@ impl ActiveSessionControl {
     }
 
     fn signal_cancel(&self) {
+        let now = Instant::now();
+        if let Ok(mut rel) = self.released_at.lock()
+            && rel.is_none()
+        {
+            *rel = Some(now);
+        }
         self.cancel_flag.store(true, Ordering::Release);
         self.stop_flag.store(true, Ordering::Release);
         if let Ok(mut g) = self.hold_cv.0.lock() {
@@ -4166,6 +4368,18 @@ impl VoiceEngine {
     }
 
     #[cfg(test)]
+    pub fn set_dictation_timeout_ms_for_test(&self, ms: u64) {
+        self.supervisor
+            .dictation_timeout_ms
+            .store(ms.max(50), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn cancel_monitor_spawn_count_for_test(&self) -> u64 {
+        self.supervisor.cancel_monitor_spawns.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub fn spawn_idle_worker_for_test(&self, paths: &KBPaths) -> Result<u32, String> {
         let bdir = offline_voice_bundle_dir(paths);
         let fp = self
@@ -4264,8 +4478,7 @@ impl VoiceEngine {
                         }
                     }
                 }
-                VoiceWorkerEvent::SelfTestTelemetry { .. }
-                | VoiceWorkerEvent::SelfTestFinished { .. } => {}
+                VoiceWorkerEvent::SelfTestTelemetry { .. } => {}
             }
         }
         events
@@ -4326,16 +4539,19 @@ impl VoiceEngine {
         if stage_only {
             self.last_stage_session_id = sid;
         }
+        let press_started_at = Instant::now();
+        let released_at = Arc::new(Mutex::new(None));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let hold_cv = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let captured_count = Arc::new( std::sync::atomic::AtomicUsize::new(0) );
+        let captured_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         self.current_session_id = sid;
         self.current_request_id = rid;
         self.phase = "listening";
         self.active = Some(ActiveSessionControl {
             request_id: rid,
             session_id: sid,
+            released_at: Arc::clone(&released_at),
             stop_flag: Arc::clone(&stop_flag),
             cancel_flag: Arc::clone(&cancel_flag),
             hold_cv: Arc::clone(&hold_cv),
@@ -4354,10 +4570,11 @@ impl VoiceEngine {
             let stop_pw = Arc::clone(&stop_flag);
             let cancel_pw = Arc::clone(&cancel_flag);
             let cv_pw = Arc::clone(&hold_cv);
+            let rel_pw = Arc::clone(&released_at);
             let cap_cnt_pw = Arc::clone(&captured_count);
             let has_synth = synthetic_pcm.is_some();
             std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_millis(VOICE_PREWARM_DELAY_MS);
+                let deadline = press_started_at + Duration::from_millis(VOICE_PREWARM_DELAY_MS);
                 if let Ok(mut stopped) = cv_pw.0.lock() {
                     while !*stopped
                         && !stop_pw.load(Ordering::Acquire)
@@ -4379,6 +4596,14 @@ impl VoiceEngine {
                         return;
                     }
                 }
+                if rel_pw.lock().ok().is_some_and(|r| r.is_some()) {
+                    return;
+                }
+                if Instant::now().saturating_duration_since(press_started_at)
+                    < Duration::from_millis(VOICE_MIN_DURATION_MS)
+                {
+                    return;
+                }
                 if has_synth && cap_cnt_pw.load(Ordering::Acquire) < VOICE_MIN_DURATION_SAMPLES {
                     return;
                 }
@@ -4392,6 +4617,7 @@ impl VoiceEngine {
         let wake_w = Arc::clone(&self.wake_write_fd);
         let runtime_dir = paths.ibus_socket_dir();
         let cv_cap = Arc::clone(&hold_cv);
+        let rel_work = Arc::clone(&released_at);
         let cap_cnt_work = Arc::clone(&captured_count);
 
         let push_ev = move |ev: VoiceWorkerEvent| {
@@ -4528,9 +4754,18 @@ impl VoiceEngine {
                 cv_cap.1.notify_all();
             }
 
-            // B09: Unified 300ms minimum duration (`< 300ms` -> 0 worker spawns, 0 ORT sessions, clean Idle return)!
+            // B09: Strictly require BOTH monotonic wall-clock hold duration >= 300ms
+            // (`released_at - press_started_at >= 300ms`) AND `captured_samples >= 4800`!
+            let effective_release = rel_work
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .unwrap_or_else(Instant::now);
+            let wall_press_duration =
+                effective_release.saturating_duration_since(press_started_at);
             let audio_ms = ((captured.len() as u64) * 1000) / (VOICE_SAMPLE_RATE as u64);
             if cancel_flag.load(Ordering::Acquire)
+                || wall_press_duration < Duration::from_millis(VOICE_MIN_DURATION_MS)
                 || captured.len() < VOICE_MIN_DURATION_SAMPLES
                 || audio_ms < VOICE_MIN_DURATION_MS
             {
@@ -4574,6 +4809,8 @@ impl VoiceEngine {
                         });
                     }
                 };
+                let dict_timeout_ms = sup_work.dictation_timeout_ms.load(Ordering::Acquire);
+                let dict_deadline = Some(t_req + Duration::from_millis(dict_timeout_ms));
                 let res = sup_work.transcribe_with_deadline(
                     rid,
                     &bdir,
@@ -4581,7 +4818,7 @@ impl VoiceEngine {
                     skip_punc,
                     false,
                     Some(&cancel_flag),
-                    None,
+                    dict_deadline,
                     &mut emit_stage,
                 );
                 drop(captured);
@@ -4738,19 +4975,42 @@ impl VoiceEngine {
     }
 
     /// B01: Non-blocking asynchronous `voice_test` dispatcher for the Unix IPC event loop.
-    /// Runs offline/online self-test off the main thread under a hard timeout, streams live
-    /// 5-stage telemetry via `wake_fd`, and wakes the event loop to write the final JSON reply.
+    /// Enforces a bounded single in-flight self-test slot, runs offline/online self-test off the main thread
+    /// under a 12s hard timeout (< Python's 15s IPC timeout), streams live 5-stage telemetry via `wake_fd`,
+    /// and writes + flushes the JSON line directly onto `client_stream` on the background thread (0ms main-loop write!).
     pub fn dispatch_voice_test_async(
         &self,
         paths: KBPaths,
         cfg: ResolvedVoiceConfig,
-        client_stream: std::os::unix::net::UnixStream,
+        mut client_stream: std::os::unix::net::UnixStream,
     ) {
         let sup = Arc::clone(&self.supervisor);
+        if sup
+            .active_voice_tests
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // B02: Bounded single `voice_test` slot — reject concurrent duplicate self-tests
+            // with non-blocking socket write (0ms main-loop stall, 0 extra background threads!).
+            let _ = client_stream.set_nonblocking(true);
+            let busy_resp = json!({
+                "ok": false,
+                "status": 429,
+                "busy": true,
+                "latencyMs": 0,
+                "message": "已有离线语音自检正在运行，请等待当前自检完成后再试",
+                "models": [],
+            });
+            if let Ok(mut bytes) = serde_json::to_vec(&busy_resp) {
+                bytes.push(b'\n');
+                let _ = client_stream.write_all(&bytes);
+            }
+            return;
+        }
+
         let next_rid = Arc::clone(&self.next_request_id);
         let queue = Arc::clone(&self.queue);
         let wake_w = Arc::clone(&self.wake_write_fd);
-        let stream_holder = Arc::new(Mutex::new(Some(client_stream)));
 
         let push_ev = move |ev: VoiceWorkerEvent| {
             if let Ok(mut q) = queue.lock() {
@@ -4767,6 +5027,11 @@ impl VoiceEngine {
         };
 
         std::thread::spawn(move || {
+            let _vt_slot = PendingSlotGuard {
+                counter: &sup.active_voice_tests,
+            };
+            let _ = client_stream.set_nonblocking(false);
+            let _ = client_stream.set_write_timeout(Some(Duration::from_millis(2_000)));
             let resp = if cfg.mode == "local" {
                 let push_telem = push_ev.clone();
                 Self::execute_offline_self_test_with_supervisor(
@@ -4780,10 +5045,11 @@ impl VoiceEngine {
             } else {
                 test_voice_endpoint_http(&cfg)
             };
-            push_ev(VoiceWorkerEvent::SelfTestFinished {
-                client_stream: stream_holder,
-                response: resp,
-            });
+            if let Ok(mut bytes) = serde_json::to_vec(&resp) {
+                bytes.push(b'\n');
+                let _ = client_stream.write_all(&bytes);
+                let _ = client_stream.flush();
+            }
         });
     }
 
@@ -4834,8 +5100,7 @@ impl VoiceEngine {
                     | VoiceWorkerEvent::Completed { request_id, .. }
                     | VoiceWorkerEvent::Idle { request_id, .. } => *request_id != target_rid,
                     VoiceWorkerEvent::Error { .. }
-                    | VoiceWorkerEvent::SelfTestTelemetry { .. }
-                    | VoiceWorkerEvent::SelfTestFinished { .. } => true,
+                    | VoiceWorkerEvent::SelfTestTelemetry { .. } => true,
                 });
             }
         }

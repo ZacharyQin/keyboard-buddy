@@ -875,19 +875,7 @@ impl CoreDaemon {
                         "offlinePipeline": pipeline,
                     }));
                 }
-                VoiceWorkerEvent::SelfTestFinished {
-                    client_stream,
-                    response,
-                } => {
-                    if let Ok(mut guard) = client_stream.lock()
-                        && let Some(mut stream) = guard.take()
-                        && let Ok(mut bytes) = serde_json::to_vec(&response)
-                    {
-                        bytes.push(b'\n');
-                        let _ = stream.write_all(&bytes);
-                        let _ = stream.flush();
-                    }
-                }
+
             }
         }
     }
@@ -3221,7 +3209,6 @@ impl CoreDaemon {
             return;
         }
         if action_name == "voice_test" {
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(2500)));
             let ov = req.get("override").and_then(Value::as_object);
             let cfg = ResolvedVoiceConfig::load(&self.paths, ov);
             self.voice
