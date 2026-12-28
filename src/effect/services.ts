@@ -88,11 +88,8 @@ export interface KbRpcService {
     text: string,
   ) => Effect.Effect<{ ok: boolean; delivery?: "committed" | "not_executed" | "unknown_after_send"; error?: string }, KbRpcError>;
   readonly ibusClearComposition: (
-    expectedToken?: string,
-  ) => Effect.Effect<
-    { ok: boolean; delivery?: "committed" | "not_executed" | "unknown_after_send"; skippedSuperseded?: boolean; error?: string },
-    KbRpcError
-  >;
+    expectedToken?: string | import("../backend.ts").IbusClearCompositionOptions,
+  ) => Effect.Effect<import("../backend.ts").IbusClearCompositionReply, KbRpcError>;
   readonly setAppearanceConfig: (patch: Partial<AppearanceConfig>) => Effect.Effect<PluginState, KbRpcError>;
   readonly importKeyboardWallpaper: (sourcePath: string) => Effect.Effect<PluginState, KbRpcError>;
   readonly removeKeyboardWallpaper: (wallpaperId: string) => Effect.Effect<PluginState, KbRpcError>;

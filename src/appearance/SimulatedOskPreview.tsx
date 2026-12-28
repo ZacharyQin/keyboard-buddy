@@ -5,6 +5,8 @@ import { kbApp } from "../effect/live.ts";
 import { bindAppearanceRuntimeApp, unbindAppearanceRuntimeApp } from "./softTriggerBridge.ts";
 import {
   applySimCaretEdit,
+  readSimulatorClipboardText,
+  resolveSimulatorPointerReleaseKey,
   shouldAllowSimSpaceCursorScrub,
   stepSimulatorCompactSymbolKey,
 } from "./sim-symbol-state.ts";
@@ -232,12 +234,18 @@ export function SimulatedOskPreview({
   const simAsync = useSimulatorController(kbApp);
   const simBridgeOwnerRef = useRef<object>({});
   const simSwipeEpochRef = useRef(0);
+  const simPasteSeqRef = useRef(0);
+  const lastSimClipboardRef = useRef("");
+  const simMountedRef = useRef(true);
   const pendingCaretRef = useRef<number | null>(null);
   useEffect(() => {
+    simMountedRef.current = true;
     const owner = simBridgeOwnerRef.current;
     bindAppearanceRuntimeApp(kbApp, owner);
     return () => {
-      unbindAppearanceRuntimeApp(owner, kbApp);
+      simMountedRef.current = false;
+      simPasteSeqRef.current += 1;
+      unbindAppearanceRuntimeApp(owner, kbApp, true);
     };
   }, []);
   useEffect(() => {
@@ -257,6 +265,8 @@ export function SimulatedOskPreview({
 
   const swipeSessionRef = useRef<{
     active: boolean;
+    pointerId: number;
+    startEpoch: number;
     claimed: boolean;
     startClientX: number;
     startClientY: number;
@@ -692,9 +702,38 @@ export function SimulatedOskPreview({
   const effCompact = Boolean(effFloating && effCfg.compactLayout);
   useEffect(() => {
     if (!effCompact && simSymPage !== null) {
+      simSwipeEpochRef.current += 1;
+      simPasteSeqRef.current += 1;
+      (oskRef.current as any)?.__kbSimTrackpad?.releaseAllStagePresses?.();
       setSimSymPage(null);
     }
   }, [effCompact, simSymPage]);
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    const doc = stageEl?.ownerDocument || (typeof document !== "undefined" ? document : undefined);
+    if (!doc) return;
+    const captureStageCopy = (ev: ClipboardEvent) => {
+      const fromData = ev.clipboardData?.getData?.("text/plain");
+      if (typeof fromData === "string" && fromData.length > 0) {
+        lastSimClipboardRef.current = fromData;
+        return;
+      }
+      const inputEl = hudInputWrapRef.current?.querySelector<HTMLInputElement>("input");
+      if (inputEl && typeof inputEl.selectionStart === "number" && typeof inputEl.selectionEnd === "number") {
+        const s = Math.min(inputEl.selectionStart, inputEl.selectionEnd);
+        const e = Math.max(inputEl.selectionStart, inputEl.selectionEnd);
+        if (e > s) {
+          lastSimClipboardRef.current = inputEl.value.slice(s, e);
+        }
+      }
+    };
+    doc.addEventListener("copy", captureStageCopy, true);
+    doc.addEventListener("cut", captureStageCopy, true);
+    return () => {
+      doc.removeEventListener("copy", captureStageCopy, true);
+      doc.removeEventListener("cut", captureStageCopy, true);
+    };
+  }, []);
   const effWidthPct = effFloating ? effCfg.widthPct : 100;
   const effKeyHeightPx = effFloating ? effCfg.keyHeightPx : 44;
   const effKeyGapPx = effFloating ? effCfg.keyGapPx : 3;
@@ -1222,13 +1261,43 @@ export function SimulatedOskPreview({
       { inputEl },
     );
 
+    const runAsyncSimulatorPaste = (expectedSymPage: CompactSymbolPageId | null) => {
+      const pasteEpoch = simSwipeEpochRef.current;
+      const pasteSeq = (simPasteSeqRef.current += 1);
+      const doc = oskRef.current?.ownerDocument || (typeof document !== "undefined" ? document : null);
+      void readSimulatorClipboardText(doc, lastSimClipboardRef.current).then((clipText) => {
+        if (
+          !simMountedRef.current ||
+          pasteSeq !== simPasteSeqRef.current ||
+          pasteEpoch !== simSwipeEpochRef.current ||
+          latestSimBridgeRef.current.simSymPage !== expectedSymPage ||
+          !clipText
+        ) {
+          return;
+        }
+        const liveInput = hudInputWrapRef.current?.querySelector<HTMLInputElement>("input");
+        setTypedText((prev) => {
+          const s = liveInput && typeof liveInput.selectionStart === "number" ? liveInput.selectionStart : prev.length;
+          const e = liveInput && typeof liveInput.selectionEnd === "number" ? liveInput.selectionEnd : s;
+          const edited = applySimCaretEdit(prev, s, e, 0, clipText);
+          pendingCaretRef.current = edited.caret;
+          return edited.typedText;
+        });
+      });
+    };
+
     if (symStep.handled) {
       if (symStep.abortedSpaceScrub) {
         abortSimSpaceScrubber();
       }
-      if (k === "CompactSym123" && swipeSessionRef.current) {
+      const pageTransitioned = symStep.next.simSymPage !== simSymPage;
+      if ((pageTransitioned || k === "Close") && swipeSessionRef.current) {
         swipeSessionRef.current.feedback?.finish("canceled");
         swipeSessionRef.current = null;
+      }
+      if (pageTransitioned || k === "Close") {
+        simPasteSeqRef.current += 1;
+        (oskRef.current as any)?.__kbSimTrackpad?.releaseAllStagePresses?.();
       }
       if (symStep.canceledTapPinyin) {
         simAsync.cancelTapPinyin();
@@ -1243,7 +1312,7 @@ export function SimulatedOskPreview({
       if (symStep.next.shifted !== shifted) {
         setShifted(symStep.next.shifted);
       }
-      if (symStep.next.simSymPage !== simSymPage) {
+      if (pageTransitioned) {
         setSimSymPage(symStep.next.simSymPage);
       }
       if (
@@ -1260,6 +1329,9 @@ export function SimulatedOskPreview({
       if (symStep.next.typedText !== typedText) {
         pendingCaretRef.current = symStep.next.selectionStart;
         setTypedText(symStep.next.typedText);
+      }
+      if (symStep.needsAsyncClipboardRead) {
+        runAsyncSimulatorPaste(symStep.next.simSymPage);
       }
       return;
     }
@@ -1321,6 +1393,12 @@ export function SimulatedOskPreview({
         simSwipeEpochRef.current += 1;
         simAsync.cancelSwipePreview();
         clearActiveIme();
+      }
+      if (k === "Paste") {
+        runAsyncSimulatorPaste(null);
+      } else {
+        simPasteSeqRef.current += 1;
+        (oskRef.current as any)?.__kbSimTrackpad?.releaseAllStagePresses?.();
       }
       return;
     }
@@ -1457,6 +1535,8 @@ export function SimulatedOskPreview({
 
     swipeSessionRef.current = {
       active: true,
+      pointerId: e.pointerId,
+      startEpoch: simSwipeEpochRef.current,
       claimed: false,
       startClientX: e.clientX,
       startClientY: e.clientY,
@@ -1479,7 +1559,11 @@ export function SimulatedOskPreview({
   const onKeysPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     const sess = swipeSessionRef.current;
     const panelEl = oskRef.current;
-    if (!sess?.active || !panelEl) return;
+    if (!sess?.active || e.pointerId !== sess.pointerId || !panelEl) return;
+    if (simSymPage !== null && !sess.claimed) {
+      const hoverKey = hitKeyNodeAtPoint(e.clientX, e.clientY)?.getAttribute("data-sim-key") || "";
+      setPressedTapKey(hoverKey);
+    }
 
     const dx0 = e.clientX - sess.startClientX;
     const dy0 = e.clientY - sess.startClientY;
@@ -1566,8 +1650,12 @@ export function SimulatedOskPreview({
     }
   };
 
-  const finishKeysPointer = () => {
+  const finishKeysPointer = (e?: ReactPointerEvent<HTMLDivElement>) => {
     const sess = swipeSessionRef.current;
+    if (e && sess?.active && e.pointerId !== sess.pointerId) {
+      return;
+    }
+    const isCancel = e?.type === "pointercancel";
     const panelEl = oskRef.current;
     setPressedTapKey("");
     if (simVoiceHoldTimerRef.current !== null) {
@@ -1584,16 +1672,25 @@ export function SimulatedOskPreview({
 
     if (simVoiceHoldLatchedRef.current) {
       simVoiceHoldLatchedRef.current = false;
-      stopStageVoice();
+      if (isCancel) {
+        cancelStageVoice();
+      } else {
+        stopStageVoice();
+      }
       return;
     }
 
     if (simSpaceScrubberRef.current.isActive()) {
       setIsSimSpaceScrubbing(false);
       const scrubEnd = simSpaceScrubberRef.current.end();
-      if (!scrubEnd.shouldTypeNativeSpace) {
+      if (isCancel || !scrubEnd.shouldTypeNativeSpace) {
         return;
       }
+    }
+
+    if (isCancel) {
+      sess.feedback?.finish("canceled");
+      return;
     }
 
     // Let KeyboardFeedback decay its 320ms comet tail & 100ms key highlights identically to the real OSK!
@@ -1602,14 +1699,24 @@ export function SimulatedOskPreview({
     }
 
     if (!sess.claimed) {
-      if (sess.maxDist < (sess.startKeyRect ? sess.startKeyRect.width * 0.75 : 14)) {
-        handleSingleKeyTap(sess.startKey);
+      const releaseKey = resolveSimulatorPointerReleaseKey({
+        simSymPage,
+        isCancel,
+        startKey: sess.startKey,
+        maxDist: sess.maxDist,
+        startKeyWidth: sess.startKeyRect?.width,
+        endClientX: e?.clientX,
+        endClientY: e?.clientY,
+        hitKeyAtPoint: (cx, cy) => hitKeyNodeAtPoint(cx, cy)?.getAttribute("data-sim-key") || null,
+      });
+      if (releaseKey) {
+        handleSingleKeyTap(releaseKey);
       }
       return;
     }
 
     if (panelEl && sess.clientPts.length >= 3) {
-      runSimSwipeDecode("touch", { touch: sess.clientPts, left: [], right: [] });
+      runSimSwipeDecode("touch", { touch: sess.clientPts, left: [], right: [] }, sess.startEpoch);
     }
   };
 
@@ -1627,7 +1734,11 @@ export function SimulatedOskPreview({
   const runSimSwipeDecode = (
     mode: "touch" | "pads",
     points: { touch: SimSwipePt[]; left: SimSwipePt[]; right: SimSwipePt[] },
+    startedAtEpoch?: number,
   ) => {
+    if (startedAtEpoch !== undefined && startedAtEpoch !== simSwipeEpochRef.current) {
+      return;
+    }
     const panelEl = oskRef.current;
     if (!panelEl) return;
     const fbKeys = collectAlphaFeedbackKeys(panelEl);
@@ -1681,6 +1792,8 @@ export function SimulatedOskPreview({
 
   const latestSimBridgeRef = useRef({
     simSymPage,
+    simSwipeEpoch: simSwipeEpochRef.current,
+    simBridgeOwner: simBridgeOwnerRef.current,
     simLang,
     stagedWord,
     tapPinyin,
@@ -1710,6 +1823,8 @@ export function SimulatedOskPreview({
   });
   latestSimBridgeRef.current = {
     simSymPage,
+    simSwipeEpoch: simSwipeEpochRef.current,
+    simBridgeOwner: simBridgeOwnerRef.current,
     simLang,
     stagedWord,
     tapPinyin,

@@ -7,6 +7,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ if str(PY_ROOT) not in sys.path:
     sys.path.insert(0, str(PY_ROOT))
 
 from keyboard_buddy.ibus_ipc import async_send_ibus_command, send_ibus_command
+from keyboard_buddy.rpc_host import HostContext
 from keyboard_buddy.rpc_swipe import _classify_ibus_delivery, ibus_clear_composition, ibus_commit_text, swipe_decode_trace
 
 
@@ -44,7 +46,6 @@ class TestIbusIpcDeliveryClassification(unittest.TestCase):
                 c1.close()
                 c2, _ = srv.accept()
                 _ = c2.recv(1024)
-                import time
                 time.sleep(0.25)
                 c2.close()
                 srv.close()
@@ -74,7 +75,7 @@ class TestIbusIpcDeliveryClassification(unittest.TestCase):
             sock_path = Path(tmp) / "reply.sock"
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(sock_path))
-            srv.listen(5)
+            srv.listen(6)
 
             received_reqs = []
 
@@ -100,13 +101,23 @@ class TestIbusIpcDeliveryClassification(unittest.TestCase):
                 c3.sendall(json.dumps({"ok": True, "delivery": "committed"}).encode("utf-8") + b"\n")
                 c3.close()
 
-                # 4. clear_composition forwarding expected_token
+                # 4. clear_composition forwarding structured (expected_engine_id, expected_composition_seq, snapshot_only)
                 c4, _ = srv.accept()
                 received_reqs.append(json.loads(c4.recv(2048).decode("utf-8")))
-                c4.sendall(json.dumps({"ok": True, "skippedSuperseded": True}).encode("utf-8") + b"\n")
+                c4.sendall(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "skippedSuperseded": True,
+                            "engineId": 7,
+                            "compositionSeq": 19,
+                        }
+                    ).encode("utf-8")
+                    + b"\n"
+                )
                 c4.close()
 
-                # 5. swipe_decode_trace preserving staged, applied, swipeToken
+                # 5. swipe_decode_trace preserving staged, applied, swipeToken, engineId, compositionSeq, hadPriorComposition
                 c5, _ = srv.accept()
                 received_reqs.append(json.loads(c5.recv(2048).decode("utf-8")))
                 c5.sendall(
@@ -120,6 +131,9 @@ class TestIbusIpcDeliveryClassification(unittest.TestCase):
                             "staged": True,
                             "applied": True,
                             "swipeToken": 42,
+                            "engineId": 3,
+                            "compositionSeq": 11,
+                            "hadPriorComposition": True,
                         }
                     ).encode("utf-8")
                     + b"\n"
@@ -149,9 +163,16 @@ class TestIbusIpcDeliveryClassification(unittest.TestCase):
             self.assertTrue(r_ok["ok"])
             self.assertEqual(r_ok["delivery"], "committed")
 
-            r_clear = asyncio.run(ibus_clear_composition(fake_host, "fu wu"))
+            r_clear = asyncio.run(
+                ibus_clear_composition(
+                    fake_host,
+                    {"expectedEngineId": 7, "expectedCompositionSeq": 19, "expectedToken": "fu wu"},
+                )
+            )
             self.assertTrue(r_clear["ok"])
             self.assertTrue(r_clear["skippedSuperseded"])
+            self.assertEqual(received_reqs[3].get("expected_engine_id"), 7)
+            self.assertEqual(received_reqs[3].get("expected_composition_seq"), 19)
             self.assertEqual(received_reqs[3].get("expected_token"), "fu wu")
 
             r_swipe = asyncio.run(
@@ -162,7 +183,99 @@ class TestIbusIpcDeliveryClassification(unittest.TestCase):
             self.assertTrue(r_swipe["staged"])
             self.assertTrue(r_swipe["applied"])
             self.assertEqual(r_swipe["swipeToken"], 42)
+            self.assertEqual(r_swipe["engineId"], 3)
+            self.assertEqual(r_swipe["compositionSeq"], 11)
+            self.assertTrue(r_swipe["hadPriorComposition"])
             th.join(timeout=1.0)
+
+    def test_real_host_context_never_resends_side_effecting_unknown_after_send_nor_unlinks_live_socket(self) -> None:
+        """[P1-1] Real HostContext.call_core_ipc MUST NOT resend side-effecting IPCs on read timeout
+        and MUST NOT unlink ibus.sock while the daemon is still alive!"""
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+
+            async def _ensure_ok(_paths) -> bool:
+                return True
+
+            host = HostContext(plugin_dir=ROOT, data_dir_override=data_dir, ensure_daemon_hook=_ensure_ok)
+            paths = host.paths()
+            sock_path = paths.ibus_socket_file
+            sock_path.parent.mkdir(parents=True, exist_ok=True)
+
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(8)
+
+            received: list[dict] = []
+
+            def _handle_delayed_close(conn: socket.socket) -> None:
+                time.sleep(0.22)
+                conn.close()
+
+            def serve_live_daemon() -> None:
+                # 1st connection: decode_swipe(phase="apply") hangs past client timeout (0.08s), simulating slow Rime/DBus
+                c1, _ = srv.accept()
+                received.append(json.loads(c1.recv(4096).decode("utf-8")))
+                threading.Thread(target=_handle_delayed_close, args=(c1,), daemon=True).start()
+
+                # 2nd connection: commit_text hangs past client timeout (0.08s)
+                c2, _ = srv.accept()
+                received.append(json.loads(c2.recv(4096).decode("utf-8")))
+                threading.Thread(target=_handle_delayed_close, args=(c2,), daemon=True).start()
+
+                # 3rd connection: read-only decode_swipe(phase="decode_only") hangs once, then succeeds on safe retry!
+                c3, _ = srv.accept()
+                received.append(json.loads(c3.recv(4096).decode("utf-8")))
+                threading.Thread(target=_handle_delayed_close, args=(c3,), daemon=True).start()
+
+                c4, _ = srv.accept()
+                received.append(json.loads(c4.recv(4096).decode("utf-8")))
+                c4.sendall(
+                    json.dumps({"ok": True, "word": "safe", "candidates": ["safe"], "applied": False}).encode("utf-8")
+                    + b"\n"
+                )
+                c4.close()
+                srv.close()
+
+            th = threading.Thread(target=serve_live_daemon, daemon=True)
+            th.start()
+
+            # A. Side-effecting decode_swipe(phase="apply") -> sent ONCE, never retried, ibus.sock stays intact!
+            apply_payload = {
+                "action": "decode_swipe",
+                "language": "en",
+                "keys": [],
+                "trace": {"phase": "apply", "requestId": "req-once", "points": {}},
+            }
+            res_apply = asyncio.run(host.call_core_ipc(paths, apply_payload, timeout=0.08))
+            self.assertFalse(res_apply["ok"])
+            self.assertEqual(res_apply["delivery"], "unknown_after_send")
+            self.assertTrue(sock_path.exists(), "Live daemon ibus.sock MUST NOT be unlinked on read timeout!")
+            self.assertEqual(len(received), 1, "decode_swipe(apply) MUST NOT be resent after unknown_after_send!")
+
+            # B. Side-effecting commit_text -> sent ONCE, never retried, ibus.sock stays intact!
+            commit_payload = {"action": "commit_text", "text": ":"}
+            res_commit = asyncio.run(host.call_core_ipc(paths, commit_payload, timeout=0.08))
+            self.assertFalse(res_commit["ok"])
+            self.assertEqual(res_commit["delivery"], "unknown_after_send")
+            self.assertTrue(sock_path.exists(), "Live daemon ibus.sock MUST NOT be unlinked on commit_text timeout!")
+            self.assertEqual(len(received), 2, "commit_text MUST NOT be resent after unknown_after_send!")
+
+            # C. Read-only decode_swipe(phase="decode_only") -> safe to retry and succeeds on retry, ibus.sock intact!
+            readonly_payload = {
+                "action": "decode_swipe",
+                "language": "en",
+                "keys": [],
+                "trace": {"phase": "decode_only", "requestId": "req-ro", "points": {}},
+            }
+            res_ro = asyncio.run(host.call_core_ipc(paths, readonly_payload, timeout=0.08))
+            self.assertTrue(res_ro["ok"])
+            self.assertEqual(res_ro["word"], "safe")
+            self.assertTrue(sock_path.exists())
+            self.assertEqual(len(received), 4)
+
+            th.join(timeout=1.5)
 
 
 if __name__ == "__main__":

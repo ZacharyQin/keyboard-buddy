@@ -295,6 +295,19 @@ class HostContext:
         await self.ensure_core_daemon(paths)
         await self.notify_core_reload(paths)
 
+    @staticmethod
+    def _is_side_effecting_ipc_payload(payload: dict[str, Any]) -> bool:
+        action = str(payload.get("action") or "").strip()
+        if action in ("commit_text", "set_pinyin", "clear_composition"):
+            return not bool(payload.get("snapshot_only", False))
+        if action == "decode_swipe":
+            tr = payload.get("trace")
+            phase = str(tr.get("phase") or "").strip() if isinstance(tr, dict) else ""
+            return phase not in ("decode_only", "fence")
+        if action in ("voice_start", "voice_stop", "lan_input_start"):
+            return True
+        return False
+
     async def call_core_ipc(
         self,
         paths: KBPaths,
@@ -302,15 +315,28 @@ class HostContext:
         timeout: float = 2.0,
     ) -> dict[str, Any]:
         if not await self.ensure_core_daemon(paths):
-            return {"ok": False, "error": "Native core daemon is not running"}
+            return {"ok": False, "delivery": "not_executed", "error": "Native core daemon is not running"}
         res = await async_send_ibus_command(paths.ibus_socket_file, payload, timeout)
         if res.get("transportError"):
-            try:
-                paths.ibus_socket_file.unlink(missing_ok=True)
-            except OSError:
-                pass
-            if self._daemon_proc is not None and self._daemon_proc.returncode is not None:
+            delivery = str(res.get("delivery") or "unknown_after_send")
+            has_side_effects = self._is_side_effecting_ipc_payload(payload)
+            daemon_dead = self._daemon_proc is not None and self._daemon_proc.returncode is not None
+            if daemon_dead:
                 self._daemon_proc = None
+            # Only unlink a stale socket when connect failed before send OR daemon actually died AND ping fails!
+            should_unlink = daemon_dead
+            if not should_unlink and delivery == "not_executed":
+                ping_res = await async_send_ibus_command(paths.ibus_socket_file, {"action": "ping"}, 0.45)
+                if not ping_res.get("ok"):
+                    should_unlink = True
+            if should_unlink:
+                try:
+                    paths.ibus_socket_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            # NEVER resend a side-effecting IPC command whose bytes already crossed the socket (unknown_after_send)!
+            if has_side_effects and delivery != "not_executed":
+                return res
             if await self.ensure_core_daemon(paths):
                 res = await async_send_ibus_command(paths.ibus_socket_file, payload, timeout)
         return res

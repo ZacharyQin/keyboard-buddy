@@ -1,4 +1,4 @@
-use crate::engine_state::{EnglishSwipeSession, KEY_1, KEY_BACKSPACE, KEY_SPACE, EnglishEngineInstance};
+use crate::engine_state::{EnglishEngineInstance, EnglishSwipeSession, KEY_1, KEY_BACKSPACE, KEY_SPACE, UiAction};
 use crate::ibus_dbus::{extract_content_type_tuple, ibus_lookup_table_variant, ibus_prop_list_variant, ibus_text_variant};
 use crate::paths::{KBPaths, VERSION, atomic_write_bytes};
 use crate::rime_ffi::{CandidateItem, compute_steam_lookup_window, is_ibus_content_sensitive, merge_bilingual_pinyin_candidates, PinyinRerankResult};
@@ -1448,7 +1448,7 @@ fn test_swipe_decode_only_epoch_fence_and_safe_token_rollback() {
         &lexicon_dir.join("en.json"),
         serde_json::to_vec(&json!({
             "version": "en-v1",
-            "entries": [["test", 250000], ["text", 210000], ["tent", 80000]]
+            "entries": [["test", 250000], ["text", 210000], ["tent", 80000], ["name", 240000]]
         }))
         .unwrap()
         .as_slice(),
@@ -1463,7 +1463,8 @@ fn test_swipe_decode_only_epoch_fence_and_safe_token_rollback() {
             "swipe": {
                 "enabled": true,
                 "enLexiconInstalled": true,
-                "enLexiconEnabled": true
+                "enLexiconEnabled": true,
+                "bilingualPinyin": true
             }
         }))
         .unwrap()
@@ -1474,11 +1475,13 @@ fn test_swipe_decode_only_epoch_fence_and_safe_token_rollback() {
 
     let mut daemon = CoreDaemon::new(paths.clone(), false);
     assert!(daemon.swipe.sync_english_bundle(&paths));
+    assert!(daemon.swipe.sync_mandarin(&paths));
     let en_id = daemon.attach_mock_english_engine_for_test();
 
     // Seed an active pending composition ("prior") before decoding a new swipe
     daemon.set_mock_english_pending_for_test(en_id, &["prior".to_string()], None);
     assert_eq!(daemon.mock_english_pending_word(en_id), "prior");
+    let _ = daemon.take_recorded_ui_actions_for_test();
 
     let keys = make_qwerty_keys(1.0, 0.0, 0.0);
     let kc = |ch: char| -> (f64, f64) {
@@ -1491,6 +1494,9 @@ fn test_swipe_decode_only_epoch_fence_and_safe_token_rollback() {
     let (tx, ty) = kc('t');
     let (ex, ey) = kc('e');
     let (sx, sy) = kc('s');
+    let (nx, ny) = kc('n');
+    let (ax, ay) = kc('a');
+    let (mx, my) = kc('m');
 
     // 1. Phase "decode_only" decodes "test" WITHOUT mutating or auto-committing the active "prior" composition!
     let dec_only = daemon.handle_ipc_request(&json!({
@@ -1499,6 +1505,7 @@ fn test_swipe_decode_only_epoch_fence_and_safe_token_rollback() {
         "keys": keys,
         "trace": {
             "phase": "decode_only",
+            "requestId": "req-a-1",
             "bindingId": "kb-A",
             "epoch": 1,
             "mode": "touch",
@@ -1517,10 +1524,46 @@ fn test_swipe_decode_only_epoch_fence_and_safe_token_rollback() {
     assert_eq!(dec_only["committed"], false);
     assert_eq!(dec_only["staged"], false);
     assert_eq!(dec_only["word"], "test");
+    assert_eq!(dec_only["hadPriorComposition"], true);
+    let prior_cseq = dec_only["compositionSeq"].as_u64().unwrap();
+    assert_eq!(dec_only["engineId"], en_id);
     assert_eq!(
         daemon.mock_english_pending_word(en_id),
         "prior",
         "decode_only must NEVER touch or flush active engine composition!"
+    );
+    assert!(
+        daemon.take_recorded_ui_actions_for_test().is_empty(),
+        "decode_only must emit ZERO UiActions!"
+    );
+
+    // 1b. [P0-1] If apply arrives while allowPriorCommit=false (e.g., ?123 interrupted before commit allowed),
+    //     it MUST reject without irreversibly CommitText'ing "prior"!
+    let blocked_prior_apply = daemon.handle_ipc_request(&json!({
+        "action": "decode_swipe",
+        "language": "en",
+        "keys": keys,
+        "trace": {
+            "phase": "apply",
+            "requestId": "req-a-1",
+            "bindingId": "kb-A",
+            "epoch": 1,
+            "allowPriorCommit": false,
+            "expectedEngineId": en_id,
+            "expectedCompositionSeq": prior_cseq,
+            "mode": "touch",
+            "points": { "touch": [] }
+        }
+    }));
+    assert_eq!(blocked_prior_apply["ok"], false);
+    assert_eq!(blocked_prior_apply["requiresPriorCommit"], true);
+    assert_eq!(daemon.mock_english_pending_word(en_id), "prior");
+    assert!(
+        !daemon
+            .take_recorded_ui_actions_for_test()
+            .iter()
+            .any(|(_, a)| matches!(a, UiAction::CommitText(_))),
+        "allowPriorCommit=false must NEVER emit UiAction::CommitText!"
     );
 
     // 2. Per-binding epoch fence: fencing kb-A to minEpoch=2 rejects stale epoch=1 apply on kb-A,
@@ -1544,31 +1587,29 @@ fn test_swipe_decode_only_epoch_fence_and_safe_token_rollback() {
         "keys": keys,
         "trace": {
             "phase": "apply",
+            "requestId": "req-a-1",
             "bindingId": "kb-A",
             "epoch": 1,
+            "allowPriorCommit": true,
             "mode": "touch",
-            "points": {
-                "touch": [
-                    {"x": tx, "y": ty, "t": 0, "seg": 0},
-                    {"x": ex, "y": ey, "t": 60, "seg": 0},
-                    {"x": sx, "y": sy, "t": 120, "seg": 0},
-                    {"x": tx, "y": ty, "t": 180, "seg": 0}
-                ]
-            }
+            "points": { "touch": [] }
         }
     }));
     assert_eq!(stale_apply["ok"], false);
     assert_eq!(stale_apply["stale"], true);
     assert_eq!(daemon.mock_english_pending_word(en_id), "prior");
 
-    // 3. Sibling keyboard kb-B at epoch=1 still applies cleanly and receives committed=true, staged=true, swipeToken>0
+    // 3. [P0-2] Same-binding concurrent decode_only A (requestId="r1" -> "test") and B (requestId="r2" -> "name")
+    //    at the SAME (bindingId="kb-B", epoch=1) MUST NOT overwrite each other in cache!
     daemon.set_mock_english_pending_for_test(en_id, &[], None);
-    let apply_b = daemon.handle_ipc_request(&json!({
+    let _ = daemon.take_recorded_ui_actions_for_test();
+    let dec_b1 = daemon.handle_ipc_request(&json!({
         "action": "decode_swipe",
         "language": "en",
         "keys": keys,
         "trace": {
-            "phase": "apply",
+            "phase": "decode_only",
+            "requestId": "r1",
             "bindingId": "kb-B",
             "epoch": 1,
             "mode": "touch",
@@ -1582,16 +1623,82 @@ fn test_swipe_decode_only_epoch_fence_and_safe_token_rollback() {
             }
         }
     }));
-    assert_eq!(apply_b["ok"], true);
-    assert_eq!(apply_b["committed"], true);
-    assert_eq!(apply_b["staged"], true);
-    assert_eq!(apply_b["applied"], true);
-    let tok_b = apply_b["swipeToken"].as_u64().expect("must return owned swipeToken");
+    let dec_b2 = daemon.handle_ipc_request(&json!({
+        "action": "decode_swipe",
+        "language": "en",
+        "keys": keys,
+        "trace": {
+            "phase": "decode_only",
+            "requestId": "r2",
+            "bindingId": "kb-B",
+            "epoch": 1,
+            "mode": "touch",
+            "points": {
+                "touch": [
+                    {"x": nx, "y": ny, "t": 0, "seg": 0},
+                    {"x": ax, "y": ay, "t": 60, "seg": 0},
+                    {"x": mx, "y": my, "t": 120, "seg": 0},
+                    {"x": ex, "y": ey, "t": 180, "seg": 0}
+                ]
+            }
+        }
+    }));
+    assert_eq!(dec_b1["word"], "test");
+    assert_eq!(dec_b2["word"], "name");
+    let seq_b1 = dec_b1["compositionSeq"].as_u64().unwrap();
+
+    // Apply r1 -> MUST stage "test" (not "name"!)
+    let apply_b1 = daemon.handle_ipc_request(&json!({
+        "action": "decode_swipe",
+        "language": "en",
+        "keys": keys,
+        "trace": {
+            "phase": "apply",
+            "requestId": "r1",
+            "bindingId": "kb-B",
+            "epoch": 1,
+            "allowPriorCommit": true,
+            "expectedEngineId": en_id,
+            "expectedCompositionSeq": seq_b1,
+            "mode": "touch",
+            "points": { "touch": [] }
+        }
+    }));
+    assert_eq!(apply_b1["ok"], true);
+    assert_eq!(apply_b1["committed"], true);
+    assert_eq!(apply_b1["staged"], true);
+    assert_eq!(apply_b1["applied"], true);
+    assert_eq!(apply_b1["word"], "test");
+    let tok_b = apply_b1["swipeToken"].as_u64().expect("must return owned swipeToken");
     assert!(tok_b > 0);
     assert_eq!(daemon.mock_english_pending_word(en_id), "test");
 
-    // 4. rollback_swipe rolls back ONLY when swipeToken still matches active_swipe_token!
-    //    If user already typed a new session/composition (superseding active_swipe_token), rollback_swipe is a safe no-op!
+    // [P1-1] Duplicate apply with same requestId="r1" returns idempotent cached reply without double-committing!
+    let _ = daemon.take_recorded_ui_actions_for_test();
+    let replay_b1 = daemon.handle_ipc_request(&json!({
+        "action": "decode_swipe",
+        "language": "en",
+        "keys": keys,
+        "trace": {
+            "phase": "apply",
+            "requestId": "r1",
+            "bindingId": "kb-B",
+            "epoch": 1,
+            "allowPriorCommit": true,
+            "mode": "touch",
+            "points": { "touch": [] }
+        }
+    }));
+    assert_eq!(replay_b1["ok"], true);
+    assert_eq!(replay_b1["swipeToken"], tok_b);
+    assert!(
+        daemon.take_recorded_ui_actions_for_test().is_empty(),
+        "idempotent requestId replay must emit ZERO duplicate UiActions!"
+    );
+
+    // 4. Real key event path (`on_process_key_event`) MUST supersede `active_swipe_token` and bump `composition_seq`!
+    //    Pressing 'a' on English engine commits "test" + lets 'a' pass through, clearing `active_swipe_token`.
+    let _ = daemon.simulate_english_key_for_test(en_id, b'a' as u32, 30, 0);
     daemon.set_mock_english_pending_for_test(en_id, &["newly_typed".to_string()], None);
     let rb_superseded = daemon.handle_ipc_request(&json!({
         "action": "decode_swipe",
@@ -1608,41 +1715,262 @@ fn test_swipe_decode_only_epoch_fence_and_safe_token_rollback() {
     assert_eq!(
         daemon.mock_english_pending_word(en_id),
         "newly_typed",
-        "late rollback_swipe must NEVER wipe newer user input!"
+        "late rollback_swipe after real key press must NEVER wipe newer user input!"
     );
 
-    // When active_swipe_token matches tok_b, rollback_swipe cleanly clears the staged English LookupTable
-    daemon.set_mock_english_pending_for_test(en_id, &["test".to_string()], Some(tok_b));
+    // Also verify Backspace via real `on_process_key_event` cancels active_swipe_token on a fresh swipe!
+    daemon.set_mock_english_pending_for_test(en_id, &[], None);
+    let dec_bs = daemon.handle_ipc_request(&json!({
+        "action": "decode_swipe",
+        "language": "en",
+        "keys": keys,
+        "trace": {
+            "phase": "decode_only",
+            "requestId": "r-bs",
+            "bindingId": "kb-B",
+            "epoch": 2,
+            "mode": "touch",
+            "points": {
+                "touch": [
+                    {"x": tx, "y": ty, "t": 0, "seg": 0},
+                    {"x": ex, "y": ey, "t": 60, "seg": 0},
+                    {"x": sx, "y": sy, "t": 120, "seg": 0},
+                    {"x": tx, "y": ty, "t": 180, "seg": 0}
+                ]
+            }
+        }
+    }));
+    let app_bs = daemon.handle_ipc_request(&json!({
+        "action": "decode_swipe",
+        "language": "en",
+        "keys": keys,
+        "trace": {
+            "phase": "apply",
+            "requestId": "r-bs",
+            "bindingId": "kb-B",
+            "epoch": 2,
+            "allowPriorCommit": true,
+            "expectedEngineId": dec_bs["engineId"],
+            "expectedCompositionSeq": dec_bs["compositionSeq"],
+            "mode": "touch",
+            "points": { "touch": [] }
+        }
+    }));
+    let tok_bs = app_bs["swipeToken"].as_u64().unwrap();
+    assert!(daemon.simulate_english_key_for_test(en_id, KEY_BACKSPACE, 14, 0));
+    assert_eq!(daemon.mock_english_pending_word(en_id), "");
+    let rb_after_bs = daemon.handle_ipc_request(&json!({
+        "action": "decode_swipe",
+        "language": "en",
+        "trace": { "phase": "rollback_swipe", "bindingId": "kb-B", "swipeToken": tok_bs }
+    }));
+    assert_eq!(rb_after_bs["rolledBack"], false);
+    assert_eq!(rb_after_bs["superseded"], true);
+
+    // When active_swipe_token is still owned (untouched by any key press), rollback_swipe cleanly rolls back!
+    let dec_rb = daemon.handle_ipc_request(&json!({
+        "action": "decode_swipe",
+        "language": "en",
+        "keys": keys,
+        "trace": {
+            "phase": "decode_only",
+            "requestId": "r-rb-ok",
+            "bindingId": "kb-B",
+            "epoch": 3,
+            "mode": "touch",
+            "points": {
+                "touch": [
+                    {"x": tx, "y": ty, "t": 0, "seg": 0},
+                    {"x": ex, "y": ey, "t": 60, "seg": 0},
+                    {"x": sx, "y": sy, "t": 120, "seg": 0},
+                    {"x": tx, "y": ty, "t": 180, "seg": 0}
+                ]
+            }
+        }
+    }));
+    let app_rb = daemon.handle_ipc_request(&json!({
+        "action": "decode_swipe",
+        "language": "en",
+        "keys": keys,
+        "trace": {
+            "phase": "apply",
+            "requestId": "r-rb-ok",
+            "bindingId": "kb-B",
+            "epoch": 3,
+            "allowPriorCommit": true,
+            "expectedEngineId": dec_rb["engineId"],
+            "expectedCompositionSeq": dec_rb["compositionSeq"],
+            "mode": "touch",
+            "points": { "touch": [] }
+        }
+    }));
+    let tok_rb = app_rb["swipeToken"].as_u64().unwrap();
+    assert_eq!(daemon.mock_english_pending_word(en_id), "test");
     let rb_owned = daemon.handle_ipc_request(&json!({
         "action": "decode_swipe",
         "language": "en",
         "trace": {
             "phase": "rollback_swipe",
             "bindingId": "kb-B",
-            "swipeToken": tok_b
+            "swipeToken": tok_rb
         }
     }));
     assert_eq!(rb_owned["ok"], true);
     assert_eq!(rb_owned["rolledBack"], true);
     assert_eq!(daemon.mock_english_pending_word(en_id), "");
 
-    // 5. clear_composition with expected_token protects brand-new Pinyin composition from late clear!
-    let py_id = daemon.attach_mock_pinyin_engine_for_test();
-    daemon.set_mock_pinyin_standalone_for_test(py_id, vec!["新拼音".to_string()], None);
-    let skipped_clear = daemon.handle_ipc_request(&json!({
-        "action": "clear_composition",
-        "expected_token": "旧组词"
+    // 5. [P0-2] Bounded FIFO fence map (>128 bindings): evicts oldest FIFO entries WITHOUT wiping recent active bindings!
+    let _ = daemon.handle_ipc_request(&json!({
+        "action": "decode_swipe",
+        "language": "en",
+        "trace": { "phase": "fence", "bindingId": "kb-evict-0", "minEpoch": 5, "points": {} }
     }));
-    assert_eq!(skipped_clear["ok"], true);
-    assert_eq!(skipped_clear["skippedSuperseded"], true);
-    assert_eq!(daemon.mock_pinyin_standalone_candidates(py_id), vec!["新拼音".to_string()]);
+    for idx_f in 1..=120 {
+        let _ = daemon.handle_ipc_request(&json!({
+            "action": "decode_swipe",
+            "language": "en",
+            "trace": { "phase": "fence", "bindingId": format!("kb-fill-{idx_f}"), "minEpoch": 4, "points": {} }
+        }));
+    }
+    let _ = daemon.handle_ipc_request(&json!({
+        "action": "decode_swipe",
+        "language": "en",
+        "trace": { "phase": "fence", "bindingId": "kb-keep-recent", "minEpoch": 7, "points": {} }
+    }));
+    for idx_f in 121..=140 {
+        let _ = daemon.handle_ipc_request(&json!({
+            "action": "decode_swipe",
+            "language": "en",
+            "trace": { "phase": "fence", "bindingId": format!("kb-fill-{idx_f}"), "minEpoch": 4, "points": {} }
+        }));
+    }
+    // kb-keep-recent MUST still enforce minEpoch=7 even after >128 total bindings were registered!
+    let check_recent_fence = daemon.handle_ipc_request(&json!({
+        "action": "decode_swipe",
+        "language": "en",
+        "keys": keys,
+        "trace": {
+            "phase": "decode_only",
+            "requestId": "r-fenced",
+            "bindingId": "kb-keep-recent",
+            "epoch": 6,
+            "mode": "touch",
+            "points": { "touch": [{"x": tx, "y": ty, "t": 0, "seg": 0}] }
+        }
+    }));
+    assert_eq!(check_recent_fence["ok"], false);
+    assert_eq!(check_recent_fence["stale"], true);
 
+    // 6. [P0-1 & P0-3] Pinyin prior composition protection + server-issued (engineId, compositionSeq) clear_composition
+    //    + dual-engine isolation (clearing Pinyin NEVER wipes English pending word, and vice versa)!
+    daemon.set_mock_english_pending_for_test(en_id, &["keep_en".to_string()], None);
+    let py_id = daemon.attach_mock_pinyin_engine_for_test();
+    daemon.set_mock_pinyin_standalone_for_test(py_id, vec!["你好".to_string()], None);
+    let _ = daemon.take_recorded_ui_actions_for_test();
+
+    // Pinyin decode_only with active "你好" composition -> zero CommitText, hadPriorComposition=true
+    let py_dec = daemon.handle_ipc_request(&json!({
+        "action": "decode_swipe",
+        "language": "pinyin",
+        "keys": keys,
+        "trace": {
+            "phase": "decode_only",
+            "requestId": "py-r1",
+            "bindingId": "kb-py",
+            "epoch": 1,
+            "mode": "touch",
+            "points": {
+                "touch": [
+                    {"x": tx, "y": ty, "t": 0, "seg": 0},
+                    {"x": 0.5 * (tx + ex), "y": 0.5 * (ty + ey), "t": 35, "seg": 0},
+                    {"x": ex, "y": ey, "t": 70, "seg": 0},
+                    {"x": 0.5 * (ex + sx), "y": 0.5 * (ey + sy), "t": 110, "seg": 0},
+                    {"x": sx, "y": sy, "t": 150, "seg": 0},
+                    {"x": 0.5 * (sx + tx), "y": 0.5 * (sy + ty), "t": 190, "seg": 0},
+                    {"x": tx, "y": ty, "t": 230, "seg": 0}
+                ]
+            }
+        }
+    }));
+    assert_eq!(py_dec["ok"], true);
+    assert_eq!(py_dec["hadPriorComposition"], true);
+    assert_eq!(daemon.mock_pinyin_standalone_candidates(py_id), vec!["你好".to_string()]);
+    assert!(daemon.take_recorded_ui_actions_for_test().is_empty());
+
+    // Pinyin apply with allowPriorCommit=false -> rejected with ZERO CommitText!
+    let py_blocked = daemon.handle_ipc_request(&json!({
+        "action": "decode_swipe",
+        "language": "pinyin",
+        "keys": keys,
+        "trace": {
+            "phase": "apply",
+            "requestId": "py-r1",
+            "bindingId": "kb-py",
+            "epoch": 1,
+            "allowPriorCommit": false,
+            "expectedEngineId": py_dec["engineId"],
+            "expectedCompositionSeq": py_dec["compositionSeq"],
+            "mode": "touch",
+            "points": { "touch": [] }
+        }
+    }));
+    assert_eq!(py_blocked["ok"], false);
+    assert_eq!(py_blocked["requiresPriorCommit"], true);
+    assert_eq!(daemon.mock_pinyin_standalone_candidates(py_id), vec!["你好".to_string()]);
+    assert!(
+        !daemon
+            .take_recorded_ui_actions_for_test()
+            .iter()
+            .any(|(_, a)| matches!(a, UiAction::CommitText(_))),
+        "Pinyin apply with allowPriorCommit=false must emit ZERO CommitText!"
+    );
+
+    // Snapshot active Pinyin composition -> returns (engineId, compositionSeq)
+    let snap_old = daemon.handle_ipc_request(&json!({
+        "action": "clear_composition",
+        "snapshot_only": true
+    }));
+    assert_eq!(snap_old["ok"], true);
+    assert_eq!(snap_old["engineId"], py_id);
+    assert_eq!(snap_old["hasComposition"], true);
+    let old_seq = snap_old["compositionSeq"].as_u64().unwrap();
+
+    // User finishes old session and starts a NEW session with the EXACT SAME text ("你好")!
+    // Old text-only expected_token would collide and falsely wipe the new session,
+    // whereas (expected_engine_id, expected_composition_seq) detects the bumped composition_seq!
+    let _ = daemon.simulate_pinyin_key_for_test(py_id, KEY_SPACE, 57, 0);
+    daemon.set_mock_pinyin_standalone_for_test(py_id, vec!["你好".to_string()], None);
+    let new_seq = daemon.mock_engine_composition_seq_for_test(py_id);
+    assert_ne!(new_seq, old_seq, "new session with same text must have bumped compositionSeq");
+
+    let skipped_same_text = daemon.handle_ipc_request(&json!({
+        "action": "clear_composition",
+        "expected_engine_id": py_id,
+        "expected_composition_seq": old_seq
+    }));
+    assert_eq!(skipped_same_text["ok"], true);
+    assert_eq!(skipped_same_text["skippedSuperseded"], true);
+    assert_eq!(
+        daemon.mock_pinyin_standalone_candidates(py_id),
+        vec!["你好".to_string()],
+        "same-text new composition session MUST NOT be wiped by stale compositionSeq!"
+    );
+
+    // Matching (expected_engine_id, expected_composition_seq) clears ONLY Pinyin engine py_id,
+    // leaving coexisting English engine en_id ("keep_en") 100% untouched!
     let matched_clear = daemon.handle_ipc_request(&json!({
         "action": "clear_composition",
-        "expected_token": "新拼音"
+        "expected_engine_id": py_id,
+        "expected_composition_seq": new_seq
     }));
     assert_eq!(matched_clear["ok"], true);
+    assert_eq!(matched_clear["clearedEngineId"], py_id);
     assert!(daemon.mock_pinyin_standalone_candidates(py_id).is_empty());
+    assert_eq!(
+        daemon.mock_english_pending_word(en_id),
+        "keep_en",
+        "clearing focused Pinyin engine must NEVER wipe coexisting English engine!"
+    );
 
     let _ = fs::remove_dir_all(&td);
 }

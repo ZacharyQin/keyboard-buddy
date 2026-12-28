@@ -552,7 +552,8 @@ body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
 [data-kb-osk-panel="1"][data-kb-pad-active="1"] .kb-osk-sym-trigger[data-kb-pad-hover="1"] > [data-kb-keycap="1"],
 [data-kb-osk-panel="1"][data-kb-pad-active="1"] .kb-osk-sym-key[data-kb-pad-hover="1"] > [data-kb-keycap="1"],
 [data-kb-styled="1"] [data-kb-sym-pressed="1"] > [data-kb-keycap="1"],
-[data-kb-styled="1"] [data-kb-sym-focus="1"] > [data-kb-keycap="1"] {
+[data-kb-styled="1"] [data-kb-sym-focus="1"] > [data-kb-keycap="1"],
+[data-kb-styled="1"] [data-kb-sym-focus="1"] > [data-kb-ime-pill="1"] {
   background-color: color-mix(in srgb, var(--kb-accent-color, #62d9f5) 38%, var(--kb-key-bg, rgba(32, 40, 54, 0.94))) !important;
   border-color: color-mix(in srgb, var(--kb-accent-color, #62d9f5) 86%, rgba(255, 255, 255, 0.44)) !important;
   color: #ffffff !important;

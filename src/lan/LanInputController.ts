@@ -208,7 +208,7 @@ export class LanInputController {
       let shouldInsertText = text.length > 0;
       if (editable) {
         const res = applyDomDeltaEditDetailed(editable, bs, text);
-        if (res.status === "handled") {
+        if (res.status === "handled" || res.status === "unknown" || res.status === "target_changed") {
           return;
         }
         remainingBs = Math.max(0, bs - res.backspacesApplied);
@@ -266,12 +266,12 @@ export class LanInputController {
           }
         } else if (key === "Backspace") {
           const res = applyDomDeltaEditDetailed(editable, count, "");
-          if (res.status === "handled") return;
+          if (res.status === "handled" || res.status === "unknown" || res.status === "target_changed") return;
           count = Math.max(0, count - res.backspacesApplied);
           if (count === 0) return;
         } else if (key === "Delete") {
           const res = applyDomForwardDeleteDetailed(editable, count);
-          if (res.status === "handled") return;
+          if (res.status === "handled" || res.status === "unknown" || res.status === "target_changed") return;
           count = Math.max(0, count - res.deletedCount);
           if (count === 0) return;
         } else if (key === "Enter") {

@@ -99,6 +99,10 @@ export interface SwipeDecodeResult {
   staged?: boolean;
   applied?: boolean;
   stale?: boolean;
+  requiresPriorCommit?: boolean;
+  engineId?: number;
+  compositionSeq?: number;
+  hadPriorComposition?: boolean;
   swipeToken?: number;
   rolledBack?: boolean;
   fenced?: boolean;

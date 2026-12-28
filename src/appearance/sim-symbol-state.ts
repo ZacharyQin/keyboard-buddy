@@ -21,10 +21,61 @@ export interface SimulatorSymbolStepResult {
   readonly canceledTapPinyin: boolean;
   readonly canceledSwipePreview: boolean;
   readonly abortedSpaceScrub: boolean;
+  readonly needsAsyncClipboardRead: boolean;
   readonly cursorStepDelta: number;
 }
 
 const MAX_SIM_TEXT_CODEPOINTS = 36;
+
+export async function readSimulatorClipboardText(
+  doc?: Document | null,
+  fallbackText = "",
+): Promise<string> {
+  try {
+    const win = doc?.defaultView ?? (typeof window !== "undefined" ? window : undefined);
+    const nav = (win as any)?.navigator ?? (typeof navigator !== "undefined" ? navigator : undefined);
+    if (nav?.clipboard && typeof nav.clipboard.readText === "function") {
+      const txt = await nav.clipboard.readText();
+      if (typeof txt === "string") {
+        return txt.replace(/\r?\n/g, " ");
+      }
+    }
+  } catch {
+    /* CEF / QAM permissions or offline stage fallback below */
+  }
+  return typeof fallbackText === "string" ? fallbackText.replace(/\r?\n/g, " ") : "";
+}
+
+export function resolveSimulatorPointerReleaseKey(params: {
+  readonly simSymPage: CompactSymbolPageId | null;
+  readonly isCancel: boolean;
+  readonly startKey: string;
+  readonly maxDist: number;
+  readonly startKeyWidth?: number;
+  readonly endClientX?: number;
+  readonly endClientY?: number;
+  readonly hitKeyAtPoint?: (x: number, y: number) => string | null;
+}): string | null {
+  if (params.isCancel) return null;
+  if (params.simSymPage !== null) {
+    if (
+      typeof params.endClientX === "number" &&
+      Number.isFinite(params.endClientX) &&
+      typeof params.endClientY === "number" &&
+      Number.isFinite(params.endClientY) &&
+      typeof params.hitKeyAtPoint === "function"
+    ) {
+      const endKey = params.hitKeyAtPoint(params.endClientX, params.endClientY);
+      return endKey && endKey.length > 0 ? endKey : null;
+    }
+    return params.startKey || null;
+  }
+  const thresh = typeof params.startKeyWidth === "number" && params.startKeyWidth > 0 ? params.startKeyWidth * 0.75 : 14;
+  if (params.maxDist < thresh) {
+    return params.startKey || null;
+  }
+  return null;
+}
 
 function clampSelection(val: string, start: number, end: number): [number, number] {
   const len = val.length;
@@ -135,6 +186,7 @@ export function stepSimulatorCompactSymbolKey(
       canceledTapPinyin: false,
       canceledSwipePreview: true,
       abortedSpaceScrub: true,
+      needsAsyncClipboardRead: false,
       cursorStepDelta: 0,
     };
   }
@@ -153,6 +205,7 @@ export function stepSimulatorCompactSymbolKey(
       canceledTapPinyin: false,
       canceledSwipePreview: false,
       abortedSpaceScrub: true,
+      needsAsyncClipboardRead: false,
       cursorStepDelta: 0,
     };
   }
@@ -171,6 +224,7 @@ export function stepSimulatorCompactSymbolKey(
       canceledTapPinyin: false,
       canceledSwipePreview: false,
       abortedSpaceScrub: true,
+      needsAsyncClipboardRead: false,
       cursorStepDelta: 0,
     };
   }
@@ -182,11 +236,11 @@ export function stepSimulatorCompactSymbolKey(
       canceledTapPinyin: false,
       canceledSwipePreview: false,
       abortedSpaceScrub: false,
+      needsAsyncClipboardRead: false,
       cursorStepDelta: 0,
     };
   }
 
-  // Real OSK 1:1 parity on Close (dismiss): clear active uncommitted preedit without committing it, and close symbol panel!
   if (keyId === "Close") {
     const [s, e] = readLiveSelection();
     return {
@@ -206,6 +260,7 @@ export function stepSimulatorCompactSymbolKey(
       canceledTapPinyin: hasPreedit,
       canceledSwipePreview: true,
       abortedSpaceScrub: true,
+      needsAsyncClipboardRead: false,
       cursorStepDelta: 0,
     };
   }
@@ -217,12 +272,28 @@ export function stepSimulatorCompactSymbolKey(
       canceledTapPinyin: false,
       canceledSwipePreview: false,
       abortedSpaceScrub: false,
+      needsAsyncClipboardRead: false,
       cursorStepDelta: 0,
     };
   }
 
-  // All actual input actions on the symbol panel (Paste, Enter, Space, Backspace, Left, Right, Literal)
-  // deterministically clear uncommitted preedit FIRST before executing, matching Real OSK guardImePreeditBeforeSymbol!
+  // Strictly verify keyId exists on the active symbol page (except dedicated gamepad Backspace / Space / Enter / Left / Right shortcuts),
+  // so stale alphabet key releases from an older ABC trackpad press NEVER leak through!
+  const keyDef = rows.flat().find((item) => item.id === keyId);
+  const isBuiltinShortcut =
+    keyId === "Backspace" || keyId === " " || keyId === "Enter" || keyId === "Left" || keyId === "Right" || keyId === "Paste";
+  if (!keyDef && !isBuiltinShortcut) {
+    return {
+      handled: true,
+      next: state,
+      canceledTapPinyin: false,
+      canceledSwipePreview: false,
+      abortedSpaceScrub: false,
+      needsAsyncClipboardRead: false,
+      cursorStepDelta: 0,
+    };
+  }
+
   const clearedState: SimulatorSymbolModelState = {
     ...state,
     tapPinyin: "",
@@ -236,23 +307,39 @@ export function stepSimulatorCompactSymbolKey(
   const [selStart, selEnd] = readLiveSelection();
 
   if (keyId === "Paste") {
-    const clip = typeof opts?.clipboardText === "string" ? opts.clipboardText : "";
-    if (clip.length > 0) {
-      const edited = applySimCaretEdit(clearedState.typedText, selStart, selEnd, 0, clip);
+    if (opts && typeof opts.clipboardText === "string") {
+      if (opts.clipboardText.length > 0) {
+        const edited = applySimCaretEdit(clearedState.typedText, selStart, selEnd, 0, opts.clipboardText);
+        return {
+          handled: true,
+          next: {
+            ...clearedState,
+            typedText: edited.typedText,
+            selectionStart: edited.caret,
+            selectionEnd: edited.caret,
+          },
+          canceledTapPinyin: hasPreedit,
+          canceledSwipePreview: hasPreedit,
+          abortedSpaceScrub: false,
+          needsAsyncClipboardRead: false,
+          cursorStepDelta: 0,
+        };
+      }
       return {
         handled: true,
         next: {
           ...clearedState,
-          typedText: edited.typedText,
-          selectionStart: edited.caret,
-          selectionEnd: edited.caret,
+          selectionStart: selStart,
+          selectionEnd: selEnd,
         },
         canceledTapPinyin: hasPreedit,
         canceledSwipePreview: hasPreedit,
         abortedSpaceScrub: false,
+        needsAsyncClipboardRead: false,
         cursorStepDelta: 0,
       };
     }
+    // Production caller did not pass synchronous clipboardText -> signal async clipboard read!
     return {
       handled: true,
       next: {
@@ -263,6 +350,7 @@ export function stepSimulatorCompactSymbolKey(
       canceledTapPinyin: hasPreedit,
       canceledSwipePreview: hasPreedit,
       abortedSpaceScrub: false,
+      needsAsyncClipboardRead: true,
       cursorStepDelta: 0,
     };
   }
@@ -278,6 +366,7 @@ export function stepSimulatorCompactSymbolKey(
       canceledTapPinyin: hasPreedit,
       canceledSwipePreview: hasPreedit,
       abortedSpaceScrub: false,
+      needsAsyncClipboardRead: false,
       cursorStepDelta: 0,
     };
   }
@@ -310,6 +399,7 @@ export function stepSimulatorCompactSymbolKey(
       canceledTapPinyin: hasPreedit,
       canceledSwipePreview: hasPreedit,
       abortedSpaceScrub: false,
+      needsAsyncClipboardRead: false,
       cursorStepDelta: delta,
     };
   }
@@ -327,6 +417,7 @@ export function stepSimulatorCompactSymbolKey(
       canceledTapPinyin: hasPreedit,
       canceledSwipePreview: hasPreedit,
       abortedSpaceScrub: false,
+      needsAsyncClipboardRead: false,
       cursorStepDelta: 0,
     };
   }
@@ -344,12 +435,12 @@ export function stepSimulatorCompactSymbolKey(
       canceledTapPinyin: hasPreedit,
       canceledSwipePreview: hasPreedit,
       abortedSpaceScrub: false,
+      needsAsyncClipboardRead: false,
       cursorStepDelta: 0,
     };
   }
 
-  const keyDef = rows.flat().find((item) => item.id === keyId);
-  const outGlyph = keyDef?.symValue ?? keyDef?.label ?? keyId;
+  const outGlyph = keyDef?.symValue ?? keyDef?.label ?? "";
   if (outGlyph.length >= 1) {
     const edited = applySimCaretEdit(clearedState.typedText, selStart, selEnd, 0, outGlyph);
     return {
@@ -363,6 +454,7 @@ export function stepSimulatorCompactSymbolKey(
       canceledTapPinyin: hasPreedit,
       canceledSwipePreview: hasPreedit,
       abortedSpaceScrub: false,
+      needsAsyncClipboardRead: false,
       cursorStepDelta: 0,
     };
   }
@@ -373,6 +465,7 @@ export function stepSimulatorCompactSymbolKey(
     canceledTapPinyin: hasPreedit,
     canceledSwipePreview: hasPreedit,
     abortedSpaceScrub: false,
+    needsAsyncClipboardRead: false,
     cursorStepDelta: 0,
   };
 }

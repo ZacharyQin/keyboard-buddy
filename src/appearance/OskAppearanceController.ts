@@ -192,7 +192,7 @@ export class OskAppearanceController {
       this.safetyFuse.reset();
     }
     if (patch.trackpadTriggerSoftPullPct !== undefined) {
-      syncSoftTriggerThreshold(patch.trackpadTriggerSoftPullPct);
+      syncSoftTriggerThreshold(patch.trackpadTriggerSoftPullPct, this);
     }
     if (this.cfg.wallpaperId && (this.cfg.wallpaperId !== prevWp || !this.wallpaperCache.has(this.cfg.wallpaperId))) {
       void this.wallpaperCache.ensureLoaded(this.cfg.wallpaperId, () => this.cfg.wallpaperId, () => this.reconcileAll());
@@ -588,13 +588,28 @@ export class OskAppearanceController {
 
   private isPanelActuallyVisible(doc: Document, panel: HTMLElement | undefined): boolean {
     if (!panel || !panel.isConnected) return false;
+    if (doc.visibilityState === "hidden") return false;
+    if (panel.style?.display === "none" || panel.style?.visibility === "hidden") return false;
     const kbRoot = panel.closest<HTMLElement>('[id="virtual keyboard"]');
+    if (kbRoot && (kbRoot.style?.display === "none" || kbRoot.style?.visibility === "hidden")) {
+      return false;
+    }
     const win = doc.defaultView;
-    if (kbRoot && win && typeof win.getComputedStyle === "function") {
-      const cs = win.getComputedStyle(kbRoot);
-      if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") <= 0.05) {
+    if (win && typeof win.getComputedStyle === "function") {
+      const pcs = win.getComputedStyle(panel);
+      if (pcs.display === "none" || pcs.visibility === "hidden" || parseFloat(pcs.opacity || "1") <= 0.05) {
         return false;
       }
+      if (kbRoot) {
+        const rcs = win.getComputedStyle(kbRoot);
+        if (rcs.display === "none" || rcs.visibility === "hidden" || parseFloat(rcs.opacity || "1") <= 0.05) {
+          return false;
+        }
+      }
+    }
+    if (typeof panel.getBoundingClientRect === "function") {
+      const pr = panel.getBoundingClientRect();
+      if (pr.width <= 0 || pr.height <= 0) return false;
     }
     return true;
   }
@@ -971,6 +986,8 @@ export class OskAppearanceController {
         const target = ev.target as Node | null;
         if (target && panel.contains(target)) return;
         const detail = asRec((ev as CustomEvent).detail);
+        const rawSrc = typeof detail?.source === "number" ? detail.source : undefined;
+        if (rawSrc === 5 || rawSrc === 6) return;
         const b = Number(detail?.button);
         if (
           b === PAD_BTN_SECONDARY ||
@@ -1027,10 +1044,11 @@ export class OskAppearanceController {
             if (
               symCtrl &&
               (isKeyboardCurrentlyShowing() || !isDown) &&
-              symCtrl.handleGamepadButton(btn, isDown, isRepeat)
+              symCtrl.handleGamepadButton(btn, isDown, isRepeat, norm.sourceType, norm.controllerIndex)
             ) {
               return;
             }
+            if (norm.sourceType !== 5 && norm.sourceType !== 6) {
             if (btn === PAD_BTN_SECONDARY) {
               if (isDown) {
                 if (!isRepeat && isKeyboardCurrentlyShowing()) {
@@ -1073,6 +1091,7 @@ export class OskAppearanceController {
                 });
               }
               return;
+            }
             }
           }
 
@@ -1655,9 +1674,12 @@ export class OskAppearanceController {
               }
             }),
         });
-        unsubSoftTrigger = subscribeSoftTrigger((side, down) => {
-          softTriggerArb?.handleSoftTrigger(side, down);
-        });
+        unsubSoftTrigger = subscribeSoftTrigger(
+          (side, down) => {
+            softTriggerArb?.handleSoftTrigger(side, down);
+          },
+          this,
+        );
       }
 
       this.patchedKbNodes.set(kbNode, {
@@ -1898,8 +1920,8 @@ export class OskAppearanceController {
             doc,
             vkm: liveVkm,
             kbNode: liveKb,
-            clearComposition: async (expectedToken?: string) => {
-              const liveApp = this.app ?? getAppearanceRuntimeApp();
+            clearComposition: async (expectedToken?: string | import("../backend.ts").IbusClearCompositionOptions) => {
+              const liveApp = this.app ?? getAppearanceRuntimeApp(this);
               if (!liveApp) return { ok: false, delivery: "not_executed" as const };
               try {
                 return await liveApp.runRpc((rpc) => rpc.ibusClearComposition(expectedToken));
@@ -1912,7 +1934,7 @@ export class OskAppearanceController {
               }
             },
             commitViaIbus: async (text: string) => {
-              const liveApp = this.app ?? getAppearanceRuntimeApp();
+              const liveApp = this.app ?? getAppearanceRuntimeApp(this);
               if (!liveApp) return { ok: false, delivery: "not_executed" as const };
               try {
                 return await liveApp.runRpc((rpc) => rpc.ibusCommitText(text));
@@ -2918,7 +2940,7 @@ export class OskAppearanceController {
 
   private emergencyRestoreStock(): void {
     try {
-      setSoftTriggerLease("real-osk", false);
+      setSoftTriggerLease("real-osk", false, undefined, this);
       for (const { instance, doc } of this.discoverSteamWindows()) {
         this.reconcileAdaptiveQamLift(instance, doc, undefined, false);
         const vkm = asRec(instance?.VirtualKeyboardManager);
@@ -3160,6 +3182,7 @@ export class OskAppearanceController {
       "real-osk",
       Boolean(this.stateReady && this.cfg.enabled && !this.safetyFuse.isTripped() && anyRealOskShowing && pullPct < 92),
       pullPct,
+      this,
     );
     for (const [p, cleanup] of Array.from(this.focusGuardCleanups.entries())) {
       if (!p.isConnected) {

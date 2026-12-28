@@ -249,6 +249,7 @@ pub struct PinyinEngineInstance {
     pending_accept_meta: (Option<i64>, String),
     last_committed_trace_id: Option<String>,
     pub active_swipe_token: Option<u64>,
+    pub composition_seq: u64,
 }
 
 impl PinyinEngineInstance {
@@ -275,11 +276,31 @@ impl PinyinEngineInstance {
             pending_accept_meta: (None, "slot".into()),
             last_committed_trace_id: None,
             active_swipe_token: None,
+            composition_seq: 1,
         }
+    }
+
+    pub fn bump_composition_seq(&mut self) -> u64 {
+        self.composition_seq = self.composition_seq.saturating_add(1);
+        self.composition_seq
+    }
+
+    pub fn has_live_composition(&self, rime: Option<&RimeLibrary>) -> bool {
+        if !self.standalone_candidates.is_empty() {
+            return true;
+        }
+        if let Some(lib) = rime
+            && self.session_id != 0
+            && lib.is_composing(self.session_id)
+        {
+            return true;
+        }
+        false
     }
 
     pub fn clear_swipe_flags(&mut self) {
         self.active_swipe_token = None;
+        self.bump_composition_seq();
         self.last_input_was_swipe = false;
         self.swipe_override_page0 = None;
         self.standalone_candidates.clear();
@@ -307,7 +328,7 @@ impl PinyinEngineInstance {
         self.last_committed_trace_id = None;
     }
 
-    fn accept_pending_trace(
+    pub(crate) fn accept_pending_trace(
         &mut self,
         paths: &KBPaths,
         recorder: &AsyncTraceRecorder,
@@ -401,7 +422,7 @@ impl PinyinEngineInstance {
         }
     }
 
-    fn commit_swipe_token(&mut self, token: &str, actions: &mut Vec<UiAction>) {
+    pub(crate) fn commit_swipe_token(&mut self, token: &str, actions: &mut Vec<UiAction>) {
         if token.is_empty() {
             return;
         }
@@ -711,11 +732,40 @@ impl PinyinEngineInstance {
         reranked: &PinyinRerankResult,
         actions: &mut Vec<UiAction>,
     ) -> Vec<String> {
+        self.apply_pinyin_swipe_inner(paths, recorder, rime, probe_sid, reranked, true, actions)
+    }
+
+    pub fn apply_pinyin_swipe_without_flushing_prior(
+        &mut self,
+        paths: &KBPaths,
+        recorder: &AsyncTraceRecorder,
+        rime: &RimeLibrary,
+        probe_sid: &mut RimeSessionId,
+        reranked: &PinyinRerankResult,
+        actions: &mut Vec<UiAction>,
+    ) -> Vec<String> {
+        self.apply_pinyin_swipe_inner(paths, recorder, rime, probe_sid, reranked, false, actions)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_pinyin_swipe_inner(
+        &mut self,
+        paths: &KBPaths,
+        recorder: &AsyncTraceRecorder,
+        rime: &RimeLibrary,
+        probe_sid: &mut RimeSessionId,
+        reranked: &PinyinRerankResult,
+        flush_prior: bool,
+        actions: &mut Vec<UiAction>,
+    ) -> Vec<String> {
         let sid = self.ensure_session(rime, probe_sid);
         if sid == 0 {
             return Vec::new();
         }
-        self.flush_pending_previous_swipe(paths, recorder, rime, sid, actions);
+        if flush_prior {
+            self.flush_pending_previous_swipe(paths, recorder, rime, sid, actions);
+        }
+        self.bump_composition_seq();
 
         if reranked.best_pinyin.is_empty() {
             self.last_input_was_swipe = true;
@@ -948,6 +998,7 @@ impl PinyinEngineInstance {
             return false;
         }
         self.active_swipe_token = None;
+        self.bump_composition_seq();
         self.sync_state_if_changed(paths, rime, probe_sid, actions);
         let Some(lib) = rime.as_ref() else {
             return false;
@@ -1059,6 +1110,7 @@ pub struct EnglishEngineInstance {
     pending_trace_id: Option<String>,
     last_committed_trace_id: Option<String>,
     pub active_swipe_token: Option<u64>,
+    pub composition_seq: u64,
 }
 
 impl EnglishEngineInstance {
@@ -1072,7 +1124,17 @@ impl EnglishEngineInstance {
             pending_trace_id: None,
             last_committed_trace_id: None,
             active_swipe_token: None,
+            composition_seq: 1,
         }
+    }
+
+    pub fn bump_composition_seq(&mut self) -> u64 {
+        self.composition_seq = self.composition_seq.saturating_add(1);
+        self.composition_seq
+    }
+
+    pub fn has_live_composition(&self) -> bool {
+        self.session.has_menu()
     }
 
     pub fn clear_trace_tracking(&mut self) {
@@ -1120,6 +1182,7 @@ impl EnglishEngineInstance {
             return false;
         }
         self.active_swipe_token = None;
+        self.bump_composition_seq();
         self.reject_pending_trace(paths, recorder, "canceled_panel");
         self.session.reset();
         hide_all_actions(actions);
@@ -1172,11 +1235,29 @@ impl EnglishEngineInstance {
         candidates: &[String],
         actions: &mut Vec<UiAction>,
     ) -> String {
+        self.bump_composition_seq();
         let (auto_commit, entries, _cursor) = self.session.begin_swipe(candidates);
         if !auto_commit.is_empty() {
             self.accept_pending_trace(paths, recorder, &auto_commit, Some(0), "next_swipe");
             actions.push(UiAction::CommitText(auto_commit));
         }
+        if !entries.is_empty() {
+            self.render_lookup(actions);
+        } else {
+            hide_all_actions(actions);
+        }
+        self.session.pending_word()
+    }
+
+    pub fn apply_english_swipe_without_flushing_prior(
+        &mut self,
+        candidates: &[String],
+        actions: &mut Vec<UiAction>,
+    ) -> String {
+        self.bump_composition_seq();
+        self.session.candidates.clear();
+        self.session.page_no = 0;
+        let (_auto_commit, entries, _cursor) = self.session.begin_swipe(candidates);
         if !entries.is_empty() {
             self.render_lookup(actions);
         } else {
@@ -1212,6 +1293,7 @@ impl EnglishEngineInstance {
 
     pub fn on_enable(&mut self, actions: &mut Vec<UiAction>) {
         self.active_swipe_token = None;
+        self.bump_composition_seq();
         self.session.reset();
         self.clear_trace_tracking();
         hide_all_actions(actions);
@@ -1230,6 +1312,7 @@ impl EnglishEngineInstance {
 
     pub fn on_disable(&mut self, actions: &mut Vec<UiAction>) {
         self.active_swipe_token = None;
+        self.bump_composition_seq();
         self.sensitive_context = false;
         self.content_purpose = 0;
         self.clear_trace_tracking();
@@ -1239,6 +1322,7 @@ impl EnglishEngineInstance {
 
     pub fn on_focus_out_or_reset(&mut self, actions: &mut Vec<UiAction>) {
         self.active_swipe_token = None;
+        self.bump_composition_seq();
         self.clear_trace_tracking();
         self.session.reset();
         hide_all_actions(actions);
@@ -1252,6 +1336,7 @@ impl EnglishEngineInstance {
         actions: &mut Vec<UiAction>,
     ) {
         self.active_swipe_token = None;
+        self.bump_composition_seq();
         if self.session.has_menu() {
             let _ = self.select_slot(
                 paths,
@@ -1288,6 +1373,7 @@ impl EnglishEngineInstance {
             return false;
         }
         self.active_swipe_token = None;
+        self.bump_composition_seq();
         if !self.session.has_menu()
             && !self.session.after_committed_word
             && self.last_committed_trace_id.is_none()

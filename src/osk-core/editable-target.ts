@@ -91,6 +91,14 @@ function hasValidContentEditableTargetSelection(
   rec: Record<string, unknown>,
   doc: Record<string, unknown>,
 ): boolean {
+  if (!isWritableEditableTextTarget(rec)) return false;
+  if (typeof doc.hasFocus === "function") {
+    try {
+      if (doc.hasFocus() === false) return false;
+    } catch {
+      return false;
+    }
+  }
   const active = unwrapDeepActiveElement(doc as unknown as Document);
   if (active && active !== (rec as unknown as Element) && !isNodeContainedInTarget(rec, active)) {
     return false;
@@ -133,7 +141,14 @@ function hasValidContentEditableTargetSelection(
 export interface TargetIdentitySnapshot {
   readonly editable: Element | undefined;
   readonly deepActive: Element | undefined;
+  readonly vkmRef: unknown;
   readonly vkmInput: unknown;
+  readonly vkmVkRef: unknown;
+  readonly vkmVrOverride: unknown;
+  readonly vkmActiveProps: unknown;
+  readonly vkmOnTextEntered: unknown;
+  readonly vkmOnEnterKeyPress: unknown;
+  readonly kbContext: unknown;
   readonly hasCustomVkm: boolean;
 }
 
@@ -144,10 +159,13 @@ export function captureTargetIdentitySnapshot(
   const mgr = asRecord(binding.manager);
   const activeProps = asRecord(mgr?.m_ActiveElementProps);
   const vkmInput = activeProps?.m_elInput;
+  const vkmVkRef = mgr?.m_currentVirtualKeyboardRef;
+  const vkmVrOverride = mgr?.m_fnVROnTextEnteredOverride;
+  const vkmOnTextEntered = activeProps?.onTextEntered;
+  const vkmOnEnterKeyPress = activeProps?.onEnterKeyPress;
   const hasCustomVkm = Boolean(
-    mgr?.m_currentVirtualKeyboardRef &&
-      (typeof mgr?.m_fnVROnTextEnteredOverride === "function" ||
-        typeof activeProps?.onTextEntered === "function"),
+    vkmVkRef &&
+      (typeof vkmVrOverride === "function" || typeof vkmOnTextEntered === "function"),
   );
   const ownerDoc =
     (asRecord(mgr?.m_ownerWindow)?.document as Document | undefined) ??
@@ -158,7 +176,14 @@ export function captureTargetIdentitySnapshot(
   return {
     editable,
     deepActive,
+    vkmRef: mgr,
     vkmInput,
+    vkmVkRef,
+    vkmVrOverride,
+    vkmActiveProps: activeProps,
+    vkmOnTextEntered,
+    vkmOnEnterKeyPress,
+    kbContext: asRecord(binding.keyboard)?.context,
     hasCustomVkm,
   };
 }
@@ -168,9 +193,16 @@ export function areTargetSnapshotsCompatible(
   after: TargetIdentitySnapshot,
 ): boolean {
   if (before.editable !== after.editable) return false;
+  if (before.vkmRef !== after.vkmRef) return false;
   if (before.vkmInput !== after.vkmInput) return false;
   if (before.hasCustomVkm !== after.hasCustomVkm) return false;
-  if (!before.editable && !before.hasCustomVkm && before.deepActive !== after.deepActive) {
+  if (before.vkmVkRef !== after.vkmVkRef) return false;
+  if (before.vkmVrOverride !== after.vkmVrOverride) return false;
+  if (before.vkmActiveProps !== after.vkmActiveProps) return false;
+  if (before.vkmOnTextEntered !== after.vkmOnTextEntered) return false;
+  if (before.vkmOnEnterKeyPress !== after.vkmOnEnterKeyPress) return false;
+  if (before.kbContext !== after.kbContext) return false;
+  if (before.editable === undefined && before.deepActive !== after.deepActive) {
     return false;
   }
   if (before.editable && !isWritableEditableTextTarget(after.editable)) return false;
@@ -310,6 +342,9 @@ export function applyClampedDomCursorStep(
       const alter = shifted ? "extend" : "move";
       const direction = steps < 0 ? "backward" : "forward";
       for (let i = 0; i < count; i++) {
+        if (!hasValidContentEditableTargetSelection(rec, doc)) {
+          return "unhandled";
+        }
         sel.modify(alter, direction, "character");
       }
       return "handled";
@@ -388,7 +423,7 @@ function stepCodepointsForward(str: string, utf16Offset: number, codepoints: num
 }
 
 export interface DomDeltaEditResult {
-  readonly status: "handled" | "unhandled" | "partial";
+  readonly status: "handled" | "unhandled" | "partial" | "target_changed" | "unknown";
   readonly backspacesApplied: number;
   readonly textInserted: boolean;
 }
@@ -434,57 +469,101 @@ export function applyDomDeltaEditDetailed(
     return {
       status: "handled",
       backspacesApplied: bs,
-      textInserted: insertText.length === 0 || true,
+      textInserted: insertText.length > 0,
     };
   }
 
   let backspacesApplied = 0;
   let textInserted = false;
+  const doc = asRecord(rec.ownerDocument);
+  if (!doc || typeof doc.execCommand !== "function") {
+    return { status: "unhandled", backspacesApplied: 0, textInserted: false };
+  }
+  if (bs === 0 && insertText.length === 0) {
+    return { status: "unhandled", backspacesApplied: 0, textInserted: false };
+  }
   try {
-    const doc = asRecord(rec.ownerDocument);
-    if (doc && typeof doc.execCommand === "function") {
-      if (bs === 0 && insertText.length === 0) {
-        return { status: "unhandled", backspacesApplied: 0, textInserted: false };
-      }
-      if (!hasValidContentEditableTargetSelection(rec, doc)) {
-        return { status: "unhandled", backspacesApplied: 0, textInserted: false };
-      }
-      for (let i = 0; i < bs; i++) {
-        if (doc.execCommand("delete", false) !== true) {
-          return {
-            status: backspacesApplied > 0 ? "partial" : "unhandled",
-            backspacesApplied,
-            textInserted: false,
-          };
-        }
-        backspacesApplied += 1;
-      }
-      if (insertText.length > 0) {
-        if (doc.execCommand("insertText", false, insertText) !== true) {
-          return {
-            status: backspacesApplied > 0 ? "partial" : "unhandled",
-            backspacesApplied,
-            textInserted: false,
-          };
-        }
-        textInserted = true;
-      } else {
-        textInserted = true;
-      }
-      return {
-        status: backspacesApplied === bs && textInserted ? "handled" : "unhandled",
-        backspacesApplied,
-        textInserted,
-      };
+    if (!hasValidContentEditableTargetSelection(rec, doc)) {
+      return { status: "unhandled", backspacesApplied: 0, textInserted: false };
     }
   } catch {
-    return {
-      status: backspacesApplied > 0 || textInserted ? "partial" : "unhandled",
-      backspacesApplied,
-      textInserted,
-    };
+    return { status: "unhandled", backspacesApplied: 0, textInserted: false };
   }
-  return { status: "unhandled", backspacesApplied: 0, textInserted: false };
+
+  for (let i = 0; i < bs; i++) {
+    if (i > 0) {
+      try {
+        if (!hasValidContentEditableTargetSelection(rec, doc)) {
+          return {
+            status: "target_changed",
+            backspacesApplied,
+            textInserted: false,
+          };
+        }
+      } catch {
+        return { status: "unknown", backspacesApplied, textInserted: false };
+      }
+    }
+    let stepOk = false;
+    try {
+      stepOk = doc.execCommand("delete", false) === true;
+    } catch {
+      // execCommand threw mid-step: side effect on DOM is unknown -> NEVER auto-replay!
+      return {
+        status: "unknown",
+        backspacesApplied,
+        textInserted: false,
+      };
+    }
+    if (!stepOk) {
+      return {
+        status: backspacesApplied > 0 ? "partial" : "unhandled",
+        backspacesApplied,
+        textInserted: false,
+      };
+    }
+    backspacesApplied += 1;
+  }
+
+  if (insertText.length > 0) {
+    if (bs > 0) {
+      try {
+        if (!hasValidContentEditableTargetSelection(rec, doc)) {
+          return {
+            status: "target_changed",
+            backspacesApplied,
+            textInserted: false,
+          };
+        }
+      } catch {
+        return { status: "unknown", backspacesApplied, textInserted: false };
+      }
+    }
+    let insOk = false;
+    try {
+      insOk = doc.execCommand("insertText", false, insertText) === true;
+    } catch {
+      return {
+        status: "unknown",
+        backspacesApplied,
+        textInserted: false,
+      };
+    }
+    if (!insOk) {
+      return {
+        status: backspacesApplied > 0 ? "partial" : "unhandled",
+        backspacesApplied,
+        textInserted: false,
+      };
+    }
+    textInserted = true;
+  }
+
+  return {
+    status: backspacesApplied === bs && (insertText.length === 0 || textInserted) ? "handled" : "unhandled",
+    backspacesApplied,
+    textInserted,
+  };
 }
 
 export function applyDomDeltaEdit(
@@ -497,7 +576,7 @@ export function applyDomDeltaEdit(
 }
 
 export interface DomForwardDeleteResult {
-  readonly status: "handled" | "unhandled" | "partial";
+  readonly status: "handled" | "unhandled" | "partial" | "target_changed" | "unknown";
   readonly deletedCount: number;
 }
 
@@ -540,33 +619,47 @@ export function applyDomForwardDeleteDetailed(
   }
 
   let deletedCount = 0;
+  const doc = asRecord(rec.ownerDocument);
+  if (!doc || typeof doc.execCommand !== "function") {
+    return { status: "unhandled", deletedCount: 0 };
+  }
   try {
-    const doc = asRecord(rec.ownerDocument);
-    if (doc && typeof doc.execCommand === "function") {
-      if (!hasValidContentEditableTargetSelection(rec, doc)) {
-        return { status: "unhandled", deletedCount: 0 };
-      }
-      for (let i = 0; i < n; i++) {
-        if (doc.execCommand("forwardDelete", false) !== true) {
-          return {
-            status: deletedCount > 0 ? "partial" : "unhandled",
-            deletedCount,
-          };
+    if (!hasValidContentEditableTargetSelection(rec, doc)) {
+      return { status: "unhandled", deletedCount: 0 };
+    }
+  } catch {
+    return { status: "unhandled", deletedCount: 0 };
+  }
+
+  for (let i = 0; i < n; i++) {
+    if (i > 0) {
+      try {
+        if (!hasValidContentEditableTargetSelection(rec, doc)) {
+          return { status: "target_changed", deletedCount };
         }
-        deletedCount += 1;
+      } catch {
+        return { status: "unknown", deletedCount };
       }
+    }
+    let stepOk = false;
+    try {
+      stepOk = doc.execCommand("forwardDelete", false) === true;
+    } catch {
+      return { status: "unknown", deletedCount };
+    }
+    if (!stepOk) {
       return {
-        status: deletedCount === n ? "handled" : "unhandled",
+        status: deletedCount > 0 ? "partial" : "unhandled",
         deletedCount,
       };
     }
-  } catch {
-    return {
-      status: deletedCount > 0 ? "partial" : "unhandled",
-      deletedCount,
-    };
+    deletedCount += 1;
   }
-  return { status: "unhandled", deletedCount: 0 };
+
+  return {
+    status: deletedCount === n ? "handled" : "unhandled",
+    deletedCount,
+  };
 }
 
 export function applyDomForwardDelete(el: unknown, count = 1): "handled" | "unhandled" {

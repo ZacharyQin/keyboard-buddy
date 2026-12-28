@@ -333,6 +333,12 @@ async def swipe_decode_trace(
         }
         if isinstance(res.get("swipeToken"), int) and res["swipeToken"] > 0:
             out["swipeToken"] = int(res["swipeToken"])
+        if isinstance(res.get("engineId"), int) and res["engineId"] > 0:
+            out["engineId"] = int(res["engineId"])
+        if isinstance(res.get("compositionSeq"), int) and res["compositionSeq"] >= 0:
+            out["compositionSeq"] = int(res["compositionSeq"])
+        if "hadPriorComposition" in res:
+            out["hadPriorComposition"] = bool(res["hadPriorComposition"])
         if "rolledBack" in res:
             out["rolledBack"] = bool(res["rolledBack"])
         if "fenced" in res:
@@ -346,7 +352,9 @@ async def swipe_decode_trace(
         "committed": False,
         "staged": False,
         "applied": False,
+        "delivery": _classify_ibus_delivery(res, False),
         **({"stale": True} if res.get("stale") else {}),
+        **({"requiresPriorCommit": True} if res.get("requiresPriorCommit") else {}),
         "candidates": [],
         **({"error": err_msg} if err_msg else {}),
     }
@@ -424,10 +432,25 @@ async def ibus_commit_text(host: HostContext, text: str) -> dict[str, Any]:
     return output
 
 
-async def ibus_clear_composition(host: HostContext, expected_token: str | None = None) -> dict[str, Any]:
+async def ibus_clear_composition(
+    host: HostContext,
+    expected_token: str | dict[str, Any] | None = None,
+) -> dict[str, Any]:
     payload: dict[str, Any] = {"action": "clear_composition"}
     if isinstance(expected_token, str) and expected_token.strip():
         payload["expected_token"] = expected_token.strip()[:256]
+    elif isinstance(expected_token, dict):
+        if expected_token.get("snapshotOnly"):
+            payload["snapshot_only"] = True
+        tok = expected_token.get("expectedToken")
+        if isinstance(tok, str) and tok.strip():
+            payload["expected_token"] = tok.strip()[:256]
+        eid = expected_token.get("expectedEngineId")
+        if isinstance(eid, int) and eid > 0:
+            payload["expected_engine_id"] = int(eid)
+        cseq = expected_token.get("expectedCompositionSeq")
+        if isinstance(cseq, int) and cseq >= 0:
+            payload["expected_composition_seq"] = int(cseq)
     result = await async_send_ibus_command(
         host.paths().ibus_socket_file,
         payload,
@@ -436,6 +459,15 @@ async def ibus_clear_composition(host: HostContext, expected_token: str | None =
     output: dict[str, Any] = {"ok": ok, "delivery": _classify_ibus_delivery(result, ok)}
     if result.get("skippedSuperseded"):
         output["skippedSuperseded"] = True
+    if result.get("snapshotOnly"):
+        output["snapshotOnly"] = True
+        output["hasComposition"] = bool(result.get("hasComposition", False))
+    if isinstance(result.get("engineId"), int) and result["engineId"] > 0:
+        output["engineId"] = int(result["engineId"])
+    if isinstance(result.get("compositionSeq"), int) and result["compositionSeq"] >= 0:
+        output["compositionSeq"] = int(result["compositionSeq"])
+    if isinstance(result.get("clearedEngineId"), int) and result["clearedEngineId"] > 0:
+        output["clearedEngineId"] = int(result["clearedEngineId"])
     if result.get("error"):
         output["error"] = str(result["error"])
     return output
