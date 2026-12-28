@@ -44,22 +44,16 @@ export function detectDeckyVersion(hostGlobal: unknown = globalThis): string {
   return cleaned || "unknown";
 }
 
-function sliceCodepoints(text: string, maxChars: number): string {
+export function sliceCodepoints(text: string, maxChars: number): string {
   if (!text) return "";
   const chars = Array.from(text);
   return chars.length <= maxChars ? text : chars.slice(0, maxChars).join("");
 }
 
-const PLUGIN_SCOPE_MARKERS = [
-  "keyboard-buddy",
-  "keyboard%20buddy",
-  "keyboard buddy",
-  "oskappearancecontroller",
-  "inputcoordinator",
-  "voicecontroller",
-  "laninputcontroller",
-  "spacecursorcontroller",
-];
+const KB_TRUSTED_PLUGIN_PATH_RE =
+  /(?:^|\/)plugins\/(?:keyboard-buddy|keyboard%20buddy|keyboard buddy)(?:\/|$)/i;
+
+const ANY_PLUGIN_PATH_RE = /(?:^|\/)plugins\/[^/\s]+(?:\/|$)/i;
 
 const THIRD_PARTY_OR_STORE_DENY = [
   "store.steampowered.com",
@@ -67,46 +61,171 @@ const THIRD_PARTY_OR_STORE_DENY = [
   "checkout.steampowered.com",
 ];
 
+function extractStackFrameLines(rawStack: string): string[] {
+  if (!rawStack) return [];
+  const frames: string[] = [];
+  for (const line of rawStack.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    // Match V8/CEF `at ...` frames or SpiderMonkey/WebKit `fn@url:line:col` frames;
+    // strictly exclude `Error: <message>` header lines so message text never affects attribution!
+    if (/^at\s+\S+/i.test(trimmed) || /^[^\s@]*@\S+:\d+:\d+$/.test(trimmed)) {
+      frames.push(trimmed);
+    }
+  }
+  return frames;
+}
+
+function frameHasExplicitOriginOrPluginPath(frame: string): boolean {
+  return (
+    ANY_PLUGIN_PATH_RE.test(frame) ||
+    /https?:\/\//i.test(frame) ||
+    /webpack:\/\//i.test(frame)
+  );
+}
+
 export function isPluginScopedErrorEvent(info: {
   filename?: string;
   stack?: string;
   message?: string;
 }): boolean {
-  const fileLow = String(info.filename || "").toLowerCase();
-  const stackLow = String(info.stack || "").toLowerCase();
-  const combined = `${fileLow}\n${stackLow}`;
-  if (!combined.trim()) {
+  const filename = String(info.filename || "").trim();
+  const frames = extractStackFrameLines(String(info.stack || ""));
+  if (!filename && frames.length === 0) {
     return false;
   }
+
+  const fileLow = filename.toLowerCase();
   for (const denied of THIRD_PARTY_OR_STORE_DENY) {
-    if (combined.includes(denied)) {
+    if (fileLow.includes(denied) || frames.some((f) => f.toLowerCase().includes(denied))) {
       return false;
     }
   }
-  if (
-    combined.includes("/plugins/") &&
-    !combined.includes("keyboard-buddy") &&
-    !combined.includes("keyboard%20buddy") &&
-    !combined.includes("keyboard buddy")
-  ) {
+
+  if (filename && ANY_PLUGIN_PATH_RE.test(filename) && !KB_TRUSTED_PLUGIN_PATH_RE.test(filename)) {
     return false;
   }
-  return PLUGIN_SCOPE_MARKERS.some((marker) => combined.includes(marker));
+
+  // Locate the topmost concrete (non-<anonymous>/native) stack frame where the fault originated
+  const topConcreteFrame =
+    frames.find((f) => !/\(<anonymous>\)|native code/i.test(f)) ?? frames[0] ?? "";
+
+  if (topConcreteFrame) {
+    if (frameHasExplicitOriginOrPluginPath(topConcreteFrame)) {
+      return KB_TRUSTED_PLUGIN_PATH_RE.test(topConcreteFrame);
+    }
+    // Relative filename in top frame (e.g. `at OskAppearanceController.reconcileAll (index.js:420:11)`):
+    // trust ONLY when `info.filename` positively points to Keyboard Buddy's bundle!
+    return Boolean(filename && KB_TRUSTED_PLUGIN_PATH_RE.test(filename));
+  }
+
+  return Boolean(filename && KB_TRUSTED_PLUGIN_PATH_RE.test(filename));
+}
+
+const ALLOWED_ERROR_NAMES = new Set([
+  "Error",
+  "TypeError",
+  "ReferenceError",
+  "RangeError",
+  "SyntaxError",
+  "URIError",
+  "EvalError",
+  "DOMException",
+  "AbortError",
+  "TimeoutError",
+  "NetworkError",
+  "SecurityError",
+]);
+
+function classifyMachineErrorCode(err: unknown): string {
+  const errObj = err && typeof err === "object" ? (err as Record<string, unknown>) : null;
+  const rawCode = typeof errObj?.code === "string" ? errObj.code.trim().toUpperCase() : "";
+  if (/^E[A-Z0-9_]{2,18}$/.test(rawCode)) {
+    return rawCode;
+  }
+  const probeText =
+    err instanceof Error
+      ? err.message
+      : typeof errObj?.message === "string"
+        ? errObj.message
+        : typeof err === "string"
+          ? err
+          : "";
+
+  const errnoMatch = probeText.match(
+    /\b(EACCES|EPERM|ENOSPC|ENOENT|EEXIST|ECONNREFUSED|ETIMEDOUT|EPIPE|EADDRINUSE|EINVAL|EROFS|EBUSY|ELOOP|EXDEV)\b/i,
+  );
+  if (errnoMatch) return errnoMatch[1].toUpperCase();
+
+  const httpMatch = probeText.match(/\b(?:HTTP|status)[_/\s:=#-]*([45]\d{2})\b/i);
+  if (httpMatch) return `HTTP_${httpMatch[1]}`;
+
+  const low = probeText.toLowerCase();
+  if (low.includes("timed out") || low.includes("timeout")) return "TIMEOUT";
+  if (low.includes("sha-256") || low.includes("sha256") || low.includes("ed25519") || low.includes("signature")) {
+    return "VERIFY_FAILED";
+  }
+  if (low.includes("manifest")) return "MANIFEST_ERROR";
+  if (low.includes("disk space") || low.includes("no space")) return "DISK_FULL";
+  if (low.includes("permission") || low.includes("denied")) return "PERMISSION_DENIED";
+  if (low.includes("unreachable") || low.includes("daemon") || low.includes("ipc") || low.includes("socket")) {
+    return "IPC_ERROR";
+  }
+  if (low.includes("ibus") || low.includes("systemctl")) return "IBUS_SERVICE_ERROR";
+  if (low.includes("network") || low.includes("fetch") || low.includes("cdn")) return "NETWORK_ERROR";
+  if (low.includes("unsupported")) return "UNSUPPORTED";
+  return "RUNTIME_FAULT";
+}
+
+function extractSafeTopFrameTag(stack: string): string {
+  const frames = extractStackFrameLines(stack);
+  const top = frames.find((f) => KB_TRUSTED_PLUGIN_PATH_RE.test(f)) ?? frames[0] ?? "";
+  if (!top) return "";
+  const locMatch = top.match(/:(\d+):(\d+)\)?\s*$/);
+  const lineCol = locMatch ? `${locMatch[1]}:${locMatch[2]}` : "";
+  const fnMatch = top.match(/^at\s+([A-Za-z0-9_.$]{1,36})\s+\(/);
+  const fnName = fnMatch ? fnMatch[1] : "bundle";
+  return lineCol ? `${fnName}@${lineCol}` : fnName !== "bundle" ? fnName : "";
+}
+
+export function summarizePluginError(
+  source: string,
+  err: unknown,
+  stackOverride?: string,
+): { source: string; message: string } {
+  const cleanSource =
+    String(source || "plugin")
+      .trim()
+      .replace(/[^A-Za-z0-9._:-]/g, "_")
+      .slice(0, 40) || "plugin";
+  const errObj = err && typeof err === "object" ? (err as { name?: unknown; stack?: unknown }) : null;
+  const rawName = typeof errObj?.name === "string" ? errObj.name.trim() : "";
+  const errCategory = ALLOWED_ERROR_NAMES.has(rawName) ? rawName : "PluginError";
+  const code = classifyMachineErrorCode(err);
+  const stack =
+    typeof stackOverride === "string" && stackOverride
+      ? stackOverride
+      : typeof errObj?.stack === "string"
+        ? errObj.stack
+        : "";
+  const frameTag = extractSafeTopFrameTag(stack);
+  const summary = frameTag
+    ? `[KB_ERR] ${errCategory}:${code} (${frameTag})`
+    : `[KB_ERR] ${errCategory}:${code}`;
+  return {
+    source: sliceCodepoints(cleanSource, 40),
+    message: sliceCodepoints(summary, 180),
+  };
 }
 
 const recentFrontendErrors: FrontendErrorEntry[] = [];
 
-export function recordFrontendError(source: string, err: unknown): void {
-  const rawMsg =
-    err instanceof Error
-      ? err.message || err.name
-      : typeof err === "string"
-        ? err
-        : String(err || "Unknown error");
+export function recordFrontendError(source: string, err: unknown, stackOverride?: string): void {
+  const safe = summarizePluginError(source, err, stackOverride);
   recentFrontendErrors.push({
     at: Math.floor(Date.now() / 1000),
-    source: sliceCodepoints(String(source || "plugin"), 40),
-    message: sliceCodepoints(rawMsg, 180),
+    source: safe.source,
+    message: safe.message,
   });
   if (recentFrontendErrors.length > 20) {
     recentFrontendErrors.splice(0, recentFrontendErrors.length - 20);
@@ -141,16 +260,14 @@ export function installPluginScopedErrorCollector(
     if (!ev) return;
     const stack = typeof ev.error?.stack === "string" ? ev.error.stack : "";
     const filename = typeof ev.filename === "string" ? ev.filename : "";
-    const message =
-      typeof ev.error?.message === "string" && ev.error.message
-        ? ev.error.message
-        : typeof ev.message === "string"
-          ? ev.message
-          : "";
-    if (!isPluginScopedErrorEvent({ filename, stack, message })) {
+    if (!isPluginScopedErrorEvent({ filename, stack })) {
       return;
     }
-    recordFrontendError("window.error", message || ev.error?.name || "Plugin runtime error");
+    recordFrontendError(
+      "window.error",
+      ev.error ?? { name: "Error", message: typeof ev.message === "string" ? ev.message : "" },
+      stack,
+    );
   };
 
   const onUnhandledRejection = (rawEv: unknown) => {
@@ -160,16 +277,10 @@ export function installPluginScopedErrorCollector(
     if (!ev || ev.reason === undefined || ev.reason === null) return;
     const reasonObj = typeof ev.reason === "object" ? ev.reason : null;
     const stack = typeof reasonObj?.stack === "string" ? reasonObj.stack : "";
-    const message =
-      typeof reasonObj?.message === "string"
-        ? reasonObj.message
-        : typeof ev.reason === "string"
-          ? ev.reason
-          : "";
-    if (!isPluginScopedErrorEvent({ stack, message })) {
+    if (!isPluginScopedErrorEvent({ stack })) {
       return;
     }
-    recordFrontendError("window.unhandledrejection", message || reasonObj?.name || "Unhandled plugin rejection");
+    recordFrontendError("window.unhandledrejection", ev.reason, stack);
   };
 
   target.addEventListener("error", onError);
@@ -256,13 +367,46 @@ export type OtaInstallOutcome =
       localZipDisplayPath: string;
       releaseUrl: string;
     }
+  | {
+      kind: "manual_zip_save_failed";
+      version: string;
+      error: string;
+      releaseUrl: string;
+    }
   | { kind: "error"; error: string };
+
+function inspectNativeInstallerRejection(result: unknown): string | null {
+  if (result === false) {
+    return "Decky native installer returned false";
+  }
+  if (result && typeof result === "object") {
+    const rec = result as Record<string, unknown>;
+    if (rec.ok === false || rec.success === false) {
+      return typeof rec.error === "string" && rec.error.trim()
+        ? rec.error.trim()
+        : "Decky native installer rejected package";
+    }
+    if (typeof rec.error === "string" && rec.error.trim() && rec.ok !== true && rec.success !== true) {
+      return rec.error.trim();
+    }
+  }
+  return null;
+}
+
+function hasVerifiedSavedZip(payload: NativeInstallHandoff): payload is NativeInstallHandoff & {
+  localZipDisplayPath: string;
+} {
+  if (payload.zipVerified === false || payload.zipSaved === false) {
+    return false;
+  }
+  return typeof payload.localZipDisplayPath === "string" && payload.localZipDisplayPath.trim().length > 0;
+}
 
 export async function executeHonestOtaInstallFlow(opts: {
   canDirectInstall: boolean;
   fallbackReleaseUrl?: string;
   installer: DeckyInstallCaller | null;
-  prepareNative: () => Promise<NativeInstallHandoff>;
+  prepareNative: (startHandoff?: boolean) => Promise<NativeInstallHandoff>;
   installDirect: () => Promise<UpdateStatusPayload>;
   refreshStatus: () => Promise<UpdateStatusPayload>;
   onError?: (source: string, err: unknown) => void;
@@ -278,23 +422,29 @@ export async function executeHonestOtaInstallFlow(opts: {
   } = opts;
 
   if (installer) {
-    const handoff = await prepareNative();
-    if (!handoff.ok && !handoff.localZipDisplayPath) {
+    const handoff = await prepareNative(true);
+    const savedZipOk = hasVerifiedSavedZip(handoff);
+    if (!handoff.ok && !savedZipOk) {
       return {
         kind: "error",
-        error: handoff.error || "Failed to stage verified update package",
+        error: handoff.error || handoff.localZipSaveError || "Failed to stage verified update package",
       };
     }
-    if (handoff.ok && handoff.url) {
+    const handoffUrl = typeof handoff.url === "string" ? handoff.url.trim() : "";
+    if (handoff.ok && handoffUrl && handoff.handoffStarted !== false) {
       try {
-        await installer(
+        const hostResult = await installer(
           "utilities/install_plugin",
-          handoff.url,
-          handoff.name,
+          handoffUrl,
+          handoff.name || "Keyboard Buddy",
           handoff.version,
           handoff.sha256,
           4,
         );
+        const rejectedReason = inspectNativeInstallerRejection(hostResult);
+        if (rejectedReason) {
+          throw new Error(rejectedReason);
+        }
         let refreshed: UpdateStatusPayload | null = null;
         try {
           refreshed = await refreshStatus();
@@ -309,26 +459,42 @@ export async function executeHonestOtaInstallFlow(opts: {
       } catch (deckyErr) {
         onError?.("updater.deckyFallback", deckyErr);
         if (!canDirectInstall) {
-          if (handoff.localZipDisplayPath) {
+          if (savedZipOk) {
             return {
               kind: "manual_zip_staged",
               version: handoff.version,
-              localZipDisplayPath: handoff.localZipDisplayPath,
+              localZipDisplayPath: handoff.localZipDisplayPath.trim(),
               releaseUrl: handoff.releaseUrl || fallbackReleaseUrl,
             };
           }
+          const errMsg =
+            handoff.localZipSaveError ||
+            (deckyErr instanceof Error ? deckyErr.message : String(deckyErr));
           return {
-            kind: "error",
-            error: deckyErr instanceof Error ? deckyErr.message : String(deckyErr),
+            kind: "manual_zip_save_failed",
+            version: handoff.version || "",
+            error: errMsg,
+            releaseUrl: handoff.releaseUrl || fallbackReleaseUrl,
           };
         }
       }
     } else if (!canDirectInstall) {
-      if (handoff.localZipDisplayPath) {
+      if (savedZipOk) {
         return {
           kind: "manual_zip_staged",
           version: handoff.version,
-          localZipDisplayPath: handoff.localZipDisplayPath,
+          localZipDisplayPath: handoff.localZipDisplayPath.trim(),
+          releaseUrl: handoff.releaseUrl || fallbackReleaseUrl,
+        };
+      }
+      if (handoff.zipVerified) {
+        return {
+          kind: "manual_zip_save_failed",
+          version: handoff.version || "",
+          error:
+            handoff.localZipSaveError ||
+            handoff.error ||
+            "Verified ZIP could not be saved to local Downloads folder",
           releaseUrl: handoff.releaseUrl || fallbackReleaseUrl,
         };
       }
@@ -340,18 +506,30 @@ export async function executeHonestOtaInstallFlow(opts: {
   }
 
   if (!canDirectInstall) {
-    const staged = await prepareNative();
-    if (staged.localZipDisplayPath || staged.ok) {
+    // Do NOT start loopback HTTP server when host lacks native installer support
+    const staged = await prepareNative(false);
+    if (!staged.ok) {
+      return {
+        kind: "error",
+        error: staged.error || "Failed to stage verified update ZIP",
+      };
+    }
+    if (hasVerifiedSavedZip(staged)) {
       return {
         kind: "manual_zip_staged",
         version: staged.version,
-        localZipDisplayPath: staged.localZipDisplayPath || "",
+        localZipDisplayPath: staged.localZipDisplayPath.trim(),
         releaseUrl: staged.releaseUrl || fallbackReleaseUrl,
       };
     }
     return {
-      kind: "error",
-      error: staged.error || "Failed to stage verified update ZIP",
+      kind: "manual_zip_save_failed",
+      version: staged.version || "",
+      error:
+        staged.localZipSaveError ||
+        staged.error ||
+        "Verified ZIP could not be saved to local Downloads folder",
+      releaseUrl: staged.releaseUrl || fallbackReleaseUrl,
     };
   }
 
@@ -372,7 +550,7 @@ export function resolveActiveShareUrl(
   share: DiagnosticShareState | null | undefined,
   selectedIp: string | null | undefined,
 ): string {
-  if (!share?.active) return "";
+  if (!share?.active || share?.stopping || share?.status === "stopping") return "";
   if (selectedIp && Array.isArray(share.candidates)) {
     const matched = share.candidates.find((c) => c.ip === selectedIp && Boolean(c.url));
     if (matched) return matched.url;

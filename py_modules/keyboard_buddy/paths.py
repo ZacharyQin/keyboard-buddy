@@ -288,25 +288,84 @@ def save_state(paths: KBPaths, updates: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
+_SESSION_ENV_KEYS = (
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "PIPEWIRE_RUNTIME_DIR",
+    "PULSE_RUNTIME_PATH",
+)
+
+
+def _is_owned_real_dir(path: Path, expected_uid: int) -> bool:
+    import stat as _stat
+
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return bool(_stat.S_ISDIR(st.st_mode) and int(st.st_uid) == int(expected_uid))
+
+
+def _resolve_user_session_env(user: UserIdentity) -> tuple[dict[str, str], bool]:
+    run_dir = Path(f"/run/user/{user.uid}")
+    session_env: dict[str, str] = {}
+    if _is_owned_real_dir(run_dir, user.uid):
+        session_env["XDG_RUNTIME_DIR"] = str(run_dir)
+        session_env["PIPEWIRE_RUNTIME_DIR"] = str(run_dir)
+        session_env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={run_dir}/bus"
+        pulse_dir = run_dir / "pulse"
+        if _is_owned_real_dir(pulse_dir, user.uid):
+            session_env["PULSE_RUNTIME_PATH"] = str(pulse_dir)
+        session_env["KB_USER_SESSION_AVAILABLE"] = "1"
+        return session_env, True
+
+    if os.geteuid() == user.uid:
+        inh_xdg = str(os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+        if inh_xdg and _is_owned_real_dir(Path(inh_xdg), user.uid):
+            session_env["XDG_RUNTIME_DIR"] = inh_xdg
+            session_env["PIPEWIRE_RUNTIME_DIR"] = inh_xdg
+            inh_dbus = str(os.environ.get("DBUS_SESSION_BUS_ADDRESS") or "").strip()
+            if inh_dbus and (f"/run/user/" not in inh_dbus or f"/run/user/{user.uid}/" in inh_dbus):
+                session_env["DBUS_SESSION_BUS_ADDRESS"] = inh_dbus
+            elif (Path(inh_xdg) / "bus").exists():
+                session_env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={inh_xdg}/bus"
+            pulse_dir = Path(inh_xdg) / "pulse"
+            if _is_owned_real_dir(pulse_dir, user.uid):
+                session_env["PULSE_RUNTIME_PATH"] = str(pulse_dir)
+            session_env["KB_USER_SESSION_AVAILABLE"] = "1"
+            return session_env, True
+
+    session_env["KB_USER_SESSION_AVAILABLE"] = "0"
+    return session_env, False
+
+
 def _prepare_target_user_cmd(
     cmd: list[str],
     user: UserIdentity,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
-    runtime_dir = f"/run/user/{user.uid}"
+    session_env, session_ok = _resolve_user_session_env(user)
     user_env = {
         "HOME": str(user.home),
         "USER": user.username,
         "LOGNAME": user.username,
-        "XDG_RUNTIME_DIR": runtime_dir,
-        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime_dir}/bus",
+        **session_env,
     }
     if extra_env:
         user_env.update(extra_env)
-    env = clean_subprocess_env(user_env)
+    env = clean_subprocess_env()
+    if not session_ok:
+        for k in _SESSION_ENV_KEYS:
+            env.pop(k, None)
+    env.update(user_env)
     if os.geteuid() == 0 and user.uid != 0:
+        unset_args: list[str] = []
+        if not session_ok:
+            for k in _SESSION_ENV_KEYS:
+                if k not in user_env:
+                    unset_args.extend(["-u", k])
         env_args = [f"{k}={v}" for k, v in user_env.items()]
-        full_cmd = ["runuser", "-u", user.username, "--", "env", *env_args, *cmd]
+        full_cmd = ["runuser", "-u", user.username, "--", "env", *unset_args, *env_args, *cmd]
     else:
         full_cmd = cmd
     return full_cmd, env
@@ -382,7 +441,7 @@ def build_target_user_subprocess_env(
     extra: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], dict[str, Any]]:
     """Build session-aligned environment & conditional user/group kwargs (only when euid == 0)."""
-    run_dir = Path(f"/run/user/{paths.user.uid}")
+    session_env, session_ok = _resolve_user_session_env(paths.user)
     user_env: dict[str, str] = {
         "KB_DATA_DIR": str(paths.data_dir),
         "KB_HOME_DIR": str(paths.user.home),
@@ -390,25 +449,37 @@ def build_target_user_subprocess_env(
         "HOME": str(paths.user.home),
         "USER": paths.user.username,
         "LOGNAME": paths.user.username,
+        **session_env,
     }
-    if run_dir.is_dir():
-        user_env["XDG_RUNTIME_DIR"] = str(run_dir)
-        user_env.setdefault("PIPEWIRE_RUNTIME_DIR", str(run_dir))
-        user_env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={run_dir}/bus"
-        if (run_dir / "pulse").is_dir():
-            user_env.setdefault("PULSE_RUNTIME_PATH", str(run_dir / "pulse"))
-    elif "XDG_RUNTIME_DIR" in os.environ:
-        user_env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
-        if "DBUS_SESSION_BUS_ADDRESS" in os.environ:
-            user_env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
     if extra:
         user_env.update(extra)
-    env = clean_subprocess_env(user_env)
+    env = clean_subprocess_env()
+    if not session_ok:
+        for k in _SESSION_ENV_KEYS:
+            env.pop(k, None)
+    env.update(user_env)
     priv_kwargs: dict[str, Any] = {}
     if os.geteuid() == 0 and paths.user.uid > 0:
         priv_kwargs["user"] = paths.user.uid
         priv_kwargs["group"] = paths.user.gid
     return env, priv_kwargs
+
+
+INSTALL_DISK_MARGIN_BYTES = 32 * 1024 * 1024
+
+
+def compute_install_space_needed(
+    archive_bytes: int,
+    unpacked_bytes: int,
+    *,
+    archive_already_on_disk: bool = False,
+    margin_bytes: int = INSTALL_DISK_MARGIN_BYTES,
+) -> int:
+    """Unified peak disk space budget shared between pre-download and pre-extraction gates."""
+    arch = max(0, int(archive_bytes))
+    unpacked = max(0, int(unpacked_bytes))
+    margin = max(0, int(margin_bytes))
+    return (0 if archive_already_on_disk else arch) + unpacked + margin
 
 
 def get_available_disk_bytes(target_path: Path | str) -> int | None:

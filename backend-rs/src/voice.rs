@@ -808,29 +808,12 @@ impl ResolvedVoiceConfig {
             String::new()
         };
         if api_key.is_empty() {
-            let sec_path = paths.voice_secret_file();
-            if let Ok(raw) = fs::read_to_string(sec_path)
-                && let Ok(val) = serde_json::from_str::<Value>(&raw)
-                && let Some(k) = val.get("apiKey").and_then(Value::as_str)
-            {
-                api_key = k.trim().to_string();
-            }
+            api_key = read_non_symlink_voice_api_key(paths);
         }
 
+        let offline_ready = is_offline_voice_bundle_ready(paths);
         let raw_mode = pick_str("mode", "");
-        let mode = match raw_mode.as_str() {
-            "local" => "local".to_string(),
-            "online" => "online".to_string(),
-            _ => {
-                if is_offline_voice_bundle_ready(paths) {
-                    "local".to_string()
-                } else if !api_key.is_empty() {
-                    "online".to_string()
-                } else {
-                    "local".to_string()
-                }
-            }
-        };
+        let mode = resolve_voice_mode_name(&raw_mode, offline_ready, !api_key.is_empty()).to_string();
 
         let hotword_prompt = build_online_hotword_prompt(paths, &st);
 
@@ -848,14 +831,153 @@ impl ResolvedVoiceConfig {
     }
 
     pub fn is_engine_ready(&self, paths: &KBPaths) -> bool {
-        if self.mode == "local" {
-            is_offline_voice_bundle_ready(paths)
+        compute_voice_engine_ready(
+            &self.mode,
+            is_offline_voice_bundle_ready(paths),
+            !self.api_key.is_empty(),
+            &self.base_url,
+        )
+    }
+}
+
+fn read_non_symlink_voice_api_key(paths: &KBPaths) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    if fs::symlink_metadata(&paths.data_dir)
+        .map(|m| !m.file_type().is_dir() || m.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return String::new();
+    }
+    let sec_path = paths.voice_secret_file();
+    let Ok(meta) = fs::symlink_metadata(&sec_path) else {
+        return String::new();
+    };
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return String::new();
+    }
+    let Ok(c_path) = std::ffi::CString::new(sec_path.as_os_str().as_bytes()) else {
+        return String::new();
+    };
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return String::new();
+    }
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    let Ok(fmeta) = file.metadata() else {
+        return String::new();
+    };
+    if !fmeta.file_type().is_file() || fmeta.len() > 64 * 1024 {
+        return String::new();
+    }
+    let mut raw = String::new();
+    if std::io::Read::read_to_string(&mut file, &mut raw).is_err() {
+        return String::new();
+    }
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("apiKey").and_then(Value::as_str).map(|s| s.trim().to_string()))
+        .unwrap_or_default()
+}
+
+fn resolve_voice_mode_name(raw_mode: &str, offline_ready: bool, has_api_key: bool) -> &'static str {
+    match raw_mode.trim() {
+        "local" => "local",
+        "online" => "online",
+        _ if offline_ready => "local",
+        _ if has_api_key => "online",
+        _ => "local",
+    }
+}
+
+fn compute_voice_engine_ready(
+    mode: &str,
+    offline_ready: bool,
+    has_api_key: bool,
+    base_url: &str,
+) -> bool {
+    if mode == "local" {
+        offline_ready
+    } else {
+        let lower = base_url.trim().to_ascii_lowercase();
+        has_api_key
+            || (!lower.is_empty()
+                && !lower.contains("api.openai.com")
+                && !lower.contains("api.elevenlabs.io"))
+    }
+}
+
+/// Zero-personal-content voice metadata probe for diagnostics (`B-02`):
+/// - NEVER calls `build_online_hotword_prompt`, NEVER opens `custom_phrase.txt` or `.dict.yaml`.
+/// - Rejects symlinked `voice-secret.json` via `O_NOFOLLOW` BEFORE reading, and derives
+///   `has_api_key`, `mode`, and `engine_ready` from one unified source of truth.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceDiagnosticMetadata {
+    pub enabled: bool,
+    pub mode: &'static str,
+    pub provider: &'static str,
+    pub has_api_key: bool,
+    pub offline_ready: bool,
+    pub engine_ready: bool,
+    pub dev_recording_enabled: bool,
+}
+
+impl VoiceDiagnosticMetadata {
+    pub fn from_state_and_paths(paths: &KBPaths, st: &serde_json::Map<String, Value>) -> Self {
+        let v_obj = st.get("voice").and_then(Value::as_object);
+        let enabled = v_obj
+            .and_then(|o| o.get("enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dev_recording_enabled = v_obj
+            .and_then(|o| o.get("devRecordingEnabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let raw_prov = v_obj
+            .and_then(|o| o.get("provider"))
+            .and_then(Value::as_str)
+            .unwrap_or("openai_compat")
+            .trim();
+        let provider = if raw_prov == "elevenlabs" {
+            "elevenlabs"
         } else {
-            let lower = self.base_url.trim().to_ascii_lowercase();
-            !self.api_key.is_empty()
-                || (!lower.is_empty()
-                    && !lower.contains("api.openai.com")
-                    && !lower.contains("api.elevenlabs.io"))
+            "openai_compat"
+        };
+        let def_base = if provider == "elevenlabs" {
+            "https://api.elevenlabs.io/v1"
+        } else {
+            "https://api.openai.com/v1"
+        };
+        let base_url = v_obj
+            .and_then(|o| o.get("baseUrl"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(def_base);
+        let api_key = read_non_symlink_voice_api_key(paths);
+        let has_api_key = !api_key.is_empty();
+        let offline_ready = is_offline_voice_bundle_ready(paths);
+        let raw_mode = v_obj
+            .and_then(|o| o.get("mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mode = resolve_voice_mode_name(raw_mode, offline_ready, has_api_key);
+        let engine_ready = compute_voice_engine_ready(mode, offline_ready, has_api_key, base_url);
+
+        Self {
+            enabled,
+            mode,
+            provider,
+            has_api_key,
+            offline_ready,
+            engine_ready,
+            dev_recording_enabled,
         }
     }
 }

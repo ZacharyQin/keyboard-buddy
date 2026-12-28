@@ -96,6 +96,7 @@ export function UpdatePanel() {
     version: string;
     localZipDisplayPath: string;
     releaseUrl: string;
+    saveFailed?: boolean;
   } | null>(null);
   const [showPlainReleaseUrl, setShowPlainReleaseUrl] = useState(false);
 
@@ -132,7 +133,7 @@ export function UpdatePanel() {
         canDirectInstall: status?.canDirectInstall === true,
         fallbackReleaseUrl: status?.releaseUrl || DEFAULT_RELEASE_URL,
         installer: getDeckyBackendInstaller(),
-        prepareNative: () => prepareNativeInstall(),
+        prepareNative: (startHandoff = true) => prepareNativeInstall(startHandoff),
         installDirect: () => installUpdate(),
         refreshStatus: () => getUpdateStatus(),
         onError: (src, err) => recordFrontendError(src, err),
@@ -147,6 +148,15 @@ export function UpdatePanel() {
           version: outcome.version,
           localZipDisplayPath: outcome.localZipDisplayPath,
           releaseUrl: outcome.releaseUrl || status?.releaseUrl || DEFAULT_RELEASE_URL,
+          saveFailed: false,
+        });
+      } else if (outcome.kind === "manual_zip_save_failed") {
+        setError(outcome.error);
+        setManualZip({
+          version: outcome.version || status?.latest?.version || "",
+          localZipDisplayPath: "",
+          releaseUrl: outcome.releaseUrl || status?.releaseUrl || DEFAULT_RELEASE_URL,
+          saveFailed: true,
         });
       } else {
         setError(outcome.error);
@@ -207,6 +217,11 @@ export function UpdatePanel() {
           ? t("updaterSourceFmt", { source: status.lastSource })
           : t("updaterNeverChecked")}
       </div>
+      {status?.latestStale && (
+        <div className="kb-muted" style={{ marginBottom: 8 }}>
+          {t("updaterLatestStaleHint")}
+        </div>
+      )}
       {nativeVersion && (
         <div className="kb-muted" style={{ marginBottom: 8 }}>
           {t("updaterNativePromptFmt", { version: nativeVersion })}
@@ -214,16 +229,22 @@ export function UpdatePanel() {
       )}
       {manualZip && (
         <div className="kb-bento-tile" style={{ marginBottom: 8 }}>
-          {manualZip.localZipDisplayPath && (
-            <div className="kb-list-title" style={{ fontFamily: "var(--kb-mono)", wordBreak: "break-all" }}>
-              {t("updaterManualZipReadyFmt", {
-                version: manualZip.version,
-                path: manualZip.localZipDisplayPath,
-              })}
+          {!manualZip.saveFailed && manualZip.localZipDisplayPath ? (
+            <>
+              <div className="kb-list-title" style={{ fontFamily: "var(--kb-mono)", wordBreak: "break-all" }}>
+                {t("updaterManualZipReadyFmt", {
+                  version: manualZip.version,
+                  path: manualZip.localZipDisplayPath,
+                })}
+              </div>
+              <div className="kb-list-desc">{t("updaterManualZipHint")}</div>
+            </>
+          ) : (
+            <div className="kb-list-desc">
+              {t("updaterManualZipSaveFailedHint", { version: manualZip.version || curVer })}
             </div>
           )}
-          <div className="kb-list-desc">{t("updaterManualZipHint")}</div>
-          {(!canNavigateExternalWeb() || showPlainReleaseUrl) && (
+          {(manualZip.saveFailed || !canNavigateExternalWeb() || showPlainReleaseUrl) && (
             <div className="kb-list-desc" style={{ fontFamily: "var(--kb-mono)", wordBreak: "break-all" }}>
               {releaseUrl}
             </div>
@@ -589,76 +610,142 @@ export function DiagnosticsPanel() {
   const [exported, setExported] = useState<DiagnosticExportPayload | null>(null);
   const [share, setShare] = useState<DiagnosticShareState | null>(null);
   const [selectedIp, setSelectedIp] = useState<string | null>(null);
-  const [busy, setBusy] = useState<"export" | "qr" | null>(null);
+  const [busy, setBusy] = useState<"export" | "qr-start" | "qr-stop" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showPlainIssueUrl, setShowPlainIssueUrl] = useState(false);
+  const [localeSyncTick, setLocaleSyncTick] = useState(0);
 
-  const shareActiveRef = useRef(false);
-  const lastLocaleRef = useRef(locale);
-  shareActiveRef.current = Boolean(share?.active);
+  const mountedRef = useRef(true);
+  const shareLifecycleRef = useRef<"stopped" | "starting" | "active" | "stopping">("stopped");
+  const startReqSeqRef = useRef(0);
+  const appliedLocaleRef = useRef<string>(locale);
+  const desiredLocaleRef = useRef<string>(locale);
+  const localeRefreshInFlightRef = useRef(false);
+  const sessionParamsRef = useRef<{ bindLocalOnly: boolean; remainingSeconds: number }>({
+    bindLocalOnly: false,
+    remainingSeconds: 600,
+  });
+
+  desiredLocaleRef.current = locale;
+
+  const isStopping = Boolean(share?.stopping || share?.status === "stopping");
+  const isStarting = busy === "qr-start" || Boolean(share?.starting || share?.status === "starting");
+  const isActive = Boolean(share?.active) && !isStopping;
+
+  if (isStarting) {
+    shareLifecycleRef.current = "starting";
+  } else if (isStopping) {
+    shareLifecycleRef.current = "stopping";
+  } else if (isActive) {
+    shareLifecycleRef.current = "active";
+  } else {
+    shareLifecycleRef.current = "stopped";
+  }
+
+  if (share?.active) {
+    sessionParamsRef.current = {
+      bindLocalOnly: Boolean(share.bindLocalOnly),
+      remainingSeconds: Math.max(30, Number(share.remainingSeconds || share.ttlSeconds || 600)),
+    };
+  }
 
   useEffect(() => {
+    mountedRef.current = true;
     void getDiagnosticShareStatus()
       .then((st) => {
-        if (st.ok) setShare(st);
+        if (!mountedRef.current) return;
+        if (st.ok) {
+          setShare(st);
+          if (st.active && st.locale) {
+            appliedLocaleRef.current = st.locale;
+          }
+        }
       })
       .catch(() => undefined);
     return () => {
-      if (shareActiveRef.current) {
-        shareActiveRef.current = false;
+      mountedRef.current = false;
+      startReqSeqRef.current += 1;
+      if (shareLifecycleRef.current !== "stopped") {
+        shareLifecycleRef.current = "stopped";
         void stopDiagnosticShare().catch(() => undefined);
       }
     };
   }, []);
 
   useEffect(() => {
-    if (!share?.active) return;
+    if (!isActive && !isStopping) return;
+    const pollMs = isStopping ? 800 : 3000;
     const id = window.setInterval(() => {
       void getDiagnosticShareStatus()
         .then((st) => {
-          if (st.ok) setShare(st);
+          if (!mountedRef.current) return;
+          if (st.ok) {
+            setShare(st);
+            if (!st.active && !st.stopping && st.status !== "stopping") {
+              setSelectedIp(null);
+            }
+          } else if (isStopping) {
+            setError(t("diagStopFailedFmt", { error: st.error || st.status || "unreachable" }));
+          }
         })
         .catch(() => undefined);
-    }, 3000);
+    }, pollMs);
     return () => window.clearInterval(id);
-  }, [share?.active]);
+  }, [isActive, isStopping]);
 
   useEffect(() => {
-    const prevLocale = lastLocaleRef.current;
-    lastLocaleRef.current = locale;
-    if (prevLocale === locale || !share?.active || busy !== null) return;
-    let cancelled = false;
+    if (!isActive || busy !== null || localeRefreshInFlightRef.current) return;
+    const targetLocale = desiredLocaleRef.current;
+    if (appliedLocaleRef.current === targetLocale) return;
+
+    localeRefreshInFlightRef.current = true;
+    shareLifecycleRef.current = "starting";
+    const reqSeq = ++startReqSeqRef.current;
+    const keepTtl = Math.max(
+      30,
+      Math.round(share?.remainingSeconds || sessionParamsRef.current.remainingSeconds || share?.ttlSeconds || 600),
+    );
+    const keepBindLocal = Boolean(share?.bindLocalOnly ?? sessionParamsRef.current.bindLocalOnly);
+
     void startDiagnosticShare(
       getRecentFrontendErrors(),
-      locale,
-      share.ttlSeconds || 600,
-      false,
+      targetLocale,
+      keepTtl,
+      keepBindLocal,
       collectFrontendDiagnosticProbe(),
     )
       .then((refreshed) => {
-        if (!cancelled && refreshed.ok) {
+        localeRefreshInFlightRef.current = false;
+        if (!mountedRef.current) {
+          if (refreshed.ok && (refreshed.active || refreshed.starting)) {
+            void stopDiagnosticShare().catch(() => undefined);
+          }
+          return;
+        }
+        if (reqSeq === startReqSeqRef.current && refreshed.ok && !refreshed.cancelled) {
+          appliedLocaleRef.current = targetLocale;
           setShare(refreshed);
         }
+        setLocaleSyncTick((n) => n + 1);
       })
       .catch((err) => {
+        localeRefreshInFlightRef.current = false;
+        if (!mountedRef.current) return;
         recordFrontendError("diag.localeRefresh", err);
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [locale, share?.active, share?.ttlSeconds, busy]);
+  }, [locale, isActive, busy, localeSyncTick, share?.remainingSeconds, share?.ttlSeconds, share?.bindLocalOnly]);
 
   const activeUrl = useMemo(() => resolveActiveShareUrl(share, selectedIp), [share, selectedIp]);
 
   const qrSvg = useMemo(() => {
-    if (!share?.active || !activeUrl) return null;
+    if (!isActive || !activeUrl) return null;
     try {
       const matrix = encodeQrMatrix(activeUrl);
       return qrToSvgPath(matrix, 3);
     } catch {
       return null;
     }
-  }, [share?.active, activeUrl]);
+  }, [isActive, activeUrl]);
 
   const handleExport = async () => {
     if (busy) return;
@@ -666,46 +753,89 @@ export function DiagnosticsPanel() {
     setError(null);
     try {
       const res = await exportDiagnostics(getRecentFrontendErrors(), collectFrontendDiagnosticProbe());
+      if (!mountedRef.current) return;
       setExported(res);
       if (!res.ok && res.error) setError(res.error);
     } catch (err) {
       recordFrontendError("diag.export", err);
-      setError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setBusy(null);
+      if (mountedRef.current) {
+        setBusy(null);
+      }
     }
   };
 
   const handleToggleQr = async () => {
-    if (busy) return;
-    setBusy("qr");
+    if (busy || isStopping) return;
     setError(null);
-    try {
-      if (share?.active) {
+    if (isActive) {
+      setBusy("qr-stop");
+      startReqSeqRef.current += 1;
+      try {
         const stopped = await stopDiagnosticShare();
+        if (!mountedRef.current) return;
         if (!stopped.ok) {
           setError(t("diagStopFailedFmt", { error: stopped.error || stopped.status || "unreachable" }));
         } else {
           setShare(stopped);
-          setSelectedIp(null);
+          if (!stopped.stopping && stopped.status !== "stopping") {
+            shareLifecycleRef.current = "stopped";
+            setSelectedIp(null);
+          } else {
+            shareLifecycleRef.current = "stopping";
+          }
         }
-      } else {
-        const started = await startDiagnosticShare(
-          getRecentFrontendErrors(),
-          getLocale(),
-          600,
-          false,
-          collectFrontendDiagnosticProbe(),
-        );
-        setShare(started);
-        setSelectedIp(started.lanIp || null);
-        if (!started.ok && started.error) setError(started.error);
+      } catch (err) {
+        recordFrontendError("diag.qrStop", err);
+        if (mountedRef.current) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (mountedRef.current) {
+          setBusy(null);
+        }
       }
+      return;
+    }
+
+    setBusy("qr-start");
+    shareLifecycleRef.current = "starting";
+    const reqSeq = ++startReqSeqRef.current;
+    const reqLocale = getLocale();
+    try {
+      const started = await startDiagnosticShare(
+        getRecentFrontendErrors(),
+        reqLocale,
+        600,
+        false,
+        collectFrontendDiagnosticProbe(),
+      );
+      if (!mountedRef.current) {
+        if (started.ok && (started.active || started.starting)) {
+          void stopDiagnosticShare().catch(() => undefined);
+        }
+        return;
+      }
+      if (reqSeq !== startReqSeqRef.current || started.cancelled) {
+        return;
+      }
+      appliedLocaleRef.current = started.locale || reqLocale;
+      setShare(started);
+      setSelectedIp(started.lanIp || null);
+      if (!started.ok && started.error) setError(started.error);
     } catch (err) {
       recordFrontendError("diag.qr", err);
-      setError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && reqSeq === startReqSeqRef.current) {
+        shareLifecycleRef.current = "stopped";
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setBusy(null);
+      if (mountedRef.current) {
+        setBusy(null);
+      }
     }
   };
 
@@ -728,7 +858,7 @@ export function DiagnosticsPanel() {
           {t("diagSavedFmt", { path: share?.displayPath || exported?.displayPath || "" })}
         </div>
       )}
-      {share?.active && qrSvg && (
+      {isActive && qrSvg && (
         <div
           className="kb-bento-tile"
           style={{
@@ -764,8 +894,8 @@ export function DiagnosticsPanel() {
             </div>
             <div className="kb-list-desc" style={{ marginTop: 4 }}>
               {t("diagQrHintFmt", {
-                sec: share.remainingSeconds || 0,
-                email: share.feedbackEmail || "eliasjohnston2732@gmail.com",
+                sec: share?.remainingSeconds || 0,
+                email: share?.feedbackEmail || "eliasjohnston2732@gmail.com",
               })}
             </div>
             {candidates.length > 1 && (
@@ -807,11 +937,17 @@ export function DiagnosticsPanel() {
           {busy === "export" ? t("diagExportingBtn") : t("diagExportBtn")}
         </ActionButton>
         <ActionButton
-          variant={share?.active ? "default" : "primary"}
+          variant={isActive || isStopping ? "default" : "primary"}
           onClick={() => void handleToggleQr()}
-          disabled={busy !== null}
+          disabled={busy !== null || isStopping}
         >
-          {share?.active ? t("diagQrStopBtn") : t("diagQrStartBtn")}
+          {isStopping
+            ? t("diagQrStoppingBtn")
+            : isStarting
+              ? t("diagQrStartingBtn")
+              : isActive
+                ? t("diagQrStopBtn")
+                : t("diagQrStartBtn")}
         </ActionButton>
       </FocusGrid>
     </Card>

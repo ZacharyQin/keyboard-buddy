@@ -14,6 +14,7 @@ from .custom_phrase import HEADER as CUSTOM_PHRASE_HEADER
 from .paths import (
     KBPaths,
     atomic_write_json,
+    compute_install_space_needed,
     create_ssl_context,
     ensure_disk_space,
     ensure_owned_by_target_user,
@@ -125,12 +126,20 @@ def download_repo(
     except ValueError:
         mirror_prefix = ""
 
-    peak_repo_bytes = (
-        (estimated_size * 2 + 16 * 1024 * 1024)
-        if meta['kind'] == 'dict-addon'
-        else (estimated_size * 3 + 32 * 1024 * 1024)
+    local_arch_ready = bool(local_archive and local_archive.is_file())
+    repo_margin = (16 * 1024 * 1024) if meta["kind"] == "dict-addon" else (32 * 1024 * 1024)
+    repo_unpacked_est = int(meta.get("unpackedSize") or 0) or (
+        max(estimated_size, 4 * 1024 * 1024)
+        if meta["kind"] == "dict-addon"
+        else max(estimated_size * 2, 16 * 1024 * 1024)
     )
-    ensure_disk_space(paths.repos_dir, peak_repo_bytes, label=f'repository {repo_id}')
+    peak_repo_bytes = compute_install_space_needed(
+        local_archive.stat().st_size if local_arch_ready and local_archive is not None else estimated_size,
+        repo_unpacked_est,
+        archive_already_on_disk=local_arch_ready,
+        margin_bytes=repo_margin,
+    )
+    ensure_disk_space(paths.repos_dir, peak_repo_bytes, label=f"repository {repo_id}")
     paths.repos_dir.mkdir(parents=True, exist_ok=True)
     target_dir = paths.repos_dir / repo_id
     stage_dir = Path(tempfile.mkdtemp(prefix=f".repo-{repo_id}-", dir=str(paths.repos_dir)))
@@ -250,6 +259,17 @@ def download_repo(
                     if not downloaded_addon:
                         raise RuntimeError(f"无法下载扩展词库 {slug}: {api_err}")
 
+                actual_raw_sz = raw_tmp.stat().st_size if raw_tmp.is_file() else 0
+                ensure_disk_space(
+                    paths.repos_dir,
+                    compute_install_space_needed(
+                        actual_raw_sz,
+                        max(repo_unpacked_est, actual_raw_sz),
+                        archive_already_on_disk=True,
+                        margin_bytes=repo_margin,
+                    ),
+                    label=f"repository {repo_id}",
+                )
                 parsed_ver, _kept = normalize_addon_dict_yaml(raw_tmp, final_yaml, final_stem)
                 raw_tmp.unlink(missing_ok=True)
                 if version_ref == "latest" and parsed_ver and parsed_ver != "1.0":
@@ -311,6 +331,17 @@ def download_repo(
                 if not downloaded:
                     raise RuntimeError(f"无法下载词库方案 {slug}: {last_exc}")
 
+            actual_tar_sz = tmp_tar.stat().st_size if tmp_tar.is_file() else 0
+            ensure_disk_space(
+                paths.repos_dir,
+                compute_install_space_needed(
+                    actual_tar_sz,
+                    max(repo_unpacked_est, actual_tar_sz * 2),
+                    archive_already_on_disk=True,
+                    margin_bytes=repo_margin,
+                ),
+                label=f"repository {repo_id}",
+            )
             extract_root = stage_dir / "extracted"
             extract_root.mkdir()
             extract_tar_any(tmp_tar, extract_root)

@@ -222,15 +222,18 @@ def reconcile_ibus_deployment(
         return remove_dropin(paths, restart_service=True)
     return {
         "daemonReloaded": True,
+        "restartRequested": False,
         "serviceRestarted": False,
+        "serviceActive": False,
         "dropinInstalled": False,
         "error": "",
     }
 
 
 def reload_and_maybe_restart(paths: KBPaths, restart_service: bool = True) -> dict[str, Any]:
+    dropin_installed = paths.systemd_dropin_file.is_file()
     prev_engine = ""
-    if restart_service and paths.systemd_dropin_file.is_file():
+    if restart_service and dropin_installed:
         cur = run_as_target_user(["ibus", "engine"], paths.user, timeout=2.5)
         if cur.returncode == 0:
             cand = cur.stdout.strip()
@@ -238,8 +241,13 @@ def reload_and_maybe_restart(paths: KBPaths, restart_service: bool = True) -> di
                 prev_engine = cand
 
     dr = run_as_target_user(["systemctl", "--user", "daemon-reload"], paths.user, timeout=15.0)
+    daemon_reloaded = dr.returncode == 0
+    errors: list[str] = []
+    if not daemon_reloaded:
+        dr_msg = (dr.stderr or dr.stdout or f"exit {dr.returncode}").strip()
+        errors.append(f"systemctl --user daemon-reload failed: {dr_msg}")
+
     restarted = False
-    err = ""
     if restart_service:
         rs = run_as_target_user(
             ["systemctl", "--user", "restart", IBUS_UNIT],
@@ -247,15 +255,27 @@ def reload_and_maybe_restart(paths: KBPaths, restart_service: bool = True) -> di
             timeout=20.0,
         )
         restarted = rs.returncode == 0
-        if rs.returncode != 0:
-            err = (rs.stderr or rs.stdout).strip()
+        if not restarted:
+            rs_msg = (rs.stderr or rs.stdout or f"exit {rs.returncode}").strip()
+            errors.append(f"systemctl --user restart {IBUS_UNIT} failed: {rs_msg}")
         elif prev_engine:
             run_as_target_user(["ibus", "engine", prev_engine], paths.user, timeout=3.0)
+
+    service_active = False
+    if dropin_installed:
+        act = run_as_target_user(["systemctl", "--user", "is-active", IBUS_UNIT], paths.user, timeout=5.0)
+        service_active = act.returncode == 0 and act.stdout.strip() == "active"
+        if not service_active and not errors:
+            st_txt = (act.stdout or act.stderr or "inactive").strip()
+            errors.append(f"{IBUS_UNIT} is not active ({st_txt})")
+
     return {
-        "daemonReloaded": dr.returncode == 0,
+        "daemonReloaded": daemon_reloaded,
+        "restartRequested": bool(restart_service),
         "serviceRestarted": restarted,
-        "dropinInstalled": paths.systemd_dropin_file.is_file(),
-        "error": err,
+        "serviceActive": service_active,
+        "dropinInstalled": dropin_installed,
+        "error": "; ".join(errors),
     }
 
 
@@ -268,23 +288,33 @@ def query_ibus_status(paths: KBPaths) -> dict[str, Any]:
     )
     return {
         "dropinInstalled": dropin,
-        "serviceActive": res.stdout.strip() == "active",
+        "serviceActive": res.returncode == 0 and res.stdout.strip() == "active",
         "launcherReady": paths.ibus_core_binary.is_file() or paths.ibus_launcher.is_file(),
     }
 
 
 async def async_reload_and_maybe_restart(paths: KBPaths, restart_service: bool = True) -> dict[str, Any]:
+    dropin_installed = paths.systemd_dropin_file.is_file()
     prev_engine = ""
-    if restart_service and paths.systemd_dropin_file.is_file():
+    if restart_service and dropin_installed:
         rc_cur, out_cur, _ = await async_run_as_target_user(["ibus", "engine"], paths.user, timeout=2.5)
         if rc_cur == 0:
             cand = out_cur.strip()
             if cand in desired_ibus_engines(paths):
                 prev_engine = cand
 
-    rc_dr, _, _ = await async_run_as_target_user(["systemctl", "--user", "daemon-reload"], paths.user, timeout=15.0)
+    rc_dr, out_dr, err_dr = await async_run_as_target_user(
+        ["systemctl", "--user", "daemon-reload"],
+        paths.user,
+        timeout=15.0,
+    )
+    daemon_reloaded = rc_dr == 0
+    errors: list[str] = []
+    if not daemon_reloaded:
+        dr_msg = (err_dr or out_dr or f"exit {rc_dr}").strip()
+        errors.append(f"systemctl --user daemon-reload failed: {dr_msg}")
+
     restarted = False
-    err = ""
     if restart_service:
         rc_rs, out_rs, err_rs = await async_run_as_target_user(
             ["systemctl", "--user", "restart", IBUS_UNIT],
@@ -292,15 +322,31 @@ async def async_reload_and_maybe_restart(paths: KBPaths, restart_service: bool =
             timeout=20.0,
         )
         restarted = rc_rs == 0
-        if rc_rs != 0:
-            err = (err_rs or out_rs).strip()
+        if not restarted:
+            rs_msg = (err_rs or out_rs or f"exit {rc_rs}").strip()
+            errors.append(f"systemctl --user restart {IBUS_UNIT} failed: {rs_msg}")
         elif prev_engine:
             await async_run_as_target_user(["ibus", "engine", prev_engine], paths.user, timeout=3.0)
+
+    service_active = False
+    if dropin_installed:
+        rc_act, out_act, err_act = await async_run_as_target_user(
+            ["systemctl", "--user", "is-active", IBUS_UNIT],
+            paths.user,
+            timeout=5.0,
+        )
+        service_active = rc_act == 0 and out_act.strip() == "active"
+        if not service_active and not errors:
+            st_txt = (out_act or err_act or "inactive").strip()
+            errors.append(f"{IBUS_UNIT} is not active ({st_txt})")
+
     return {
-        "daemonReloaded": rc_dr == 0,
+        "daemonReloaded": daemon_reloaded,
+        "restartRequested": bool(restart_service),
         "serviceRestarted": restarted,
-        "dropinInstalled": paths.systemd_dropin_file.is_file(),
-        "error": err,
+        "serviceActive": service_active,
+        "dropinInstalled": dropin_installed,
+        "error": "; ".join(errors),
     }
 
 
@@ -328,9 +374,15 @@ async def async_reconcile_ibus_deployment(
                     pass
         should_restart = force_restart or assets_changed or dropin_changed or (not dropin_present)
         if not should_restart:
+            st = await async_query_ibus_status(paths)
+            svc_active = bool(st.get("serviceActive", False))
+            if not svc_active:
+                return await async_reload_and_maybe_restart(paths, restart_service=True)
             return {
                 "daemonReloaded": True,
+                "restartRequested": False,
                 "serviceRestarted": False,
+                "serviceActive": True,
                 "dropinInstalled": True,
                 "error": "",
             }
@@ -349,7 +401,9 @@ async def async_reconcile_ibus_deployment(
 
     return {
         "daemonReloaded": True,
+        "restartRequested": False,
         "serviceRestarted": False,
+        "serviceActive": False,
         "dropinInstalled": False,
         "error": "",
     }

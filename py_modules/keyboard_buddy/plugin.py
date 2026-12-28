@@ -34,7 +34,9 @@ class Plugin:
             self._host.plugin_dir = Path(decky.DECKY_PLUGIN_DIR)
         except Exception:
             pass
-        await self._host.reconcile_ibus(self._host.paths(), force_restart=False)
+        rec = await self._host.reconcile_ibus(self._host.paths(), force_restart=False)
+        if not rec.get("ok", True) and rec.get("error"):
+            self._host.set_task("error", "ibus", str(rec["error"]), 0)
 
     async def _unload(self) -> None:
         await self._host.unload()
@@ -225,7 +227,7 @@ class Plugin:
     # --- Domain 7: OTA Self-Updater, Privacy Diagnostics & Storage Maintenance ---
     async def get_update_status(self) -> dict[str, Any]: return await rpc_maintenance.get_update_status(self._host)
     async def check_for_updates(self, force: bool = True) -> dict[str, Any]: return await rpc_maintenance.check_for_updates(self._host, force)
-    async def prepare_native_install(self) -> dict[str, Any]: return await rpc_maintenance.prepare_native_install(self._host)
+    async def prepare_native_install(self, start_handoff: bool = True) -> dict[str, Any]: return await rpc_maintenance.prepare_native_install(self._host, start_handoff)
     async def install_update(self) -> dict[str, Any]: return await rpc_maintenance.install_update(self._host)
     async def restart_plugin_loader(self) -> dict[str, Any]: return await rpc_maintenance.restart_plugin_loader(self._host)
     async def export_diagnostics(self, frontend_errors: list[dict[str, Any]] | None = None, frontend_probe: dict[str, Any] | None = None) -> dict[str, Any]: return await rpc_maintenance.export_diagnostics(self._host, frontend_errors, frontend_probe)

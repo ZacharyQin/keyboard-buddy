@@ -2,7 +2,7 @@
 //! Ed25519 + SHA-256 verification, non-root `canDirectInstall` & same-`st_dev` probing,
 //! `statvfs` disk-space gating, and loopback native Decky installer handoff.
 use crate::ed25519::{decode_signature_64, verify};
-use crate::paths::{KBPaths, VERSION, atomic_write_bytes, load_state, save_user_download_anchored};
+use crate::paths::{KBPaths, VERSION, atomic_write_bytes, load_state, format_user_display_path, save_user_download_anchored};
 use crate::storage::ensure_disk_space_for_path;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -623,6 +623,10 @@ pub fn get_updater_status_for_plugin(paths: &KBPaths, plugin_dir: Option<&Path>)
         false
     };
     let latest_val = disk.get("latest").cloned().unwrap_or(Value::Null);
+    let latest_stale = disk
+        .get("latestStale")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let latest_ver = latest_val
         .get("version")
         .and_then(Value::as_str)
@@ -632,7 +636,7 @@ pub fn get_updater_status_for_plugin(paths: &KBPaths, plugin_dir: Option<&Path>)
     } else {
         CURRENT_VERSION
     };
-    let update_available = if !latest_ver.is_empty() {
+    let update_available = if !latest_stale && !latest_ver.is_empty() {
         is_newer_version(eff_current, latest_ver).unwrap_or(false)
     } else {
         false
@@ -648,6 +652,7 @@ pub fn get_updater_status_for_plugin(paths: &KBPaths, plugin_dir: Option<&Path>)
         "ok": true,
         "currentVersion": CURRENT_VERSION,
         "updateAvailable": update_available,
+        "latestStale": latest_stale,
         "restartRequired": restart_required,
         "canDirectInstall": cap.can_direct_install,
         "directInstallReason": cap.reason,
@@ -756,6 +761,7 @@ fn fetch_live_verified_manifest(
         disk.insert("highestSeenVersion".into(), json!(new_floor));
         disk.insert("lastSource".into(), json!(src_name.clone()));
         disk.insert("lastError".into(), Value::Null);
+        disk.insert("latestStale".into(), json!(false));
         disk.insert("latest".into(), manifest.to_json());
         write_updater_disk_state(paths, &disk);
         Ok((src_name, manifest, attempts))
@@ -769,6 +775,9 @@ fn fetch_live_verified_manifest(
             )
         };
         disk.insert("lastError".into(), json!(msg.clone()));
+        if disk.get("latest").is_some_and(|v| !v.is_null()) {
+            disk.insert("latestStale".into(), json!(true));
+        }
         write_updater_disk_state(paths, &disk);
         Err((msg, attempts))
     }
@@ -903,12 +912,22 @@ pub fn stage_verified_update_zip_with(
         return Err(format!("Current version v{CURRENT_VERSION} is already up to date"));
     }
 
-    // Peak coexistence: compressed ZIP + extracted tree (~2.5x) + 16 MiB safety margin
-    let peak_bytes = manifest
+    // Unified peak space budget (H-06): before download, need `archive + unpacked_est (3x) + 16 MiB`
+    let unpacked_est = manifest.size.saturating_mul(3);
+    let peak_pre_download = manifest
         .size
-        .saturating_mul(4)
+        .saturating_add(unpacked_est)
         .saturating_add(16 * 1024 * 1024);
-    ensure_disk_space_for_path(&paths.cache_dir(), peak_bytes, "plugin update package")?;
+    ensure_disk_space_for_path(&paths.cache_dir(), peak_pre_download, "plugin update package")?;
+
+    let persist_attempts = |attempts_snapshot: &[Value], last_err: Option<&str>| {
+        let mut disk = read_updater_disk_state(paths);
+        disk.insert("lastAttempts".into(), Value::Array(attempts_snapshot.to_vec()));
+        if let Some(err_txt) = last_err {
+            disk.insert("lastError".into(), json!(err_txt));
+        }
+        write_updater_disk_state(paths, &disk);
+    };
 
     let mirror = active_mirror_prefix(paths);
     let mut matched: Option<(String, Vec<u8>)> = None;
@@ -938,50 +957,67 @@ pub fn stage_verified_update_zip_with(
             }
         }
     }
-    let (source_name, zip_bytes) = matched.ok_or_else(|| {
-        format!(
+    let Some((source_name, zip_bytes)) = matched else {
+        let err_msg = format!(
             "Failed to download SHA-256 verified update ZIP ({})",
             dl_errors.into_iter().take(2).collect::<Vec<_>>().join("; ")
-        )
-    })?;
+        );
+        persist_attempts(&attempts, Some(&err_msg));
+        return Err(err_msg);
+    };
 
-    fs::create_dir_all(paths.cache_dir()).map_err(|e| e.to_string())?;
+    fs::create_dir_all(paths.cache_dir()).map_err(|e| {
+        let msg = e.to_string();
+        persist_attempts(&attempts, Some(&msg));
+        msg
+    })?;
     let op_id = random_hex_128();
     let stage_dir = paths.cache_dir().join(format!(".updater-stage-{op_id}"));
     let staged_zip = paths.cache_dir().join(format!(".updater-verified-{}.zip", manifest.version));
-    atomic_write_bytes(&staged_zip, &zip_bytes, 0o600).map_err(|e| e.to_string())?;
+    atomic_write_bytes(&staged_zip, &zip_bytes, 0o600).map_err(|e| {
+        let msg = e.to_string();
+        persist_attempts(&attempts, Some(&msg));
+        msg
+    })?;
+
+    // Archive is now written to disk; extraction needs only `unpacked_est + 16 MiB` remaining space
+    if let Err(space_err) = ensure_disk_space_for_path(
+        &paths.cache_dir(),
+        unpacked_est.saturating_add(16 * 1024 * 1024),
+        "plugin update extraction",
+    ) {
+        let _ = fs::remove_file(&staged_zip);
+        persist_attempts(&attempts, Some(&space_err));
+        return Err(space_err);
+    }
 
     let verify_res = extract_and_smoke_test_zip(&staged_zip, &stage_dir, &manifest.version);
     let _ = fs::remove_dir_all(&stage_dir);
     if let Err(err) = verify_res {
         let _ = fs::remove_file(&staged_zip);
+        persist_attempts(&attempts, Some(&err));
         return Err(err);
     }
 
-    // Export an anchored copy to ~/Downloads/keyboard-buddy-<ver>.zip so non-root Decky ZIP install is immediately ready
-    let local_zip_display = save_user_download_anchored(
+    // H-05: Explicitly track whether user-facing local ZIP copy succeeded (`zipSaved`) or failed
+    // (`localZipSaveError`), NEVER reporting an empty path as a saved manual ZIP!
+    let (zip_saved, local_zip_display, local_zip_save_error) = match save_user_download_anchored(
         paths,
         "updates",
         &manifest.asset_name,
         &zip_bytes,
         0o600,
-    )
-    .ok()
-    .map(|out_path| {
-        if out_path.starts_with(&paths.home) {
-            format!("~/{}", out_path.strip_prefix(&paths.home).unwrap().to_string_lossy())
-        } else {
-            out_path.file_name().unwrap_or_default().to_string_lossy().into_owned()
-        }
-    })
-    .unwrap_or_default();
+    ) {
+        Ok(out_path) => (true, format_user_display_path(paths, &out_path), String::new()),
+        Err(e) => (false, String::new(), e.to_string()),
+    };
 
-    let mut disk = read_updater_disk_state(paths);
-    disk.insert("lastAttempts".into(), Value::Array(attempts.clone()));
-    write_updater_disk_state(paths, &disk);
+    persist_attempts(&attempts, None);
 
     Ok(json!({
         "ok": true,
+        "zipVerified": true,
+        "zipSaved": zip_saved,
         "name": "Keyboard Buddy",
         "version": manifest.version,
         "assetName": manifest.asset_name,
@@ -992,6 +1028,7 @@ pub fn stage_verified_update_zip_with(
         "attempts": attempts,
         "zipPath": staged_zip.to_string_lossy(),
         "localZipDisplayPath": local_zip_display,
+        "localZipSaveError": local_zip_save_error,
         "releaseUrl": format!("https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v{}", manifest.version),
     }))
 }
@@ -1239,35 +1276,65 @@ mod tests {
             fs::set_permissions(&ro_plugins, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        // 3) H05 / D7: Seed historical `latest` in updater-state.json, then fail live update check.
-        // `stage_verified_update_zip_with` MUST reject instead of reusing stale `latest`!
+        // 3) T-02 / H05 / D7 / M-04: Seed historical `latest` with a 100% matching SHA-256 & size,
+        // then fail the live manifest check while recording every requested URL via SpyFetcher.
+        struct SpyFetcher {
+            map: HashMap<String, Vec<u8>>,
+            requested: std::sync::Mutex<Vec<String>>,
+        }
+        impl HttpFetcher for SpyFetcher {
+            fn get(&self, url: &str, _timeout: Duration, _max_bytes: usize) -> Result<Vec<u8>, String> {
+                self.requested.lock().unwrap().push(url.to_string());
+                self.map.get(url).cloned().ok_or_else(|| format!("404 {url}"))
+            }
+        }
+
+        let valid_stale_zip = b"PK\x03\x04matching-payload-if-stale-manifest-were-reused".to_vec();
+        let valid_stale_sha = sha256_hex(&valid_stale_zip);
+        let stale_asset_url = "https://update.192168233.xyz/keyboard-buddy/keyboard-buddy-0.2.0.zip";
         let mut stale_disk = Map::new();
         stale_disk.insert("highestSeenVersion".into(), json!("0.2.0"));
+        stale_disk.insert("latestStale".into(), json!(false));
         stale_disk.insert(
             "latest".into(),
             json!({
                 "version": "0.2.0",
                 "publishedAt": "2026-12-01T00:00:00Z",
                 "assetName": "keyboard-buddy-0.2.0.zip",
-                "sha256": "a".repeat(64),
-                "size": 128,
-                "mirrors": ["https://update.192168233.xyz/keyboard-buddy/keyboard-buddy-0.2.0.zip"],
+                "sha256": valid_stale_sha,
+                "size": valid_stale_zip.len(),
+                "mirrors": [stale_asset_url],
                 "notes": {"en": "stale", "zh-cn": "stale"},
             }),
         );
         write_updater_disk_state(&paths, &stale_disk);
 
-        // Even if the asset URL IS reachable in MockFetcher, manifest check fails -> MUST fail!
         let mut broken_manifest_map = HashMap::new();
-        broken_manifest_map.insert(
-            "https://update.192168233.xyz/keyboard-buddy/keyboard-buddy-0.2.0.zip".into(),
-            vec![0u8; 128],
-        );
-        let broken_fetcher = MockFetcher { map: broken_manifest_map };
-        let stage_err = stage_verified_update_zip_with(&paths, &broken_fetcher, &RELEASE_PUBLIC_KEY);
+        broken_manifest_map.insert(stale_asset_url.into(), valid_stale_zip);
+        let spy = SpyFetcher {
+            map: broken_manifest_map,
+            requested: std::sync::Mutex::new(Vec::new()),
+        };
+        let stage_err = stage_verified_update_zip_with(&paths, &spy, &RELEASE_PUBLIC_KEY).unwrap_err();
         assert!(
-            stage_err.is_err(),
-            "stage_verified_update_zip_with must NEVER reuse stale latest when live manifest check fails"
+            stage_err.contains("未能从更新源获取签名清单"),
+            "Failure must originate from manifest stage, got: {stage_err}"
+        );
+        let reqs = spy.requested.lock().unwrap().clone();
+        let zip_reqs: Vec<&String> = reqs.iter().filter(|u| u.ends_with(".zip")).collect();
+        assert_eq!(
+            zip_reqs.len(),
+            0,
+            "Asset ZIP URLs must NEVER be requested when live manifest verification fails: {reqs:?}"
+        );
+
+        // M-04: Failed manifest check marks historical `latest` as `latestStale = true` and suppresses `updateAvailable`
+        let st_after_fail = get_updater_status_for_plugin(&paths, Some(&plugin_dir));
+        assert_eq!(st_after_fail["latestStale"].as_bool(), Some(true));
+        assert_eq!(st_after_fail["updateAvailable"].as_bool(), Some(false));
+        assert!(
+            st_after_fail["lastAttempts"].as_array().is_some_and(|a| !a.is_empty()),
+            "Failed manifest attempts must be persisted in updater-state.json"
         );
 
         let _ = fs::remove_dir_all(&tmp);

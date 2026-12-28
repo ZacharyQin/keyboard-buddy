@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,10 +50,16 @@ pub fn current_binary_identity() -> (u64, &'static str) {
                 let crc = compute_crc32_ieee(&bytes);
                 (size, format!("{size}:{crc:08x}"))
             }
-            Err(_) => (0, format!("0:{VERSION}")),
+            Err(_) => (0, String::new()),
         }
     });
     (*sz, fp.as_str())
+}
+
+/// Pre-computes and caches the binary size + IEEE CRC32 build fingerprint once during startup
+/// so `ping` and `capture_live_snapshot` on the single-threaded event loop perform 0 disk I/O.
+pub fn prewarm_binary_identity() {
+    let _ = current_binary_identity();
 }
 
 #[derive(Clone, Debug)]
@@ -294,23 +300,20 @@ pub fn write_bytes_anchored_in_dir(
 /// Anchored write into user's `~/Downloads` (with `0o600` mode, never following symlinks,
 /// and never creating a root-owned `~/Downloads` when `euid == 0`), falling back to
 /// `<data_dir>/<fallback_subdir>` when `~/Downloads` is absent or unwritable.
-pub fn save_user_download_anchored(
+pub fn save_user_download_anchored_with_euid(
     paths: &KBPaths,
     fallback_subdir: &str,
     filename: &str,
     bytes: &[u8],
     mode: u32,
+    euid: u32,
 ) -> std::io::Result<PathBuf> {
-    let euid = unsafe { libc::geteuid() };
     let downloads = paths.home.join("Downloads");
 
-    // When running as non-root user, if `home` exists as a real non-symlink directory and
-    // `Downloads` does not exist yet, create `Downloads` safely via `mkdirat` anchored to `home`.
-    // When `euid == 0` (root), NEVER create `~/Downloads` itself.
-    if euid != 0 && !downloads.exists() {
-        if !paths.home.exists() {
-            let _ = fs::create_dir_all(&paths.home);
-        }
+    // When running as non-root user (`euid != 0`), if `home` already exists as a real non-symlink
+    // directory and `Downloads` does not exist yet, create `Downloads` safely via `mkdirat`
+    // anchored to `home`. When `euid == 0` (root), NEVER create `~/Downloads` itself.
+    if euid != 0 && fs::symlink_metadata(&downloads).is_err() {
         if let Ok(c_home) = CString::new(paths.home.as_os_str().as_bytes()) {
             let hfd = unsafe {
                 libc::open(
@@ -335,7 +338,6 @@ pub fn save_user_download_anchored(
         return Ok(saved);
     }
 
-    let fallback = paths.data_dir.join(fallback_subdir);
     if fs::symlink_metadata(&paths.data_dir)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
@@ -345,10 +347,54 @@ pub fn save_user_download_anchored(
             "Refusing to write through symlinked data_dir",
         ));
     }
-    fs::create_dir_all(&fallback)?;
+    fs::create_dir_all(&paths.data_dir)?;
+    let c_data = CString::new(paths.data_dir.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "data_dir contains NUL")
+    })?;
+    let dfd = unsafe {
+        libc::open(
+            c_data.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dfd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if let Ok(c_sub) = CString::new(fallback_subdir) {
+        unsafe {
+            let _ = libc::mkdirat(dfd, c_sub.as_ptr(), 0o700);
+        }
+    }
+    unsafe {
+        libc::close(dfd);
+    }
+    let fallback = paths.data_dir.join(fallback_subdir);
     write_bytes_anchored_in_dir(&fallback, filename, bytes, mode)
 }
 
+pub fn save_user_download_anchored(
+    paths: &KBPaths,
+    fallback_subdir: &str,
+    filename: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> std::io::Result<PathBuf> {
+    let euid = unsafe { libc::geteuid() };
+    save_user_download_anchored_with_euid(paths, fallback_subdir, filename, bytes, mode, euid)
+}
+
+pub fn format_user_display_path(paths: &KBPaths, out_path: &Path) -> String {
+    if let Ok(rel) = out_path.strip_prefix(&paths.home) {
+        format!("~/{}", rel.to_string_lossy())
+    } else if let Ok(rel) = out_path.strip_prefix(&paths.data_dir) {
+        format!("<data>/{}", rel.to_string_lossy())
+    } else {
+        out_path.to_string_lossy().into_owned()
+    }
+}
+
+/// Anchored atomic file write: strictly enforces `O_NOFOLLOW` on both the parent directory
+/// and the temporary file, propagating the real OS error without degrading to plain path I/O.
 pub fn atomic_write_bytes(path: &Path, payload: &[u8], mode: u32) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "Target path has no parent")
@@ -357,33 +403,17 @@ pub fn atomic_write_bytes(path: &Path, payload: &[u8], mode: u32) -> std::io::Re
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid file name"))?;
+    if fs::symlink_metadata(parent)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to write into symlinked parent directory",
+        ));
+    }
     fs::create_dir_all(parent)?;
-    if write_bytes_anchored_in_dir(parent, fname, payload, mode).is_ok() {
-        return Ok(());
-    }
-    // Fallback only if parent itself is an intentional OS symlink (e.g. /var -> /private/var)
-    let pid = unsafe { libc::getpid() };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let tmp = path.with_file_name(format!(".{fname}.{pid}.{nanos}.tmp"));
-    let res = (|| -> std::io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)?;
-        f.set_permissions(fs::Permissions::from_mode(mode))?;
-        f.write_all(payload)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
+    write_bytes_anchored_in_dir(parent, fname, payload, mode).map(|_| ())
 }
 
 pub fn check_modes(paths: &KBPaths) -> (bool, bool) {

@@ -47,6 +47,7 @@ import {
   type ShuangpinStampOptions,
   shouldUseCompactModifierIcons,
   stampKeyButton,
+  inspectOskDomRows,
   stampKeyboardStructure,
   toggleAttr,
   unregisterTrackpadSub,
@@ -323,14 +324,15 @@ export class OskAppearanceController {
         const kbRoot = entry.doc.querySelector<HTMLElement>('[id="virtual keyboard"]');
         if (kbRoot) {
           oskDomPresent = true;
-          const rows = kbRoot.querySelectorAll('.VirtualKeyboardRow:not([data-kb-ext-row="1"])');
-          if (rows.length > oskRowCount) {
-            oskRowCount = rows.length;
+          const panel =
+            kbRoot.querySelector<HTMLElement>('[data-kb-osk-panel="1"]') ||
+            this.findPanel(kbRoot) ||
+            kbRoot;
+          const rowInfo = inspectOskDomRows(panel);
+          if (rowInfo.rowCount > oskRowCount) {
+            oskRowCount = rowInfo.rowCount;
           }
-          if (
-            rows.length >= 3 ||
-            Boolean(kbRoot.querySelector('[data-key="a"], [data-key="q"]'))
-          ) {
+          if (rowInfo.standardRowsFound) {
             oskStandardRowsFound = true;
           }
           if (!passiveFocusContract.tested) {
@@ -360,7 +362,7 @@ export class OskAppearanceController {
       trackpadPipelineContract,
       safetyFuse: {
         tripped: this.safetyFuse.isTripped(),
-        reason: this.safetyFuse.reason().slice(0, 120),
+        reason: Array.from(this.safetyFuse.reason()).slice(0, 120).join(""),
       },
     };
   }

@@ -1,15 +1,124 @@
-//! Categorized disk usage inspection, `statvfs` free-space gating, and truthful cache/trace cleanup.
+//! Categorized disk usage inspection, `statvfs` free-space gating, and FD-anchored cache/trace cleanup.
 use crate::paths::KBPaths;
 use serde_json::{Value, json};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::RawFd;
 use std::path::Path;
+
+const MAX_DIR_WALK_DEPTH: usize = 16;
 
 fn is_active_swipe_cache_name(name: &str) -> bool {
     (name.starts_with("pinyin-ptrie-") && name.ends_with(".bin"))
         || (name.starts_with("rime-embedded-en-") && name.ends_with(".json"))
         || (name.starts_with("pinyin-swipe-skeletons-") && name.ends_with(".json"))
+}
+
+struct OwnedDirFd(RawFd);
+
+impl Drop for OwnedDirFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+fn open_dir_nofollow(path: &Path) -> Option<OwnedDirFd> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 { Some(OwnedDirFd(fd)) } else { None }
+}
+
+fn open_subdir_at_nofollow(parent_fd: RawFd, name: &CStr) -> Option<OwnedDirFd> {
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 { Some(OwnedDirFd(fd)) } else { None }
+}
+
+fn list_dir_entries_fd(dir_fd: RawFd) -> Vec<(CString, String)> {
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Vec::new();
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let bytes = c_name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        if let Ok(owned_c) = CString::new(bytes) {
+            let lossy = String::from_utf8_lossy(bytes).into_owned();
+            out.push((owned_c, lossy));
+        }
+    }
+    unsafe {
+        libc::closedir(dirp);
+    }
+    out
+}
+
+fn walk_size_and_files_fd(dir_fd: RawFd, depth: usize) -> (u64, u64) {
+    if depth > MAX_DIR_WALK_DEPTH {
+        return (0, 0);
+    }
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    for (c_name, _name) in list_dir_entries_fd(dir_fd) {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd,
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            continue;
+        }
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFREG {
+            bytes = bytes.saturating_add(st.st_size.max(0) as u64);
+            files = files.saturating_add(1);
+        } else if ftype == libc::S_IFDIR
+            && let Some(sub) = open_subdir_at_nofollow(dir_fd, &c_name)
+        {
+            let (b, f) = walk_size_and_files_fd(sub.0, depth + 1);
+            bytes = bytes.saturating_add(b);
+            files = files.saturating_add(f);
+        }
+    }
+    (bytes, files)
 }
 
 fn walk_size_and_files(path: &Path) -> (u64, u64) {
@@ -22,33 +131,51 @@ fn walk_size_and_files(path: &Path) -> (u64, u64) {
     if meta.file_type().is_file() {
         return (meta.len(), 1);
     }
-    if !meta.file_type().is_dir() {
+    let Some(dir_fd) = open_dir_nofollow(path) else {
         return (0, 0);
-    }
-    let mut bytes = 0u64;
-    let mut files = 0u64;
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let (b, f) = walk_size_and_files(&entry.path());
-            bytes = bytes.saturating_add(b);
-            files = files.saturating_add(f);
-        }
-    }
-    (bytes, files)
+    };
+    walk_size_and_files_fd(dir_fd.0, 0)
 }
 
-fn inspect_cache_split(cache_dir: &Path) -> ((u64, u64), (u64, u64)) {
-    let Ok(entries) = fs::read_dir(cache_dir) else {
+fn inspect_cache_split(paths: &KBPaths) -> ((u64, u64), (u64, u64)) {
+    let Some(data_fd) = open_dir_nofollow(&paths.data_dir) else {
         return ((0, 0), (0, 0));
     };
+    let Ok(c_cache) = CString::new("cache") else {
+        return ((0, 0), (0, 0));
+    };
+    let Some(cache_fd) = open_subdir_at_nofollow(data_fd.0, &c_cache) else {
+        return ((0, 0), (0, 0));
+    };
+
     let mut swipe_bytes = 0u64;
     let mut swipe_files = 0u64;
     let mut dl_bytes = 0u64;
     let mut dl_files = 0u64;
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        let name = fname.to_string_lossy();
-        let (b, f) = walk_size_and_files(&entry.path());
+
+    for (c_name, name) in list_dir_entries_fd(cache_fd.0) {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                cache_fd.0,
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            continue;
+        }
+        let ftype = st.st_mode & libc::S_IFMT;
+        let (b, f) = if ftype == libc::S_IFREG {
+            (st.st_size.max(0) as u64, 1u64)
+        } else if ftype == libc::S_IFDIR {
+            open_subdir_at_nofollow(cache_fd.0, &c_name)
+                .map(|sub| walk_size_and_files_fd(sub.0, 1))
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
         if is_active_swipe_cache_name(&name) {
             swipe_bytes = swipe_bytes.saturating_add(b);
             swipe_files = swipe_files.saturating_add(f);
@@ -118,8 +245,27 @@ pub fn ensure_disk_space_for_path(
 }
 
 pub fn compute_storage_usage(paths: &KBPaths) -> Value {
-    let voice_dir = paths.bundles_dir().join("voice-zh-offline");
-    let (voice_bytes, voice_files) = walk_size_and_files(&voice_dir);
+    let data_is_real_dir = open_dir_nofollow(&paths.data_dir).is_some();
+    if !data_is_real_dir && paths.data_dir.exists() {
+        return json!({
+            "ok": false,
+            "error": "Refusing to inspect symlinked data_dir",
+            "totalBytes": 0,
+            "reclaimableBytes": 0,
+            "compiledSwipeCacheBytes": 0,
+            "availableBytes": 0,
+            "filesystemTotalBytes": 0,
+            "categories": [],
+        });
+    }
+
+    let bundles_dir = paths.bundles_dir();
+    let bundles_real = open_dir_nofollow(&bundles_dir).is_some();
+    let (voice_bytes, voice_files) = if bundles_real {
+        walk_size_and_files(&bundles_dir.join("voice-zh-offline"))
+    } else {
+        (0, 0)
+    };
 
     let (repos_bytes, repos_files) = walk_size_and_files(&paths.repos_dir());
     let (rime_user_bytes, rime_user_files) = walk_size_and_files(&paths.rime_user_dir());
@@ -128,18 +274,19 @@ pub fn compute_storage_usage(paths: &KBPaths) -> Value {
 
     let mut swipe_bundle_bytes = 0u64;
     let mut swipe_bundle_files = 0u64;
-    if let Ok(entries) = fs::read_dir(paths.bundles_dir()) {
-        for entry in entries.flatten() {
-            let fname = entry.file_name();
-            if fname.to_string_lossy() == "voice-zh-offline" {
+    if let Some(bfd) = open_dir_nofollow(&bundles_dir) {
+        for (c_name, name) in list_dir_entries_fd(bfd.0) {
+            if name == "voice-zh-offline" {
                 continue;
             }
-            let (b, f) = walk_size_and_files(&entry.path());
-            swipe_bundle_bytes = swipe_bundle_bytes.saturating_add(b);
-            swipe_bundle_files = swipe_bundle_files.saturating_add(f);
+            if let Some(sub) = open_subdir_at_nofollow(bfd.0, &c_name) {
+                let (b, f) = walk_size_and_files_fd(sub.0, 1);
+                swipe_bundle_bytes = swipe_bundle_bytes.saturating_add(b);
+                swipe_bundle_files = swipe_bundle_files.saturating_add(f);
+            }
         }
     }
-    let ((ptrie_bytes, ptrie_files), (dl_bytes, dl_files)) = inspect_cache_split(&paths.cache_dir());
+    let ((ptrie_bytes, ptrie_files), (dl_bytes, dl_files)) = inspect_cache_split(paths);
     let swipe_bytes = swipe_bundle_bytes.saturating_add(ptrie_bytes);
     let swipe_files = swipe_bundle_files.saturating_add(ptrie_files);
 
@@ -239,78 +386,137 @@ pub fn compute_storage_usage(paths: &KBPaths) -> Value {
     })
 }
 
-/// Truthfully removes files/directories without following symlinks and accumulates ONLY bytes
-/// of regular files whose `fs::remove_file` actually succeeded (`Ok(())`).
-fn remove_entry_counting_actual_bytes(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    let ft = meta.file_type();
-    if ft.is_symlink() {
-        let _ = fs::remove_file(path);
+/// FD-anchored recursive directory cleanup (`B-03` & `M07`):
+/// - Traverses strictly relative to anchored `O_DIRECTORY | O_NOFOLLOW` file descriptors.
+/// - Symlinks (files or directories) are unlinked in place via `unlinkat(..., 0)` without EVER
+///   following their target and count `0` toward `freedBytes`.
+/// - Subdirectories are opened via `openat(..., O_DIRECTORY | O_NOFOLLOW)`, eliminating any
+///   TOCTOU window where a directory is replaced by a symlink mid-cleanup.
+/// - Regular files contribute their byte size to `freedBytes` ONLY when `unlinkat` returns `0`.
+fn clear_anchored_dir_contents(dir_fd: RawFd, skip_top_entry: fn(&str) -> bool, depth: usize) -> u64
+{
+    if depth > MAX_DIR_WALK_DEPTH {
         return 0;
     }
-    if ft.is_file() {
-        let sz = meta.len();
-        return if fs::remove_file(path).is_ok() { sz } else { 0 };
-    }
-    if ft.is_dir() {
-        let mut freed = 0u64;
-        if let Ok(entries) = fs::read_dir(path) {
-            for entry in entries.flatten() {
-                freed = freed.saturating_add(remove_entry_counting_actual_bytes(&entry.path()));
+    let mut freed = 0u64;
+    for (c_name, name) in list_dir_entries_fd(dir_fd) {
+        if depth == 0 && skip_top_entry(&name) {
+            continue;
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd,
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            continue;
+        }
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
+            unsafe {
+                let _ = libc::unlinkat(dir_fd, c_name.as_ptr(), 0);
+            }
+        } else if ftype == libc::S_IFREG {
+            let sz = st.st_size.max(0) as u64;
+            let unlinked = unsafe { libc::unlinkat(dir_fd, c_name.as_ptr(), 0) == 0 };
+            if unlinked {
+                freed = freed.saturating_add(sz);
+            }
+        } else if ftype == libc::S_IFDIR {
+            if let Some(sub_fd) = open_subdir_at_nofollow(dir_fd, &c_name) {
+                freed = freed.saturating_add(clear_anchored_dir_contents(
+                    sub_fd.0,
+                    |_| false,
+                    depth + 1,
+                ));
+                drop(sub_fd);
+                unsafe {
+                    let _ = libc::unlinkat(dir_fd, c_name.as_ptr(), libc::AT_REMOVEDIR);
+                }
+            } else {
+                // If replaced by a symlink between fstatat and openat(O_NOFOLLOW), unlink the symlink only!
+                let mut recheck: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::fstatat(
+                        dir_fd,
+                        c_name.as_ptr(),
+                        &mut recheck,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } == 0
+                    && (recheck.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                {
+                    unsafe {
+                        let _ = libc::unlinkat(dir_fd, c_name.as_ptr(), 0);
+                    }
+                }
             }
         }
-        let _ = fs::remove_dir(path);
-        return freed;
     }
-    0
+    freed
+}
+
+fn clear_named_subdir_anchored(
+    paths: &KBPaths,
+    subdir_name: &str,
+    skip_top_entry: fn(&str) -> bool,
+) -> Result<u64, String>
+{
+    if !paths.data_dir.exists() {
+        return Ok(0);
+    }
+    let data_fd = open_dir_nofollow(&paths.data_dir)
+        .ok_or_else(|| "Refusing storage cleanup: data_dir is a symlink or not a directory".to_string())?;
+    let c_sub = CString::new(subdir_name).map_err(|_| "Invalid subdir name".to_string())?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            data_fd.0,
+            c_sub.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(0);
+        }
+        return Err(format!("Failed to inspect {subdir_name}: {err}"));
+    }
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        return Err(format!(
+            "Refusing storage cleanup: {subdir_name} directory is a symbolic link"
+        ));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(format!(
+            "Refusing storage cleanup: {subdir_name} is not a real directory"
+        ));
+    }
+    let sub_fd = open_subdir_at_nofollow(data_fd.0, &c_sub)
+        .ok_or_else(|| format!("Refusing storage cleanup: failed anchored open on {subdir_name}"))?;
+    Ok(clear_anchored_dir_contents(sub_fd.0, skip_top_entry, 0))
 }
 
 pub fn clear_storage_category(paths: &KBPaths, category: &str) -> Result<Value, String> {
-    let mut freed = 0u64;
-    match category {
-        "downloadCache" => {
-            if let Ok(entries) = fs::read_dir(paths.cache_dir()) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if is_active_swipe_cache_name(&name) {
-                        continue;
-                    }
-                    freed = freed.saturating_add(remove_entry_counting_actual_bytes(&entry.path()));
-                }
-            }
-        }
-        "devTraces" => {
-            if let Ok(entries) = fs::read_dir(paths.traces_dir()) {
-                for entry in entries.flatten() {
-                    freed = freed.saturating_add(remove_entry_counting_actual_bytes(&entry.path()));
-                }
-            }
-        }
-        "swipeAssets" | "compiledCaches" => {
-            if let Ok(entries) = fs::read_dir(paths.cache_dir()) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if is_active_swipe_cache_name(&name) {
-                        freed = freed.saturating_add(remove_entry_counting_actual_bytes(&entry.path()));
-                    }
-                }
-            }
-        }
+    let freed = match category {
+        "downloadCache" => clear_named_subdir_anchored(paths, "cache", is_active_swipe_cache_name)?,
+        "devTraces" => clear_named_subdir_anchored(paths, "traces", |_| false)?,
+        "swipeCache" => clear_named_subdir_anchored(paths, "cache", |n| !is_active_swipe_cache_name(n))?,
         "allSafe" => {
-            let a = clear_storage_category(paths, "downloadCache")?;
-            let b = clear_storage_category(paths, "devTraces")?;
-            freed = a
-                .get("freedBytes")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .saturating_add(b.get("freedBytes").and_then(Value::as_u64).unwrap_or(0));
+            let a = clear_named_subdir_anchored(paths, "cache", is_active_swipe_cache_name)?;
+            let b = clear_named_subdir_anchored(paths, "traces", |_| false)?;
+            a.saturating_add(b)
         }
         other => {
             return Err(format!("Unsupported storage cleanup category: {other}"));
         }
-    }
+    };
     let mut snap = compute_storage_usage(paths);
     if let Some(obj) = snap.as_object_mut() {
         obj.insert("freedBytes".into(), json!(freed));
@@ -322,17 +528,37 @@ pub fn clear_storage_category(paths: &KBPaths, category: &str) -> Result<Value, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
-    fn storage_usage_counts_wallpapers_ibus_statvfs_and_only_reports_actually_deleted_bytes() {
+    fn storage_usage_counts_wallpapers_ibus_statvfs_blocks_root_and_nested_symlinks_and_counts_actual_bytes() {
         let tmp = std::env::temp_dir().join(format!("kb-storage-test-{}", unsafe { libc::getpid() }));
         let _ = fs::remove_dir_all(&tmp);
         let paths = KBPaths {
             uid: unsafe { libc::getuid() },
-            home: tmp.clone(),
+            home: tmp.join("home"),
             data_dir: tmp.join("data"),
         };
+        let outside_dir = tmp.join("outside-sentinel");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let sentinel_a = outside_dir.join("precious-a.txt");
+        let sentinel_b = outside_dir.join("precious-b.txt");
+        fs::write(&sentinel_a, b"NEVER-DELETE-ME-A").unwrap();
+        fs::write(&sentinel_b, b"NEVER-DELETE-ME-B").unwrap();
+
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        // B-03 Test 1: Root `cache/` is a symlink pointing to `outside_dir`!
+        symlink(&outside_dir, paths.cache_dir()).unwrap();
+        let root_sym_err = clear_storage_category(&paths, "downloadCache");
+        assert!(
+            root_sym_err.is_err(),
+            "Root symlinked cache/ MUST be rejected: {root_sym_err:?}"
+        );
+        assert_eq!(fs::read(&sentinel_a).unwrap(), b"NEVER-DELETE-ME-A");
+        assert_eq!(fs::read(&sentinel_b).unwrap(), b"NEVER-DELETE-ME-B");
+        fs::remove_file(paths.cache_dir()).unwrap();
+
+        // Real directories with nested symlinks pointing outside
         fs::create_dir_all(paths.cache_dir()).unwrap();
         fs::create_dir_all(paths.voice_dev_traces_dir()).unwrap();
         fs::create_dir_all(paths.rime_user_dir()).unwrap();
@@ -341,12 +567,15 @@ mod tests {
 
         fs::write(paths.ptrie_cache_file(), vec![1u8; 4096]).unwrap();
         fs::write(paths.cache_dir().join("old-archive.tar.zst"), vec![2u8; 8192]).unwrap();
+        symlink(&outside_dir, paths.cache_dir().join("escape-dir-link")).unwrap();
+        symlink(&sentinel_b, paths.traces_dir().join("escape-file-link")).unwrap();
         fs::write(paths.voice_dev_traces_dir().join("voice-1.wav"), vec![3u8; 2048]).unwrap();
         fs::write(paths.wallpapers_dir().join("wp-112233445566.png"), vec![4u8; 3000]).unwrap();
         fs::write(paths.ibus_dir().join("keyboard-buddy-core"), vec![5u8; 5000]).unwrap();
         fs::write(paths.custom_phrase_file(), "Steam Deck\tsteam\t100000\n").unwrap();
 
         let snap = compute_storage_usage(&paths);
+        // Symlinks MUST NOT inflate reclaimableBytes with outside sentinel file sizes!
         assert_eq!(snap["reclaimableBytes"].as_u64(), Some(8192 + 2048));
         assert_eq!(snap["compiledSwipeCacheBytes"].as_u64(), Some(4096));
         assert!(snap["availableBytes"].as_u64().unwrap_or(0) > 0);
@@ -357,7 +586,6 @@ mod tests {
         assert_eq!(wp_cat["bytes"].as_u64(), Some(3000));
         assert_eq!(ibus_cat["bytes"].as_u64(), Some(5000));
 
-        // Verify statvfs space gate rejects insufficient free space
         assert!(
             ensure_sufficient_disk_space_with_avail(10 * 1024 * 1024, 50 * 1024 * 1024, "voice bundle")
                 .is_err()
@@ -375,7 +603,6 @@ mod tests {
             fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o500)).unwrap();
 
             let partial = clear_storage_category(&paths, "downloadCache").unwrap();
-            // Only old-archive.tar.zst (8192) was actually deleted; stuck.bin (1024) failed with EACCES
             assert_eq!(partial["freedBytes"].as_u64(), Some(8192));
             assert_eq!(partial["reclaimableBytes"].as_u64(), Some(1024 + 2048));
 
@@ -384,6 +611,12 @@ mod tests {
 
         let after = clear_storage_category(&paths, "allSafe").unwrap();
         assert_eq!(after["reclaimableBytes"].as_u64(), Some(0));
+        // Nested symlinks inside cache/ and traces/ were unlinked, while outside sentinels are 100% untouched!
+        assert!(fs::symlink_metadata(paths.cache_dir().join("escape-dir-link")).is_err());
+        assert!(fs::symlink_metadata(paths.traces_dir().join("escape-file-link")).is_err());
+        assert_eq!(fs::read(&sentinel_a).unwrap(), b"NEVER-DELETE-ME-A");
+        assert_eq!(fs::read(&sentinel_b).unwrap(), b"NEVER-DELETE-ME-B");
+
         // Active swipe P-Trie, wallpapers, ibus binary, and custom_phrase.txt MUST remain intact!
         assert!(paths.ptrie_cache_file().is_file());
         assert!(paths.custom_phrase_file().is_file());

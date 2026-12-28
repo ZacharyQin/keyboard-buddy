@@ -14,9 +14,10 @@ from .cdn_fetch import (
     DEFAULT_PRIMARY_CDN_BASE,
     extract_tar_any,
     fetch_verified_asset,
+    is_verified_cache_reusable,
     sha256_file,
 )
-from .paths import KBPaths, atomic_write_json, ensure_disk_space, ensure_owned_by_target_user, load_state, save_state
+from .paths import KBPaths, atomic_write_json, compute_install_space_needed, ensure_disk_space, ensure_owned_by_target_user, load_state, save_state
 
 
 def current_arch_key() -> str:
@@ -104,6 +105,7 @@ def install_runtime_archive(
     paths: KBPaths,
     expected_sha256: str = "",
     version: str = "",
+    unpacked_size: int | None = None,
 ) -> dict[str, Any]:
     import shutil
     import tempfile
@@ -116,7 +118,13 @@ def install_runtime_archive(
             f"Runtime SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}"
         )
 
-    ensure_disk_space(paths.data_dir, archive_path.stat().st_size * 3 + 16 * 1024 * 1024, label='librime runtime')
+    arch_size = archive_path.stat().st_size
+    unpacked_est = int(unpacked_size) if (unpacked_size is not None and int(unpacked_size) > 0) else max(arch_size * 3, 16 * 1024 * 1024)
+    ensure_disk_space(
+        paths.data_dir,
+        compute_install_space_needed(arch_size, unpacked_est, archive_already_on_disk=True),
+        label="librime runtime",
+    )
     paths.data_dir.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".runtime-stage-", dir=str(paths.data_dir)))
     backup: Path | None = None
@@ -185,7 +193,18 @@ def download_and_install_runtime(
     expected_size = int(artifact.get("size") or 0)
     chunks = artifact.get("chunks") if isinstance(artifact.get("chunks"), list) else None
 
-    ensure_disk_space(paths.data_dir, expected_size * 4 + 32 * 1024 * 1024, label='librime runtime')
+    unpacked_est = int(artifact.get("unpackedSize") or 0) or max(expected_size * 3, 16 * 1024 * 1024)
+    already_cached = is_verified_cache_reusable(
+        paths.cache_dir,
+        filename,
+        expected_sha,
+        (custom_url or "").strip(),
+    )
+    ensure_disk_space(
+        paths.data_dir,
+        compute_install_space_needed(expected_size, unpacked_est, archive_already_on_disk=already_cached),
+        label="librime runtime",
+    )
     dl_path = fetch_verified_asset(
         asset_id=f"runtime-{arch}",
         filename=filename,
@@ -209,6 +228,7 @@ def download_and_install_runtime(
             paths,
             expected_sha256=expected_sha,
             version=str(artifact.get("version") or ""),
+            unpacked_size=unpacked_est,
         )
     finally:
         if not is_cached and dl_path.exists():

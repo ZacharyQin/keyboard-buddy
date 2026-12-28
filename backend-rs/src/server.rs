@@ -898,26 +898,20 @@ impl CoreDaemon {
 
         match action {
             "ping" => {
-                if let Some(idx) = self.active_pinyin_idx() {
-                    let mut acts = Vec::new();
-                    self.pinyin_engines[idx].sync_state_if_changed(
-                        &self.paths,
-                        &mut self.rime,
-                        &mut self.probe_sid,
-                        &mut acts,
-                    );
-                }
+                // M-02: Pure in-memory handshake snapshot (0 disk reads, 0 state reloads, 0 dlopen)
                 let focused_str = match self.focused {
                     FocusedKind::Pinyin(id) if self.pinyin_engines.iter().any(|e| e.id == id) => "pinyin",
                     FocusedKind::English(id) if self.english_engines.iter().any(|e| e.id == id) => "en",
                     _ => "none",
                 };
                 let py_idx = self.active_pinyin_idx();
-                let py_enabled = py_idx.map(|i| self.pinyin_engines[i].enabled_flag).unwrap_or(false);
+                let py_enabled = py_idx
+                    .map(|i| self.pinyin_engines[i].enabled_flag)
+                    .unwrap_or(!self.pinyin_engines.is_empty());
                 let schema = py_idx
                     .map(|i| self.pinyin_engines[i].schema_id.clone())
                     .unwrap_or_else(|| self.active_schema.clone());
-                let enc = self.swipe.encoder_name(&self.paths);
+                let enc = self.swipe.encoder_name_in_memory();
                 let (bin_size, bin_fp) = current_binary_identity();
                 json!({
                     "ok": true,
@@ -1791,16 +1785,23 @@ impl CoreDaemon {
             return;
         }
         if action_name == "diag_share_start" {
-            // D3 / D4: Snapshot in-memory state (< 10 us) and move heavy collection + disk write
-            // off the single-threaded HID / IBus / Voice input event loop!
+            // B-01 / D3 / H-03: Allocate the monotonic share generation ticket SYNCHRONOUSLY at
+            // IPC request reception time (preserving strict arrival ordering against subsequent
+            // `diag_share_stop` or `diag_share_start` calls), snapshot in-memory state (< 5 us),
+            // and move heavy collection + disk persistence onto a detached worker thread!
+            let ttl = req.get("ttlSeconds").and_then(Value::as_u64).unwrap_or(600);
+            let locale_str = req
+                .get("locale")
+                .and_then(Value::as_str)
+                .unwrap_or("zh-cn")
+                .to_string();
+            let local_only = req.get("bindLocalOnly").and_then(Value::as_bool).unwrap_or(false);
+            let ticket = self.diag_share.begin_start_ticket(&locale_str, local_only, ttl);
             let snap = self.capture_live_snapshot();
             let paths_bg = self.paths.clone();
             let diag_mgr = Arc::clone(&self.diag_share);
             let req_bg = req;
             let _ = std::thread::spawn(move || {
-                let ttl = req_bg.get("ttlSeconds").and_then(Value::as_u64).unwrap_or(600);
-                let locale = req_bg.get("locale").and_then(Value::as_str).unwrap_or("zh-cn");
-                let local_only = req_bg.get("bindLocalOnly").and_then(Value::as_bool).unwrap_or(false);
                 let plugin_dir = req_bg
                     .get("pluginDir")
                     .and_then(Value::as_str)
@@ -1813,15 +1814,13 @@ impl CoreDaemon {
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 let fe_probe = req_bg.get("frontendProbe");
-                let resp = diag_mgr.start_with_context(
+                let resp = diag_mgr.finish_start_with_ticket(
+                    ticket,
                     &paths_bg,
                     &plugin_dir,
                     fe,
                     fe_probe,
                     Some(&snap),
-                    locale,
-                    local_only,
-                    ttl,
                 );
                 if let Ok(mut bytes) = serde_json::to_vec(&resp) {
                     bytes.push(b'\n');

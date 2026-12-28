@@ -9,18 +9,19 @@ use crate::ibus_dbus::resolve_ibus_address;
 use crate::net_ifaddrs::{LanIpv4Candidate, enumerate_lan_ipv4_candidates};
 use crate::paths::{
     KBPaths, PROTOCOL_VERSION, VERSION, binary_identity_for_path, current_binary_identity,
-    load_state, read_recent_crashes, save_user_download_anchored,
+    format_user_display_path, load_state, read_recent_crashes, save_user_download_anchored,
 };
 use crate::storage::compute_storage_usage;
 use crate::trigger::probe_neptune_hidraw;
 use crate::updater::random_hex_128;
-use crate::voice::{ResolvedVoiceConfig, is_offline_voice_bundle_ready};
+use crate::voice::{VoiceDiagnosticMetadata, is_offline_voice_bundle_ready};
 use serde_json::{Value, json};
 use std::ffi::CString;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, RawFd};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -83,10 +84,11 @@ impl DaemonLiveSnapshot {
 }
 
 fn utc_iso_and_slug() -> (String, String) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    static FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let now = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+    let seq = (FILE_SEQ.fetch_add(1, Ordering::Relaxed) % 1000) as u32;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let t = now as libc::time_t;
     unsafe {
@@ -99,8 +101,8 @@ fn utc_iso_and_slug() -> (String, String) {
     let mm = tm.tm_min;
     let ss = tm.tm_sec;
     (
-        format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"),
-        format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}"),
+        format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}Z"),
+        format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}-{millis:03}-{seq:03}"),
     )
 }
 
@@ -146,6 +148,31 @@ fn consume_until_delimiter(s: &str) -> usize {
     s.len()
 }
 
+fn consume_url_span(url_start: &str) -> usize {
+    let scheme_len = ["https://", "http://", "wss://", "ws://"]
+        .iter()
+        .find(|&&p| starts_with_ignore_ascii_case(url_start, p))
+        .map(|p| p.len())
+        .unwrap_or(0);
+    let after_scheme = &url_start[scheme_len..];
+    // Allow RFC 3986 IPv6 literal brackets inside authority: `https://[2001:db8::1]:8443/private/path`
+    let mut in_ipv6_host = after_scheme.starts_with('[');
+    for (off, ch) in after_scheme.char_indices() {
+        if in_ipv6_host {
+            if ch == ']' {
+                in_ipv6_host = false;
+            } else if ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>') {
+                return scheme_len + off;
+            }
+            continue;
+        }
+        if is_token_delimiter(ch) {
+            return scheme_len + off;
+        }
+    }
+    url_start.len()
+}
+
 fn redact_urls_pass(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
@@ -155,7 +182,7 @@ fn redact_urls_pass(input: &str) -> String {
             .iter()
             .any(|p| starts_with_ignore_ascii_case(rest, p));
         if matched_scheme {
-            let span = consume_until_delimiter(rest);
+            let span = consume_url_span(rest);
             out.push_str("<url>");
             i += span.max(1);
             continue;
@@ -167,16 +194,86 @@ fn redact_urls_pass(input: &str) -> String {
     out
 }
 
+fn consume_quoted_or_token_value(after_assign: &str) -> usize {
+    let mut ws = 0usize;
+    for (off, ch) in after_assign.char_indices() {
+        if ch.is_whitespace() {
+            ws = off + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let trimmed = &after_assign[ws..];
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let first = trimmed.as_bytes()[0];
+    if first == b'"' || first == b'\'' {
+        let quote_ch = first as char;
+        let inner = &trimmed[1..];
+        let mut escaped = false;
+        for (off, ch) in inner.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote_ch {
+                return ws + 1 + off + 1;
+            }
+        }
+        // Unclosed quote: redact through end of string to avoid leaking trailing multi-word secret!
+        return after_assign.len();
+    }
+
+    let mut val_len = 0usize;
+    for (off, ch) in trimmed.char_indices() {
+        if is_token_delimiter(ch) || ch == '&' {
+            break;
+        }
+        val_len = off + ch.len_utf8();
+    }
+    // Two-word auth schemes like `Authorization: Bearer <jwt>` or `Authorization: Basic <b64>`
+    if (trimmed[..val_len].eq_ignore_ascii_case("bearer")
+        || trimmed[..val_len].eq_ignore_ascii_case("basic")
+        || trimmed[..val_len].eq_ignore_ascii_case("token"))
+        && val_len < trimmed.len()
+    {
+        let sub = consume_quoted_or_token_value(&trimmed[val_len..]);
+        if sub > 0 {
+            val_len += sub;
+        }
+    }
+    if val_len > 0 { ws + val_len } else { 0 }
+}
+
 fn redact_secrets_pass(input: &str) -> String {
+    // Longer & multi-word keys MUST come before shorter suffixes (e.g. "api key" before "key")
     const SECRET_KEYS: &[&str] = &[
         "authorization",
         "access_token",
+        "access token",
         "refresh_token",
+        "refresh token",
         "client_secret",
+        "client secret",
+        "private_key",
+        "private key",
+        "secret_key",
+        "secret key",
+        "session_token",
+        "session token",
+        "bearer_token",
+        "bearer token",
         "auth_token",
+        "auth token",
         "x-api-key",
         "api_key",
         "api-key",
+        "api key",
         "apikey",
         "password",
         "passwd",
@@ -213,19 +310,11 @@ fn redact_secrets_pass(input: &str) -> String {
 
         if !prev_is_word && starts_with_ignore_ascii_case(rest, "bearer") {
             let after_kw = &rest[6..];
-            let mut k = 0usize;
-            for (off, ch) in after_kw.char_indices() {
-                if ch.is_whitespace() || matches!(ch, ':' | '=' | '"' | '\'') {
-                    k = off + ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            if k > 0 && k < after_kw.len() {
-                let tok_len = consume_until_delimiter(&after_kw[k..]);
-                if tok_len > 0 {
+            if after_kw.starts_with(char::is_whitespace) {
+                let consumed = consume_quoted_or_token_value(after_kw);
+                if consumed > 0 {
                     out.push_str("<redacted>");
-                    i += 6 + k + tok_len;
+                    i += 6 + consumed;
                     continue;
                 }
             }
@@ -243,6 +332,7 @@ fn redact_secrets_pass(input: &str) -> String {
                 if ch == ':' || ch == '=' {
                     saw_assign = true;
                     k = off + 1;
+                    break;
                 } else if ch.is_whitespace() || ch == '"' || ch == '\'' {
                     k = off + ch.len_utf8();
                 } else {
@@ -250,39 +340,10 @@ fn redact_secrets_pass(input: &str) -> String {
                 }
             }
             if saw_assign && k <= after_key.len() {
-                let val_rest = &after_key[k..];
-                let mut val_len = 0usize;
-                for (off, ch) in val_rest.char_indices() {
-                    if is_token_delimiter(ch) || ch == '&' {
-                        break;
-                    }
-                    val_len = off + ch.len_utf8();
-                }
-                // Handle two-word auth schemes like `Authorization: Bearer <jwt>` or `Authorization: Basic <b64>`
-                if (val_rest[..val_len].eq_ignore_ascii_case("bearer")
-                    || val_rest[..val_len].eq_ignore_ascii_case("basic")
-                    || val_rest[..val_len].eq_ignore_ascii_case("token"))
-                    && val_len < val_rest.len()
-                {
-                    let tail = &val_rest[val_len..];
-                    let mut ws_len = 0usize;
-                    for (off, ch) in tail.char_indices() {
-                        if ch.is_whitespace() || ch == '"' || ch == '\'' {
-                            ws_len = off + ch.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                    if ws_len > 0 && ws_len < tail.len() {
-                        let tok2 = consume_until_delimiter(&tail[ws_len..]);
-                        if tok2 > 0 {
-                            val_len += ws_len + tok2;
-                        }
-                    }
-                }
-                if val_len > 0 {
+                let consumed = consume_quoted_or_token_value(&after_key[k..]);
+                if consumed > 0 {
                     out.push_str("<redacted>");
-                    i += key_kw.len() + k + val_len;
+                    i += key_kw.len() + k + consumed;
                     continue;
                 }
             }
@@ -484,6 +545,32 @@ fn redact_ips_and_ports_pass(input: &str) -> String {
                         j = p_end;
                     }
                 }
+                out.push_str("<ip>");
+                i = j;
+                continue;
+            }
+        }
+
+        // Unbracketed IPv6 address literal (e.g. `2001:db8::1`, `fe80::1ff:fe23:4567:890a`)
+        if (bytes[i].is_ascii_hexdigit() || (bytes[i] == b':' && i + 1 < bytes.len() && bytes[i + 1] == b':'))
+            && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b':'))
+        {
+            let mut j = i;
+            let mut colon_count = 0usize;
+            let mut has_double_colon = false;
+            while j < bytes.len() && (bytes[j].is_ascii_hexdigit() || bytes[j] == b':') {
+                if bytes[j] == b':' {
+                    colon_count += 1;
+                    if j + 1 < bytes.len() && bytes[j + 1] == b':' {
+                        has_double_colon = true;
+                    }
+                }
+                j += 1;
+            }
+            if (colon_count >= 3 || (has_double_colon && colon_count >= 2))
+                && (j - i) >= 4
+                && input[i..j].parse::<std::net::Ipv6Addr>().is_ok()
+            {
                 out.push_str("<ip>");
                 i = j;
                 continue;
@@ -720,7 +807,145 @@ fn probe_current_ibus_engine() -> String {
 }
 
 /// Short-timeout Unix socket `ping` probe used ONLY outside `CoreDaemon` (e.g. `--maintenance` CLI).
-pub fn probe_daemon_via_ipc_socket(paths: &KBPaths) -> DaemonLiveSnapshot {
+pub fn connect_unix_nonblocking_deadline(sock_path: &Path, deadline: Instant) -> Option<UnixStream> {
+    let bytes = sock_path.as_os_str().as_bytes();
+    let mut sun: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if bytes.is_empty() || bytes.len() >= sun.sun_path.len() {
+        return None;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        sun.sun_path[idx] = b as libc::c_char;
+    }
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let addr_len = (std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1) as libc::socklen_t;
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            &sun as *const libc::sockaddr_un as *const libc::sockaddr,
+            addr_len,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err != libc::EINPROGRESS && err != libc::EAGAIN {
+            unsafe {
+                libc::close(fd);
+            }
+            return None;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
+        if rem <= 0 {
+            unsafe {
+                libc::close(fd);
+            }
+            return None;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, rem) };
+        if prc <= 0 || (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            unsafe {
+                libc::close(fd);
+            }
+            return None;
+        }
+        let mut so_err: libc::c_int = 0;
+        let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut so_err as *mut libc::c_int as *mut libc::c_void,
+                &mut opt_len,
+            )
+        } != 0
+            || so_err != 0
+        {
+            unsafe {
+                libc::close(fd);
+            }
+            return None;
+        }
+    }
+    Some(unsafe { UnixStream::from_raw_fd(fd) })
+}
+
+fn unix_roundtrip_line_deadline(
+    stream: &mut UnixStream,
+    req: &[u8],
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<String> {
+    let fd = stream.as_raw_fd();
+    let mut written = 0usize;
+    while written < req.len() {
+        let rem = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
+        if rem <= 0 {
+            return None;
+        }
+        match stream.write(&req[written..]) {
+            Ok(0) => return None,
+            Ok(n) => written += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut pfd, 1, rem) } <= 0 {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+
+    let mut out = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    while out.len() < max_bytes {
+        if let Some(nl) = out.iter().position(|&b| b == b'\n') {
+            return Some(String::from_utf8_lossy(&out[..nl]).into_owned());
+        }
+        let rem = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
+        if rem <= 0 {
+            return None;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, rem) };
+        if prc <= 0 {
+            return None;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => return None,
+        }
+    }
+    out.iter()
+        .position(|&b| b == b'\n')
+        .map(|nl| String::from_utf8_lossy(&out[..nl]).into_owned())
+}
+
+fn probe_daemon_via_ipc_socket(paths: &KBPaths) -> DaemonLiveSnapshot {
     let sock_path = paths.ibus_socket_file();
     let Ok(meta) = fs::symlink_metadata(&sock_path) else {
         return DaemonLiveSnapshot::unreachable();
@@ -728,19 +953,13 @@ pub fn probe_daemon_via_ipc_socket(paths: &KBPaths) -> DaemonLiveSnapshot {
     if (meta.mode() & libc::S_IFMT) != libc::S_IFSOCK {
         return DaemonLiveSnapshot::unreachable();
     }
-    let Ok(mut stream) = UnixStream::connect(&sock_path) else {
+    let deadline = Instant::now() + Duration::from_millis(350);
+    let Some(mut stream) = connect_unix_nonblocking_deadline(&sock_path, deadline) else {
         return DaemonLiveSnapshot::unreachable();
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
-    if stream.write_all(b"{\"action\":\"ping\"}\n").is_err() {
+    let Some(line) = unix_roundtrip_line_deadline(&mut stream, b"{\"action\":\"ping\"}\n", deadline, 16384) else {
         return DaemonLiveSnapshot::unreachable();
-    }
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-        return DaemonLiveSnapshot::unreachable();
-    }
+    };
     let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
         return DaemonLiveSnapshot::unreachable();
     };
@@ -1133,11 +1352,34 @@ fn serialize_report_within_ceiling(report: &mut Value) -> Result<Vec<u8>, String
         return Ok(bytes);
     }
 
-    // Step 3: Drop bulky optional arrays if needed to strictly uphold <= 40 KiB guarantee
+    // Step 3: Drop bulky optional arrays / sections progressively to strictly uphold <= 40 KiB guarantee
     if let Some(assets) = report.get_mut("assets").and_then(Value::as_object_mut) {
         assets.insert("installedRepos".into(), json!([]));
     }
-    serde_json::to_vec(report).map_err(|e| e.to_string())
+    bytes = serde_json::to_vec(report).map_err(|e| e.to_string())?;
+    if bytes.len() <= MAX_DIAGNOSTIC_REPORT_BYTES {
+        return Ok(bytes);
+    }
+    if let Some(storage) = report.get_mut("storage").and_then(Value::as_object_mut) {
+        storage.insert("categories".into(), json!([]));
+        storage.insert("categoriesTruncated".into(), json!(true));
+    }
+    bytes = serde_json::to_vec(report).map_err(|e| e.to_string())?;
+    if bytes.len() <= MAX_DIAGNOSTIC_REPORT_BYTES {
+        return Ok(bytes);
+    }
+    if let Some(probes) = report.get_mut("probes").and_then(Value::as_object_mut) {
+        probes.insert("frontend".into(), Value::Null);
+    }
+    bytes = serde_json::to_vec(report).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_DIAGNOSTIC_REPORT_BYTES {
+        return Err(format!(
+            "Diagnostic report size {} bytes exceeded {} byte ceiling even after compaction",
+            bytes.len(),
+            MAX_DIAGNOSTIC_REPORT_BYTES
+        ));
+    }
+    Ok(bytes)
 }
 
 pub fn build_whitelisted_diagnostic_report(
@@ -1195,15 +1437,20 @@ pub fn build_whitelisted_diagnostic_report_with(
         (None, Some((_, d_fp))) => d_fp == self_fp,
         _ => false,
     };
+    // H-02: Never treat an empty build_fingerprint or mismatched protocolVersion as in-sync!
     let daemon_in_sync = daemon_snap.reachable
         && daemon_snap.version == VERSION
-        && (daemon_snap.build_fingerprint.is_empty() || daemon_snap.build_fingerprint == expected_fp);
-    let binary_in_sync = if plugin_ident.is_some() && deployed_ident.is_some() {
-        deployed_in_sync && (!daemon_snap.reachable || daemon_in_sync)
-    } else if daemon_snap.reachable {
-        daemon_in_sync
-    } else {
-        deployed_in_sync || core_bin
+        && daemon_snap.protocol_version == PROTOCOL_VERSION
+        && !daemon_snap.build_fingerprint.is_empty()
+        && !expected_fp.is_empty()
+        && daemon_snap.build_fingerprint == expected_fp;
+    let binary_in_sync = match (&plugin_ident, &deployed_ident) {
+        (Some((_, p_fp)), Some((_, d_fp))) => {
+            p_fp == d_fp && (!daemon_snap.reachable || daemon_in_sync)
+        }
+        _ if daemon_snap.reachable => daemon_in_sync,
+        (None, Some((_, d_fp))) => !self_fp.is_empty() && d_fp == self_fp,
+        _ => false,
     };
 
     let sock_ready = is_unix_socket(&paths.ibus_socket_file());
@@ -1249,25 +1496,13 @@ pub fn build_whitelisted_diagnostic_report_with(
         .take(24)
         .collect::<String>();
 
-    // Unified voice config resolution aligned with `rpc_voice.py:29-38, 100-110` & `ResolvedVoiceConfig::load`
-    let v_cfg = ResolvedVoiceConfig::load(paths, None);
-    let has_valid_api_key = is_regular_non_symlink(&paths.voice_secret_file()) && !v_cfg.api_key.is_empty();
-    let offline_ready = is_offline_voice_bundle_ready(paths);
-    let raw_v_mode = st
-        .get("voice")
-        .and_then(Value::as_object)
-        .and_then(|o| o.get("mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    let eff_v_mode = match raw_v_mode {
-        "local" => "local",
-        "online" => "online",
-        _ if offline_ready => "local",
-        _ if has_valid_api_key => "online",
-        _ => "local",
-    };
-    let voice_ready = v_cfg.is_engine_ready(paths);
+    // B-02: Zero-hotword voice metadata probe — NEVER opens `custom_phrase.txt` or `.dict.yaml`,
+    // rejects symlinked `voice-secret.json` BEFORE opening, and unifies `hasApiKey`, `mode`, `ready`.
+    let v_meta = VoiceDiagnosticMetadata::from_state_and_paths(paths, &st);
+    let has_valid_api_key = v_meta.has_api_key;
+    let offline_ready = v_meta.offline_ready;
+    let eff_v_mode = v_meta.mode;
+    let voice_ready = v_meta.engine_ready;
 
     // Unified appearance state aligned with `appearance.py:46-79` (`layoutPreset` & `themeId`)
     let app_obj = st.get("appearance").and_then(Value::as_object);
@@ -1423,14 +1658,14 @@ pub fn build_whitelisted_diagnostic_report_with(
                 "traceRecordingEnabled": st.get("swipeTraceRecordingEnabled").and_then(Value::as_bool).unwrap_or(false),
             },
             "voice": {
-                "enabled": v_cfg.enabled,
+                "enabled": v_meta.enabled,
                 "ready": voice_ready,
                 "mode": eff_v_mode,
-                "provider": v_cfg.provider,
+                "provider": v_meta.provider,
                 "hasApiKey": has_valid_api_key,
                 "offlineReady": offline_ready,
                 "offlineFormat": if has_ort { "ort-mmap" } else if has_onnx { "onnx" } else { "none" },
-                "devRecordingEnabled": v_cfg.dev_recording_enabled,
+                "devRecordingEnabled": v_meta.dev_recording_enabled,
             },
             "appearance": app_summary,
         },
@@ -1531,12 +1766,7 @@ pub fn export_diagnostic_report_with(
     let out_path = save_user_download_anchored(paths, "diagnostics", &file_name, &payload, 0o600)
         .map_err(|e| format!("Failed to save diagnostic report safely: {e}"))?;
 
-    // Return display path masked to ~/Downloads/... so UI never leaks full OS username
-    let display_path = if out_path.starts_with(&paths.home) {
-        format!("~/{}", out_path.strip_prefix(&paths.home).unwrap().to_string_lossy())
-    } else {
-        out_path.file_name().unwrap_or_default().to_string_lossy().into_owned()
-    };
+    let display_path = format_user_display_path(paths, &out_path);
     Ok(json!({
         "ok": true,
         "fileName": file_name,
@@ -1580,9 +1810,9 @@ fn url_encode(s: &str) -> String {
 pub fn render_diag_pickup_html(file_name: &str, dl_href: &str, summary: &str, zh: bool) -> String {
     let title = if zh { "Keyboard Buddy 隐私诊断包" } else { "Keyboard Buddy Diagnostic Bundle" };
     let note = if zh {
-        "严格零输入内容白名单：仅含版本与功能配置状态、IBus/音频/手柄探针、存储指标与经启发式脱敏的插件异常摘要；绝不含任何击键、候选词、个人短语、语音录音/转写文本、API 密钥或设备序列号。"
+        "白名单诊断摘要：包含插件与系统版本、外观/语音/滑行开关状态、IBus/音频/hidraw 只读探针、存储空间分类统计、离线包校验哈希及结构化脱敏异常码。采集过程不读取击键、候选词、个人短语与词典正文、语音录音、API 密钥或设备序列号。"
     } else {
-        "Strict zero-input-content whitelist: includes plugin version, feature flags, IBus/audio/controller probes, storage metrics, and heuristically redacted plugin error summaries. Zero keystrokes, candidates, custom phrases, voice audio/transcripts, API keys, or serials."
+        "Whitelisted diagnostic bundle: includes plugin/OS versions, appearance/voice/swipe feature flags, read-only IBus/audio/hidraw probes, storage & disk metrics, bundle hashes, and structured redacted error codes. Does not read keystrokes, candidates, custom phrases, dictionaries, voice recordings, API keys, or serial numbers."
     };
     let dl_label = if zh { "⬇ 下载诊断 JSON 文件" } else { "⬇ Download Diagnostic JSON" };
     let copy_label = if zh { "复制摘要文本" } else { "Copy Summary" };
@@ -1733,8 +1963,93 @@ fn write_diag_http_response(
     let _ = stream.flush();
 }
 
+fn read_http_request_headers_cancellable(
+    stream: &mut TcpStream,
+    stop: &AtomicBool,
+    wake_fd: RawFd,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let _ = stream.set_nonblocking(true);
+    let stream_fd = stream.as_raw_fd();
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+
+    while buf.len() < 4096 {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n") {
+            return Some(buf);
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as i32;
+        if rem_ms <= 0 {
+            return None;
+        }
+        let prc = if wake_fd >= 0 {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: stream_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            unsafe { libc::poll(pfds.as_mut_ptr(), 2, rem_ms.min(250).max(1)) }
+        } else {
+            let mut pfd = libc::pollfd {
+                fd: stream_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe { libc::poll(&mut pfd, 1, rem_ms.min(50).max(1)) }
+        };
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        if prc < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EINTR {
+                continue;
+            }
+            return None;
+        }
+        if prc == 0 {
+            continue;
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(4096 - buf.len());
+                buf.extend_from_slice(&tmp[..take]);
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => return None,
+        }
+    }
+
+    if stop.load(Ordering::Acquire) {
+        return None;
+    }
+    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n") {
+        let _ = stream.set_nonblocking(false);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_diag_http_client(
     mut stream: TcpStream,
+    stop: &AtomicBool,
+    wake_fd: RawFd,
     page_path: &str,
     json_path: &str,
     alt_json_path: &str,
@@ -1743,16 +2058,22 @@ fn handle_diag_http_client(
     json_bytes: &[u8],
 ) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(DIAG_HTTP_READ_TIMEOUT_MS)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
-    let mut buf = [0u8; 4096];
-    let Ok(n) = stream.read(&mut buf) else {
+    let Some(raw_hdr) = read_http_request_headers_cancellable(
+        &mut stream,
+        stop,
+        wake_fd,
+        Duration::from_millis(DIAG_HTTP_READ_TIMEOUT_MS),
+    ) else {
+        let _ = stream.shutdown(Shutdown::Both);
         return;
     };
-    if n == 0 {
+    if stop.load(Ordering::Acquire) {
+        let _ = stream.shutdown(Shutdown::Both);
         return;
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
+
+    let req = String::from_utf8_lossy(&raw_hdr);
     let first = req.lines().next().unwrap_or("");
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -1771,6 +2092,11 @@ fn handle_diag_http_client(
     }
     let send_body = method == "GET";
     let page_slash = format!("{page_path}/");
+
+    if stop.load(Ordering::Acquire) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
 
     if raw_path == "/favicon.ico" {
         write_diag_http_response(
@@ -1815,6 +2141,7 @@ fn handle_diag_http_client(
 struct ActiveDiagShare {
     stop: Arc<AtomicBool>,
     listener_closed: Arc<AtomicBool>,
+    accept_done: Arc<AtomicBool>,
     active_conns: Arc<AtomicUsize>,
     wake: Option<Arc<DiagWakePipe>>,
     port: u16,
@@ -1824,25 +2151,30 @@ struct ActiveDiagShare {
     candidates: Vec<LanIpv4Candidate>,
     file_name: String,
     locale: String,
+    local_only: bool,
     expires_at: Instant,
     ttl_secs: u64,
     handle: Option<JoinHandle<()>>,
 }
 
 impl ActiveDiagShare {
+    fn is_fully_closed(&self) -> bool {
+        self.listener_closed.load(Ordering::Acquire)
+            && self.accept_done.load(Ordering::Acquire)
+            && self.active_conns.load(Ordering::Acquire) == 0
+    }
+
     fn signal_stop_nonblocking(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(w) = self.wake.as_ref() {
             w.notify();
-        } else {
+        } else if self.port > 0 {
             let _ = TcpStream::connect_timeout(
                 &std::net::SocketAddr::from(([127, 0, 0, 1], self.port)),
-                Duration::from_millis(15),
+                Duration::from_millis(10),
             );
         }
         if let Some(h) = self.handle.take() {
-            // Reap background accept thread asynchronously so the CoreDaemon single-threaded
-            // input event loop NEVER stalls on `JoinHandle::join()`!
             let _ = thread::spawn(move || {
                 let _ = h.join();
             });
@@ -1856,9 +2188,47 @@ impl Drop for ActiveDiagShare {
     }
 }
 
+#[derive(Clone)]
+pub struct ShareStartTicket {
+    pub generation: u64,
+    pub cancel: Arc<AtomicBool>,
+    pub locale: String,
+    pub local_only: bool,
+    pub ttl_secs: u64,
+}
+
+impl ShareStartTicket {
+    fn is_cancelled(&self, global_gen: &AtomicU64) -> bool {
+        self.cancel.load(Ordering::Acquire) || global_gen.load(Ordering::SeqCst) != self.generation
+    }
+}
+
+enum SharePhase {
+    Stopped,
+    Starting {
+        generation: u64,
+        cancel: Arc<AtomicBool>,
+        locale: String,
+        local_only: bool,
+        ttl_secs: u64,
+    },
+    Active {
+        inst: ActiveDiagShare,
+    },
+    Stopping,
+}
+
+struct ShareSlotState {
+    phase: SharePhase,
+    retired: Vec<ActiveDiagShare>,
+}
+
+type CollectionHookFn = Arc<dyn Fn(u64) + Send + Sync>;
+
 pub struct DiagnosticShareManager {
     generation: AtomicU64,
-    inner: Mutex<Option<ActiveDiagShare>>,
+    inner: Mutex<ShareSlotState>,
+    collection_hook: Mutex<Option<CollectionHookFn>>,
 }
 
 impl Default for DiagnosticShareManager {
@@ -1871,33 +2241,126 @@ impl DiagnosticShareManager {
     pub fn new() -> Self {
         Self {
             generation: AtomicU64::new(0),
-            inner: Mutex::new(None),
+            inner: Mutex::new(ShareSlotState {
+                phase: SharePhase::Stopped,
+                retired: Vec::new(),
+            }),
+            collection_hook: Mutex::new(None),
         }
     }
 
-    pub fn stop(&self) -> Value {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        let mut old_opt = match self.inner.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(_) => return json!({"ok": false, "active": false, "status": "error", "error": "Share lock poisoned"}),
+    pub fn set_collection_hook_for_test(&self, hook: Option<CollectionHookFn>) {
+        if let Ok(mut guard) = self.collection_hook.lock() {
+            *guard = hook;
+        }
+    }
+
+    pub fn active_connection_count(&self) -> usize {
+        let Ok(guard) = self.inner.lock() else {
+            return 0;
         };
-        if let Some(mut old) = old_opt.take() {
-            let closed_flag = Arc::clone(&old.listener_closed);
-            let conns_flag = Arc::clone(&old.active_conns);
-            old.signal_stop_nonblocking();
-            // Brief bounded spin/yield (<= 25ms) so listener_closed settles immediately via WakePipe
-            let wait_until = Instant::now() + Duration::from_millis(25);
-            while !closed_flag.load(Ordering::Acquire) && Instant::now() < wait_until {
-                thread::sleep(Duration::from_millis(1));
+        let cur = match &guard.phase {
+            SharePhase::Active { inst, .. } => inst.active_conns.load(Ordering::Acquire),
+            _ => 0,
+        };
+        let ret: usize = guard
+            .retired
+            .iter()
+            .map(|r| r.active_conns.load(Ordering::Acquire))
+            .sum();
+        cur + ret
+    }
+
+    /// Computes JSON status strictly on an ALREADY-LOCKED `ShareSlotState`.
+    /// NEVER calls `self.inner.lock()`, making self-reentrant `Mutex` deadlock impossible (`B-01`).
+    fn compute_status_locked(slot: &mut ShareSlotState) -> Value {
+        slot.retired.retain(|inst| !inst.is_fully_closed());
+
+        // Retire expired active session into `slot.retired` so in-flight connections remain tracked
+        let expire_now = match &slot.phase {
+            SharePhase::Active { inst, .. } => {
+                Instant::now() >= inst.expires_at || inst.stop.load(Ordering::Acquire)
             }
-            let listener_done = closed_flag.load(Ordering::Acquire);
-            let in_flight = conns_flag.load(Ordering::Acquire);
-            let stopping = !listener_done || in_flight > 0;
-            return json!({
+            _ => false,
+        };
+        if expire_now {
+            let prev = std::mem::replace(&mut slot.phase, SharePhase::Stopping);
+            if let SharePhase::Active { mut inst, .. } = prev {
+                inst.signal_stop_nonblocking();
+                if !inst.is_fully_closed() {
+                    slot.retired.push(inst);
+                }
+            }
+        }
+
+        if matches!(slot.phase, SharePhase::Stopping) && slot.retired.is_empty() {
+            slot.phase = SharePhase::Stopped;
+        }
+
+        let retired_conns: usize = slot
+            .retired
+            .iter()
+            .map(|r| r.active_conns.load(Ordering::Acquire))
+            .sum();
+
+        match &slot.phase {
+            SharePhase::Active { inst, .. } => {
+                let rem = inst.expires_at.saturating_duration_since(Instant::now()).as_secs();
+                let cand_json: Vec<Value> = inst
+                    .candidates
+                    .iter()
+                    .map(|c| c.to_json(inst.port, &inst.page_path))
+                    .collect();
+                json!({
+                    "ok": true,
+                    "active": true,
+                    "starting": false,
+                    "stopping": false,
+                    "status": "active",
+                    "bindLocalOnly": inst.local_only,
+                    "lanIp": inst.lan_ip,
+                    "candidates": cand_json,
+                    "locale": inst.locale,
+                    "url": inst.url,
+                    "port": inst.port,
+                    "fileName": inst.file_name,
+                    "ttlSeconds": inst.ttl_secs,
+                    "remainingSeconds": rem,
+                    "inFlightConnections": inst.active_conns.load(Ordering::Acquire) + retired_conns,
+                    "feedbackEmail": FEEDBACK_EMAIL,
+                    "issueUrl": FEEDBACK_ISSUE_URL,
+                })
+            }
+            SharePhase::Starting {
+                locale,
+                local_only,
+                ttl_secs,
+                ..
+            } => json!({
                 "ok": true,
-                "active": !listener_done,
-                "stopping": stopping,
-                "status": if stopping { "stopping" } else { "stopped" },
+                "active": false,
+                "starting": true,
+                "stopping": !slot.retired.is_empty(),
+                "status": "starting",
+                "bindLocalOnly": *local_only,
+                "locale": locale,
+                "lanIp": "",
+                "candidates": [],
+                "url": "",
+                "port": 0,
+                "fileName": "",
+                "ttlSeconds": *ttl_secs,
+                "remainingSeconds": *ttl_secs,
+                "inFlightConnections": retired_conns,
+                "feedbackEmail": FEEDBACK_EMAIL,
+                "issueUrl": FEEDBACK_ISSUE_URL,
+            }),
+            SharePhase::Stopping => json!({
+                "ok": true,
+                "active": false,
+                "starting": false,
+                "stopping": true,
+                "status": "stopping",
                 "lanIp": "",
                 "candidates": [],
                 "url": "",
@@ -1905,62 +2368,113 @@ impl DiagnosticShareManager {
                 "fileName": "",
                 "ttlSeconds": DEFAULT_DIAG_SHARE_TTL_SECS,
                 "remainingSeconds": 0,
+                "inFlightConnections": retired_conns,
                 "feedbackEmail": FEEDBACK_EMAIL,
                 "issueUrl": FEEDBACK_ISSUE_URL,
-            });
+            }),
+            SharePhase::Stopped => {
+                let still_winding_down = !slot.retired.is_empty();
+                json!({
+                    "ok": true,
+                    "active": false,
+                    "starting": false,
+                    "stopping": still_winding_down,
+                    "status": if still_winding_down { "stopping" } else { "stopped" },
+                    "lanIp": "",
+                    "candidates": [],
+                    "url": "",
+                    "port": 0,
+                    "fileName": "",
+                    "ttlSeconds": DEFAULT_DIAG_SHARE_TTL_SECS,
+                    "remainingSeconds": 0,
+                    "inFlightConnections": retired_conns,
+                    "feedbackEmail": FEEDBACK_EMAIL,
+                    "issueUrl": FEEDBACK_ISSUE_URL,
+                })
+            }
         }
-        self.status()
+    }
+
+    /// Allocates a generation ticket synchronously when `diag_share_start` arrives over IPC,
+    /// cancelling any in-progress `Starting` ticket and retiring any `Active` share immediately.
+    pub fn begin_start_ticket(
+        &self,
+        locale: &str,
+        local_only: bool,
+        ttl_secs: u64,
+    ) -> ShareStartTicket {
+        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let ttl = ttl_secs.clamp(30, 1800);
+        let norm_locale = if locale.trim().to_ascii_lowercase().starts_with("en") {
+            "en".to_string()
+        } else {
+            "zh-cn".to_string()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        if let Ok(mut slot) = self.inner.lock() {
+            let prev = std::mem::replace(
+                &mut slot.phase,
+                SharePhase::Starting {
+                    generation: my_gen,
+                    cancel: Arc::clone(&cancel),
+                    locale: norm_locale.clone(),
+                    local_only,
+                    ttl_secs: ttl,
+                },
+            );
+            match prev {
+                SharePhase::Starting { cancel: old_c, .. } => {
+                    old_c.store(true, Ordering::SeqCst);
+                }
+                SharePhase::Active { mut inst, .. } => {
+                    inst.signal_stop_nonblocking();
+                    if !inst.is_fully_closed() {
+                        slot.retired.push(inst);
+                    }
+                }
+                SharePhase::Stopping | SharePhase::Stopped => {}
+            }
+            slot.retired.retain(|inst| !inst.is_fully_closed());
+        }
+
+        ShareStartTicket {
+            generation: my_gen,
+            cancel,
+            locale: norm_locale,
+            local_only,
+            ttl_secs: ttl,
+        }
+    }
+
+    /// Non-blocking stop (`M-01` & `H-03`): 0 ms sleep on the input event loop!
+    /// Cancels `Starting` collections and tracks `Stopping` connections until truly closed.
+    pub fn stop(&self) -> Value {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let Ok(mut slot) = self.inner.lock() else {
+            return json!({"ok": false, "active": false, "stopping": false, "status": "error", "error": "Share lock poisoned"});
+        };
+        let prev = std::mem::replace(&mut slot.phase, SharePhase::Stopping);
+        match prev {
+            SharePhase::Starting { cancel, .. } => {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            SharePhase::Active { mut inst, .. } => {
+                inst.signal_stop_nonblocking();
+                if !inst.is_fully_closed() {
+                    slot.retired.push(inst);
+                }
+            }
+            SharePhase::Stopping | SharePhase::Stopped => {}
+        }
+        Self::compute_status_locked(&mut slot)
     }
 
     pub fn status(&self) -> Value {
-        let Ok(mut guard) = self.inner.lock() else {
-            return json!({"ok": false, "active": false, "status": "error"});
+        let Ok(mut slot) = self.inner.lock() else {
+            return json!({"ok": false, "active": false, "stopping": false, "status": "error"});
         };
-        if let Some(active) = guard.as_ref() {
-            let now = Instant::now();
-            if now < active.expires_at && !active.stop.load(Ordering::SeqCst) {
-                let rem = active.expires_at.saturating_duration_since(now).as_secs();
-                let cand_json: Vec<Value> = active
-                    .candidates
-                    .iter()
-                    .map(|c| c.to_json(active.port, &active.page_path))
-                    .collect();
-                return json!({
-                    "ok": true,
-                    "active": true,
-                    "stopping": false,
-                    "status": "active",
-                    "lanIp": active.lan_ip,
-                    "candidates": cand_json,
-                    "locale": active.locale,
-                    "url": active.url,
-                    "port": active.port,
-                    "fileName": active.file_name,
-                    "ttlSeconds": active.ttl_secs,
-                    "remainingSeconds": rem,
-                    "feedbackEmail": FEEDBACK_EMAIL,
-                    "issueUrl": FEEDBACK_ISSUE_URL,
-                });
-            }
-        }
-        if let Some(mut expired) = guard.take() {
-            expired.signal_stop_nonblocking();
-        }
-        json!({
-            "ok": true,
-            "active": false,
-            "stopping": false,
-            "status": "stopped",
-            "lanIp": "",
-            "candidates": [],
-            "url": "",
-            "port": 0,
-            "fileName": "",
-            "ttlSeconds": DEFAULT_DIAG_SHARE_TTL_SECS,
-            "remainingSeconds": 0,
-            "feedbackEmail": FEEDBACK_EMAIL,
-            "issueUrl": FEEDBACK_ISSUE_URL,
-        })
+        Self::compute_status_locked(&mut slot)
     }
 
     pub fn start(
@@ -1972,7 +2486,16 @@ impl DiagnosticShareManager {
         local_only: bool,
         ttl_secs: u64,
     ) -> Value {
-        self.start_with_context(paths, plugin_dir, frontend_errors, None, None, locale, local_only, ttl_secs)
+        self.start_with_context(
+            paths,
+            plugin_dir,
+            frontend_errors,
+            None,
+            None,
+            locale,
+            local_only,
+            ttl_secs,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1987,15 +2510,64 @@ impl DiagnosticShareManager {
         local_only: bool,
         ttl_secs: u64,
     ) -> Value {
-        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        // Signal any previous share to retire immediately without holding lock across collection
-        if let Ok(mut guard) = self.inner.lock()
-            && let Some(mut prev) = guard.take()
-        {
-            prev.signal_stop_nonblocking();
+        let ticket = self.begin_start_ticket(locale, local_only, ttl_secs);
+        self.finish_start_with_ticket(
+            ticket,
+            paths,
+            plugin_dir,
+            frontend_errors,
+            frontend_probe,
+            live_daemon,
+        )
+    }
+
+    pub fn finish_start_with_ticket(
+        &self,
+        ticket: ShareStartTicket,
+        paths: &KBPaths,
+        plugin_dir: &Path,
+        frontend_errors: &[Value],
+        frontend_probe: Option<&Value>,
+        live_daemon: Option<&DaemonLiveSnapshot>,
+    ) -> Value {
+        let cancelled_payload = || {
+            json!({
+                "ok": false,
+                "active": false,
+                "starting": false,
+                "cancelled": true,
+                "status": "cancelled",
+                "error": "Diagnostic share startup was superseded or stopped",
+                "url": "",
+                "port": 0,
+                "fileName": "",
+                "remainingSeconds": 0,
+            })
+        };
+
+        if ticket.is_cancelled(&self.generation) {
+            return cancelled_payload();
         }
 
-        let ttl = ttl_secs.clamp(30, 1800);
+        let fail_ticket = |err_msg: String, extra_status: &'static str| -> Value {
+            if let Ok(mut slot) = self.inner.lock()
+                && matches!(slot.phase, SharePhase::Starting { generation, .. } if generation == ticket.generation)
+            {
+                slot.phase = if slot.retired.is_empty() {
+                    SharePhase::Stopped
+                } else {
+                    SharePhase::Stopping
+                };
+            }
+            json!({
+                "ok": false,
+                "active": false,
+                "starting": false,
+                "status": extra_status,
+                "error": err_msg,
+            })
+        };
+
         let export = match export_diagnostic_report_with(
             paths,
             plugin_dir,
@@ -2004,17 +2576,31 @@ impl DiagnosticShareManager {
             live_daemon,
         ) {
             Ok(v) => v,
-            Err(e) => return json!({"ok": false, "active": false, "status": "error", "error": e}),
+            Err(e) => return fail_ticket(e, "error"),
         };
+
+        // Optional test concurrency barrier hook (used by B-01 deterministic barrier tests)
+        let hook_opt = self.collection_hook.lock().ok().and_then(|g| g.clone());
+        if let Some(hook) = hook_opt {
+            hook(ticket.generation);
+        }
+
+        if ticket.is_cancelled(&self.generation) {
+            return cancelled_payload();
+        }
+
         let file_name = export["fileName"]
             .as_str()
             .unwrap_or("keyboard-buddy-diag.json")
             .to_string();
         let summary = export["summaryText"].as_str().unwrap_or("").to_string();
         let mut report_clone = export["report"].clone();
-        let json_bytes = serialize_report_within_ceiling(&mut report_clone).unwrap_or_default();
+        let json_bytes = match serialize_report_within_ceiling(&mut report_clone) {
+            Ok(b) => b,
+            Err(e) => return fail_ticket(e, "error"),
+        };
 
-        let candidates: Vec<LanIpv4Candidate> = if local_only {
+        let candidates: Vec<LanIpv4Candidate> = if ticket.local_only {
             vec![LanIpv4Candidate {
                 iface: "lo".to_string(),
                 ip: Ipv4Addr::LOCALHOST,
@@ -2026,9 +2612,19 @@ impl DiagnosticShareManager {
         };
 
         let Some(primary) = candidates.first() else {
+            if let Ok(mut slot) = self.inner.lock()
+                && matches!(slot.phase, SharePhase::Starting { generation, .. } if generation == ticket.generation)
+            {
+                slot.phase = if slot.retired.is_empty() {
+                    SharePhase::Stopped
+                } else {
+                    SharePhase::Stopping
+                };
+            }
             return json!({
                 "ok": false,
                 "active": false,
+                "starting": false,
                 "status": "no_lan",
                 "error": "No active LAN Wi-Fi/Ethernet IPv4 interface detected; saved diagnostic report locally to ~/Downloads",
                 "displayPath": export["displayPath"],
@@ -2038,16 +2634,14 @@ impl DiagnosticShareManager {
         };
         let host = primary.ip.to_string();
 
-        let bind_addr = if local_only { "127.0.0.1:0" } else { "0.0.0.0:0" };
+        let bind_addr = if ticket.local_only { "127.0.0.1:0" } else { "0.0.0.0:0" };
         let listener = match TcpListener::bind(bind_addr) {
             Ok(l) => l,
-            Err(e) => {
-                return json!({"ok": false, "active": false, "status": "error", "error": format!("Bind failed: {e}")});
-            }
+            Err(e) => return fail_ticket(format!("Bind failed: {e}"), "error"),
         };
         let port = match listener.local_addr() {
             Ok(a) => a.port(),
-            Err(e) => return json!({"ok": false, "active": false, "status": "error", "error": e.to_string()}),
+            Err(e) => return fail_ticket(e.to_string(), "error"),
         };
         let _ = listener.set_nonblocking(true);
 
@@ -2055,25 +2649,22 @@ impl DiagnosticShareManager {
         let page_path = format!("/d/{token}");
         let json_path = format!("/d/{token}/{file_name}");
         let alt_json_path = format!("/d/{token}/report.json");
-        let norm_locale = if locale.trim().to_ascii_lowercase().starts_with("en") {
-            "en".to_string()
-        } else {
-            "zh-cn".to_string()
-        };
-        let zh = norm_locale == "zh-cn";
+        let zh = ticket.locale == "zh-cn";
         let html_bytes = render_diag_pickup_html(&file_name, &json_path, &summary, zh).into_bytes();
         let url = format!("http://{host}:{port}{page_path}");
 
         let stop = Arc::new(AtomicBool::new(false));
         let listener_closed = Arc::new(AtomicBool::new(false));
+        let accept_done = Arc::new(AtomicBool::new(false));
         let active_conns = Arc::new(AtomicUsize::new(0));
         let wake = DiagWakePipe::new().map(Arc::new);
 
         let stop_bg = Arc::clone(&stop);
         let closed_bg = Arc::clone(&listener_closed);
+        let done_bg = Arc::clone(&accept_done);
         let conns_bg = Arc::clone(&active_conns);
         let wake_bg = wake.clone();
-        let expires_at = Instant::now() + Duration::from_secs(ttl);
+        let expires_at = Instant::now() + Duration::from_secs(ticket.ttl_secs);
         let html_arc = Arc::new(html_bytes);
         let json_arc = Arc::new(json_bytes);
         let page_path_arc = Arc::new(page_path.clone());
@@ -2091,11 +2682,22 @@ impl DiagnosticShareManager {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         if stop_bg.load(Ordering::Acquire) {
+                            let _ = stream.shutdown(Shutdown::Both);
                             break;
                         }
                         let prev = conns_bg.fetch_add(1, Ordering::AcqRel);
                         if prev >= MAX_DIAG_CONCURRENT_CONNS {
                             conns_bg.fetch_sub(1, Ordering::AcqRel);
+                            let _ = stream.set_nonblocking(true);
+                            let mut pfd = libc::pollfd {
+                                fd: stream.as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            let _ = unsafe { libc::poll(&mut pfd, 1, 15) };
+                            let mut drain = [0u8; 1024];
+                            let _ = stream.read(&mut drain);
+                            let _ = stream.set_nonblocking(false);
                             write_diag_http_response(
                                 &mut stream,
                                 "503 Service Unavailable",
@@ -2104,9 +2706,12 @@ impl DiagnosticShareManager {
                                 true,
                                 b"Busy",
                             );
+                            let _ = stream.shutdown(Shutdown::Write);
                             continue;
                         }
                         let c_conns = Arc::clone(&conns_bg);
+                        let c_stop = Arc::clone(&stop_bg);
+                        let c_wake = wake_bg.clone();
                         let p_page = Arc::clone(&page_path_arc);
                         let p_json = Arc::clone(&json_path_arc);
                         let p_alt = Arc::clone(&alt_json_arc);
@@ -2114,8 +2719,11 @@ impl DiagnosticShareManager {
                         let p_html = Arc::clone(&html_arc);
                         let p_body = Arc::clone(&json_arc);
                         workers.push(thread::spawn(move || {
+                            let w_fd = c_wake.as_ref().map(|w| w.read_fd).unwrap_or(-1);
                             handle_diag_http_client(
                                 stream,
+                                &c_stop,
+                                w_fd,
                                 &p_page,
                                 &p_json,
                                 &p_alt,
@@ -2155,14 +2763,21 @@ impl DiagnosticShareManager {
             stop_bg.store(true, Ordering::Release);
             drop(listener);
             closed_bg.store(true, Ordering::Release);
+            if let Some(w) = wake_bg.as_ref() {
+                w.notify();
+            }
             for w in workers {
                 let _ = w.join();
             }
+            done_bg.store(true, Ordering::Release);
+            // Keep wake_bg alive until all worker threads have exited so w_fd remains valid!
+            drop(wake_bg);
         });
 
-        let mut candidate = ActiveDiagShare {
+        let candidate = ActiveDiagShare {
             stop,
             listener_closed,
+            accept_done,
             active_conns,
             wake,
             port,
@@ -2171,24 +2786,44 @@ impl DiagnosticShareManager {
             page_path,
             candidates,
             file_name,
-            locale: norm_locale,
+            locale: ticket.locale.clone(),
+            local_only: ticket.local_only,
             expires_at,
-            ttl_secs: ttl,
+            ttl_secs: ticket.ttl_secs,
             handle: Some(handle),
         };
 
-        if let Ok(mut guard) = self.inner.lock() {
-            if self.generation.load(Ordering::SeqCst) != my_gen {
-                candidate.signal_stop_nonblocking();
-                return self.status();
+        // B-01: Single non-reentrant lock scope — NEVER calls `self.status()` while holding `self.inner`!
+        let mut stale_candidate: Option<ActiveDiagShare> = None;
+        let mut status_out: Option<Value> = None;
+        if let Ok(mut slot) = self.inner.lock() {
+            if ticket.is_cancelled(&self.generation) {
+                stale_candidate = Some(candidate);
+            } else {
+                let prev = std::mem::replace(
+                    &mut slot.phase,
+                    SharePhase::Active {
+                        inst: candidate,
+                    },
+                );
+                if let SharePhase::Active { mut inst, .. } = prev {
+                    inst.signal_stop_nonblocking();
+                    if !inst.is_fully_closed() {
+                        slot.retired.push(inst);
+                    }
+                }
+                status_out = Some(Self::compute_status_locked(&mut slot));
             }
-            if let Some(mut prev) = guard.take() {
-                prev.signal_stop_nonblocking();
-            }
-            *guard = Some(candidate);
+        } else {
+            stale_candidate = Some(candidate);
         }
 
-        let mut st = self.status();
+        if let Some(mut discarded) = stale_candidate {
+            discarded.signal_stop_nonblocking();
+            return cancelled_payload();
+        }
+
+        let mut st = status_out.unwrap_or_else(|| cancelled_payload());
         if let Some(obj) = st.as_object_mut() {
             obj.insert("displayPath".into(), export["displayPath"].clone());
             obj.insert("summaryText".into(), json!(summary));
@@ -2200,7 +2835,11 @@ impl DiagnosticShareManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::paths::save_user_download_anchored_with_euid;
+    use crate::server::CoreDaemon;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::Condvar;
 
     #[test]
     fn utf8_multibyte_cjk_and_emoji_truncation_never_panics_and_redacts_substrings() {
@@ -2219,22 +2858,31 @@ mod tests {
         assert!(redacted_emoji.len() <= 180);
         assert_eq!(redacted_emoji, format!("ab{}", "🚀".repeat(44)));
 
-        // Substring redaction inside quotes, parentheses, brackets, and key=value pairs
+        // H-04 + H07: Substring redaction including multi-word "API Key:", quoted spaces, and IPv6 URLs
         let dirty = concat!(
             " Err('https://admin:pwd@100.64.0.42:18080/v1?token=abc') ",
             "[wss://asr.tail99.ts.net:8443/stream] ",
+            "ipv6url=(https://[2001:db8::1]:8443/private/voice/path?k=secret99) ",
+            "rawv6=2001:db8:85a3::8a2e:370:7334 ",
             "open(\"/home/deckuser/.local/share/keyboard-buddy/voice-secret.json\") ",
             "uuid={550e8400-e29b-41d4-a716-446655440000} ",
             "mac=[AA:BB:CC:DD:EE:FF] pw=bluez_input.11_22_33_44_55_66.0 ",
             "peer=(192.168.50.12:39871) kernel=6.11.5-valve1 ",
             "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret ",
+            "API Key: secret-spaced-key-7788 ",
+            "token=\"alpha_part beta_part_secret\" ",
+            "client secret='two words here' ",
             "apiKey=\"sk-LIVE-987654321\""
         );
-        let clean = redact_sensitive_text_with_limit(dirty, 500);
+        let clean = redact_sensitive_text_with_limit(dirty, 800);
         for leaked in [
             "100.64.0.42",
             "18080",
             "tail99.ts.net",
+            "2001:db8::1",
+            "/private/voice/path",
+            "secret99",
+            "8a2e:370:7334",
             "/home/deckuser",
             "voice-secret.json",
             "550e8400-e29b-41d4",
@@ -2243,6 +2891,10 @@ mod tests {
             "192.168.50.12",
             "39871",
             "eyJhbGciOiJIUzI1NiJ9",
+            "secret-spaced-key-7788",
+            "alpha_part",
+            "beta_part_secret",
+            "two words here",
             "sk-LIVE-987654321",
         ] {
             assert!(
@@ -2267,6 +2919,42 @@ mod tests {
         fs::create_dir_all(&paths.data_dir).unwrap();
         fs::create_dir_all(paths.rime_user_dir()).unwrap();
         fs::create_dir_all(&plugin_dir).unwrap();
+
+        // T-07: Explicitly verify root (euid=0) NEVER creates ~/Downloads when missing and uses data_dir/diagnostics,
+        // whereas non-root (euid=1000) creates/uses ~/Downloads with 0o600!
+        let root_saved = save_user_download_anchored_with_euid(
+            &paths,
+            "diagnostics",
+            "root-mode-check.json",
+            b"{}",
+            0o600,
+            0,
+        )
+        .unwrap();
+        assert!(
+            !paths.home.join("Downloads").exists(),
+            "Root mode (euid=0) must NEVER create ~/Downloads"
+        );
+        assert_eq!(root_saved, paths.data_dir.join("diagnostics/root-mode-check.json"));
+        assert_eq!(
+            fs::symlink_metadata(&root_saved).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let user_saved = save_user_download_anchored_with_euid(
+            &paths,
+            "diagnostics",
+            "user-mode-check.json",
+            b"{}",
+            0o600,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(user_saved, paths.home.join("Downloads/user-mode-check.json"));
+        assert_eq!(
+            fs::symlink_metadata(&user_saved).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         // Seed state with real `layoutPreset` / `themeId`, stale receipt vs real payload, and secret data
         fs::write(
@@ -2306,12 +2994,10 @@ mod tests {
         )
         .unwrap();
 
-        // Bundle 1: swipe-en-lexicon has real en.json payload WITHOUT .installed.json -> installed MUST be true!
         let en_dir = paths.bundles_dir().join("swipe-en-lexicon");
         fs::create_dir_all(&en_dir).unwrap();
         fs::write(en_dir.join("en.json"), r#"{"entries":[["deck",1]]}"#).unwrap();
 
-        // Bundle 2: swipe-ctc-encoder has stale .installed.json WITHOUT libkb_swipe_ctc.so -> installed MUST be false!
         let ctc_dir = paths.bundles_dir().join("swipe-ctc-encoder");
         fs::create_dir_all(&ctc_dir).unwrap();
         fs::write(ctc_dir.join(".installed.json"), r#"{"version":"v1","sha256":"abcd"}"#).unwrap();
@@ -2335,11 +3021,53 @@ mod tests {
             "activeSwipeBindings": 1,
         });
 
-        let exported =
-            export_diagnostic_report_with(&paths, &plugin_dir, &fe_errs, Some(&fe_probe), None)
-                .unwrap();
-        let serialized = serde_json::to_string(&exported).unwrap();
+        // H-02: Verify empty buildFingerprint on same-version daemon is rejected (`daemonBinaryInSync == false`)
+        let legacy_no_fp_snap = DaemonLiveSnapshot {
+            reachable: true,
+            source: "ipc_ping",
+            version: VERSION.to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            binary_size: 0,
+            build_fingerprint: String::new(),
+            ibus_mode: true,
+            ibus_connected: true,
+            enabled: true,
+            schema: "rime_ice".to_string(),
+            focused_engine: "pinyin".to_string(),
+            english_engine_active: false,
+            encoder: "kinematic".to_string(),
+            trigger_open: false,
+        };
+        let exported = export_diagnostic_report_with(
+            &paths,
+            &plugin_dir,
+            &fe_errs,
+            Some(&fe_probe),
+            Some(&legacy_no_fp_snap),
+        )
+        .unwrap();
+        assert_eq!(
+            exported["report"]["ibus"]["daemonBinaryInSync"].as_bool(),
+            Some(false),
+            "Empty buildFingerprint must NEVER be marked daemonBinaryInSync=true"
+        );
 
+        // M-10: Back-to-back export in the same millisecond produces distinct file names without collision
+        let exported2 = export_diagnostic_report_with(
+            &paths,
+            &plugin_dir,
+            &fe_errs,
+            Some(&fe_probe),
+            None,
+        )
+        .unwrap();
+        assert_ne!(
+            exported["fileName"].as_str(),
+            exported2["fileName"].as_str(),
+            "Same-second consecutive exports must have distinct unique filenames"
+        );
+
+        let serialized = serde_json::to_string(&exported).unwrap();
         for forbidden in [
             "sk-SUPER-SECRET",
             "sk-TOP-SECRET",
@@ -2356,7 +3084,6 @@ mod tests {
             );
         }
 
-        // Verify D2/H06 parity: layoutPreset, themeId, inferred online voice mode, payload-based bundle state, storage.categories
         assert_eq!(
             exported["report"]["features"]["appearance"]["layoutPreset"].as_str(),
             Some("phone-compact")
@@ -2365,14 +3092,8 @@ mod tests {
             exported["report"]["features"]["appearance"]["themeId"].as_str(),
             Some("kb-slate-glass")
         );
-        assert_eq!(
-            exported["report"]["features"]["voice"]["hasApiKey"].as_bool(),
-            Some(true)
-        );
-        assert_eq!(
-            exported["report"]["features"]["voice"]["mode"].as_str(),
-            Some("online")
-        );
+        assert_eq!(exported["report"]["features"]["voice"]["hasApiKey"].as_bool(), Some(true));
+        assert_eq!(exported["report"]["features"]["voice"]["mode"].as_str(), Some("online"));
         assert_eq!(
             exported["report"]["assets"]["swipeEnLexicon"]["installed"].as_bool(),
             Some(true)
@@ -2393,14 +3114,13 @@ mod tests {
         );
         assert!(exported["sizeBytes"].as_u64().unwrap() <= (MAX_DIAGNOSTIC_REPORT_BYTES as u64));
 
-        // Verify anchored 0o600 permissions on saved diagnostic file
+        // Downloads was created above, so file lands in ~/Downloads with 0o600
         let fname = exported["fileName"].as_str().unwrap();
         let disk_file = paths.home.join("Downloads").join(fname);
         assert!(disk_file.is_file());
         let mode = fs::symlink_metadata(&disk_file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "Diagnostic file must be saved with 0o600 permissions");
 
-        // Verify empty apiKey in voice-secret.json reports hasApiKey == false
         fs::write(paths.voice_secret_file(), r#"{"apiKey":"   "}"#).unwrap();
         let (rep_empty_key, _) = build_whitelisted_diagnostic_report(&paths, &plugin_dir, &[]);
         assert_eq!(rep_empty_key["features"]["voice"]["hasApiKey"].as_bool(), Some(false));
@@ -2433,7 +3153,6 @@ mod tests {
         assert!(r1.contains("HTTP/1.1 200 OK") && r1.contains(FEEDBACK_EMAIL));
         assert!(r1.contains("document.execCommand('copy')") && r1.contains("<textarea"));
 
-        // Non-GET/HEAD MUST return 405 Method Not Allowed
         let mut c_post = TcpStream::connect(("127.0.0.1", port)).unwrap();
         write!(c_post, "POST /{page_p} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n").unwrap();
         let mut r_post = String::new();
@@ -2448,7 +3167,110 @@ mod tests {
 
         let stopped = mgr.stop();
         assert_eq!(stopped["ok"].as_bool(), Some(true));
-        assert_eq!(stopped["active"].as_bool(), Some(false));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn b02_diagnostics_never_opens_custom_phrase_or_dict_addons_and_rejects_symlink_voice_secret() {
+        let tmp = std::env::temp_dir().join(format!("kb-diag-b02-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = KBPaths {
+            uid: unsafe { libc::getuid() },
+            home: tmp.join("home"),
+            data_dir: tmp.join("home/.local/share/keyboard-buddy"),
+        };
+        let plugin_dir = tmp.join("plugin");
+        fs::create_dir_all(paths.rime_user_dir()).unwrap();
+        let steam_addon_dir = paths.repos_dir().join("steam-local-library");
+        fs::create_dir_all(&steam_addon_dir).unwrap();
+        fs::create_dir_all(&plugin_dir).unwrap();
+
+        // Configure online voice + enabledAddons=["steam-local-library"] (exact hotword trigger config!)
+        fs::write(
+            paths.state_file(),
+            serde_json::to_vec(&json!({
+                "enabled": true,
+                "enabledAddons": ["steam-local-library"],
+                "voice": {
+                    "enabled": true,
+                    "provider": "openai_compat",
+                    "baseUrl": "https://api.openai.com/v1",
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Symlink voice-secret.json -> external secret file: MUST be rejected BEFORE open,
+        // keeping hasApiKey == false, mode == "local", and ready == false (unified, 0 contradiction)!
+        let outside_secret = tmp.join("outside-secret.json");
+        fs::write(&outside_secret, r#"{"apiKey":"sk-SYMLINK-SHOULD-NOT-BE-READ"}"#).unwrap();
+        symlink(&outside_secret, paths.voice_secret_file()).unwrap();
+
+        // Create POSIX FIFOs at custom_phrase.txt AND steam_local_library.dict.yaml!
+        // If ANY code inside diagnostics calls `open(O_RDONLY)` on either file, the reader blocks
+        // on the FIFO until our sentinel thread's `open(O_WRONLY | O_NONBLOCK)` immediately succeeds
+        // and records `forbidden_opened = true`!
+        let cp_fifo = paths.custom_phrase_file();
+        let dict_fifo = steam_addon_dir.join("steam_local_library.dict.yaml");
+        let c_cp = CString::new(cp_fifo.as_os_str().as_bytes()).unwrap();
+        let c_dict = CString::new(dict_fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_cp.as_ptr(), 0o600) }, 0);
+        assert_eq!(unsafe { libc::mkfifo(c_dict.as_ptr(), 0o600) }, 0);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let cp_opened = Arc::new(AtomicBool::new(false));
+        let dict_opened = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let cp_opened_bg = Arc::clone(&cp_opened);
+        let dict_opened_bg = Arc::clone(&dict_opened);
+
+        let detector = thread::spawn(move || {
+            while !done_bg.load(Ordering::Acquire) {
+                for (c_path, flag) in [(&c_cp, &cp_opened_bg), (&c_dict, &dict_opened_bg)] {
+                    let wfd = unsafe {
+                        libc::open(
+                            c_path.as_ptr(),
+                            libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                        )
+                    };
+                    if wfd >= 0 {
+                        flag.store(true, Ordering::Release);
+                        unsafe {
+                            libc::close(wfd);
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        let exported = export_diagnostic_report_with(&paths, &plugin_dir, &[], None, None).unwrap();
+        done.store(true, Ordering::Release);
+        detector.join().unwrap();
+
+        assert!(
+            !cp_opened.load(Ordering::Acquire),
+            "B-02 violation: diagnostics opened custom_phrase.txt!"
+        );
+        assert!(
+            !dict_opened.load(Ordering::Acquire),
+            "B-02 violation: diagnostics opened steam_local_library.dict.yaml!"
+        );
+        assert_eq!(
+            exported["report"]["features"]["voice"]["hasApiKey"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            exported["report"]["features"]["voice"]["mode"].as_str(),
+            Some("local")
+        );
+        assert_eq!(
+            exported["report"]["features"]["voice"]["ready"].as_bool(),
+            Some(false),
+            "Symlinked voice-secret.json must keep hasApiKey, mode, and ready 100% consistent"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -2474,9 +3296,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_symlinked_downloads_enforces_40kib_ceiling_and_serves_concurrent_http_clients() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
+    fn t01_t05_real_zero_byte_slow_clients_503_segmented_headers_stop_abort_and_40kib_compaction() {
         let tmp = std::env::temp_dir().join(format!("kb-diag-hardening-{}", unsafe { libc::getpid() }));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -2496,48 +3316,74 @@ mod tests {
         fs::create_dir_all(&evil_dir).unwrap();
         symlink(&evil_dir, paths.home.join("Downloads")).unwrap();
 
-        // L2: Stuff 20 maximum-length multi-byte error entries + 80 repos to push raw report size pressure
-        let mut repos_state = serde_json::Map::new();
-        for i in 0..80 {
-            repos_state.insert(
-                format!("rime-repo-pack-{i:02}-with-extra-long-diagnostic-identifier"),
-                json!({"installedAt": 1700000000 + i}),
-            );
-        }
-        fs::write(paths.data_dir.join("repos-state.json"), Value::Object(repos_state).to_string()).unwrap();
+        // T-05 / M-05: Construct a REAL pre-serialization report > 40 KiB (> 40,960 bytes) and verify
+        // compaction trims it strictly <= 40,960 bytes and enforces the hard final ceiling!
+        let (mut bloated_report, _) = build_whitelisted_diagnostic_report(&paths, &plugin_dir, &[]);
+        let big_fe: Vec<Value> = (0..180)
+            .map(|i| {
+                json!({
+                    "at": 1700000000u64 + i,
+                    "source": format!("plugin.module.{i:03}"),
+                    "message": format!("StructuredError#{i:03}: {}", "X".repeat(220)),
+                })
+            })
+            .collect();
+        bloated_report["health"]["frontendErrors"] = Value::Array(big_fe);
+        let raw_pretty_len = serde_json::to_vec_pretty(&bloated_report).unwrap().len();
+        assert!(
+            raw_pretty_len > MAX_DIAGNOSTIC_REPORT_BYTES,
+            "Test setup must exceed 40 KiB before compaction, got {raw_pretty_len}"
+        );
+        let compacted = serialize_report_within_ceiling(&mut bloated_report).unwrap();
+        assert!(
+            compacted.len() <= MAX_DIAGNOSTIC_REPORT_BYTES,
+            "Compacted bytes {} exceeded 40 KiB",
+            compacted.len()
+        );
+        assert_eq!(
+            bloated_report["health"]["frontendErrorsTruncated"].as_bool(),
+            Some(true)
+        );
 
+        // Verify uncompressible >40 KiB mandatory payload returns explicit Err (never >40 KiB or silent empty)
+        let mut impossible = json!({"mandatory": "Z".repeat(MAX_DIAGNOSTIC_REPORT_BYTES + 512)});
+        assert!(serialize_report_within_ceiling(&mut impossible).is_err());
+
+        // Export with 20 real errors + 16 real repos_dir subdirectories
+        for i in 0..16 {
+            fs::create_dir_all(
+                paths
+                    .repos_dir()
+                    .join(format!("rime-repo-pack-{i:02}-diagnostic-check")),
+            )
+            .unwrap();
+        }
         let heavy_errs: Vec<Value> = (0..20)
             .map(|i| {
                 json!({
                     "at": 1700000000u64 + i,
-                    "source": format!("plugin.subsystem.{i}.{}", "甲".repeat(20)),
-                    "message": format!("Diagnostic stress message #{i}: {}", "诊断边界测试".repeat(35)),
+                    "source": format!("plugin.subsystem.{i}"),
+                    "message": format!("DiagCode#{i}: {}", "诊断边界".repeat(35)),
                 })
             })
             .collect();
 
         let exported =
             export_diagnostic_report_with(&paths, &plugin_dir, &heavy_errs, None, None).unwrap();
-        assert_eq!(exported["ok"].as_bool(), Some(true));
         let size_bytes = exported["sizeBytes"].as_u64().unwrap() as usize;
-        assert!(
-            size_bytes <= MAX_DIAGNOSTIC_REPORT_BYTES,
-            "Report size {size_bytes} exceeded 40 KiB ceiling"
-        );
-
-        // Evil symlink target MUST have 0 files, and fallback data_dir/diagnostics file MUST be 0o600
-        assert_eq!(
-            fs::read_dir(&evil_dir).unwrap().count(),
-            0,
-            "Anchored openat(O_NOFOLLOW) must never write through a symlinked ~/Downloads directory"
-        );
+        assert!(size_bytes <= MAX_DIAGNOSTIC_REPORT_BYTES);
+        assert_eq!(fs::read_dir(&evil_dir).unwrap().count(), 0);
         let fname = exported["fileName"].as_str().unwrap();
         let fallback_file = paths.data_dir.join("diagnostics").join(fname);
-        assert!(fallback_file.is_file(), "Must fall back to anchored data_dir/diagnostics");
-        let fmode = fs::symlink_metadata(&fallback_file).unwrap().permissions().mode() & 0o777;
-        assert_eq!(fmode, 0o600);
+        assert!(fallback_file.is_file());
+        assert!(fs::metadata(&fallback_file).unwrap().len() as usize <= MAX_DIAGNOSTIC_REPORT_BYTES);
+        assert_eq!(
+            fs::symlink_metadata(&fallback_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
-        // H09/D3: Slow half-open connections MUST NOT block concurrent download or WakePipe stop
+        // T-01 / H-03 / M-01 / M-03: Real 0-byte slow connections + worker synchronization +
+        // segmented multi-chunk HTTP headers + 5th connection 503 + stop() aborting in-flight workers!
         let mgr = DiagnosticShareManager::new();
         let started = mgr.start_with_context(
             &paths,
@@ -2555,45 +3401,283 @@ mod tests {
         let (port_s, page_p) = rest.split_once('/').unwrap();
         let port: u16 = port_s.parse().unwrap();
 
-        // Hold 2 slow clients without sending 
-
-
+        // 1) Open TWO true 0-byte TCP connections and wait until both worker threads are actively parked!
         let mut slow1 = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let mut slow2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(slow1, "GET /{page_p} HTTP/1.1
-").unwrap();
-        write!(slow2, "GET /{page_p} HTTP/1.1
-").unwrap();
-        thread::sleep(Duration::from_millis(25));
+        let slow2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let wait_workers = Instant::now() + Duration::from_millis(400);
+        while mgr.active_connection_count() < 2 && Instant::now() < wait_workers {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            mgr.active_connection_count(),
+            2,
+            "Both 0-byte slow connections must occupy active worker slots"
+        );
 
-        // Concurrent 3rd client MUST still complete immediately without waiting for slow1/slow2's 1.2s read timeout!
+        // 2) M-03: Segmented HTTP request headers arriving in 2 separate TCP writes on 3rd slot MUST succeed fast!
         let t0 = Instant::now();
-        let mut fast = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(fast, "GET /{page_p}/{share_fname} HTTP/1.1
-Host: 127.0.0.1
-
-").unwrap();
-        let mut fast_resp = String::new();
-        fast.read_to_string(&mut fast_resp).unwrap();
-        assert!(fast_resp.contains("HTTP/1.1 200 OK"));
+        let mut seg_fast = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = seg_fast.set_nodelay(true);
+        write!(seg_fast, "GET /{page_p}/{share_fname}").unwrap();
+        seg_fast.flush().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        write!(seg_fast, " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        seg_fast.flush().unwrap();
+        let mut fast_resp = Vec::new();
+        seg_fast.read_to_end(&mut fast_resp).unwrap();
+        let fast_str = String::from_utf8_lossy(&fast_resp);
+        assert!(fast_str.starts_with("HTTP/1.1 200 OK"), "fast_str={fast_str}");
+        let body_split = fast_str.split_once("\r\n\r\n").unwrap().1;
+        assert!(body_split.len() <= MAX_DIAGNOSTIC_REPORT_BYTES);
         assert!(
-            t0.elapsed() < Duration::from_millis(500),
-            "Concurrent HTTP client blocked behind slow connections: {:?}",
+            t0.elapsed() < Duration::from_millis(450),
+            "3rd client blocked behind 0-byte slow clients: {:?}",
             t0.elapsed()
         );
 
-        // Stop while slow1/slow2 are still connected MUST return non-blocking via WakePipe (< 120ms)!
+        // 3) Fill remaining 2 slots with 0-byte slow3 & slow4 (total 4 active slots) -> 5th connection MUST get 503!
+        let _slow3 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _slow4 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let wait_4 = Instant::now() + Duration::from_millis(400);
+        while mgr.active_connection_count() < 4 && Instant::now() < wait_4 {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(mgr.active_connection_count(), 4);
+
+        let mut fifth = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(fifth, "GET /{page_p} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut fifth_resp = String::new();
+        fifth.read_to_string(&mut fifth_resp).unwrap();
+        assert!(
+            fifth_resp.contains("HTTP/1.1 503 Service Unavailable"),
+            "5th concurrent client must receive 503 Busy, got: {fifth_resp}"
+        );
+
+        // 4) M-01 & H-03: Call stop() while slow1..slow4 are open:
+        //    - stop() MUST return immediately (< 20ms, zero 25ms sleep!)
+        //    - Already-accepted slow1/slow2 MUST abort immediately via WakePipe and NEVER receive report!
         let stop_t0 = Instant::now();
         let stop_res = mgr.stop();
         assert_eq!(stop_res["ok"].as_bool(), Some(true));
         assert!(
-            stop_t0.elapsed() < Duration::from_millis(150),
-            "DiagnosticShareManager::stop blocked for {:?}",
+            stop_t0.elapsed() < Duration::from_millis(20),
+            "stop() must not sleep on event loop, took {:?}",
             stop_t0.elapsed()
+        );
+
+        let _ = write!(slow1, "GET /{page_p}/{share_fname} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let _ = slow1.set_read_timeout(Some(Duration::from_millis(300)));
+        let mut leaked_after_stop = String::new();
+        let _ = slow1.read_to_string(&mut leaked_after_stop);
+        assert!(
+            !leaked_after_stop.contains("200 OK") && !leaked_after_stop.contains("strict-whitelist"),
+            "In-flight worker leaked diagnostic report after stop(): {leaked_after_stop}"
         );
 
         drop(slow1);
         drop(slow2);
+        drop(_slow3);
+        drop(_slow4);
+
+        // Wait briefly for detached reaper to settle and confirm status transitions cleanly to "stopped"
+        let settle_deadline = Instant::now() + Duration::from_millis(400);
+        while mgr.status()["status"].as_str() != Some("stopped") && Instant::now() < settle_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let final_st = mgr.status();
+        assert_eq!(final_st["status"].as_str(), Some("stopped"), "final_st={final_st}");
+        assert_eq!(final_st["stopping"].as_bool(), Some(false));
+        assert_eq!(final_st["active"].as_bool(), Some(false));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn b01_share_manager_barrier_concurrency_and_live_daemon_ping_never_deadlocks() {
+        let tmp = std::env::temp_dir().join(format!("kb-b01-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = KBPaths {
+            uid: unsafe { libc::getuid() },
+            home: tmp.join("h"),
+            data_dir: tmp.join("d"),
+        };
+        let plugin_dir = tmp.join("p");
+        fs::create_dir_all(&paths.home).unwrap();
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        fs::create_dir_all(&plugin_dir).unwrap();
+
+        let sock_path = paths.ibus_socket_file();
+        let listener = CoreDaemon::bind_ipc_socket(&sock_path, false).unwrap();
+        let mut daemon = CoreDaemon::new(paths.clone(), false);
+        let diag_mgr = Arc::clone(&daemon.diag_share);
+
+        let daemon_thread = thread::spawn(move || {
+            daemon.run_event_loop(listener);
+        });
+
+        let ipc_call = |payload: Value, timeout_ms: u64| -> Value {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let mut stream = connect_unix_nonblocking_deadline(&sock_path, deadline)
+                .expect("CoreDaemon IPC socket timed out or deadlocked!");
+            let mut req_b = serde_json::to_vec(&payload).unwrap();
+            req_b.push(b'\n');
+            let line = unix_roundtrip_line_deadline(&mut stream, &req_b, deadline, 65536)
+                .expect("CoreDaemon IPC reply timed out or deadlocked!");
+            serde_json::from_str(&line).unwrap()
+        };
+
+        // Install controllable barrier pausing generation 1 (`start A`) and generation 3 (`start A2`)
+        let state_pair = Arc::new((Mutex::new((0u64, false)), Condvar::new()));
+        let pair_hook = Arc::clone(&state_pair);
+        diag_mgr.set_collection_hook_for_test(Some(Arc::new(move |my_gen: u64| {
+            if my_gen == 1 || my_gen == 3 {
+                let (lock, cvar) = &*pair_hook;
+                let mut g = lock.lock().unwrap();
+                g.0 = my_gen;
+                cvar.notify_all();
+                while !g.1 {
+                    g = cvar.wait(g).unwrap();
+                }
+            }
+        })));
+
+        // --- Sequence 1: `start A` -> paused mid-collection -> `ping` -> `stop` -> `A finishes` ---
+        let sock_a = sock_path.clone();
+        let pdir_a = plugin_dir.clone();
+        let th_a = thread::spawn(move || {
+            let mut s = UnixStream::connect(&sock_a).unwrap();
+            let req = json!({
+                "action": "diag_share_start",
+                "pluginDir": pdir_a.to_string_lossy(),
+                "locale": "zh-cn",
+                "ttlSeconds": 60,
+                "bindLocalOnly": true,
+            });
+            writeln!(s, "{req}").unwrap();
+            let mut line = String::new();
+            BufReader::new(s).read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        });
+
+        // Wait until A enters collection barrier
+        {
+            let (lock, cvar) = &*state_pair;
+            let mut g = lock.lock().unwrap();
+            while g.0 != 1 {
+                g = cvar.wait(g).unwrap();
+            }
+        }
+
+        // Daemon MUST answer real `ping` and `diag_share_status` ("starting") instantaneously!
+        let ping1 = ipc_call(json!({"action": "ping"}), 300);
+        assert_eq!(ping1["ok"].as_bool(), Some(true));
+        let st_starting = ipc_call(json!({"action": "diag_share_status"}), 300);
+        assert_eq!(st_starting["status"].as_str(), Some("starting"));
+        assert_eq!(st_starting["starting"].as_bool(), Some(true));
+
+        // Issue `stop` while A is still collecting (gen becomes 2)
+        let stop1 = ipc_call(json!({"action": "diag_share_stop"}), 300);
+        assert_eq!(stop1["ok"].as_bool(), Some(true));
+
+        // Release A -> previously this deadlocked on re-entrant `self.inner.lock()` in `self.status()`!
+        {
+            let (lock, cvar) = &*state_pair;
+            let mut g = lock.lock().unwrap();
+            g.1 = true;
+            cvar.notify_all();
+        }
+        let res_a = th_a.join().unwrap();
+        assert_eq!(res_a["cancelled"].as_bool(), Some(true), "res_a={res_a}");
+
+        // Live `ping` & `diag_share_status` MUST respond immediately with no deadlock!
+        let ping2 = ipc_call(json!({"action": "ping"}), 300);
+        assert_eq!(ping2["ok"].as_bool(), Some(true));
+        let st_after_a = ipc_call(json!({"action": "diag_share_status"}), 300);
+        assert_eq!(st_after_a["status"].as_str(), Some("stopped"));
+
+        // --- Sequence 2: `start A2 (gen 3, paused)` -> `start B (gen 4, en)` -> `A2 finishes` ---
+        {
+            let (lock, _) = &*state_pair;
+            let mut g = lock.lock().unwrap();
+            g.1 = false;
+        }
+        let sock_a2 = sock_path.clone();
+        let pdir_a2 = plugin_dir.clone();
+        let th_a2 = thread::spawn(move || {
+            let mut s = UnixStream::connect(&sock_a2).unwrap();
+            let req = json!({
+                "action": "diag_share_start",
+                "pluginDir": pdir_a2.to_string_lossy(),
+                "locale": "zh-cn",
+                "ttlSeconds": 60,
+                "bindLocalOnly": true,
+            });
+            writeln!(s, "{req}").unwrap();
+            let mut line = String::new();
+            BufReader::new(s).read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        });
+
+        {
+            let (lock, cvar) = &*state_pair;
+            let mut g = lock.lock().unwrap();
+            while g.0 != 3 {
+                g = cvar.wait(g).unwrap();
+            }
+        }
+
+        // Start B (gen 4, locale="en") while A2 is still in collection
+        let res_b = ipc_call(
+            json!({
+                "action": "diag_share_start",
+                "pluginDir": plugin_dir.to_string_lossy(),
+                "locale": "en",
+                "ttlSeconds": 60,
+                "bindLocalOnly": true,
+            }),
+            2000,
+        );
+        assert_eq!(res_b["ok"].as_bool(), Some(true), "res_b={res_b}");
+        assert_eq!(res_b["active"].as_bool(), Some(true));
+        assert_eq!(res_b["locale"].as_str(), Some("en"));
+
+        // Now release stale A2 -> A2 MUST cancel cleanly without clobbering B or deadlocking!
+        {
+            let (lock, cvar) = &*state_pair;
+            let mut g = lock.lock().unwrap();
+            g.1 = true;
+            cvar.notify_all();
+        }
+        let res_a2 = th_a2.join().unwrap();
+        assert_eq!(res_a2["cancelled"].as_bool(), Some(true), "res_a2={res_a2}");
+
+        let st_b_intact = ipc_call(json!({"action": "diag_share_status"}), 300);
+        assert_eq!(st_b_intact["active"].as_bool(), Some(true));
+        assert_eq!(st_b_intact["locale"].as_str(), Some("en"));
+
+        // --- Sequence 3: Continuous back-to-back locale switching + concurrent live pings ---
+        diag_mgr.set_collection_hook_for_test(None);
+        for loc in ["zh-cn", "en", "zh-cn", "en"] {
+            let sw = ipc_call(
+                json!({
+                    "action": "diag_share_start",
+                    "pluginDir": plugin_dir.to_string_lossy(),
+                    "locale": loc,
+                    "ttlSeconds": 60,
+                    "bindLocalOnly": true,
+                }),
+                2000,
+            );
+            assert_eq!(sw["ok"].as_bool(), Some(true));
+            let p = ipc_call(json!({"action": "ping"}), 250);
+            assert_eq!(p["ok"].as_bool(), Some(true));
+        }
+        let st_final_loc = ipc_call(json!({"action": "diag_share_status"}), 300);
+        assert_eq!(st_final_loc["locale"].as_str(), Some("en"));
+
+        let _ = ipc_call(json!({"action": "diag_share_stop"}), 300);
+        let _ = ipc_call(json!({"action": "shutdown"}), 300);
+        daemon_thread.join().unwrap();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

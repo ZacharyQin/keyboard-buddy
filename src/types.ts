@@ -417,6 +417,7 @@ export interface UpdateStatusPayload {
   ok: boolean;
   currentVersion: string;
   updateAvailable: boolean;
+  latestStale?: boolean;
   restartRequired: boolean;
   installedVersion: string | null;
   highestSeenVersion: string;
@@ -434,14 +435,18 @@ export interface UpdateStatusPayload {
 
 export interface NativeInstallHandoff {
   ok: boolean;
-  url: string;
-  name: string;
+  url?: string;
+  name?: string;
   version: string;
   sha256: string;
   size: number;
   source: string;
-  ttlSeconds: number;
+  ttlSeconds?: number;
+  zipVerified?: boolean;
+  zipSaved?: boolean;
+  handoffStarted?: boolean;
   localZipDisplayPath?: string;
+  localZipSaveError?: string;
   releaseUrl?: string;
   error?: string;
 }
@@ -502,7 +507,11 @@ export interface DiagnosticExportPayload {
 export interface DiagnosticShareState {
   ok: boolean;
   active: boolean;
+  starting?: boolean;
   stopping?: boolean;
+  cancelled?: boolean;
+  bindLocalOnly?: boolean;
+  inFlightConnections?: number;
   status?: string;
   lanIp?: string;
   locale?: string;

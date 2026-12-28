@@ -430,7 +430,7 @@ export const zhCn: Record<MessageKey, string> = {
   storageCatDevTraces: "滑行与开发期语音调试轨迹",
   storageFilesFmt: "{count} 个文件",
   diagCardTitle: "白名单隐私诊断与手机扫码反馈",
-  diagPrivacyHint: "严格零输入内容白名单：仅采集版本号、IBus/systemd/音频/hidraw 状态、离线包哈希与脱敏后的插件异常摘要，绝不包含任何击键、候选词、个人短语、语音录音/文本、API 密钥或设备序列号。",
+  diagPrivacyHint: "结构化白名单诊断：采集插件版本号、IBus/systemd/音频/hidraw 状态、外观与布局状态、存储占用指标、离线包哈希及脱敏后的插件异常摘要；不读取个人短语与词典正文，并过滤击键、候选词、语音录音/转写文本、API 密钥及硬件序列号。",
   diagExportBtn: "导出诊断包",
   diagExportingBtn: "导出中...",
   diagQrStartBtn: "手机扫码取包与反馈",
@@ -484,4 +484,8 @@ export const zhCn: Record<MessageKey, string> = {
   diagStopFailedFmt: "未能确认扫码分享已停止（{error}）",
   diagSwitchNicLabel: "局域网网卡切换",
   licensesOpenLink: "打开链接",
+  diagQrStartingBtn: "启动中...",
+  diagQrStoppingBtn: "正在停止分享...",
+  updaterManualZipSaveFailedHint: "已验签的 v{version} 安装包未能写入本地目录。请通过下方 GitHub Release 链接在桌面模式或其他设备下载 ZIP 包，再前往 Decky 设置 -> 开发者 -> 从 ZIP 安装插件。",
+  updaterLatestStaleHint: "当前为历史缓存版本信息，最近一次在线检查未成功。",
 };

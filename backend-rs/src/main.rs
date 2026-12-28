@@ -2,7 +2,7 @@ use keyboard_buddy_core::diagnostics::export_diagnostic_report_with;
 use keyboard_buddy_core::ibus_dbus::{connect_ibus_channel, resolve_ibus_address};
 use keyboard_buddy_core::paths::{
     KBPaths, MAX_CRASHES, VERSION, check_modes, fallback_to_native_execv, read_recent_crashes,
-    record_crash,
+    prewarm_binary_identity, record_crash,
 };
 use keyboard_buddy_core::server::CoreDaemon;
 use keyboard_buddy_core::storage::{clear_storage_category, compute_storage_usage};
@@ -109,6 +109,7 @@ fn main() {
         i += 1;
     }
 
+    prewarm_binary_identity();
     let paths = KBPaths::resolve(data_dir_override.as_deref());
 
     if maintenance_mode {

@@ -588,7 +588,7 @@ export const en = {
   storageCatDevTraces: "Debug Swipe & Voice Traces",
   storageFilesFmt: "{count} files",
   diagCardTitle: "Privacy Diagnostics & Phone QR Feedback",
-  diagPrivacyHint: "Strict zero-input-content whitelist: exports only version, IBus/systemd/audio/hidraw status, bundle hashes, and redacted plugin error summaries. Zero keystrokes, candidates, custom phrases, voice audio/text, API keys, or serials.",
+  diagPrivacyHint: "Structured diagnostic whitelist: exports plugin version, IBus/systemd/audio/hidraw status, appearance & layout state, storage usage metrics, bundle hashes, and redacted plugin error summaries. Does not read custom phrases or dictionary entries, and excludes keystrokes, candidates, voice audio/transcripts, API keys, and hardware serials.",
   diagExportBtn: "Export Diagnostics",
   diagExportingBtn: "Exporting...",
   diagQrStartBtn: "Phone QR Pickup",
@@ -642,6 +642,10 @@ export const en = {
   diagStopFailedFmt: "Could not confirm QR share stop ({error})",
   diagSwitchNicLabel: "LAN Interface",
   licensesOpenLink: "Open Link",
+  diagQrStartingBtn: "Starting...",
+  diagQrStoppingBtn: "Closing Share...",
+  updaterManualZipSaveFailedHint: "Verified v{version} package could not be saved locally. Open the GitHub Release page below in Desktop Mode or on another device to download the release ZIP, then install via Decky Settings -> Developer -> Install Plugin from ZIP.",
+  updaterLatestStaleHint: "Cached release record shown; latest online update check did not complete.",
 } as const;
 
 export type MessageKey = keyof typeof en;

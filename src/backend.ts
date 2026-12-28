@@ -113,7 +113,7 @@ export const lanInputStatus = callable<[], LanInputSessionState>("lan_input_stat
 
 export const getUpdateStatus = callable<[], UpdateStatusPayload>("get_update_status");
 export const checkForUpdates = callable<[force?: boolean], UpdateStatusPayload>("check_for_updates");
-export const prepareNativeInstall = callable<[], NativeInstallHandoff>("prepare_native_install");
+export const prepareNativeInstall = callable<[start_handoff?: boolean], NativeInstallHandoff>("prepare_native_install");
 export const installUpdate = callable<[], UpdateStatusPayload>("install_update");
 export const restartPluginLoader = callable<[], { ok: boolean; restarting?: boolean; error?: string }>("restart_plugin_loader");
 

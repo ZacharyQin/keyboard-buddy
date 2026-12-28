@@ -74,14 +74,34 @@ async def check_for_updates(host: HostContext, force: bool = True) -> dict[str, 
         )
 
 
-async def prepare_native_install(host: HostContext) -> dict[str, Any]:
+async def prepare_native_install(host: HostContext, start_handoff: bool = True) -> dict[str, Any]:
     async with host.lock():
         staged = await _run_maintenance_cli(host, {"action": "updater_stage_zip"}, timeout_sec=60.0)
         if not staged.get("ok"):
             return staged
+        local_zip = str(staged.get("localZipDisplayPath") or "").strip()
+        zip_verified = bool(staged.get("zipVerified", True))
+        zip_saved = bool(staged.get("zipSaved", bool(local_zip))) and bool(local_zip)
+        save_err = str(staged.get("localZipSaveError") or "").strip()
+        rel_url = str(staged.get("releaseUrl") or "").strip()
+        version = str(staged.get("version") or "").strip()
+
+        if not start_handoff:
+            return {
+                "ok": True,
+                "zipVerified": zip_verified,
+                "zipSaved": zip_saved,
+                "handoffStarted": False,
+                "localZipDisplayPath": local_zip if zip_saved else "",
+                "localZipSaveError": save_err,
+                "releaseUrl": rel_url,
+                "version": version,
+                "sha256": str(staged.get("sha256") or ""),
+                "size": int(staged.get("size") or 0),
+                "source": str(staged.get("source") or ""),
+            }
+
         paths = host.paths()
-        local_zip = str(staged.get("localZipDisplayPath") or "")
-        rel_url = str(staged.get("releaseUrl") or "")
         handoff = await host.call_core_ipc(
             paths,
             {
@@ -89,20 +109,24 @@ async def prepare_native_install(host: HostContext) -> dict[str, Any]:
                 "zipPath": str(staged.get("zipPath") or ""),
                 "assetName": str(staged.get("assetName") or ""),
                 "sha256": str(staged.get("sha256") or ""),
-                "version": str(staged.get("version") or ""),
+                "version": version,
                 "size": int(staged.get("size") or 0),
                 "source": str(staged.get("source") or ""),
-                "localZipDisplayPath": local_zip,
+                "localZipDisplayPath": local_zip if zip_saved else "",
                 "releaseUrl": rel_url,
             },
             4.0,
         )
-        if local_zip and not handoff.get("localZipDisplayPath"):
-            handoff["localZipDisplayPath"] = local_zip
+        handoff["zipVerified"] = zip_verified
+        handoff["zipSaved"] = zip_saved
+        handoff["handoffStarted"] = bool(handoff.get("ok") and handoff.get("url"))
+        handoff["localZipDisplayPath"] = local_zip if zip_saved else ""
+        if save_err:
+            handoff["localZipSaveError"] = save_err
         if rel_url and not handoff.get("releaseUrl"):
             handoff["releaseUrl"] = rel_url
-        if not handoff.get("version"):
-            handoff["version"] = str(staged.get("version") or "")
+        if version and not handoff.get("version"):
+            handoff["version"] = version
         return handoff
 
 
@@ -248,10 +272,11 @@ async def get_diagnostic_share_status(host: HostContext) -> dict[str, Any]:
     res = await async_send_ibus_command(sock, {"action": "diag_share_status"}, 1.8)
     if res.get("ok") is True:
         return res
-    if res.get("errno") in (errno.ECONNREFUSED, errno.ENOENT):
+    if res.get("errno") == errno.ENOENT and not sock.exists():
         return {
             "ok": True,
             "active": False,
+            "starting": False,
             "stopping": False,
             "status": "stopped",
             "url": "",
@@ -262,6 +287,7 @@ async def get_diagnostic_share_status(host: HostContext) -> dict[str, Any]:
     return {
         "ok": False,
         "active": False,
+        "starting": False,
         "stopping": False,
         "status": "timeout" if res.get("timedOut") else "unreachable",
         "transportError": bool(res.get("transportError", False)),

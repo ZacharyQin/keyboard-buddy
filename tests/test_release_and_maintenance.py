@@ -2,20 +2,82 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+import errno
+import io
+import gzip
+import hashlib
 import json
+import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
+import time
 import unittest
+from unittest.mock import AsyncMock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "py_modules") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "py_modules"))
 
-from keyboard_buddy.bundles import is_voice_offline_bundle_ready, load_bundles_manifest
-from keyboard_buddy.cdn_fetch import build_asset_candidate_urls
+from keyboard_buddy.bundles import (
+    download_and_install_bundle,
+    is_voice_offline_bundle_ready,
+    load_bundles_manifest,
+)
+from keyboard_buddy.cdn_fetch import build_asset_candidate_urls, is_verified_cache_reusable
+from keyboard_buddy.ibus_ipc import (
+    IbusControlServer,
+    PROTOCOL_VERSION,
+    async_probe_core_daemon,
+    async_send_ibus_command,
+    compute_binary_fingerprint,
+    is_ibus_socket_ready,
+    socket_inode_identity,
+)
+from keyboard_buddy.paths import (
+    KBPaths,
+    UserIdentity,
+    build_target_user_subprocess_env,
+    compute_install_space_needed,
+    ensure_disk_space,
+    save_state,
+)
 from keyboard_buddy.plugin import Plugin
+from keyboard_buddy.rpc_host import HostContext
+
+
+@contextmanager
+def isolated_kb_env(base_dir: Path):
+    """Isolate HOME, KB_HOME_DIR, KB_DATA_DIR, and KB_RUNTIME_SOCK_DIR so tests never touch real ~/Downloads."""
+    fake_home = base_dir / "home"
+    (fake_home / "Downloads").mkdir(parents=True, exist_ok=True)
+    data_dir = base_dir / "kb-data"
+    sock_dir = base_dir / "run"
+    sock_dir.mkdir(parents=True, exist_ok=True)
+    env_patch = {
+        "HOME": str(fake_home),
+        "KB_HOME_DIR": str(fake_home),
+        "KB_DATA_DIR": str(data_dir),
+        "KB_RUNTIME_SOCK_DIR": str(sock_dir),
+    }
+    removed_keys = ("DECKY_USER", "SUDO_USER", "DECKY_USER_HOME")
+    saved = {k: os.environ.get(k) for k in (*env_patch.keys(), *removed_keys)}
+    try:
+        for k in removed_keys:
+            os.environ.pop(k, None)
+        os.environ.update(env_patch)
+        yield fake_home, data_dir, sock_dir
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
 
 
 class TestReleaseAndMaintenance(unittest.TestCase):
@@ -125,15 +187,24 @@ class TestReleaseAndMaintenance(unittest.TestCase):
             self.assertNotEqual(downgrade.returncode, 0)
 
     def test_plugin_licenses_source_archive_and_maintenance_rpcs(self) -> None:
+        real_downloads = Path.home() / "Downloads"
+        before_real_downloads = (
+            set(os.listdir(real_downloads)) if real_downloads.is_dir() else set()
+        )
+
         async def scenario() -> None:
             with tempfile.TemporaryDirectory() as tmp:
-                plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=Path(tmp))
-                lic = await plugin.get_licenses()
-                self.assertIn("sourceArchive", lic)
-                self.assertTrue(lic["sourceArchive"]["url"].endswith("-sources.zip"))
+                with isolated_kb_env(Path(tmp)) as (fake_home, data_dir, _sock_dir):
+                    plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+                    lic = await plugin.get_licenses()
+                    self.assertIn("sourceArchive", lic)
+                    self.assertTrue(lic["sourceArchive"]["url"].endswith("-sources.zip"))
 
-                core_bin = plugin._host.core_binary_path()
-                if core_bin.is_file():
+                    core_bin = plugin._host.core_binary_path()
+                    self.assertTrue(
+                        core_bin.is_file() and os.access(core_bin, os.X_OK),
+                        f"Native keyboard-buddy-core binary must exist for maintenance RPC test: {core_bin}",
+                    )
                     upd = await plugin.get_update_status()
                     self.assertIn("currentVersion", upd)
 
@@ -141,12 +212,21 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                     cp.parent.mkdir(parents=True, exist_ok=True)
                     cp.write_text("绝密短语测试\tjuemi\t99999\n", encoding="utf-8")
                     await plugin.set_voice_config({"apiKey": "sk-UNITTEST-SECRET-7777", "baseUrl": "https://10.0.0.9:8443/v1"})
-                    diag = await plugin.export_diagnostics([{"at": 1, "source": "ui", "message": "err sk-ERR-999 /home/deck/foo"}])
+                    diag = await plugin.export_diagnostics(
+                        [{"at": 1, "source": "ui", "message": 'err API Key: sk-ERR-999 token="alpha beta" https://[2001:db8::1]/secret/path /home/deck/foo'}]
+                    )
                     self.assertTrue(diag.get("ok"), f"diag={diag}")
+                    fname = str(diag.get("fileName") or "")
+                    self.assertTrue(fname.startswith("keyboard-buddy-diag-") and fname.endswith(".json"), f"diag={diag}")
+                    saved_path = fake_home / "Downloads" / fname
+                    self.assertTrue(saved_path.is_file(), f"Expected diagnostic file in isolated fake_home, got {saved_path} (diag={diag})")
                     blob = json.dumps(diag, ensure_ascii=False)
                     self.assertNotIn("绝密短语测试", blob)
                     self.assertNotIn("sk-UNITTEST-SECRET", blob)
                     self.assertNotIn("sk-ERR-999", blob)
+                    self.assertNotIn("alpha beta", blob)
+                    self.assertNotIn("2001:db8::1", blob)
+                    self.assertNotIn("/secret/path", blob)
                     self.assertNotIn("10.0.0.9", blob)
 
                     st = await plugin.get_storage_usage()
@@ -155,343 +235,410 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                     self.assertTrue(cleared.get("ok"))
 
         asyncio.run(scenario())
-
+        after_real_downloads = (
+            set(os.listdir(real_downloads)) if real_downloads.is_dir() else set()
+        )
+        self.assertEqual(
+            after_real_downloads,
+            before_real_downloads,
+            "Isolated tests must NEVER pollute host ~/Downloads",
+        )
 
     def test_settings_asset_uninstaller_cascades_and_preserves_custom_phrases(self) -> None:
-        from unittest.mock import AsyncMock, patch
-        from keyboard_buddy.paths import load_state, save_state
+        from keyboard_buddy.paths import load_state
 
         async def scenario() -> None:
             with tempfile.TemporaryDirectory() as tmp:
-                data_dir = Path(tmp) / "kb-data"
-                plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
-                paths = plugin._host.paths()
+                with isolated_kb_env(Path(tmp)) as (_fake_home, data_dir, _sock_dir):
+                    plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+                    paths = plugin._host.paths()
 
-                # 1) Offline Voice Pack uninstall in local mode without API key -> disables voice.enabled & notifies reload_state
-                vdir = paths.bundles_dir / "voice-zh-offline"
-                (vdir / "paraformer").mkdir(parents=True, exist_ok=True)
-                for rel in (
-                    "libonnxruntime.so",
-                    "firered_stream_vad.aicv",
-                    "lexicon.aicl",
-                    "bert_mlm.aicb",
-                    "firered_punc.aicb",
-                    "paraformer/model.int8.ort",
-                    "paraformer/tokens.txt",
-                ):
-                    (vdir / rel).write_bytes(b"stub")
-                save_state(
-                    paths,
-                    {
-                        "enabledBundles": ["voice-zh-offline", "swipe-ctc-encoder", "swipe-en-lexicon"],
-                        "voice": {"enabled": True, "mode": "local"},
-                    },
-                )
-                with patch.object(plugin._host, "notify_core_reload", new=AsyncMock()) as mock_reload:
-                    st_after_voice = await plugin.remove_bundle("voice-zh-offline")
-                    self.assertGreaterEqual(mock_reload.await_count, 1)
-                self.assertFalse(vdir.exists())
-                self.assertNotIn("voice-zh-offline", load_state(paths)["enabledBundles"])
-                self.assertFalse(st_after_voice["voice"]["offlineInstalled"])
-                self.assertFalse(st_after_voice["voice"]["enabled"])
-
-                # 2) Neural CTC Encoder uninstall -> removes bundle, removes from enabledBundles, notifies reload_state, falls back cleanly
-                ctc_dir = paths.bundles_dir / "swipe-ctc-encoder"
-                ctc_dir.mkdir(parents=True, exist_ok=True)
-                (ctc_dir / "libkb_swipe_ctc.so").write_bytes(b"ctc-stub")
-                with patch.object(plugin._host, "notify_core_reload", new=AsyncMock()) as mock_reload_ctc:
-                    st_after_ctc = await plugin.remove_bundle("swipe-ctc-encoder")
-                    self.assertGreaterEqual(mock_reload_ctc.await_count, 1)
-                self.assertFalse(ctc_dir.exists())
-                self.assertNotIn("swipe-ctc-encoder", load_state(paths)["enabledBundles"])
-                self.assertFalse(st_after_ctc["swipe"]["ctcEncoderInstalled"])
-                self.assertFalse(st_after_ctc["swipe"]["ctcEncoderEnabled"])
-
-                # 3) English Swipe Lexicon uninstall:
-                # 3a) When Rime Chinese engine is active -> keeps swipeEnabled = True, disables enLexiconEnabled
-                paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
-                paths.librime_so.write_bytes(b"\x7fELFmock")
-                (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
-                (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list: []\n", encoding="utf-8")
-                en_dir = paths.bundles_dir / "swipe-en-lexicon"
-                en_dir.mkdir(parents=True, exist_ok=True)
-                (en_dir / "en.json").write_text('{"version":"v1","entries":[["deck",10]]}', encoding="utf-8")
-                save_state(
-                    paths,
-                    {
-                        "enabled": True,
-                        "activeRepoId": "rime-ice",
-                        "swipeEnabled": True,
-                        "enabledBundles": ["swipe-en-lexicon"],
-                    },
-                )
-                st_en_rime_on = await plugin.remove_bundle("swipe-en-lexicon")
-                self.assertFalse(en_dir.exists())
-                self.assertFalse(st_en_rime_on["swipe"]["enLexiconEnabled"])
-                self.assertTrue(st_en_rime_on["swipe"]["enabled"], "Chinese Rime active must keep swipeEnabled True")
-
-                # 3b) When Rime Chinese engine is OFF -> deleting English Swipe Lexicon cascades swipeEnabled = False
-                en_dir.mkdir(parents=True, exist_ok=True)
-                (en_dir / "en.json").write_text('{"version":"v1","entries":[["deck",10]]}', encoding="utf-8")
-                save_state(
-                    paths,
-                    {
-                        "enabled": False,
-                        "swipeEnabled": True,
-                        "enabledBundles": ["swipe-en-lexicon"],
-                    },
-                )
-                st_en_rime_off = await plugin.remove_bundle("swipe-en-lexicon")
-                self.assertFalse(st_en_rime_off["swipe"]["enLexiconEnabled"])
-                self.assertFalse(st_en_rime_off["swipe"]["enabled"], "No active lexicon must cascade swipeEnabled False")
-
-                # 4) Rime Core Runtime + Installed Repos 1-click uninstall ->
-                #    deletes runtime/, repos/, rime-user/build/, preserves custom_phrase.txt,
-                #    removes swipe-ctc-encoder from enabledBundles, notifies reload_state,
-                #    and atomically cascades enabled=False, shuangpin.enabled=False, shuangpin.keycapHints=False, swipeEnabled=False!
-                paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
-                paths.librime_so.write_bytes(b"\x7fELFmock")
-                (paths.bundles_dir / "swipe-ctc-encoder").mkdir(parents=True, exist_ok=True)
-                (paths.bundles_dir / "swipe-ctc-encoder" / "libkb_swipe_ctc.so").write_bytes(b"ctc-stub")
-                (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
-                (paths.repos_dir / "rime-ice" / "rime_ice.schema.yaml").write_text("schema:\n", encoding="utf-8")
-                paths.repos_state_file.write_text('{"rime-ice":{"installedAt":1}}', encoding="utf-8")
-                (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
-                (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list: []\n", encoding="utf-8")
-                paths.cache_dir.mkdir(parents=True, exist_ok=True)
-                paths.ptrie_cache_file.write_bytes(b"KBPTmock")
-                paths.custom_phrase_file.write_text("保留短语\tblsy\t100000\n", encoding="utf-8")
-                save_state(
-                    paths,
-                    {
-                        "enabled": True,
-                        "activeRepoId": "rime-ice",
-                        "activeSchema": "double_pinyin_flypy",
-                        "enabledAddons": ["mw2fcitx-moegirl"],
-                        "swipeEnabled": True,
-                        "enabledBundles": ["swipe-ctc-encoder"],
-                        "shuangpin": {"enabled": True, "scheme": "flypy", "keycapHints": True, "keycapHintsPref": True},
-                    },
-                )
-
-                with patch.object(plugin._host, "notify_core_reload", new=AsyncMock()) as mock_rime_reload:
-                    st_after_rime = await plugin.remove_rime_core_assets()
-                    self.assertGreaterEqual(mock_rime_reload.await_count, 1)
-                self.assertFalse(paths.runtime_dir.exists())
-                self.assertFalse(paths.repos_dir.exists())
-                self.assertFalse(paths.repos_state_file.exists())
-                self.assertFalse((paths.rime_user_dir / "build").exists())
-                self.assertFalse(paths.ptrie_cache_file.exists())
-                # custom_phrase.txt MUST remain intact!
-                self.assertTrue(paths.custom_phrase_file.is_file())
-                self.assertIn("保留短语", paths.custom_phrase_file.read_text(encoding="utf-8"))
-
-                raw_disk_state = load_state(paths)
-                self.assertFalse(raw_disk_state["enabled"])
-                self.assertIsNone(raw_disk_state["activeRepoId"])
-                self.assertEqual(raw_disk_state["enabledAddons"], [])
-                self.assertNotIn("swipe-ctc-encoder", raw_disk_state["enabledBundles"])
-                self.assertFalse(raw_disk_state["shuangpin"]["enabled"])
-                self.assertFalse(raw_disk_state["shuangpin"]["keycapHints"])
-                self.assertFalse(raw_disk_state["swipeEnabled"])
-
-                self.assertFalse(st_after_rime["enabled"])
-                self.assertFalse(st_after_rime["deployed"])
-                self.assertFalse(st_after_rime["runtime"]["installed"])
-                self.assertFalse(st_after_rime["swipe"]["ctcEncoderEnabled"])
-                self.assertFalse(st_after_rime["shuangpin"]["enabled"])
-                self.assertFalse(st_after_rime["shuangpin"]["keycapHints"])
-                self.assertFalse(st_after_rime["swipe"]["enabled"])
-                self.assertEqual(st_after_rime["phraseCount"], 1)
-
-                # 4b) remove_runtime_bundle also clears swipe-ctc-encoder from enabledBundles and notifies reload_state
-                paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
-                paths.librime_so.write_bytes(b"\x7fELFmock")
-                save_state(
-                    paths,
-                    {
-                        "enabled": True,
-                        "activeRepoId": "rime-ice",
-                        "enabledBundles": ["swipe-ctc-encoder", "swipe-en-lexicon"],
-                    },
-                )
-                with patch.object(plugin._host, "notify_core_reload", new=AsyncMock()) as mock_rt_reload:
-                    await plugin.remove_runtime_bundle()
-                    self.assertGreaterEqual(mock_rt_reload.await_count, 1)
-                self.assertEqual(load_state(paths)["enabledBundles"], ["swipe-en-lexicon"])
-
-                # 5) uninstall_repo on an active dict-addon acquires host.lock(), strips enabledAddons, and triggers workspace redeploy!
-                from keyboard_buddy import rpc_lexicon
-
-                paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
-                paths.librime_so.write_bytes(b"\x7fELFmock")
-                (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
-                (paths.repos_dir / "mw2fcitx-moegirl").mkdir(parents=True, exist_ok=True)
-                (paths.repos_dir / "zhwiktionary").mkdir(parents=True, exist_ok=True)
-                paths.repos_state_file.write_text(
-                    '{"rime-ice":{"installedAt":1},"mw2fcitx-moegirl":{"installedAt":2},"zhwiktionary":{"installedAt":3}}',
-                    encoding="utf-8",
-                )
-                save_state(
-                    paths,
-                    {
-                        "enabled": True,
-                        "activeRepoId": "rime-ice",
-                        "enabledAddons": ["mw2fcitx-moegirl"],
-                    },
-                )
-                worker_calls: list[str] = []
-                orig_worker = rpc_lexicon.run_ephemeral_worker
-
-                async def spy_worker(fn, *w_args):
-                    worker_calls.append(fn.__name__)
-                    if fn.__name__ in ("assemble_rime_workspace", "run_rime_deploy_subprocess"):
-                        return {}
-                    return await orig_worker(fn, *w_args)
-
-                with (
-                    patch.object(rpc_lexicon, "run_ephemeral_worker", side_effect=spy_worker),
-                    patch.object(plugin._host, "pause_core_before_rime_deploy", new=AsyncMock()) as mock_pause,
-                    patch.object(plugin._host, "reconcile_ibus", new=AsyncMock()) as mock_reconcile,
-                ):
-                    # 5a) Uninstalling an INACTIVE dict-addon removes files without unnecessary Rime redeploy
-                    await plugin.uninstall_repo("zhwiktionary")
-                    self.assertEqual(worker_calls, ["remove_repo"])
-                    self.assertEqual(mock_pause.await_count, 0)
-
-                    # 5b) Uninstalling an ACTIVE dict-addon removes files, clears enabledAddons, and triggers full Rime workspace redeploy + reconcile_ibus!
-                    worker_calls.clear()
-                    await plugin.uninstall_repo("mw2fcitx-moegirl")
-                    self.assertEqual(
-                        worker_calls,
-                        ["remove_repo", "assemble_rime_workspace", "run_rime_deploy_subprocess"],
+                    vdir = paths.bundles_dir / "voice-zh-offline"
+                    (vdir / "paraformer").mkdir(parents=True, exist_ok=True)
+                    for rel in (
+                        "libonnxruntime.so",
+                        "firered_stream_vad.aicv",
+                        "lexicon.aicl",
+                        "bert_mlm.aicb",
+                        "firered_punc.aicb",
+                        "paraformer/model.int8.ort",
+                        "paraformer/tokens.txt",
+                    ):
+                        (vdir / rel).write_bytes(b"stub")
+                    save_state(
+                        paths,
+                        {
+                            "enabledBundles": ["voice-zh-offline", "swipe-ctc-encoder", "swipe-en-lexicon"],
+                            "voice": {"enabled": True, "mode": "local"},
+                        },
                     )
-                    self.assertEqual(mock_pause.await_count, 1)
-                    self.assertEqual(mock_reconcile.await_count, 1)
-                    self.assertEqual(load_state(paths)["enabledAddons"], [])
+                    with patch.object(plugin._host, "notify_core_reload", new=AsyncMock()) as mock_reload:
+                        st_after_voice = await plugin.remove_bundle("voice-zh-offline")
+                        self.assertGreaterEqual(mock_reload.await_count, 1)
+                    self.assertFalse(vdir.exists())
+                    self.assertNotIn("voice-zh-offline", load_state(paths)["enabledBundles"])
+                    self.assertFalse(st_after_voice["voice"]["offlineInstalled"])
+                    self.assertFalse(st_after_voice["voice"]["enabled"])
+
+                    ctc_dir = paths.bundles_dir / "swipe-ctc-encoder"
+                    ctc_dir.mkdir(parents=True, exist_ok=True)
+                    (ctc_dir / "libkb_swipe_ctc.so").write_bytes(b"ctc-stub")
+                    with patch.object(plugin._host, "notify_core_reload", new=AsyncMock()) as mock_reload_ctc:
+                        st_after_ctc = await plugin.remove_bundle("swipe-ctc-encoder")
+                        self.assertGreaterEqual(mock_reload_ctc.await_count, 1)
+                    self.assertFalse(ctc_dir.exists())
+                    self.assertNotIn("swipe-ctc-encoder", load_state(paths)["enabledBundles"])
+                    self.assertFalse(st_after_ctc["swipe"]["ctcEncoderInstalled"])
+                    self.assertFalse(st_after_ctc["swipe"]["ctcEncoderEnabled"])
+
+                    paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                    paths.librime_so.write_bytes(b"\x7fELFmock")
+                    (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
+                    (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list: []\n", encoding="utf-8")
+                    en_dir = paths.bundles_dir / "swipe-en-lexicon"
+                    en_dir.mkdir(parents=True, exist_ok=True)
+                    (en_dir / "en.json").write_text('{"version":"v1","entries":[["deck",10]]}', encoding="utf-8")
+                    save_state(
+                        paths,
+                        {
+                            "enabled": True,
+                            "activeRepoId": "rime-ice",
+                            "swipeEnabled": True,
+                            "enabledBundles": ["swipe-en-lexicon"],
+                        },
+                    )
+                    st_en_rime_on = await plugin.remove_bundle("swipe-en-lexicon")
+                    self.assertFalse(en_dir.exists())
+                    self.assertFalse(st_en_rime_on["swipe"]["enLexiconEnabled"])
+                    self.assertTrue(st_en_rime_on["swipe"]["enabled"])
+
+                    en_dir.mkdir(parents=True, exist_ok=True)
+                    (en_dir / "en.json").write_text('{"version":"v1","entries":[["deck",10]]}', encoding="utf-8")
+                    save_state(
+                        paths,
+                        {
+                            "enabled": False,
+                            "swipeEnabled": True,
+                            "enabledBundles": ["swipe-en-lexicon"],
+                        },
+                    )
+                    st_en_rime_off = await plugin.remove_bundle("swipe-en-lexicon")
+                    self.assertFalse(st_en_rime_off["swipe"]["enLexiconEnabled"])
+                    self.assertFalse(st_en_rime_off["swipe"]["enabled"])
+
+                    paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                    paths.librime_so.write_bytes(b"\x7fELFmock")
+                    (paths.bundles_dir / "swipe-ctc-encoder").mkdir(parents=True, exist_ok=True)
+                    (paths.bundles_dir / "swipe-ctc-encoder" / "libkb_swipe_ctc.so").write_bytes(b"ctc-stub")
+                    (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
+                    (paths.repos_dir / "rime-ice" / "rime_ice.schema.yaml").write_text("schema:\n", encoding="utf-8")
+                    paths.repos_state_file.write_text('{"rime-ice":{"installedAt":1}}', encoding="utf-8")
+                    (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
+                    (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list: []\n", encoding="utf-8")
+                    paths.cache_dir.mkdir(parents=True, exist_ok=True)
+                    paths.ptrie_cache_file.write_bytes(b"KBPTmock")
+                    paths.custom_phrase_file.write_text("保留短语\tblsy\t100000\n", encoding="utf-8")
+                    save_state(
+                        paths,
+                        {
+                            "enabled": True,
+                            "activeRepoId": "rime-ice",
+                            "activeSchema": "double_pinyin_flypy",
+                            "enabledAddons": ["mw2fcitx-moegirl"],
+                            "swipeEnabled": True,
+                            "enabledBundles": ["swipe-ctc-encoder"],
+                            "shuangpin": {"enabled": True, "scheme": "flypy", "keycapHints": True, "keycapHintsPref": True},
+                        },
+                    )
+
+                    with patch.object(plugin._host, "notify_core_reload", new=AsyncMock()) as mock_rime_reload:
+                        st_after_rime = await plugin.remove_rime_core_assets()
+                        self.assertGreaterEqual(mock_rime_reload.await_count, 1)
+                    self.assertFalse(paths.runtime_dir.exists())
+                    self.assertFalse(paths.repos_dir.exists())
+                    self.assertFalse(paths.repos_state_file.exists())
+                    self.assertFalse((paths.rime_user_dir / "build").exists())
+                    self.assertFalse(paths.ptrie_cache_file.exists())
+                    self.assertTrue(paths.custom_phrase_file.is_file())
+                    self.assertIn("保留短语", paths.custom_phrase_file.read_text(encoding="utf-8"))
+
+                    raw_disk_state = load_state(paths)
+                    self.assertFalse(raw_disk_state["enabled"])
+                    self.assertIsNone(raw_disk_state["activeRepoId"])
+                    self.assertEqual(raw_disk_state["enabledAddons"], [])
+                    self.assertNotIn("swipe-ctc-encoder", raw_disk_state["enabledBundles"])
+                    self.assertFalse(raw_disk_state["shuangpin"]["enabled"])
+                    self.assertFalse(raw_disk_state["shuangpin"]["keycapHints"])
+                    self.assertFalse(raw_disk_state["swipeEnabled"])
+                    self.assertEqual(st_after_rime["phraseCount"], 1)
+
+                    paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                    paths.librime_so.write_bytes(b"\x7fELFmock")
+                    save_state(
+                        paths,
+                        {
+                            "enabled": True,
+                            "activeRepoId": "rime-ice",
+                            "enabledBundles": ["swipe-ctc-encoder", "swipe-en-lexicon"],
+                        },
+                    )
+                    with patch.object(plugin._host, "notify_core_reload", new=AsyncMock()) as mock_rt_reload:
+                        await plugin.remove_runtime_bundle()
+                        self.assertGreaterEqual(mock_rt_reload.await_count, 1)
+                    self.assertEqual(load_state(paths)["enabledBundles"], ["swipe-en-lexicon"])
+
+                    from keyboard_buddy import rpc_lexicon
+
+                    paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                    paths.librime_so.write_bytes(b"\x7fELFmock")
+                    (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
+                    (paths.repos_dir / "mw2fcitx-moegirl").mkdir(parents=True, exist_ok=True)
+                    (paths.repos_dir / "zhwiktionary").mkdir(parents=True, exist_ok=True)
+                    paths.repos_state_file.write_text(
+                        '{"rime-ice":{"installedAt":1},"mw2fcitx-moegirl":{"installedAt":2},"zhwiktionary":{"installedAt":3}}',
+                        encoding="utf-8",
+                    )
+                    save_state(
+                        paths,
+                        {
+                            "enabled": True,
+                            "activeRepoId": "rime-ice",
+                            "enabledAddons": ["mw2fcitx-moegirl"],
+                        },
+                    )
+                    worker_calls: list[str] = []
+                    orig_worker = rpc_lexicon.run_ephemeral_worker
+
+                    async def spy_worker(fn, *w_args):
+                        worker_calls.append(fn.__name__)
+                        if fn.__name__ in ("assemble_rime_workspace", "run_rime_deploy_subprocess"):
+                            return {}
+                        return await orig_worker(fn, *w_args)
+
+                    with (
+                        patch.object(rpc_lexicon, "run_ephemeral_worker", side_effect=spy_worker),
+                        patch.object(plugin._host, "pause_core_before_rime_deploy", new=AsyncMock()) as mock_pause,
+                        patch.object(plugin._host, "reconcile_ibus", new=AsyncMock()) as mock_reconcile,
+                    ):
+                        await plugin.uninstall_repo("zhwiktionary")
+                        self.assertEqual(worker_calls, ["remove_repo"])
+                        self.assertEqual(mock_pause.await_count, 0)
+
+                        worker_calls.clear()
+                        await plugin.uninstall_repo("mw2fcitx-moegirl")
+                        self.assertEqual(
+                            worker_calls,
+                            ["remove_repo", "assemble_rime_workspace", "run_rime_deploy_subprocess"],
+                        )
+                        self.assertEqual(mock_pause.await_count, 1)
+                        self.assertEqual(mock_reconcile.await_count, 1)
+                        self.assertEqual(load_state(paths)["enabledAddons"], [])
 
         asyncio.run(scenario())
 
-
-    def test_h03_live_ping_handshake_retires_stale_fingerprint_daemon_and_verifies_stop_share_errors(self) -> None:
-        import os
-        import socket
-        from unittest.mock import patch
-        from keyboard_buddy.ibus_ipc import compute_binary_fingerprint, is_ibus_socket_ready
-        from keyboard_buddy.paths import build_target_user_subprocess_env, ensure_disk_space
-
+    def test_t03_t04_h01_h03_threaded_handshake_matrix_slow_ibus_non_takeover_and_real_timeout(self) -> None:
         async def scenario() -> None:
             with tempfile.TemporaryDirectory() as tmp:
-                # Short path under /tmp so AF_UNIX sun_path (<108 bytes) never overflows
-                tdir = Path(tmp)
-                plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=tdir)
-                host = plugin._host
-                paths = host.paths()
-                core_bin = host.core_binary_path()
-
-                # 1) H07: Verify build_target_user_subprocess_env session env & root-only user/group switch
-                with patch("os.geteuid", return_value=1000):
-                    env_nonroot, priv_nonroot = build_target_user_subprocess_env(paths)
-                    self.assertEqual(priv_nonroot, {}, "Non-root UID=1000 plugin must NEVER pass user/group kwargs")
-                    self.assertEqual(env_nonroot["HOME"], str(paths.user.home))
-                    self.assertEqual(env_nonroot["USER"], paths.user.username)
-                    self.assertEqual(env_nonroot["LOGNAME"], paths.user.username)
-                    self.assertIn("XDG_RUNTIME_DIR", env_nonroot)
-                    self.assertIn("DBUS_SESSION_BUS_ADDRESS", env_nonroot)
-
-                if paths.user.uid > 0:
-                    with patch("os.geteuid", return_value=0):
-                        _, priv_root = build_target_user_subprocess_env(paths)
-                        self.assertEqual(priv_root.get("user"), paths.user.uid)
-                        self.assertEqual(priv_root.get("group"), paths.user.gid)
-
-                # 2) H6: Verify ensure_disk_space intercepts insufficient disk space via statvfs before download
-                class FakeStatVfs:
-                    f_bavail = 512
-                    f_frsize = 4096  # 2 MiB free
-
-                import errno
-                with patch("os.statvfs", return_value=FakeStatVfs()):
-                    with self.assertRaises(OSError) as ctx:
-                        ensure_disk_space(paths.data_dir, 64 * 1024 * 1024, "voice-zh-offline")
-                    self.assertEqual(ctx.exception.errno, errno.ENOSPC)
-                    self.assertIn("Insufficient disk space", str(ctx.exception))
-
-                # 3) D4/H08: stop_diagnostic_share must NEVER fake ok:True when socket is dead/unreachable or times out
-                paths.ibus_socket_file.parent.mkdir(parents=True, exist_ok=True)
-                # 3a) Unlistening stale AF_UNIX socket file (ECONNREFUSED)
-                stale_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                stale_sock.bind(str(paths.ibus_socket_file))
-                stale_sock.close()  # leaves socket inode on disk with nobody listening
-                self.assertTrue(paths.ibus_socket_file.exists())
-                self.assertFalse(is_ibus_socket_ready(paths.ibus_socket_file), "Dead socket inode must fail live ping")
-
-                dead_stop = await plugin.stop_diagnostic_share()
-                self.assertFalse(dead_stop["ok"], f"Dead socket must report ok=False, got {dead_stop}")
-                self.assertEqual(dead_stop["status"], "unreachable")
-                paths.ibus_socket_file.unlink(missing_ok=True)
-
-                # 3b) Hung socket that accepts but stalls past timeout -> status == "timeout", ok == False
-                async def hung_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-                    try:
-                        await asyncio.sleep(5.0)
-                    finally:
-                        writer.close()
-
-                hung_srv = await asyncio.start_unix_server(hung_handler, path=str(paths.ibus_socket_file))
-                try:
-                    with patch("keyboard_buddy.rpc_maintenance.async_send_ibus_command") as mock_ipc:
-                        mock_ipc.return_value = {"ok": False, "timedOut": True, "transportError": True, "error": "Socket timed out"}
-                        timeout_stop = await plugin.stop_diagnostic_share()
-                        self.assertFalse(timeout_stop["ok"])
-                        self.assertEqual(timeout_stop["status"], "timeout")
-                finally:
-                    hung_srv.close()
-                    await hung_srv.wait_closed()
-                    paths.ibus_socket_file.unlink(missing_ok=True)
-
-                # 4) H03: Stale daemon serving mismatched buildFingerprint is retired and replaced by current binary
-                if core_bin.is_file() and os.access(core_bin, os.X_OK):
+                with isolated_kb_env(Path(tmp)) as (_fake_home, data_dir, _sock_dir):
+                    plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+                    host = plugin._host
+                    paths = host.paths()
+                    core_bin = host.core_binary_path()
+                    self.assertTrue(
+                        core_bin.is_file() and os.access(core_bin, os.X_OK),
+                        f"Built native keyboard-buddy-core binary required: {core_bin}",
+                    )
                     real_fp = compute_binary_fingerprint(core_bin)
                     self.assertRegex(real_fp, r"^\d+:[0-9a-f]{8}$")
 
-                    shutdown_received = asyncio.Event()
-                    stale_srv_holder: list[asyncio.AbstractServer] = []
+                    # 1) M-09 & H07: Session env isolation when /run/user/<uid> does NOT exist
+                    fake_other_user = UserIdentity("deck", 99999, 99999, paths.user.home)
+                    fake_paths = KBPaths(user=fake_other_user, data_dir=paths.data_dir, is_custom_data_dir=True)
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "XDG_RUNTIME_DIR": "/run/user/0",
+                            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/0/bus",
+                            "PIPEWIRE_RUNTIME_DIR": "/run/user/0",
+                            "PULSE_RUNTIME_PATH": "/run/user/0/pulse",
+                        },
+                        clear=False,
+                    ), patch("os.geteuid", return_value=0):
+                        env_cross, priv_cross = build_target_user_subprocess_env(fake_paths)
+                        self.assertEqual(priv_cross, {"user": 99999, "group": 99999})
+                        self.assertEqual(env_cross.get("KB_USER_SESSION_AVAILABLE"), "0")
+                        self.assertNotIn("XDG_RUNTIME_DIR", env_cross)
+                        self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", env_cross)
+                        self.assertNotIn("PIPEWIRE_RUNTIME_DIR", env_cross)
+                        self.assertNotIn("PULSE_RUNTIME_PATH", env_cross)
 
-                    async def stale_daemon_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                    with patch("os.geteuid", return_value=1000):
+                        _, priv_nonroot = build_target_user_subprocess_env(paths)
+                        self.assertEqual(priv_nonroot, {})
+
+                    # 2) H08/H-03 & T-04: Dead socket ECONNREFUSED parity + REAL unmocked socket timeout
+                    paths.ibus_socket_file.parent.mkdir(parents=True, exist_ok=True)
+                    stale_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    stale_sock.bind(str(paths.ibus_socket_file))
+                    stale_sock.close()
+                    self.assertTrue(paths.ibus_socket_file.exists())
+                    self.assertFalse(is_ibus_socket_ready(paths.ibus_socket_file))
+
+                    dead_stop = await plugin.stop_diagnostic_share()
+                    dead_status = await plugin.get_diagnostic_share_status()
+                    self.assertFalse(dead_stop["ok"])
+                    self.assertEqual(dead_stop["status"], "unreachable")
+                    self.assertFalse(dead_status["ok"])
+                    self.assertEqual(dead_status["status"], "unreachable")
+                    paths.ibus_socket_file.unlink(missing_ok=True)
+
+                    # Real unmocked hung server exercising asyncio.open_unix_connection + readline timeout!
+                    hung_accepted = asyncio.Event()
+                    hung_release = asyncio.Event()
+
+                    async def real_hung_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
                         try:
-                            line = await reader.readline()
-                            req = json.loads(line.decode("utf-8") or "{}")
-                            if req.get("action") == "ping":
-                                resp = {"ok": True, "version": "0.0.1-old", "buildFingerprint": "123:deadbeef"}
-                                writer.write((json.dumps(resp) + "\n").encode("utf-8"))
-                                await writer.drain()
-                            elif req.get("action") == "shutdown":
-                                writer.write(b'{"ok":true}\n')
-                                await writer.drain()
-                                shutdown_received.set()
-                                if stale_srv_holder:
-                                    stale_srv_holder[0].close()
-                                paths.ibus_socket_file.unlink(missing_ok=True)
-                        except ConnectionError:
-                            pass
+                            _ = await reader.readline()
+                            hung_accepted.set()
+                            await hung_release.wait()
                         finally:
                             writer.close()
 
-                    stale_srv = await asyncio.start_unix_server(stale_daemon_handler, path=str(paths.ibus_socket_file))
-                    stale_srv_holder.append(stale_srv)
+                    hung_srv = await asyncio.start_unix_server(real_hung_handler, path=str(paths.ibus_socket_file))
                     try:
-                        # Live ping with expected_fingerprint MUST reject the stale daemon
+                        raw_timeout = await async_send_ibus_command(
+                            paths.ibus_socket_file,
+                            {"action": "diag_share_stop"},
+                            timeout=0.18,
+                        )
+                        self.assertTrue(hung_accepted.is_set(), "Hung server must actually accept and receive request")
+                        self.assertFalse(raw_timeout["ok"])
+                        self.assertTrue(raw_timeout["transportError"])
+                        self.assertTrue(raw_timeout["timedOut"])
+                        self.assertTrue(raw_timeout["connected"])
+                        self.assertEqual(raw_timeout["phase"], "read")
+
+                        # Mapped stop_diagnostic_share & get_diagnostic_share_status with real hung server
+                        real_status_to = await asyncio.wait_for(plugin.get_diagnostic_share_status(), timeout=3.0)
+                        self.assertFalse(real_status_to["ok"])
+                        self.assertEqual(real_status_to["status"], "timeout")
+                    finally:
+                        hung_release.set()
+                        hung_srv.close()
+                        await hung_srv.wait_closed()
+                        paths.ibus_socket_file.unlink(missing_ok=True)
+
+                    # 3) T-03: Threaded Unix server testing version mismatch, same-version wrong fingerprint,
+                    #    same-version MISSING fingerprint, protocol mismatch, and matching fingerprint!
+                    server_state: dict[str, object] = {
+                        "version": "0.0.1-old",
+                        "buildFingerprint": real_fp,
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "pingCount": 0,
+                        "delaySec": 0.0,
+                        "diagStartCount": 0,
+                        "shutdownCount": 0,
+                    }
+                    ctrl_srv = IbusControlServer(paths.ibus_socket_file)
+
+                    def threaded_handler(req: dict) -> dict:
+                        act = req.get("action")
+                        delay = float(server_state["delaySec"])  # type: ignore[arg-type]
+                        if delay > 0:
+                            time.sleep(delay)
+                        if act == "ping":
+                            server_state["pingCount"] = int(server_state["pingCount"]) + 1  # type: ignore[arg-type]
+                            return {
+                                "ok": True,
+                                "version": server_state["version"],
+                                "protocolVersion": server_state["protocolVersion"],
+                                "buildFingerprint": server_state["buildFingerprint"],
+                                "ibusMode": True,
+                                "ibusConnected": True,
+                            }
+                        if act == "diag_share_start":
+                            server_state["diagStartCount"] = int(server_state["diagStartCount"]) + 1  # type: ignore[arg-type]
+                            time.sleep(0.35)
+                            return {"ok": True, "active": True}
+                        if act == "shutdown":
+                            server_state["shutdownCount"] = int(server_state["shutdownCount"]) + 1  # type: ignore[arg-type]
+                            threading.Thread(target=ctrl_srv.stop, daemon=True).start()
+                            return {"ok": True}
+                        return {"ok": True}
+
+                    ctrl_srv.start_threaded(threaded_handler)
+                    try:
+                        # 3a) Wrong version, valid fingerprint
                         self.assertFalse(
                             is_ibus_socket_ready(
                                 paths.ibus_socket_file,
-                                expected_version=host.expected_core_fingerprint() and "0.1.0",
+                                expected_version="0.1.0",
                                 expected_fingerprint=real_fp,
                             )
                         )
-                        ready = await host.ensure_core_daemon(paths)
-                        self.assertTrue(ready, "ensure_core_daemon must retire stale daemon and spawn matching current daemon")
-                        self.assertTrue(shutdown_received.is_set(), "Stale daemon must receive graceful shutdown")
+                        p_ver = await async_probe_core_daemon(
+                            paths.ibus_socket_file,
+                            expected_version="0.1.0",
+                            expected_fingerprint=real_fp,
+                        )
+                        self.assertEqual(p_ver["status"], "mismatch")
+                        self.assertEqual(server_state["pingCount"], 2)
+
+                        # 3b) Same version "0.1.0", different buildFingerprint
+                        server_state["version"] = "0.1.0"
+                        server_state["buildFingerprint"] = "123:deadbeef"
+                        self.assertFalse(
+                            is_ibus_socket_ready(
+                                paths.ibus_socket_file,
+                                expected_version="0.1.0",
+                                expected_fingerprint=real_fp,
+                            )
+                        )
+                        p_fp = await async_probe_core_daemon(
+                            paths.ibus_socket_file,
+                            expected_version="0.1.0",
+                            expected_fingerprint=real_fp,
+                        )
+                        self.assertEqual(p_fp["status"], "mismatch")
+                        self.assertEqual(server_state["pingCount"], 4)
+
+                        # 3c) Same version "0.1.0", EMPTY/missing buildFingerprint (H-02)
+                        server_state["buildFingerprint"] = ""
+                        self.assertFalse(
+                            is_ibus_socket_ready(
+                                paths.ibus_socket_file,
+                                expected_version="0.1.0",
+                                expected_fingerprint=real_fp,
+                            )
+                        )
+                        p_empty_fp = await async_probe_core_daemon(
+                            paths.ibus_socket_file,
+                            expected_version="0.1.0",
+                            expected_fingerprint=real_fp,
+                        )
+                        self.assertEqual(p_empty_fp["status"], "mismatch")
+                        self.assertEqual(server_state["pingCount"], 6)
+
+                        # 3d) Same version + matching fingerprint, wrong protocolVersion
+                        server_state["buildFingerprint"] = real_fp
+                        server_state["protocolVersion"] = 1
+                        self.assertFalse(
+                            is_ibus_socket_ready(
+                                paths.ibus_socket_file,
+                                expected_version="0.1.0",
+                                expected_fingerprint=real_fp,
+                            )
+                        )
+                        p_proto = await async_probe_core_daemon(
+                            paths.ibus_socket_file,
+                            expected_version="0.1.0",
+                            expected_fingerprint=real_fp,
+                        )
+                        self.assertEqual(p_proto["status"], "mismatch")
+                        self.assertEqual(server_state["pingCount"], 8)
+
+                        # 3e) Matching version + fingerprint + protocolVersion
+                        server_state["protocolVersion"] = PROTOCOL_VERSION
                         self.assertTrue(
                             is_ibus_socket_ready(
                                 paths.ibus_socket_file,
@@ -499,25 +646,314 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                                 expected_fingerprint=real_fp,
                             )
                         )
-
-                        # Also exercise non-blocking diag_share_start & diag_share_stop on the live CoreDaemon!
-                        share_started = await plugin.start_diagnostic_share(
-                            [{"at": 1, "source": "plugin", "message": "ok"}],
-                            "zh-cn",
-                            60,
-                            True,
-                            {"deckyVersion": "3.1.5", "vkmReachable": True},
+                        p_ok = await async_probe_core_daemon(
+                            paths.ibus_socket_file,
+                            expected_version="0.1.0",
+                            expected_fingerprint=real_fp,
                         )
-                        self.assertTrue(share_started.get("ok"), f"share_started={share_started}")
-                        self.assertTrue(share_started.get("active"))
-                        self.assertTrue(isinstance(share_started.get("candidates"), list))
+                        self.assertEqual(p_ok["status"], "ready")
+                        self.assertEqual(server_state["pingCount"], 10)
 
-                        share_stopped = await plugin.stop_diagnostic_share()
-                        self.assertTrue(share_stopped.get("ok"), f"share_stopped={share_stopped}")
-                        self.assertFalse(share_stopped.get("active"))
+                        # 4) H-01: Side-effecting call_core_ipc("diag_share_start") timing out MUST NOT unlink
+                        #    ibus.sock, MUST NOT spawn a second daemon, and MUST NOT replay diag_share_start!
+                        orig_inode = socket_inode_identity(paths.ibus_socket_file)
+                        self.assertIsNotNone(orig_inode)
+                        side_res = await host.call_core_ipc(
+                            paths,
+                            {"action": "diag_share_start", "locale": "zh-cn"},
+                            timeout=0.12,
+                        )
+                        self.assertFalse(side_res["ok"])
+                        self.assertTrue(side_res.get("timedOut"))
+                        await asyncio.sleep(0.30)
+                        self.assertEqual(server_state["diagStartCount"], 1, "Side-effecting IPC must NEVER be replayed")
+                        self.assertEqual(socket_inode_identity(paths.ibus_socket_file), orig_inode)
+                        self.assertIsNone(host._daemon_proc)
+
+                        # 5) H-01: Live `--ibus` daemon responding slowly to ping (1.5s > 0.45s & 1.25s)
+                        #    MUST NOT have its socket deleted and MUST NOT spawn a split-brain second `--daemon`!
+                        server_state["delaySec"] = 1.5
+                        busy_ready = await host.ensure_core_daemon(paths)
+                        self.assertFalse(busy_ready)
+                        self.assertEqual(
+                            socket_inode_identity(paths.ibus_socket_file),
+                            orig_inode,
+                            "Busy live --ibus socket inode must NEVER be unlinked on ping timeout",
+                        )
+                        self.assertEqual(server_state["shutdownCount"], 0)
+                        self.assertIsNone(host._daemon_proc, "Must NEVER spawn a 2nd --daemon over a live --ibus socket")
+
+                        # 6) Same-version mismatched fingerprint retirement & replacement by real current binary
+                        await asyncio.sleep(0.4)  # let in-flight delayed handler finish cleanly
+                        server_state["delaySec"] = 0.0
+                        server_state["buildFingerprint"] = "999:cafebabe"
+                        replaced = await host.ensure_core_daemon(paths)
+                        self.assertTrue(replaced, "Positively verified mismatched daemon must be retired and replaced")
+                        self.assertEqual(server_state["shutdownCount"], 1)
+                        self.assertTrue(
+                            is_ibus_socket_ready(
+                                paths.ibus_socket_file,
+                                expected_version="0.1.0",
+                                expected_fingerprint=real_fp,
+                            )
+                        )
                     finally:
-                        stale_srv.close()
+                        ctrl_srv.stop()
                         await host.unload()
+
+        asyncio.run(scenario())
+
+    def test_h02_reconcile_ibus_detects_real_failures_and_propagates_to_callers(self) -> None:
+        from keyboard_buddy import rpc_lexicon
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                with isolated_kb_env(Path(tmp)) as (_fake_home, _data_dir, _sock_dir):
+                    # Production-mode HostContext (data_dir_override=None, isolated via KB_HOME_DIR/KB_DATA_DIR)
+                    host = HostContext(plugin_dir=REPO_ROOT, data_dir_override=None)
+                    paths = host.paths()
+                    paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                    paths.librime_so.write_bytes(b"\x7fELFmock")
+                    (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
+                    (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list: []\n", encoding="utf-8")
+                    (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
+                    (paths.repos_dir / "rime-ice" / "rime_ice.schema.yaml").write_text("schema:\n", encoding="utf-8")
+                    save_state(paths, {"enabled": True, "activeRepoId": "rime-ice"})
+
+                    # Case A: daemon-reload fails with empty error string -> reconcile_ibus MUST report ok=False
+                    with (
+                        patch(
+                            "keyboard_buddy.rpc_host.async_reconcile_ibus_deployment",
+                            new=AsyncMock(
+                                return_value={
+                                    "daemonReloaded": False,
+                                    "restartRequested": True,
+                                    "serviceRestarted": True,
+                                    "serviceActive": True,
+                                    "dropinInstalled": True,
+                                    "error": "",
+                                }
+                            ),
+                        ),
+                        patch.object(host, "ensure_core_daemon", new=AsyncMock(return_value=True)),
+                        patch.object(host, "notify_core_reload", new=AsyncMock(return_value=True)),
+                    ):
+                        rec_dr = await host.reconcile_ibus(paths, force_restart=True)
+                        self.assertFalse(rec_dr["ok"])
+                        self.assertIn("daemon-reload", rec_dr["error"])
+                        with self.assertRaises(RuntimeError):
+                            await rpc_lexicon.set_enabled(host, True)
+
+                    # Case B: service restart fails -> redeploy_rime MUST raise RuntimeError & set task error (never "已就绪")
+                    with (
+                        patch.object(rpc_lexicon, "run_ephemeral_worker", new=AsyncMock(return_value={})),
+                        patch.object(host, "pause_core_before_rime_deploy", new=AsyncMock()),
+                        patch(
+                            "keyboard_buddy.rpc_host.async_reconcile_ibus_deployment",
+                            new=AsyncMock(
+                                return_value={
+                                    "daemonReloaded": True,
+                                    "restartRequested": True,
+                                    "serviceRestarted": False,
+                                    "serviceActive": False,
+                                    "dropinInstalled": True,
+                                    "error": "Job for ibus-gamescope.service failed",
+                                }
+                            ),
+                        ),
+                        patch.object(host, "ensure_core_daemon", new=AsyncMock(return_value=True)),
+                        patch.object(host, "notify_core_reload", new=AsyncMock(return_value=True)),
+                    ):
+                        with self.assertRaises(RuntimeError) as ctx_rs:
+                            await rpc_lexicon.redeploy_rime(host)
+                        self.assertIn("ibus-gamescope.service", str(ctx_rs.exception))
+                        self.assertEqual(host.task["status"], "error")
+
+                    # Case C: notify_core_reload returns False -> reconcile_ibus MUST report ok=False
+                    with (
+                        patch(
+                            "keyboard_buddy.rpc_host.async_reconcile_ibus_deployment",
+                            new=AsyncMock(
+                                return_value={
+                                    "daemonReloaded": True,
+                                    "restartRequested": False,
+                                    "serviceRestarted": False,
+                                    "serviceActive": True,
+                                    "dropinInstalled": True,
+                                    "error": "",
+                                }
+                            ),
+                        ),
+                        patch.object(host, "ensure_core_daemon", new=AsyncMock(return_value=True)),
+                        patch.object(host, "notify_core_reload", new=AsyncMock(return_value=False)),
+                    ):
+                        rec_rl = await host.reconcile_ibus(paths, force_restart=False)
+                        self.assertFalse(rec_rl["ok"])
+                        self.assertIn("reload_state", rec_rl["error"])
+
+                    # Case D: missing core binary -> reconcile_ibus MUST report ok=False
+                    empty_plug = Path(tmp) / "empty-plugin"
+                    import shutil as _shutil
+                    _shutil.copytree(REPO_ROOT / "ibus", empty_plug / "ibus")
+                    missing_host = HostContext(plugin_dir=empty_plug, data_dir_override=None)
+                    with patch(
+                        "keyboard_buddy.rpc_host.async_reconcile_ibus_deployment",
+                        new=AsyncMock(
+                            return_value={
+                                "daemonReloaded": True,
+                                "restartRequested": False,
+                                "serviceRestarted": False,
+                                "serviceActive": True,
+                                "dropinInstalled": True,
+                                "error": "",
+                            }
+                        ),
+                    ):
+                        rec_missing = await missing_host.reconcile_ibus(paths, force_restart=False)
+                    self.assertFalse(rec_missing["ok"])
+                    self.assertIn("missing", rec_missing["error"])
+
+        asyncio.run(scenario())
+
+    def test_h05_h06_manual_zip_save_failure_and_unified_1gib_disk_space_budget(self) -> None:
+        from keyboard_buddy import rpc_maintenance
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tdir = Path(tmp)
+                with isolated_kb_env(tdir) as (_fake_home, data_dir, _sock_dir):
+                    plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+                    paths = plugin._host.paths()
+
+                    # 1) H-05: prepare_native_install(start_handoff=False) skips loopback handoff server
+                    #    and preserves zipSaved=False + localZipSaveError when Downloads save fails
+                    with (
+                        patch.object(
+                            rpc_maintenance,
+                            "_run_maintenance_cli",
+                            new=AsyncMock(
+                                return_value={
+                                    "ok": True,
+                                    "zipVerified": True,
+                                    "zipSaved": False,
+                                    "localZipDisplayPath": "",
+                                    "localZipSaveError": "Permission denied writing ~/Downloads",
+                                    "releaseUrl": "https://github.com/ZacharyQin/keyboard-buddy/releases/tag/v0.2.0",
+                                    "version": "0.2.0",
+                                    "sha256": "a" * 64,
+                                    "size": 1024,
+                                    "source": "github-releases",
+                                }
+                            ),
+                        ),
+                        patch.object(plugin._host, "call_core_ipc", new=AsyncMock()) as mock_ipc,
+                    ):
+                        res_no_handoff = await plugin.prepare_native_install(False)
+                        self.assertTrue(res_no_handoff["ok"])
+                        self.assertTrue(res_no_handoff["zipVerified"])
+                        self.assertFalse(res_no_handoff["zipSaved"])
+                        self.assertFalse(res_no_handoff["handoffStarted"])
+                        self.assertEqual(res_no_handoff["localZipDisplayPath"], "")
+                        self.assertIn("Permission denied", res_no_handoff["localZipSaveError"])
+                        self.assertEqual(mock_ipc.await_count, 0, "Must NOT start loopback server when host lacks native installer")
+
+                    # 2) H-06: Unified pre-download & pre-extraction peak disk budget for voice-zh-offline
+                    #    (size = 385,382,813 B, unpackedSize = 488,626,535 B, margin = 33,554,432 B)
+                    voice_manifest = load_bundles_manifest(REPO_ROOT)["bundles"]["voice-zh-offline"]
+                    arch_sz = int(voice_manifest["size"])
+                    unpacked_sz = int(voice_manifest["unpackedSize"])
+                    self.assertEqual(
+                        compute_install_space_needed(arch_sz, unpacked_sz, archive_already_on_disk=False),
+                        907_563_780,
+                    )
+                    self.assertEqual(
+                        compute_install_space_needed(arch_sz, unpacked_sz, archive_already_on_disk=True),
+                        522_180_967,
+                    )
+
+                    # 2a) At 800 MiB free (even with a corrupt unverified file in cache_dir!),
+                    #     download_and_install_bundle MUST fail before calling fetch_verified_asset!
+                    paths.cache_dir.mkdir(parents=True, exist_ok=True)
+                    corrupt_cache = paths.cache_dir / voice_manifest["filename"]
+                    corrupt_cache.write_bytes(b"corrupt-partial-cache")
+                    self.assertFalse(
+                        is_verified_cache_reusable(
+                            paths.cache_dir,
+                            voice_manifest["filename"],
+                            voice_manifest["sha256"],
+                        )
+                    )
+
+                    class Stat800MiB:
+                        f_bavail = (800 * 1024 * 1024) // 4096
+                        f_frsize = 4096
+
+                    with (
+                        patch("os.statvfs", return_value=Stat800MiB()),
+                        patch("keyboard_buddy.cdn_fetch.fetch_verified_asset") as spy_fetch,
+                    ):
+                        with self.assertRaises(OSError) as ctx_low:
+                            download_and_install_bundle(REPO_ROOT, paths, "voice-zh-offline")
+                        self.assertEqual(ctx_low.exception.errno, errno.ENOSPC)
+                        self.assertEqual(spy_fetch.call_count, 0, "fetch_verified_asset must NOT be invoked on low disk space")
+                    corrupt_cache.unlink(missing_ok=True)
+
+                    # 2b) At 1 GiB initial free space, Gate 1 (865.5 MiB <= 1024 MiB) passes,
+                    #     and after downloading ~367.5 MiB (leaving ~656.5 MiB free),
+                    #     Gate 2 (498.0 MiB <= 656.5 MiB) ALSO passes without false rejection!
+                    plugin_copy = tdir / "plugin-1gib"
+                    (plugin_copy / "config").mkdir(parents=True, exist_ok=True)
+                    elf64_stub = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56
+                    members = {
+                        "libonnxruntime.so": elf64_stub,
+                        "firered_stream_vad.aicv": b"AICV",
+                        "lexicon.aicl": b"AICL",
+                        "bert_mlm.aicb": b"AICB",
+                        "firered_punc.aicb": b"AICB",
+                        "paraformer/model.int8.ort": b"ORT",
+                        "paraformer/tokens.txt": b"<blk> 0\n",
+                    }
+                    arc_buf = io.BytesIO()
+                    with gzip.GzipFile(filename="", mode="wb", fileobj=arc_buf, mtime=0) as gz:
+                        with tarfile.open(mode="w", fileobj=gz) as tf:
+                            for rel, body in members.items():
+                                ti = tarfile.TarInfo(name=rel)
+                                ti.size = len(body)
+                                ti.mode = 0o755 if rel.endswith(".so") else 0o644
+                                tf.addfile(ti, io.BytesIO(body))
+                    arc_bytes = arc_buf.getvalue()
+                    arc_sha = hashlib.sha256(arc_bytes).hexdigest()
+
+                    m_copy = load_bundles_manifest(REPO_ROOT)
+                    m_copy["bundles"]["voice-zh-offline"]["sha256"] = arc_sha
+                    # Keep the real 385,382,813 size & 488,626,535 unpackedSize in manifest to test the real 1 GiB budget!
+                    (plugin_copy / "config/bundles-manifest.json").write_text(json.dumps(m_copy), encoding="utf-8")
+
+                    free_bytes_state = [1024 * 1024 * 1024]  # 1.0 GiB before download
+
+                    class DynamicStatVfs:
+                        f_frsize = 1
+
+                        @property
+                        def f_bavail(self) -> int:
+                            return free_bytes_state[0]
+
+                    def fake_fetch_writing_368mib(**kwargs):
+                        # Simulate writing the 385,382,813-byte archive to disk, reducing free space to 656.5 MiB!
+                        free_bytes_state[0] -= arch_sz
+                        dl_dest = paths.data_dir / ".dl-simulated-voice.tar.gz"
+                        dl_dest.parent.mkdir(parents=True, exist_ok=True)
+                        dl_dest.write_bytes(arc_bytes)
+                        return dl_dest
+
+                    with (
+                        patch("os.statvfs", side_effect=lambda _p: DynamicStatVfs()),
+                        patch("keyboard_buddy.cdn_fetch.fetch_verified_asset", side_effect=fake_fetch_writing_368mib) as spy_ok,
+                    ):
+                        installed_info = download_and_install_bundle(plugin_copy, paths, "voice-zh-offline")
+                        self.assertEqual(spy_ok.call_count, 1)
+                        self.assertEqual(installed_info["sha256"], arc_sha)
+                        self.assertTrue(is_voice_offline_bundle_ready(paths.bundles_dir / "voice-zh-offline"))
 
         asyncio.run(scenario())
 
