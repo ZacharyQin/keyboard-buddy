@@ -44,7 +44,7 @@ export function useKbManagerSession(app: KeyboardBuddyApp) {
     await app.refreshNow();
   }, [app]);
   const runAction = useCallback(
-    async (action: () => Promise<unknown>) => {
+    async (action: () => Promise<unknown>): Promise<void> => {
       await app.runAction(action);
     },
     [app],

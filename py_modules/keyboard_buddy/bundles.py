@@ -13,9 +13,12 @@ if TYPE_CHECKING:
 from .paths import (
     KBPaths,
     atomic_write_json,
+    cached_tree_bytes,
     create_ssl_context,
     ensure_owned_by_target_user,
+    invalidate_tree_bytes_cache,
     load_state,
+    purge_entry_no_follow,
     save_state,
 )
 
@@ -136,23 +139,19 @@ def _read_receipt(bundle_dir: Path) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
-def _measure_dir_bytes(path: Path) -> int:
-    if not path.exists() or path.is_symlink():
-        return 0
-    if path.is_file():
-        try:
-            return int(path.stat().st_size)
-        except OSError:
-            return 0
-    if not path.is_dir():
-        return 0
-    total = 0
+def _list_bundle_stage_residues(bundles_dir: Path, bundle_id: str) -> list[Path]:
+    if not bundles_dir.is_dir() or bundles_dir.is_symlink():
+        return []
+    prefixes = (f".{bundle_id}.stage-", f".{bundle_id}.old-")
+    found: list[Path] = []
     try:
-        for entry in path.iterdir():
-            total += _measure_dir_bytes(entry)
+        with os.scandir(bundles_dir) as it:
+            for ent in it:
+                if ent.name.startswith(prefixes):
+                    found.append(Path(ent.path))
     except OSError:
         pass
-    return total
+    return found
 
 
 def get_bundle_statuses(plugin_dir: Path, paths: KBPaths) -> list[dict[str, Any]]:
@@ -164,6 +163,7 @@ def get_bundle_statuses(plugin_dir: Path, paths: KBPaths) -> list[dict[str, Any]
     for bundle_id, entry in entries.items():
         bundle_dir = _bundle_path(paths, bundle_id)
         dir_present = bundle_dir.exists() or bundle_dir.is_symlink()
+        stage_residues = _list_bundle_stage_residues(paths.bundles_dir, bundle_id)
         receipt = _read_receipt(bundle_dir) if (bundle_dir.is_dir() and not bundle_dir.is_symlink()) else {}
         if bundle_id == "voice-zh-offline":
             installed = is_voice_offline_bundle_ready(bundle_dir)
@@ -176,8 +176,10 @@ def get_bundle_statuses(plugin_dir: Path, paths: KBPaths) -> list[dict[str, Any]
                 and payload_path.is_file()
                 and not payload_path.is_symlink()
             )
-        disk_bytes = _measure_dir_bytes(bundle_dir) if dir_present else 0
-        has_residue = bool(dir_present and not installed)
+        disk_bytes = cached_tree_bytes(bundle_dir) if dir_present else 0
+        for sp in stage_residues:
+            disk_bytes += cached_tree_bytes(sp)
+        has_residue = bool((dir_present and not installed) or bool(stage_residues))
         installed_sha = str(receipt.get("sha256") or "").strip().lower() if installed else ""
         expected_sha = str(entry.get("sha256") or "").strip().lower()
         statuses.append(
@@ -401,17 +403,18 @@ def install_bundle(
 
 
 def remove_bundle(paths: KBPaths, bundle_id: str) -> None:
-    """Remove only the bundle directory below the configured bundles root."""
-    import shutil
-    target = _bundle_path(paths, bundle_id)
+    """Remove the bundle directory and any orphaned staging directories below the configured bundles root."""
+    safe_id = _validate_bundle_id(bundle_id)
+    target = _bundle_path(paths, safe_id)
     root = paths.bundles_dir.resolve()
     if target == root or target.parent != root:
         raise ValueError(f"Unsafe bundle path: {bundle_id!r}")
-    if target.exists() or target.is_symlink():
-        if target.is_symlink() or not target.is_dir():
-            target.unlink()
-        else:
-            shutil.rmtree(target)
+    removed_any = purge_entry_no_follow(target)
+    for sp in _list_bundle_stage_residues(paths.bundles_dir, safe_id):
+        if sp.parent.resolve() == root:
+            removed_any = purge_entry_no_follow(sp) or removed_any
+    invalidate_tree_bytes_cache(paths.bundles_dir)
+    if removed_any:
         state = load_state(paths)
         save_state(paths, {"reloadEpoch": int(state.get("reloadEpoch") or 0) + 1})
 

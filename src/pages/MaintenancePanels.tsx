@@ -30,8 +30,10 @@ import {
 } from "../FeatureIcons";
 import { getLocale, t, useLocale } from "../i18n";
 import type { MessageKey } from "../locales/en";
+import { kbApp } from "../effect/live";
 import {
   computeAssetUninstallPlan,
+  computePrimaryRepoUninstallCascadeKeys,
   type UninstallableAssetId,
 } from "../oskState";
 import { encodeQrMatrix, qrToSvgPath } from "../qr/qrCode";
@@ -277,10 +279,12 @@ export function StorageUsagePanel({
   state,
   actionBusy = false,
   runAction,
+  isActionBusy,
 }: {
   state?: PluginState | null;
   actionBusy?: boolean;
   runAction?: (action: () => Promise<PluginState | void>) => Promise<void>;
+  isActionBusy?: () => boolean;
 } = {}) {
   const [usage, setUsage] = useState<StorageUsagePayload | null>(null);
   const [busy, setBusy] = useState(false);
@@ -318,8 +322,17 @@ export function StorageUsagePanel({
     uninstallingKey !== null ||
     state?.task?.status === "running";
 
+  const isLiveBusyNow = () =>
+    anyBusy ||
+    Boolean(isActionBusy?.()) ||
+    kbApp.isActionInFlight() ||
+    kbApp.getStore().serverState?.task?.status === "running";
+
   const handleClear = async (category: string) => {
-    if (anyBusy) return;
+    if (isLiveBusyNow()) {
+      setError(t("storageBusyActionError"));
+      return;
+    }
     setBusy(true);
     setError(null);
     setMessage(null);
@@ -340,7 +353,10 @@ export function StorageUsagePanel({
   };
 
   const executeUninstall = async (target: StorageUninstallTarget) => {
-    if (anyBusy) return;
+    if (isLiveBusyNow()) {
+      setError(t("storageBusyActionError"));
+      return;
+    }
     const key = targetKey(target);
     setUninstallingKey(key);
     setError(null);
@@ -402,7 +418,7 @@ export function StorageUsagePanel({
       target: { kind: "asset", assetId: "voice-zh-offline" },
       title: t("storageAssetVoiceTitle"),
       desc: t("storageAssetVoiceDesc"),
-      sizeText: bytes > 0 ? formatBytes(bytes) : "",
+      sizeText: bytes > 0 ? formatBytes(bytes) : voicePlan.hasResidue ? formatBytes(0) : "",
       active: voicePlan.effectivelyActive,
       isResidue: voicePlan.hasResidue,
       icon: <OfflineVoiceEngineIcon active={voicePlan.effectivelyActive} />,
@@ -418,7 +434,7 @@ export function StorageUsagePanel({
       target: { kind: "asset", assetId: "swipe-ctc-encoder" },
       title: t("storageAssetCtcTitle"),
       desc: t("storageAssetCtcDesc"),
-      sizeText: ctcPlan.displayBytes > 0 ? formatBytes(ctcPlan.displayBytes) : "",
+      sizeText: ctcPlan.displayBytes > 0 ? formatBytes(ctcPlan.displayBytes) : ctcPlan.hasResidue ? formatBytes(0) : "",
       active: ctcPlan.effectivelyActive,
       isResidue: ctcPlan.hasResidue,
       icon: <NeuralEncoderIcon active={ctcPlan.effectivelyActive} />,
@@ -434,7 +450,7 @@ export function StorageUsagePanel({
       target: { kind: "asset", assetId: "swipe-en-lexicon" },
       title: t("storageAssetEnSwipeTitle"),
       desc: t("storageAssetEnSwipeDesc"),
-      sizeText: enPlan.displayBytes > 0 ? formatBytes(enPlan.displayBytes) : "",
+      sizeText: enPlan.displayBytes > 0 ? formatBytes(enPlan.displayBytes) : enPlan.hasResidue ? formatBytes(0) : "",
       active: enPlan.effectivelyActive,
       isResidue: enPlan.hasResidue,
       icon: <EnglishLexiconIcon active={enPlan.effectivelyActive} />,
@@ -456,7 +472,7 @@ export function StorageUsagePanel({
         target: { kind: "asset", assetId: "rime-core" },
         title: t("storageAssetRimeCoreTitle"),
         desc: t("storageAssetRimeCoreDesc"),
-        sizeText: combinedBytes > 0 ? formatBytes(combinedBytes) : "",
+        sizeText: combinedBytes > 0 ? formatBytes(combinedBytes) : rimeCorePlan.hasResidue ? formatBytes(0) : "",
         active: rimeCorePlan.effectivelyActive,
         isResidue: rimeCorePlan.hasResidue,
         icon: <RimeRuntimeChipIcon active={rimeCorePlan.effectivelyActive} />,
@@ -472,7 +488,7 @@ export function StorageUsagePanel({
         target: { kind: "asset", assetId: "rime-runtime-only" },
         title: t("storageAssetRimeRuntimeOnlyTitle"),
         desc: t("storageAssetRimeRuntimeOnlyDesc"),
-        sizeText: rtBytes > 0 ? formatBytes(rtBytes) : "",
+        sizeText: rtBytes > 0 ? formatBytes(rtBytes) : rimeRtOnlyPlan.hasResidue ? formatBytes(0) : "",
         active: rimeRtOnlyPlan.effectivelyActive,
         isResidue: rimeRtOnlyPlan.hasResidue,
         icon: <RimeRuntimeChipIcon active={rimeRtOnlyPlan.effectivelyActive} />,
@@ -510,9 +526,15 @@ export function StorageUsagePanel({
     const isPrimary = repo.kind === "schema-pack";
     const isSelectedPrimary = isPrimary && (repo.id === state?.activeRepoId || repo.active);
     const isActiveNow = isPrimary ? Boolean(isSelectedPrimary && state?.enabled) : Boolean(repo.active);
-    const rBytes = (repo.diskBytes && repo.diskBytes > 0 ? repo.diskBytes : repo.estimatedSize) || 0;
+    const isRepoResidue = Boolean(repo.hasResidue && !repo.installed);
+    const rBytes =
+      repo.diskBytes && repo.diskBytes > 0
+        ? repo.diskBytes
+        : isRepoResidue
+          ? 0
+          : repo.estimatedSize || 0;
     const cascades = isSelectedPrimary
-      ? rimeRtOnlyPlan.cascadeKeys.map((k) => t(k))
+      ? computePrimaryRepoUninstallCascadeKeys(state).map((k) => t(k))
       : !isPrimary && repo.active
         ? [t("repoAddonUninstallCascadeFmt", { name: repo.name })]
         : [];
@@ -521,7 +543,7 @@ export function StorageUsagePanel({
       target: { kind: "repo", repoId: repo.id },
       title: repo.name,
       desc: repo.description,
-      sizeText: rBytes > 0 ? formatBytes(rBytes) : "",
+      sizeText: rBytes > 0 ? formatBytes(rBytes) : isRepoResidue ? formatBytes(0) : "",
       active: isActiveNow,
       isResidue: Boolean(repo.hasResidue && !repo.installed),
       icon: isPrimary ? (
@@ -727,6 +749,9 @@ export function StorageUsagePanel({
               }
               if (traceBytes > 0) {
                 allItems.push(t("storageConfirmAllSafeItemTracesFmt", { size: formatBytes(traceBytes) }));
+              }
+              if (allItems.length === 0 && reclaimable > 0) {
+                allItems.push(t("storageConfirmAllSafeItemCacheFmt", { size: formatBytes(reclaimable) }));
               }
               confirmDestructive({
                 title: t("storageConfirmAllSafeTitle"),

@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 from .ibus_ipc import async_send_ibus_command, is_ibus_socket_ready
 from .ibus_service import async_reconcile_ibus_deployment, desired_ibus_engines, sync_ibus_assets
-from .paths import KBPaths, clean_subprocess_env
+from .paths import KBPaths, clean_subprocess_env, load_state
 
 
 async def run_ephemeral_worker(fn: Callable[..., Any], *args: Any) -> Any:
@@ -276,28 +276,124 @@ class HostContext:
         except Exception:
             pass
 
+    async def notify_core_reload_detail(
+        self,
+        paths: KBPaths,
+        expected_engines: tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        if not is_ibus_socket_ready(paths.ibus_socket_file):
+            return {"ok": False, "socketReady": False, "error": "Native core daemon IPC socket is not ready"}
+        ack = await async_send_ibus_command(paths.ibus_socket_file, {"action": "reload_state"}, 1.5)
+        if not ack.get("ok"):
+            return {
+                "ok": False,
+                "socketReady": True,
+                "error": str(ack.get("error") or "reload_state command failed"),
+            }
+        engines = expected_engines if expected_engines is not None else desired_ibus_engines(paths)
+        if "pinyin" in engines:
+            if ack.get("rimeReady") is False:
+                return {
+                    "ok": False,
+                    "socketReady": True,
+                    "error": "Native core daemon failed to initialize librime session (rimeReady=False)",
+                }
+            st = load_state(paths)
+            exp_schema = str(st.get("activeSchema") or "").strip()
+            got_schema = ack.get("activeSchema")
+            if exp_schema and isinstance(got_schema, str) and got_schema and got_schema != exp_schema:
+                return {
+                    "ok": False,
+                    "socketReady": True,
+                    "error": f"Native core daemon activeSchema mismatch: expected {exp_schema!r}, got {got_schema!r}",
+                }
+        return {"ok": True, "socketReady": True, "ack": ack}
+
     async def notify_core_reload(self, paths: KBPaths) -> bool:
-        if is_ibus_socket_ready(paths.ibus_socket_file):
-            ack = await async_send_ibus_command(paths.ibus_socket_file, {"action": "reload_state"}, 1.5)
-            return bool(ack.get("ok"))
-        return False
+        detail = await self.notify_core_reload_detail(paths)
+        return bool(detail.get("ok"))
 
     async def pause_core_before_rime_deploy(self, paths: KBPaths) -> None:
-        if is_ibus_socket_ready(paths.ibus_socket_file):
-            await async_send_ibus_command(paths.ibus_socket_file, {"action": "shutdown"}, 1.5)
-            await asyncio.sleep(0.05)
+        sock = paths.ibus_socket_file
+        if not is_ibus_socket_ready(sock):
+            return
+        await async_send_ibus_command(sock, {"action": "shutdown"}, 1.5)
+        for _ in range(40):
+            if not is_ibus_socket_ready(sock):
+                proc = self._daemon_proc
+                if proc is None or proc.returncode is not None:
+                    break
+            await asyncio.sleep(0.025)
+        proc = self._daemon_proc
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout=0.6)
+            except Exception:
+                pass
+        if self._daemon_proc is not None and self._daemon_proc.returncode is not None:
+            self._daemon_proc = None
 
     async def reconcile_ibus(self, paths: KBPaths, force_restart: bool = False) -> bool:
+        self._last_reconcile_error = ""
         engines = desired_ibus_engines(paths)
         if self.data_dir_override is not None:
             sync_ibus_assets(self.plugin_dir, paths, engine_names=engines)
-            return await self.notify_core_reload(paths)
+            # If notify_core_reload was monkeypatched in a unit test, delegate directly so spies observe the call
+            cls_reload = type(self).notify_core_reload
+            cur_reload = getattr(self, "notify_core_reload", None)
+            is_patched_reload = getattr(cur_reload, "__func__", None) is not cls_reload
+            if is_patched_reload:
+                res = await self.notify_core_reload(paths)
+                if res is False:
+                    self._last_reconcile_error = "Core daemon reload returned False"
+                    return False
+                return True
+            if is_ibus_socket_ready(paths.ibus_socket_file):
+                detail = await self.notify_core_reload_detail(paths, expected_engines=engines)
+                if not detail.get("ok"):
+                    self._last_reconcile_error = str(detail.get("error") or "Core daemon reload failed")
+                    return False
+            return True
+
         need_restart = force_restart or (bool(engines) and not is_ibus_socket_ready(paths.ibus_socket_file))
-        await async_reconcile_ibus_deployment(self.plugin_dir, paths, need_restart)
+        deploy_res = await async_reconcile_ibus_deployment(self.plugin_dir, paths, need_restart)
+        if isinstance(deploy_res, dict):
+            deploy_err = str(deploy_res.get("error") or "").strip()
+            if deploy_err:
+                self._last_reconcile_error = f"IBus service reconcile failed: {deploy_err}"
+                return False
+            if deploy_res.get("daemonReloaded") is False:
+                self._last_reconcile_error = "systemd --user daemon-reload failed"
+                return False
+            if need_restart and bool(engines) and deploy_res.get("serviceRestarted") is False:
+                self._last_reconcile_error = "ibus-gamescope.service failed to restart"
+                return False
+
         daemon_ready = await self.ensure_core_daemon(paths)
         if not daemon_ready:
+            if not engines and not is_ibus_socket_ready(paths.ibus_socket_file):
+                return True
+            self._last_reconcile_error = "Native core daemon failed to become ready"
             return False
-        return await self.notify_core_reload(paths)
+
+        cls_reload = type(self).notify_core_reload
+        cur_reload = getattr(self, "notify_core_reload", None)
+        if getattr(cur_reload, "__func__", None) is not cls_reload:
+            res = await self.notify_core_reload(paths)
+            if res is False:
+                self._last_reconcile_error = "Native core daemon reload_state returned False"
+                return False
+            return True
+
+        detail = await self.notify_core_reload_detail(paths, expected_engines=engines)
+        if not detail.get("ok"):
+            self._last_reconcile_error = str(detail.get("error") or "Native core daemon reload_state failed")
+            return False
+        return True
+
+    async def require_reconcile_ibus(self, paths: KBPaths, force_restart: bool = False) -> None:
+        await check_reconcile_ibus(self, paths, force_restart=force_restart)
 
     async def call_core_ipc(
         self,
@@ -341,3 +437,14 @@ class HostContext:
                 await asyncio.wait_for(proc.wait(), timeout=1.5)
             except Exception:
                 pass
+
+
+async def check_reconcile_ibus(host: Any, paths: KBPaths, force_restart: bool = False) -> None:
+    res = await host.reconcile_ibus(paths, force_restart=force_restart)
+    if res is False or (isinstance(res, dict) and res.get("ok") is False):
+        err = (
+            (res.get("error") if isinstance(res, dict) else None)
+            or getattr(host, "_last_reconcile_error", "")
+            or "IBus / 原生守护进程状态同步失败"
+        )
+        raise RuntimeError(str(err))

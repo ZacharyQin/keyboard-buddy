@@ -1687,10 +1687,16 @@ impl CoreDaemon {
                         self.emit_ui_actions(&ep, &acts);
                     }
                 }
-                let _ = self.ensure_rime_ready();
-                let _ = self.swipe.sync_mandarin(&self.paths);
-                let _ = self.swipe.sync_bilingual_english(&self.paths);
-                json!({"ok": true})
+                let rime_ready = self.ensure_rime_ready();
+                let mandarin_synced = self.swipe.sync_mandarin(&self.paths);
+                let english_synced = self.swipe.sync_bilingual_english(&self.paths);
+                json!({
+                    "ok": true,
+                    "rimeReady": rime_ready,
+                    "activeSchema": self.active_schema,
+                    "mandarinSynced": mandarin_synced,
+                    "englishSynced": english_synced,
+                })
             }
 
             "yield_socket" | "shutdown" => {

@@ -16,7 +16,7 @@ from .cdn_fetch import (
     fetch_verified_asset,
     sha256_file,
 )
-from .paths import KBPaths, atomic_write_json, ensure_owned_by_target_user, load_state, save_state
+from .paths import KBPaths, atomic_write_json, cached_tree_bytes, ensure_owned_by_target_user, invalidate_tree_bytes_cache, load_state, purge_entry_no_follow, save_state
 
 
 def current_arch_key() -> str:
@@ -29,6 +29,20 @@ def current_arch_key() -> str:
 def load_runtime_manifest(plugin_dir: Path) -> dict[str, Any]:
     manifest_file = plugin_dir / "config" / "runtime-manifest.json"
     return json.loads(manifest_file.read_text(encoding="utf-8"))
+
+
+def _list_runtime_stage_residues(data_dir: Path) -> list[Path]:
+    if not data_dir.is_dir() or data_dir.is_symlink():
+        return []
+    found: list[Path] = []
+    try:
+        with os.scandir(data_dir) as it:
+            for ent in it:
+                if ent.name.startswith((".runtime-stage-", ".runtime-old-")):
+                    found.append(Path(ent.path))
+    except OSError:
+        pass
+    return found
 
 
 def get_runtime_status(plugin_dir: Path, paths: KBPaths) -> dict[str, Any]:
@@ -64,20 +78,14 @@ def get_runtime_status(plugin_dir: Path, paths: KBPaths) -> dict[str, Any]:
     )
 
     rt_present = paths.runtime_dir.exists() or paths.runtime_dir.is_symlink()
-    disk_bytes = 0
-    if paths.runtime_dir.is_dir() and not paths.runtime_dir.is_symlink():
-        for root_d, _dirs, files in os.walk(paths.runtime_dir):
-            for fn in files:
-                fp = Path(root_d) / fn
-                if not fp.is_symlink():
-                    try:
-                        disk_bytes += int(fp.stat().st_size)
-                    except OSError:
-                        pass
+    stage_residues = _list_runtime_stage_residues(paths.data_dir)
+    disk_bytes = cached_tree_bytes(paths.runtime_dir) if rt_present else 0
+    for sp in stage_residues:
+        disk_bytes += cached_tree_bytes(sp)
 
     return {
         "installed": installed,
-        "hasResidue": bool(rt_present and not installed),
+        "hasResidue": bool((rt_present and not installed) or bool(stage_residues)),
         "diskBytes": disk_bytes,
         "arch": arch,
         "version": receipt.get("version") or info.get("librimeVersion") or "",
@@ -228,33 +236,24 @@ def download_and_install_runtime(
 
 
 def remove_runtime(paths: KBPaths) -> None:
-    import shutil
-    if paths.runtime_dir.exists():
-        shutil.rmtree(paths.runtime_dir)
+    purge_entry_no_follow(paths.runtime_dir)
+    for sp in _list_runtime_stage_residues(paths.data_dir):
+        purge_entry_no_follow(sp)
+    invalidate_tree_bytes_cache(paths.data_dir)
 
 
 def remove_rime_core_and_repos(paths: KBPaths) -> None:
-    """Uninstall librime runtime, installed Rime repositories, and compiled rime-user workspace while preserving custom_phrase.txt."""
-    import shutil
-
-    if paths.runtime_dir.exists() or paths.runtime_dir.is_symlink():
-        if paths.runtime_dir.is_symlink() or not paths.runtime_dir.is_dir():
-            paths.runtime_dir.unlink()
-        else:
-            shutil.rmtree(paths.runtime_dir)
-
-    if paths.repos_dir.exists() or paths.repos_dir.is_symlink():
-        if paths.repos_dir.is_symlink() or not paths.repos_dir.is_dir():
-            paths.repos_dir.unlink()
-        else:
-            shutil.rmtree(paths.repos_dir)
-
-    if paths.repos_state_file.exists() or paths.repos_state_file.is_symlink():
-        paths.repos_state_file.unlink(missing_ok=True)
-
+    """Uninstall librime runtime, installed Rime repositories, and verified plugin-managed rime-user files while preserving all user files."""
     from .repos import clean_managed_rime_user_entries
 
+    # CRITICAL ORDER: clean rime-user BEFORE deleting repos/ so pre-manifest legacy workspaces
+    # can still verify exact byte-for-byte SHA-256 provenance against repos/ files!
     clean_managed_rime_user_entries(paths, remove_manifest=True)
+
+    remove_runtime(paths)
+    purge_entry_no_follow(paths.repos_dir)
+    purge_entry_no_follow(paths.repos_state_file)
+    invalidate_tree_bytes_cache(paths.data_dir)
 
     if paths.cache_dir.is_dir() and not paths.cache_dir.is_symlink():
         for entry in list(paths.cache_dir.iterdir()):
@@ -265,7 +264,4 @@ def remove_rime_core_and_repos(paths: KBPaths) -> None:
                 or (name.startswith("pinyin-swipe-skeletons-") and name.endswith(".json"))
                 or name == "pinyin-swipe-lexicon.json"
             ):
-                if entry.is_symlink() or not entry.is_dir():
-                    entry.unlink(missing_ok=True)
-                else:
-                    shutil.rmtree(entry)
+                purge_entry_no_follow(entry)

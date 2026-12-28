@@ -34,7 +34,7 @@ import {
   RimeWorkspaceIcon,
 } from "../FeatureIcons";
 import { t } from "../i18n";
-import { canConfigureLexiconAssets, computeAssetUninstallPlan, formatCompactSize, isCoreEngineReady } from "../oskState";
+import { canConfigureLexiconAssets, computeAssetUninstallPlan, computePrimaryRepoUninstallCascadeKeys, formatCompactSize, isCoreEngineReady } from "../oskState";
 import type { PhraseItem, PluginState, RepoItem } from "../types";
 
 export function RepositoriesPage({
@@ -227,7 +227,7 @@ export function RepositoriesPage({
           ? t("storageRepoPrimaryRemoveDescFmt", { id: repo.id })
           : t("repoConfirmDesc"),
         cascadeItems: isPrimarySelected
-          ? computeAssetUninstallPlan(state, "rime-runtime-only").cascadeKeys.map((k) => t(k))
+          ? computePrimaryRepoUninstallCascadeKeys(state).map((k) => t(k))
           : undefined,
         okText: t("commonDelete"),
         cancelText: t("commonCancel"),

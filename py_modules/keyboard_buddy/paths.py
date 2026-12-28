@@ -281,11 +281,114 @@ def load_state(paths: KBPaths) -> dict[str, Any]:
     return state
 
 
+_STATE_MUTATION_LOCK: Any = None
+_TREE_SIZE_CACHE: dict[str, tuple[tuple[int, int, int], int]] = {}
+
+
+def _get_state_mutation_lock() -> Any:
+    global _STATE_MUTATION_LOCK
+    if _STATE_MUTATION_LOCK is None:
+        import threading
+
+        _STATE_MUTATION_LOCK = threading.RLock()
+    return _STATE_MUTATION_LOCK
+
+
 def save_state(paths: KBPaths, updates: dict[str, Any]) -> dict[str, Any]:
-    state = load_state(paths)
-    state.update(updates)
-    atomic_write_json(paths.state_file, state, paths.user)
-    return state
+    with _get_state_mutation_lock():
+        state = load_state(paths)
+        state.update(updates)
+        atomic_write_json(paths.state_file, state, paths.user)
+        return state
+
+
+def update_state_atomic(paths: KBPaths, mutator: Any) -> dict[str, Any]:
+    with _get_state_mutation_lock():
+        state = load_state(paths)
+        updates = mutator(dict(state))
+        if isinstance(updates, dict) and updates:
+            state.update(updates)
+            atomic_write_json(paths.state_file, state, paths.user)
+        return state
+
+
+def invalidate_tree_bytes_cache(prefix: Path | None = None) -> None:
+    if prefix is None:
+        _TREE_SIZE_CACHE.clear()
+        return
+    p_str = str(prefix)
+    for k in [key for key in _TREE_SIZE_CACHE if key == p_str or key.startswith(p_str + os.sep)]:
+        _TREE_SIZE_CACHE.pop(k, None)
+
+
+def cached_tree_bytes(path: Path) -> int:
+    """O(1) stat-guarded directory size helper safe for 350ms polling hot paths."""
+    key = str(path)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        _TREE_SIZE_CACHE.pop(key, None)
+        return 0
+    import stat as _stat
+
+    if _stat.S_ISLNK(st.st_mode):
+        _TREE_SIZE_CACHE.pop(key, None)
+        return 0
+    if _stat.S_ISREG(st.st_mode):
+        return int(st.st_size)
+    if not _stat.S_ISDIR(st.st_mode):
+        return 0
+
+    receipt_ns = 0
+    for marker in (".installed.json", ".kb-managed-files.json"):
+        try:
+            mst = os.lstat(path / marker)
+            if _stat.S_ISREG(mst.st_mode):
+                receipt_ns = max(receipt_ns, int(mst.st_mtime_ns))
+        except OSError:
+            pass
+    stamp = (int(st.st_ino), int(st.st_mtime_ns), receipt_ns)
+    hit = _TREE_SIZE_CACHE.get(key)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+
+    total = 0
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for ent in it:
+                    try:
+                        if ent.is_symlink():
+                            continue
+                        if ent.is_file(follow_symlinks=False):
+                            total += int(ent.stat(follow_symlinks=False).st_size)
+                        elif ent.is_dir(follow_symlinks=False):
+                            stack.append(Path(ent.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    _TREE_SIZE_CACHE[key] = (stamp, total)
+    return total
+
+
+def purge_entry_no_follow(target: Path) -> bool:
+    """Safely remove a file, symlink (including broken symlink), or directory without ever following a top-level symlink."""
+    import shutil
+    import stat as _stat
+
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return False
+    invalidate_tree_bytes_cache(target)
+    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISDIR(st.st_mode):
+        target.unlink(missing_ok=True)
+    else:
+        shutil.rmtree(target)
+    return True
 
 
 def _prepare_target_user_cmd(

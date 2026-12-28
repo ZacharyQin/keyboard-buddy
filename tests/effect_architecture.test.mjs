@@ -501,3 +501,110 @@ test("Stale background get_state poll never overwrites newer uninstall mutation 
     await app.dispose();
   }
 });
+
+
+test("Late pre-mutation get_state failure drops cleanly without tripping circuit breaker, and out-of-order setAppearanceConfig merges only appearance fields", async () => {
+  const lateErrorGate = Effect.runSync(Deferred.make());
+  const appearanceFlushGate = Effect.runSync(Deferred.make());
+  let pollIdx = 0;
+
+  const { layer } = makeTestLayer({
+    getState: () =>
+      Effect.suspend(() => {
+        pollIdx += 1;
+        if (pollIdx === 1) {
+          return Effect.succeed(
+            makeMockPluginState({
+              enabled: true,
+              activeRepoId: "rime-ice",
+              deployed: true,
+            }),
+          );
+        }
+        if (pollIdx === 2) {
+          // Pre-mutation poll that fails AFTER an uninstall mutation already committed!
+          return Deferred.await(lateErrorGate).pipe(
+            Effect.andThen(Effect.fail(new KbRpcError({ method: "get_state", message: "StaleSocketTimeout" }))),
+          );
+        }
+        return Effect.succeed(
+          makeMockPluginState({
+            enabled: false,
+            activeRepoId: null,
+            deployed: false,
+          }),
+        );
+      }),
+    setAppearanceConfig: (patch) =>
+      // Server captured old pre-uninstall state (enabled: true, activeRepoId: "rime-ice") when saving appearance,
+      // and responds AFTER Rime uninstall already committed enabled: false!
+      Deferred.await(appearanceFlushGate).pipe(
+        Effect.as(
+          makeMockPluginState({
+            enabled: true,
+            activeRepoId: "rime-ice",
+            deployed: true,
+            appearance: {
+              ...DEFAULT_APPEARANCE_CONFIG,
+              wallpapers: [{ id: "wp-deleted", name: "Deleted", sizeBytes: 1024 }],
+              wallpaperId: "wp-deleted",
+              ...patch,
+            },
+          }),
+        ),
+      ),
+  });
+
+  const app = createKeyboardBuddyApp(layer, {
+    pollMs: 5000,
+    appearanceDebounceMs: 10,
+    triggerThresholdDebounceMs: 20,
+    triggerHeartbeatMs: 5000,
+  });
+
+  try {
+    await app.refreshNow();
+    assert.equal(app.getEffectiveState()?.enabled, true);
+
+    // 1. Kick off pre-mutation poll (pollIdx=2) and debounced appearance save (themeId -> kb-slate-glass)
+    const staleFailingPoll = app.refreshNow();
+    app.patchAppearanceLive({ themeId: "kb-slate-glass", bgOpacity: 0.72 }, true);
+    await new Promise((r) => setTimeout(r, 15));
+
+    // 2. While both are in-flight, user completes Rime + wallpaper uninstall via runAction!
+    await app.runAction(async () =>
+      makeMockPluginState({
+        enabled: false,
+        activeRepoId: null,
+        deployed: false,
+        appearance: {
+          ...DEFAULT_APPEARANCE_CONFIG,
+          wallpapers: [],
+          wallpaperId: "",
+        },
+      }),
+    );
+    assert.equal(app.getEffectiveState()?.enabled, false);
+    assert.equal(app.getStore().error, "");
+
+    // 3. Late failing pre-mutation poll rejects -> MUST NOT pollute store.error or increment consecutiveRpcFailures!
+    Effect.runSync(Deferred.succeed(lateErrorGate, undefined));
+    await staleFailingPoll;
+    assert.equal(app.getStore().error, "", "Late pre-mutation poll error must be dropped by mutationEpoch guard");
+    assert.equal(app.getEffectiveState()?.enabled, false);
+
+    // 4. Out-of-order setAppearanceConfig resolves with stale enabled=true & deleted wallpaper ->
+    //    MUST merge ONLY appearance fields (preserving enabled=false, activeRepoId=null, and live empty wallpapers)!
+    Effect.runSync(Deferred.succeed(appearanceFlushGate, undefined));
+    await new Promise((r) => setTimeout(r, 20));
+    const finalState = app.getEffectiveState();
+    assert.equal(finalState?.enabled, false, "Out-of-order appearance flush must NEVER resurrect uninstalled Rime enabled=true");
+    assert.equal(finalState?.activeRepoId, null, "Out-of-order appearance flush must NEVER resurrect uninstalled activeRepoId");
+    assert.equal(finalState?.appearance.themeId, "kb-slate-glass", "Appearance themeId update itself is preserved");
+    assert.equal(finalState?.appearance.bgOpacity, 0.72);
+    assert.deepEqual(finalState?.appearance.wallpapers, [], "Deleted wallpapers must not be resurrected by stale appearance response");
+    assert.equal(finalState?.appearance.wallpaperId, "", "Deleted wallpaperId must not be resurrected");
+  } finally {
+    await app.dispose();
+  }
+});

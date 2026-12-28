@@ -527,3 +527,420 @@ test("Settings page rename, default-collapsed licenses, installed asset uninstal
   assert.match(reposSrc, /repoAddonUninstallCascadeFmt/);
   assert.match(reposSrc, /storageRepoPrimaryRemoveTitleFmt/);
 });
+
+
+test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue never reports full unpacked MB, and KbConfirmDialog + StorageUsagePanel execute real confirm/cancel/double-click/busy flows", async () => {
+  const { computeAssetUninstallPlan, computePrimaryRepoUninstallCascadeKeys } = await import("../src/oskState.ts");
+  const { en } = await import("../src/locales/en.ts");
+  const { zhCn } = await import("../src/locales/zh-cn.ts");
+
+  // 1. [M08] Empty 0-byte residue directory MUST report displayBytes === 0 (never 488 MB or 4.2 MB unpacked fallback!)
+  const zeroResidueState = {
+    enabled: false,
+    activeRepoId: null,
+    deployed: false,
+    runtime: { installed: false, hasResidue: true, diskBytes: 0 },
+    repositories: [{ id: "rime-ice", kind: "schema-pack", installed: false, hasResidue: true, diskBytes: 0, estimatedSize: 20000000 }],
+    bundles: [
+      { id: "voice-zh-offline", installed: false, hasResidue: true, diskBytes: 0, unpackedSize: 488626535 },
+      { id: "swipe-ctc-encoder", installed: false, hasResidue: true, diskBytes: 0, unpackedSize: 4210688, expectedSize: 1500000 },
+      { id: "swipe-en-lexicon", installed: false, hasResidue: true, diskBytes: 0, unpackedSize: 244736 },
+    ],
+  };
+  for (const id of ["voice-zh-offline", "swipe-ctc-encoder", "swipe-en-lexicon", "rime-runtime-only", "rime-core"]) {
+    const plan = computeAssetUninstallPlan(zeroResidueState, id);
+    assert.equal(plan.installed, false);
+    assert.equal(plan.hasResidue, true);
+    assert.equal(plan.displayBytes, 0, `${id} with 0-byte residue must report displayBytes === 0`);
+  }
+
+  // 2. [M09] Active primary schema uninstall uses dedicated storageRepoPrimaryCascadeBase (never claiming runtime-only 'resets schema to Full Pinyin; keeps downloaded repositories')
+  const primaryKeys = computePrimaryRepoUninstallCascadeKeys({
+    enabled: true,
+    activeRepoId: "rime-ice",
+    deployed: true,
+    runtime: { installed: true },
+    bundles: [{ id: "swipe-ctc-encoder", installed: true, enabled: true }],
+    swipe: { enabled: true, ctcEncoderInstalled: true, ctcEncoderEnabled: true, enLexiconInstalled: false, enLexiconEnabled: false },
+  });
+  assert.deepEqual(primaryKeys, [
+    "storageRepoPrimaryCascadeBase",
+    "storageAssetRimeCoreCascadeCtcOff",
+    "storageAssetRimeCoreCascadeSwipeOff",
+    "storageAssetRimeCoreRemoveIbusFullFallback",
+  ]);
+  assert.doesNotMatch(en.storageRepoPrimaryCascadeBase, /resets schema to Full Pinyin/);
+  assert.doesNotMatch(zhCn.storageRepoPrimaryCascadeBase, /自动归位全拼/);
+
+  // 3. [M06] Cache & traces confirmation copy accurately describes all non-active cache/ files and all traces/ files
+  assert.match(en.storageConfirmCacheDescFmt, /pinyin-ptrie-\*/);
+  assert.match(en.storageConfirmTracesDescFmt, /all files and subdirectories under traces\//i);
+  assert.match(zhCn.storageConfirmCacheDescFmt, /pinyin-ptrie-\*/);
+  assert.match(zhCn.storageConfirmTracesDescFmt, /traces\/ 目录下的全部文件与子目录/);
+
+  // 4. [T2 + T4] Execute real React component trees of KbConfirmDialog & StorageUsagePanel via esbuild in-memory transform (zero regex-only shortcuts!)
+  const esbuild = await import("esbuild");
+  const vm = await import("node:vm");
+
+  const harnessEntry = `
+    export { KbConfirmDialog, confirmDestructive } from "./src/components.tsx";
+    export { StorageUsagePanel } from "./src/pages/MaintenancePanels.tsx";
+    export { kbApp } from "./src/effect/live.ts";
+  `;
+  const built = await esbuild.build({
+    stdin: {
+      contents: harnessEntry,
+      resolveDir: rootDir,
+      sourcefile: "modal-harness-entry.tsx",
+      loader: "tsx",
+    },
+    bundle: true,
+    write: false,
+    format: "cjs",
+    platform: "browser",
+    external: ["react", "react-dom", "@decky/ui", "@decky/api", "react-icons/*"],
+  });
+
+  // Stateful mini React reconciler supporting re-renders, hooks, refs, and showModal capture!
+  const rpcCalls = [];
+  const openedModals = [];
+  let currentHooks = [];
+  let hookCursor = 0;
+  let rerenderFn = () => {};
+
+  function h(type, props, ...children) {
+    const normalizedProps = { ...(props || {}) };
+    delete normalizedProps.key;
+    const flatChildren = children.length === 0 ? normalizedProps.children : children.length === 1 ? children[0] : children;
+    return { type, props: { ...normalizedProps, children: flatChildren } };
+  }
+
+  const mockReact = {
+    createElement: h,
+    Fragment: Symbol.for("react.fragment"),
+    useState(init) {
+      const idx = hookCursor++;
+      if (!(idx in currentHooks)) {
+        currentHooks[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        const val = typeof next === "function" ? next(currentHooks[idx]) : next;
+        currentHooks[idx] = val;
+        rerenderFn();
+      };
+      return [currentHooks[idx], setState];
+    },
+    useRef(init) {
+      const idx = hookCursor++;
+      if (!(idx in currentHooks)) {
+        currentHooks[idx] = { current: init };
+      }
+      return currentHooks[idx];
+    },
+    useEffect(fn) {
+      const idx = hookCursor++;
+      if (!currentHooks[idx]) {
+        currentHooks[idx] = true;
+        fn();
+      }
+    },
+    useLayoutEffect() {},
+    useMemo(fn) { return fn(); },
+    useCallback(fn) { return fn; },
+    useContext() { return null; },
+    createContext(def) { return { Provider: "Provider", Consumer: "Consumer", _currentValue: def }; },
+    useSyncExternalStore(_sub, getSnap) { return getSnap(); },
+    memo: (c) => c,
+    forwardRef: (c) => c,
+  };
+
+  function expandTree(node) {
+    if (node == null || typeof node === "boolean" || typeof node === "string" || typeof node === "number") {
+      return node;
+    }
+    if (Array.isArray(node)) {
+      return node.map(expandTree);
+    }
+    if (typeof node.type === "function") {
+      return expandTree(node.type(node.props || {}));
+    }
+    const ch = node.props?.children;
+    return {
+      ...node,
+      props: {
+        ...(node.props || {}),
+        children: ch !== undefined ? expandTree(ch) : undefined,
+      },
+    };
+  }
+
+  function collectNodes(node, pred, acc = []) {
+    if (!node || typeof node !== "object") return acc;
+    if (Array.isArray(node)) {
+      for (const item of node) collectNodes(item, pred, acc);
+      return acc;
+    }
+    if (pred(node)) acc.push(node);
+    if (node.props?.children !== undefined) collectNodes(node.props.children, pred, acc);
+    return acc;
+  }
+
+  function collectText(node) {
+    if (node == null || typeof node === "boolean") return "";
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (Array.isArray(node)) return node.map(collectText).join("");
+    return collectText(node.props?.children);
+  }
+
+  const mockDeckyUi = new Proxy(
+    {
+      NavEntryPositionPreferences: { MAINTAIN_X: 1, MAINTAIN_Y: 2, FIRST: 0 },
+      showModal: (el) => {
+        const closeFn = () => {
+          openedModals[openedModals.length - 1].closed = true;
+        };
+        const cloned = { ...el, props: { ...(el.props || {}), closeModal: closeFn } };
+        openedModals.push({ element: cloned, closed: false });
+        return { Close: closeFn };
+      },
+      findSP: () => null,
+      findModuleExport: () => null,
+    },
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        return function DeckyStub(props) { return h(String(prop), props); };
+      },
+    },
+  );
+
+  const mockDeckyApi = {
+    callable: (method) => async (...args) => {
+      rpcCalls.push({ method, args });
+      if (method === "get_storage_usage") {
+        return {
+          ok: true,
+          totalBytes: 512000000,
+          reclaimableBytes: 4096,
+          compiledSwipeCacheBytes: 1024,
+          categories: [
+            { id: "offlineVoice", bytes: 488626535, files: 7, percent: 95.4, cleanable: false },
+            { id: "downloadCache", bytes: 2048, files: 1, percent: 0.1, cleanable: true },
+            { id: "devTraces", bytes: 2048, files: 2, percent: 0.1, cleanable: true },
+          ],
+        };
+      }
+      return { ok: true };
+    },
+    addEventListener: () => () => {},
+    removeEventListener: () => {},
+    openFilePicker: async () => ({ path: "" }),
+    toaster: { toast: () => {} },
+  };
+
+  const cjsModule = { exports: {} };
+  const customRequire = (id) => {
+    if (id === "react" || id === "react/jsx-runtime") {
+      const jsxFn = (type, props) => h(type, props);
+      return { ...mockReact, jsx: jsxFn, jsxs: jsxFn, default: mockReact };
+    }
+    if (id === "react-dom") return { createPortal: (n) => n };
+    if (id === "@decky/ui") return mockDeckyUi;
+    if (id === "@decky/api") return mockDeckyApi;
+    if (id.startsWith("react-icons/")) {
+      return new Proxy({}, { get: (_t, p) => (props) => h(String(p), props) });
+    }
+    throw new Error(`Unexpected require: ${id}`);
+  };
+
+  const ctx = {
+    module: cjsModule,
+    exports: cjsModule.exports,
+    require: customRequire,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    queueMicrotask,
+    Promise,
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    window: {
+      location: { search: "?language=english" },
+      navigator: { language: "en-US", languages: ["en-US"] },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {},
+    },
+    document: {
+      documentElement: { lang: "en" },
+      head: { appendChild: () => {} },
+      body: { appendChild: () => {} },
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: () => ({ style: {}, setAttribute: () => {}, remove: () => {} }),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    navigator: { language: "en-US", languages: ["en-US"] },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx.window;
+  vm.createContext(ctx);
+  vm.runInContext(built.outputFiles[0].text, ctx);
+
+  const { KbConfirmDialog, StorageUsagePanel } = cjsModule.exports;
+
+  // --- Test A: KbConfirmDialog closedRef single-shot idempotence & Cancel non-execution ---
+  currentHooks = [];
+  let confirmCount = 0;
+  let closeCount = 0;
+  const renderModal = () => {
+    hookCursor = 0;
+    return expandTree(
+      h(KbConfirmDialog, {
+        title: "Uninstall Pack?",
+        description: "Deletes files.",
+        cascadeItems: ["Turns off Voice", ""],
+        okText: "Uninstall",
+        cancelText: "Cancel",
+        onConfirm: () => { confirmCount += 1; },
+        closeModal: () => { closeCount += 1; },
+      }),
+    );
+  };
+  const modalTree1 = renderModal();
+  // Verify self-contained <style> from <KeyboardBuddyStyles /> is mounted inside ModalRoot!
+  const styleNodes = collectNodes(modalTree1, (n) => n.type === "style");
+  assert.ok(styleNodes.length >= 1, "KbConfirmDialog must mount self-contained <KeyboardBuddyStyles /> inside portal");
+  assert.match(collectText(modalTree1), /Turns off Voice/);
+
+  const modalBtns1 = collectNodes(modalTree1, (n) => n.type === "DialogButton" || typeof n.props?.onClick === "function");
+  const okBtn1 = modalBtns1.find((b) => collectText(b).includes("Uninstall"));
+  assert.ok(okBtn1, "Must find Uninstall button in KbConfirmDialog");
+  // Rapid double-press (Gamepad A + touch click) MUST invoke onConfirm and closeModal strictly ONCE!
+  okBtn1.props.onClick();
+  okBtn1.props.onClick();
+  assert.equal(confirmCount, 1, "Double-pressing confirm must invoke onConfirm strictly once");
+  assert.equal(closeCount, 1, "Double-pressing confirm must invoke closeModal strictly once");
+
+  // Cancel path must close modal with ZERO confirm execution
+  currentHooks = [];
+  confirmCount = 0;
+  closeCount = 0;
+  const modalTreeCancel = renderModal();
+  const cancelBtn = collectNodes(modalTreeCancel, (n) => typeof n.props?.onClick === "function").find((b) =>
+    collectText(b).includes("Cancel"),
+  );
+  cancelBtn.props.onClick();
+  okBtn1.props.onClick(); // even if confirm clicked after cancel, closedRef blocks it!
+  assert.equal(confirmCount, 0, "Cancel must never execute destructive callback");
+  assert.equal(closeCount, 1);
+
+  // --- Test B: StorageUsagePanel uninstall flow, 0 B residue rendering, and busy-while-modal-open guard! ---
+  currentHooks = [];
+  rpcCalls.length = 0;
+  openedModals.length = 0;
+  let simulatedLiveBusy = false;
+  const dispatchedActions = [];
+
+  const panelState = {
+    enabled: true,
+    deployed: true,
+    activeRepoId: "rime-ice",
+    repositories: [
+      { id: "rime-ice", name: "Rime Ice", description: "Main", kind: "schema-pack", installed: true, active: true, diskBytes: 20971520 },
+    ],
+    runtime: { installed: true, diskBytes: 12582912, librimeVersion: "1.19" },
+    bundles: [
+      { id: "voice-zh-offline", installed: true, diskBytes: 488626535, enabled: true },
+      { id: "swipe-en-lexicon", installed: false, hasResidue: true, diskBytes: 0, unpackedSize: 244736, enabled: false },
+    ],
+    voice: { enabled: true, mode: "local", offlineInstalled: true, hasApiKey: false, baseUrl: "https://api.openai.com/v1" },
+    swipe: { enabled: false, enLexiconInstalled: false, enLexiconEnabled: false, ctcEncoderInstalled: false, ctcEncoderEnabled: false },
+    appearance: { enabled: true, wallpapers: [], wallpaperId: "" },
+    task: { status: "idle", progress: 0, message: "" },
+  };
+
+  let latestPanelTree = null;
+  rerenderFn = () => {
+    hookCursor = 0;
+    latestPanelTree = expandTree(
+      h(StorageUsagePanel, {
+        state: panelState,
+        actionBusy: false,
+        isActionBusy: () => simulatedLiveBusy,
+        runAction: async (fn) => {
+          dispatchedActions.push(fn);
+          await fn();
+        },
+      }),
+    );
+  };
+  rerenderFn();
+  await new Promise((r) => setTimeout(r, 20));
+  rerenderFn();
+
+  const fullPanelText = collectText(latestPanelTree);
+  // 0-byte swipe-en-lexicon residue MUST show "0 B" and "Clean Residue", NEVER "239.0 KiB" or "0.23 MiB"!
+  assert.match(fullPanelText, /Incomplete Residue/);
+  assert.match(fullPanelText, /0 B/);
+  assert.doesNotMatch(fullPanelText, /239\.0 KiB|0\.23 MiB/);
+
+  // Click "Uninstall Local Offline Voice Pack" -> opens confirmDestructive modal without calling remove_bundle yet!
+  const allPanelBtns = collectNodes(latestPanelTree, (n) => typeof n.props?.onClick === "function");
+  const voiceDeleteBtn = allPanelBtns.find((b) => String(b.props?.["aria-label"] || b.props?.ariaLabel || "").includes("Local Offline Voice Pack"));
+  assert.ok(voiceDeleteBtn, "Must render Voice Pack uninstall button");
+  voiceDeleteBtn.props.onClick();
+  assert.equal(openedModals.length, 1, "Clicking Uninstall must open confirmDestructive modal");
+  assert.equal(rpcCalls.some((c) => c.method === "remove_bundle"), false, "Must NOT delete before modal confirm");
+
+  // Case B1: Another task becomes busy WHILE the modal is open -> confirming rejects deletion and renders visible busy error banner!
+  simulatedLiveBusy = true;
+  const savedPanelHooks = currentHooks;
+  currentHooks = [];
+  hookCursor = 0;
+  const openModalTree1 = expandTree(openedModals[0].element);
+  currentHooks = savedPanelHooks;
+  const modalConfirmBtn1 = collectNodes(openModalTree1, (n) => typeof n.props?.onClick === "function").find((b) =>
+    collectText(b).includes("Uninstall"),
+  );
+  modalConfirmBtn1.props.onClick();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(dispatchedActions.length, 0, "Confirming while another task became busy must NOT dispatch uninstall RPC");
+  assert.match(
+    collectText(latestPanelTree),
+    /Another installation or uninstallation task is currently running/,
+    "StorageUsagePanel must display visible busy error banner when confirm is clicked while busy",
+  );
+
+  // Case B2: When idle, opening modal and clicking Confirm dispatches remove_bundle("voice-zh-offline")!
+  simulatedLiveBusy = false;
+  rerenderFn();
+  const voiceDeleteBtn2 = collectNodes(latestPanelTree, (n) => typeof n.props?.onClick === "function").find((b) =>
+    String(b.props?.["aria-label"] || b.props?.ariaLabel || "").includes("Local Offline Voice Pack"),
+  );
+  voiceDeleteBtn2.props.onClick();
+  assert.equal(openedModals.length, 2);
+  currentHooks = [];
+  hookCursor = 0;
+  const openModalTree2 = expandTree(openedModals[1].element);
+  currentHooks = savedPanelHooks;
+  const modalConfirmBtn2 = collectNodes(openModalTree2, (n) => typeof n.props?.onClick === "function").find((b) =>
+    collectText(b).includes("Uninstall"),
+  );
+  modalConfirmBtn2.props.onClick();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(dispatchedActions.length, 1);
+  assert.ok(
+    rpcCalls.some((c) => c.method === "remove_bundle" && c.args[0] === "voice-zh-offline"),
+    "Confirming Voice Pack modal when idle must call remove_bundle('voice-zh-offline')",
+  );
+});

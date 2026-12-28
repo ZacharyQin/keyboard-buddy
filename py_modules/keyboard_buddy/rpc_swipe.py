@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 from .feature_gates import can_configure_swipe_ctc, can_enable_swipe_input
 from .ibus_ipc import async_send_ibus_command, is_ibus_socket_ready
 from .paths import load_state, save_state
-from .rpc_host import run_ephemeral_worker
+from .rpc_host import check_reconcile_ibus, run_ephemeral_worker
 
 _MAX_TRACE_RECORDS = 5000
 _MAX_TRACE_BYTES = 20 * 1024 * 1024
@@ -138,7 +138,7 @@ async def set_bundle_enabled(host: HostContext, bundle_id: str, enabled: bool = 
             voice_raw["enabled"] = False
         updates["voice"] = voice_raw
     save_state(paths, updates)
-    await host.reconcile_ibus(paths, force_restart=False)
+    await check_reconcile_ibus(host, paths, force_restart=False)
 
 
 async def install_bundle(host: HostContext, bundle_id: str, custom_url: str = "", custom_sha256: str = "") -> None:
@@ -181,7 +181,7 @@ async def install_bundle(host: HostContext, bundle_id: str, custom_url: str = ""
             enable_bundle_flag(paths, bundle_id)
             if bundle_id == "swipe-en-lexicon" and not load_state(paths).get("swipeEnabled"):
                 save_state(paths, {"swipeEnabled": True})
-            await host.reconcile_ibus(
+            await check_reconcile_ibus(host, 
                 paths,
                 force_restart=bundle_id in ("voice-zh-offline", "swipe-ctc-encoder"),
             )
@@ -206,19 +206,60 @@ async def import_local_bundle(host: HostContext, bundle_id: str, archive_path: s
                 Path(archive_path.strip()),
             )
             enable_bundle_flag(paths, bundle_id)
-            await host.reconcile_ibus(paths, force_restart=False)
+            await check_reconcile_ibus(host, paths, force_restart=False)
             host.set_task("idle", "done", "本地可选词库导入完成", 100)
         except Exception as exc:
             host.set_task("error", "error", str(exc), 0)
             raise
 
 
+def _has_saved_voice_api_key(paths: KBPaths) -> bool:
+    import json
+
+    sf = paths.voice_secret_file
+    if not sf.is_file() or sf.is_symlink():
+        return False
+    try:
+        obj = json.loads(sf.read_text(encoding="utf-8"))
+        return bool(isinstance(obj, dict) and str(obj.get("apiKey") or "").strip())
+    except Exception:
+        return False
+
+
+def _infer_pre_removal_voice_mode(paths: KBPaths, state: dict[str, Any], had_offline_bundle: bool) -> str:
+    voice_raw = state.get("voice")
+    v = voice_raw if isinstance(voice_raw, dict) else {}
+    raw_mode = str(v.get("mode") or "").strip()
+    if raw_mode in ("local", "online"):
+        return raw_mode
+    if had_offline_bundle:
+        return "local"
+    base_url = str(v.get("baseUrl") or "").strip().lower()
+    has_custom_online = bool(
+        base_url and "api.openai.com" not in base_url and "api.elevenlabs.io" not in base_url
+    )
+    if _has_saved_voice_api_key(paths) or has_custom_online:
+        return "online"
+    return "local"
+
+
 async def remove_bundle(host: HostContext, bundle_id: str) -> None:
-    from .bundles import remove_bundle
+    from .bundles import is_voice_offline_bundle_ready, remove_bundle
     from .feature_gates import is_core_lexicon_active
 
     async with host.lock():
         paths = host.paths()
+        pre_state = load_state(paths)
+        had_offline_voice = (
+            is_voice_offline_bundle_ready(paths.bundles_dir / "voice-zh-offline")
+            if bundle_id == "voice-zh-offline"
+            else False
+        )
+        eff_voice_mode = (
+            _infer_pre_removal_voice_mode(paths, pre_state, had_offline_voice)
+            if bundle_id == "voice-zh-offline"
+            else "local"
+        )
         remove_bundle(paths, bundle_id)
         state = load_state(paths)
         enabled_bundles = [
@@ -233,11 +274,9 @@ async def remove_bundle(host: HostContext, bundle_id: str) -> None:
         was_local_voice = False
         if bundle_id == "voice-zh-offline":
             voice_raw = dict(state.get("voice") or {}) if isinstance(state.get("voice"), dict) else {}
-            cur_mode = str(voice_raw.get("mode") or "local").strip()
-            if cur_mode not in ("local", "online"):
-                cur_mode = "local"
-            if cur_mode == "local":
+            if eff_voice_mode == "local":
                 was_local_voice = True
+                voice_raw["mode"] = "local"
                 voice_raw["enabled"] = False
                 rm_updates["voice"] = voice_raw
         save_state(paths, rm_updates)
@@ -245,7 +284,7 @@ async def remove_bundle(host: HostContext, bundle_id: str) -> None:
             bundle_id == "swipe-ctc-encoder"
             or (bundle_id == "voice-zh-offline" and was_local_voice)
         )
-        await host.reconcile_ibus(
+        await check_reconcile_ibus(host, 
             paths,
             force_restart=should_force_restart,
         )
