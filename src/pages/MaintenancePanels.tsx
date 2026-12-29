@@ -348,12 +348,25 @@ export function StorageUsagePanel({
   const [showIndividualRepos, setShowIndividualRepos] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const refreshSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refreshSeqRef.current += 1;
+    };
+  }, []);
 
   const refresh = async () => {
+    const seq = ++refreshSeqRef.current;
     try {
       const res = await getStorageUsage();
+      if (!mountedRef.current || seq !== refreshSeqRef.current) return;
       if (res.ok) setUsage(res);
     } catch (err) {
+      if (!mountedRef.current || seq !== refreshSeqRef.current) return;
       recordFrontendError("storage.usage", err);
     }
   };
@@ -397,19 +410,26 @@ export function StorageUsagePanel({
     setBusy(true);
     setError(null);
     setMessage(null);
+    const clearSeq = ++refreshSeqRef.current;
     try {
       const res = await clearStorageCategory(category);
+      if (!mountedRef.current) return;
       if (res.ok) {
-        setUsage(res);
+        if (clearSeq === refreshSeqRef.current) {
+          setUsage(res);
+        }
         setMessage(t("storageFreedFmt", { size: formatBytes(res.freedBytes || 0) }));
       } else if (res.error) {
         setError(res.error);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       recordFrontendError("storage.clear", err);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 

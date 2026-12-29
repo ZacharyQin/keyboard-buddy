@@ -21,6 +21,7 @@ import {
   computePrimaryRepoUninstallCascadeKeys,
   isWanxiangGramEffectivelyActive,
   isWanxiangGramInstalled,
+  isWanxiangGramTaskMessage,
   WANXIANG_GRAM_BUNDLE_ID,
 } from "../src/oskState.ts";
 import { kbCoreStyles } from "../src/styles/index.ts";
@@ -133,6 +134,13 @@ function makeBaseState(overrides = {}) {
 test("Wanxiang LTS grammar model oskState truth-table: install/effective status, residue 0-byte safety, unmanaged detection, and Rime core cascade propagation", () => {
   assert.equal(WANXIANG_GRAM_BUNDLE_ID, "rime-wanxiang-gram");
   assert.equal(kbCoreStyles.length, 52162, "kbCoreStyles must remain strictly 52,162 bytes with 0-byte drift");
+  assert.equal(
+    isWanxiangGramTaskMessage("正在下载 万象拼音（Rime Wanxiang） (12.0 / 38.0 MiB)..."),
+    false,
+    "Primary Rime Wanxiang schema download must NOT match grammar model task predicate",
+  );
+  assert.equal(isWanxiangGramTaskMessage("正在下载万象 LTS 中文语法模型..."), true);
+  assert.equal(isWanxiangGramTaskMessage("Downloading wanxiang-lts-zh-hans.gram..."), true);
 
   // 1. Uninstalled default state
   const uninstalled = makeBaseState();
@@ -514,6 +522,69 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
     "Wanxiang LTS grammar model card must appear at the top of Optional Enhancements above dict-addon items",
   );
 
+  // [P1-01] Primary schema "正在下载 万象拼音（Rime Wanxiang） (12.0 / 38.0 MiB)..." MUST NOT light up grammar model progress bar!
+  const reposPrimaryWanxiangDownloadingHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(ssrModule.exports.RepositoriesPage, {
+      state: makeBaseState({
+        repositories: [
+          ...makeBaseState().repositories,
+          {
+            id: "rime-wanxiang",
+            name: "万象拼音（Rime Wanxiang）",
+            repository: "amzxyz/rime_wanxiang",
+            url: "https://github.com/amzxyz/rime_wanxiang",
+            kind: "schema-pack",
+            recommended: true,
+            license: "CC-BY-4.0",
+            description: "Wanxiang Pinyin primary schema",
+            estimatedSize: 39845888,
+            installed: false,
+            active: false,
+            installedAt: null,
+            versionRef: null,
+          },
+        ],
+        task: {
+          status: "running",
+          phase: "download",
+          message: "正在下载 万象拼音（Rime Wanxiang） (12.0 / 38.0 MiB)...",
+          progress: 32,
+        },
+      }),
+      runAction: async () => {},
+    }),
+  );
+  const enhancementsIdxA = reposPrimaryWanxiangDownloadingHtml.indexOf(zhCn.engineEnhancementsTitle);
+  assert.ok(enhancementsIdxA > 0);
+  const enhancementsHtmlA = reposPrimaryWanxiangDownloadingHtml.slice(enhancementsIdxA);
+  assert.doesNotMatch(
+    enhancementsHtmlA,
+    /class="kb-progress"/,
+    "Downloading primary schema 万象拼音（Rime Wanxiang） must NEVER light up progress bar inside Optional Enhancements",
+  );
+
+  // [P1-01] Grammar model download "正在下载万象 LTS 中文语法模型..." MUST light up grammar model progress bar!
+  const reposGramDownloadingHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(ssrModule.exports.RepositoriesPage, {
+      state: makeBaseState({
+        task: {
+          status: "running",
+          phase: "download",
+          message: "正在下载万象 LTS 中文语法模型...",
+          progress: 45,
+        },
+      }),
+      runAction: async () => {},
+    }),
+  );
+  const enhancementsIdxB = reposGramDownloadingHtml.indexOf(zhCn.engineEnhancementsTitle);
+  const enhancementsHtmlB = reposGramDownloadingHtml.slice(enhancementsIdxB);
+  assert.match(
+    enhancementsHtmlB,
+    /class="kb-progress"[\s\S]*?width:45%[\s\S]*?正在下载万象 LTS 中文语法模型/,
+    "Grammar model task message must render live progress bar inside Wanxiang grammar card",
+  );
+
   // RepositoriesPage installed & enabled SSR (Global direct + highlight + 366.2 MB)
   const reposInstalledHtml = ReactDOMServer.renderToStaticMarkup(
     React.createElement(ssrModule.exports.RepositoriesPage, {
@@ -532,7 +603,31 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   );
   assert.match(reposInstalledHtml, /kb-bento-tile highlight/);
   assert.match(reposInstalledHtml, /366\.2 MB/);
-  assert.match(reposInstalledHtml, /3-gram 整句上下文增强/);
+  assert.match(reposInstalledHtml, /已对当前全拼与双拼方案启用 3-gram 整句上下文增强/);
+
+  // [P2-01] Master switch OFF (state.enabled === false) + gramBundle.installed & enabled -> renders gramInstalledStandbyDesc!
+  const reposStandbyHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(ssrModule.exports.RepositoriesPage, {
+      state: makeBaseState({
+        enabled: false,
+        bundles: [
+          {
+            ...makeBaseState().bundles[0],
+            installed: true,
+            enabled: true,
+            diskBytes: 383997996,
+          },
+        ],
+      }),
+      runAction: async () => {},
+    }),
+  );
+  assert.match(
+    reposStandbyHtml,
+    /已开启语法增强偏好（本地占用 366\.2 MB），开启上方词库总开关后即自动生效。/,
+    "When master switch is OFF, installed+enabled grammar card must render standby copy instead of claiming active",
+  );
+  assert.doesNotMatch(reposStandbyHtml, /已对当前全拼与双拼方案启用 3-gram 整句上下文增强/);
 
   // 2B. Stateful interactive VM harness verifying RPC dispatch, modal 1:1 parity, storage category & refresh, and 3-way mirror switcher
   const rpcCalls = [];
@@ -568,6 +663,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
       { id: "rimeData", bytes: 12582912, files: 18, percent: 1.4, cleanable: false },
     ],
   };
+  let getStorageUsageImpl = async () => storageUsagePayload;
 
   function h(type, props, ...children) {
     const normalizedProps = { ...(props || {}) };
@@ -687,7 +783,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
     callable: (method) => async (...args) => {
       rpcCalls.push({ method, args });
       if (method === "get_custom_phrases") return [];
-      if (method === "get_storage_usage") return storageUsagePayload;
+      if (method === "get_storage_usage") return getStorageUsageImpl();
       if (method === "get_update_status") {
         return {
           ok: true,
@@ -881,6 +977,14 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   reposDeleteBtn.props.onClick();
   assert.equal(openedModals.length, 1);
   const reposModalProps = openedModals[0].props;
+  // Also confirm RepositoriesPage modal onConfirm() dispatches remove_bundle("rime-wanxiang-gram")!
+  rpcCalls.length = 0;
+  reposModalProps.onConfirm();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(
+    rpcCalls.some((c) => c.method === "remove_bundle" && c.args[0] === "rime-wanxiang-gram"),
+    "Confirming RepositoriesPage delete modal must invoke remove_bundle(rime-wanxiang-gram)",
+  );
 
   // StorageUsagePanel: renders rimeGrammar category (#f59e0b), orders item right after voice-zh-offline,
   // auto-refreshes when gramBundle changes, and opens IDENTICAL confirmation modal contract!
@@ -945,6 +1049,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   assert.equal(openedModals.length, 1);
   const storageModalProps = openedModals[0].props;
 
+  // [P2-02] Assert ALL 5 modal properties (title, description, cascadeItems, okText, cancelText) match 100% 1:1!
   assert.equal(reposModalProps.title, en.storageAssetGramRemoveTitle);
   assert.equal(storageModalProps.title, reposModalProps.title, "Delete modal title must match 1:1 across pages");
   assert.equal(
@@ -958,6 +1063,13 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
     "Delete modal cascadeItems must share the exact computeAssetUninstallPlan contract across pages",
   );
   assert.deepEqual([...storageModalProps.cascadeItems], [en.storageAssetGramCascadeRebuild]);
+  assert.equal(reposModalProps.okText, en.storageUninstallBtn);
+  assert.equal(storageModalProps.okText, reposModalProps.okText, "Delete modal okText must match 1:1 across pages");
+  assert.equal(
+    storageModalProps.cancelText,
+    reposModalProps.cancelText,
+    "Delete modal cancelText must match 1:1 across pages",
+  );
 
   // Confirm uninstall from StorageUsagePanel modal -> invokes remove_bundle("rime-wanxiang-gram")
   rpcCalls.length = 0;
@@ -967,6 +1079,60 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
     rpcCalls.some((c) => c.method === "remove_bundle" && c.args[0] === "rime-wanxiang-gram"),
     "Confirming StorageUsagePanel modal must invoke remove_bundle(rime-wanxiang-gram)",
   );
+
+  // [P2-02] Out-of-order get_storage_usage race protection (refreshSeqRef):
+  // Slow pre-uninstall request (#1, 366.2 MiB) resolves AFTER fast post-uninstall request (#2, 0 B) -> MUST NOT overwrite 0 B!
+  let resolveSlowPreDeleteUsage;
+  const slowPreDeletePromise = new Promise((resolve) => {
+    resolveSlowPreDeleteUsage = resolve;
+  });
+  let usageCallSeq = 0;
+  getStorageUsageImpl = () => {
+    usageCallSeq += 1;
+    if (usageCallSeq === 1) {
+      return slowPreDeletePromise;
+    }
+    return Promise.resolve({
+      ok: true,
+      totalBytes: 501209447,
+      reclaimableBytes: 0,
+      compiledSwipeCacheBytes: 0,
+      categories: [
+        { id: "offlineVoice", bytes: 488626535, files: 7, percent: 97.5, cleanable: false },
+        { id: "rimeGrammar", bytes: 0, files: 0, percent: 0.0, cleanable: false },
+        { id: "rimeData", bytes: 12582912, files: 18, percent: 2.5, cleanable: false },
+      ],
+    });
+  };
+  // Trigger Request #1 (slow, pre-uninstall) by flipping enabled
+  storageState = {
+    ...activeState,
+    bundles: activeState.bundles.map((b) => (b.id === "rime-wanxiang-gram" ? { ...b, enabled: false } : b)),
+  };
+  rerenderFn();
+  assert.equal(usageCallSeq, 1);
+
+  // Immediately trigger Request #2 (fast, post-uninstall: installed=false)
+  storageState = {
+    ...activeState,
+    bundles: activeState.bundles.map((b) =>
+      b.id === "rime-wanxiang-gram" ? { ...b, installed: false, enabled: false, diskBytes: 0 } : b,
+    ),
+  };
+  rerenderFn();
+  assert.equal(usageCallSeq, 2);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.doesNotMatch(collectText(storageTree), /366\.2 MiB/, "Fast post-uninstall refresh must zero out rimeGrammar");
+
+  // Now resolve the stale pre-uninstall Request #1 carrying 383,997,996 B (366.2 MiB) -> MUST be dropped!
+  resolveSlowPreDeleteUsage(storageUsagePayload);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.doesNotMatch(
+    collectText(storageTree),
+    /366\.2 MiB/,
+    "Stale pre-uninstall get_storage_usage response must be ignored by refreshSeqRef guard",
+  );
+  getStorageUsageImpl = async () => storageUsagePayload;
 
   // LicensesPage: 3-way Download Source Region SegmentedSwitch & effective region StatusPill
   currentHooks = [];
@@ -1027,6 +1193,23 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   });
   rerenderFn();
   assert.match(collectText(licTree), new RegExp(en.mirrorRegionEffectiveGlobal));
+
+  const globalSegBtn2 = collectNodes(
+    licTree,
+    (n) => typeof n.props?.onClick === "function" && collectText(n) === en.mirrorRegionGlobal,
+  )[0];
+  globalSegBtn2.props.onClick();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(
+    rpcCalls.some((c) => c.method === "set_download_region" && c.args[0] === "global"),
+    "Selecting Global Direct must invoke set_download_region(global)",
+  );
+
+  licState = makeBaseState({
+    downloadRegion: "global",
+    effectiveDownloadRegion: "global",
+  });
+  rerenderFn();
 
   const autoSegBtn = collectNodes(
     licTree,

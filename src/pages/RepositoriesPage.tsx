@@ -45,6 +45,7 @@ import {
   formatCompactSize,
   isCoreEngineReady,
   isWanxiangGramEffectivelyActive,
+  isWanxiangGramTaskMessage,
   WANXIANG_GRAM_BUNDLE_ID,
 } from "../oskState";
 import type { PhraseItem, PluginState, RepoItem } from "../types";
@@ -158,22 +159,22 @@ export function RepositoriesPage({
     const diskSizeText = formatCompactSize(gramBundle?.unpackedSize || 384020000);
     const taskMsg = state.task.message || "";
     const taskMsgLower = taskMsg.toLowerCase();
+    const gramBundleNameLower = (gramBundle?.name || "").trim().toLowerCase();
     const isGramBusy =
       taskRunning &&
       (pendingTarget === WANXIANG_GRAM_BUNDLE_ID ||
-        taskMsgLower.includes("wanxiang") ||
-        taskMsgLower.includes("grammar") ||
-        taskMsgLower.includes(".gram") ||
-        (gramBundle?.name ? taskMsg.includes(gramBundle.name) : false) ||
-        taskMsg.includes(t("storageCatRimeGrammar")) ||
-        taskMsg.includes(t("gramTaskKeyword")));
+        isWanxiangGramTaskMessage(taskMsg) ||
+        (gramBundleNameLower.length > 0 && taskMsgLower.includes(gramBundleNameLower)) ||
+        taskMsgLower.includes(t("gramModelTitle").toLowerCase()) ||
+        taskMsgLower.includes(t("storageCatRimeGrammar").toLowerCase()) ||
+        taskMsgLower.includes(t("gramTaskKeyword").toLowerCase()));
 
     const confirmRemoveGram = () =>
       confirmDestructive({
         title: t("storageAssetGramRemoveTitle"),
         description: t("storageAssetGramRemoveDesc"),
         cascadeItems: gramPlan.cascadeKeys.map((k) => t(k)),
-        okText: gramPlan.hasResidue ? t("storageCleanResidueBtn") : t("commonDelete"),
+        okText: gramPlan.hasResidue ? t("storageCleanResidueBtn") : t("storageUninstallBtn"),
         cancelText: t("commonCancel"),
         onConfirm: () => runTracked(WANXIANG_GRAM_BUNDLE_ID, () => removeBundle(WANXIANG_GRAM_BUNDLE_ID)),
       });
@@ -239,7 +240,7 @@ export function RepositoriesPage({
         <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <ToggleRow
-              icon={<WanxiangGramIcon active={Boolean(gramBundle?.enabled && state.enabled)} />}
+              icon={<WanxiangGramIcon active={gramPlan.effectivelyActive} />}
               title={t("gramModelTitle")}
               badge={
                 <>
@@ -248,9 +249,11 @@ export function RepositoriesPage({
                 </>
               }
               description={
-                gramBundle?.enabled
+                gramPlan.effectivelyActive
                   ? t("gramInstalledEnabledDesc", { size: displaySize })
-                  : t("gramInstalledDisabledDesc", { size: displaySize })
+                  : gramBundle?.enabled
+                    ? t("gramInstalledStandbyDesc", { size: displaySize })
+                    : t("gramInstalledDisabledDesc", { size: displaySize })
               }
               checked={Boolean(gramBundle?.enabled)}
               disabled={taskRunning}

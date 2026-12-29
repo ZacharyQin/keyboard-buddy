@@ -88,6 +88,22 @@ export function isWanxiangGramEffectivelyActive(state: PluginState | null | unde
   return Boolean(state?.unmanagedWanxiangGram === true && state?.activeRepoId === "rime-wanxiang");
 }
 
+/**
+ * True iff a background task message specifically targets the Wanxiang LTS grammar model
+ * (must NEVER match primary schema repository tasks like "万象拼音（Rime Wanxiang）").
+ */
+export function isWanxiangGramTaskMessage(message: string | null | undefined): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("rime-wanxiang-gram") ||
+    lower.includes("wanxiang-lts") ||
+    lower.includes(".gram") ||
+    lower.includes("grammar model") ||
+    message.includes("语法模型")
+  );
+}
+
 /** Resolves normalized Shuangpin scheme ID (`flypy` default). */
 export function resolveShuangpinScheme(state?: PluginState | null): ShuangpinSchemeId {
   const raw = state?.shuangpin?.scheme;
