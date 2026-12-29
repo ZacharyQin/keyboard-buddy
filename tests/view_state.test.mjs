@@ -1033,3 +1033,43 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
 
   await kbApp.resetForTests();
 });
+
+test("ManagerPage left navigation places Shuangpin immediately after Voice Input (repos -> swipe -> voice -> shuangpin -> appearance -> licenses)", () => {
+  const mgr = fs.readFileSync(path.join(rootDir, "src/pages/ManagerPage.tsx"), "utf8");
+
+  const destMatch = mgr.match(/const destinations:[\s\S]*?=\s*\[([\s\S]*?)\];/);
+  assert.ok(destMatch, "ManagerPage.tsx must define destinations array");
+
+  const entries = Array.from(
+    destMatch[1].matchAll(/\{\s*id:\s*"([^"]+)",\s*label:\s*"([^"]+)",\s*icon:\s*([A-Za-z0-9_]+)\s*\}/g),
+    (m) => ({ id: m[1], label: m[2], icon: m[3] }),
+  );
+
+  assert.deepEqual(
+    entries.map((e) => e.id),
+    ["repos", "swipe", "voice", "shuangpin", "appearance", "licenses"],
+    "Left rail destination IDs must follow repos -> swipe -> voice -> shuangpin -> appearance -> licenses",
+  );
+  assert.deepEqual(
+    entries.map((e) => e.label),
+    ["navRepos", "navSwipe", "navVoice", "navShuangpin", "navAppearance", "navLicenses"],
+    "Left rail destination labels must place navShuangpin immediately after navVoice",
+  );
+
+  const voiceIdx = entries.findIndex((e) => e.label === "navVoice");
+  const shuangpinIdx = entries.findIndex((e) => e.label === "navShuangpin");
+  const appearanceIdx = entries.findIndex((e) => e.label === "navAppearance");
+  assert.ok(voiceIdx >= 0, "navVoice must exist in destinations");
+  assert.equal(shuangpinIdx, voiceIdx + 1, "navShuangpin must sit immediately after navVoice");
+  assert.ok(shuangpinIdx < appearanceIdx, "navShuangpin must precede navAppearance");
+
+  const titleMatch = mgr.match(/const pageTitle:[\s\S]*?=\s*\{([\s\S]*?)\};/);
+  assert.ok(titleMatch, "ManagerPage.tsx must define pageTitle record");
+  const titleKeys = Array.from(titleMatch[1].matchAll(/^\s*([a-z]+):\s*"page[A-Za-z]+Title"/gm), (m) => m[1]);
+  assert.deepEqual(titleKeys, ["repos", "swipe", "voice", "shuangpin", "appearance", "licenses"]);
+
+  const contentMatch = mgr.match(/function pageContent\([\s\S]*?\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(contentMatch, "ManagerPage.tsx must define pageContent function");
+  const contentOrder = Array.from(contentMatch[1].matchAll(/page === "([^"]+)"/g), (m) => m[1]);
+  assert.deepEqual(contentOrder, ["repos", "swipe", "voice", "shuangpin", "appearance"]);
+});
