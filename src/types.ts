@@ -358,6 +358,9 @@ export interface LanInputActionEvent {
   count?: number;
 }
 
+export type DownloadRegionMode = "auto" | "cn" | "global";
+export type EffectiveDownloadRegion = "cn" | "global";
+
 export interface PluginState {
   enabled: boolean;
   activeRepoId: string | null;
@@ -365,6 +368,9 @@ export interface PluginState {
   enabledAddons: string[];
   cdnBaseUrl: string;
   mirrorPrefix?: string;
+  downloadRegion?: DownloadRegionMode;
+  effectiveDownloadRegion?: EffectiveDownloadRegion;
+  unmanagedWanxiangGram?: boolean;
   reloadEpoch?: number;
   deployed: boolean;
   runtime: RuntimeStatus;
@@ -617,6 +623,7 @@ export interface DiagnosticShareState {
 
 export type StorageCategoryId =
   | "offlineVoice"
+  | "rimeGrammar"
   | "rimeData"
   | "swipeAssets"
   | "runtime"

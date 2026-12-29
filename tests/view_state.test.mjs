@@ -234,6 +234,7 @@ test("Lexicon, Swipe, and Voice pages render unified dual-state SVG icons across
   assert.match(reposSrc, /RimeCoreBootstrapIcon/);
   assert.match(reposSrc, /RimeSchemaIcon/);
   assert.equal((reposSrc.match(/<MoegirlAddonIcon\b/g) || []).length, 2, "MoegirlAddonIcon must appear in both uninstalled and installed addon cards");
+  assert.equal((reposSrc.match(/<WanxiangGramIcon\b/g) || []).length, 2, "WanxiangGramIcon must appear in both uninstalled and installed grammar model cards");
   assert.match(reposSrc, /CustomPhraseIcon/);
   assert.match(reposSrc, /RimeWorkspaceIcon/);
   assert.match(reposSrc, /RimeRuntimeChipIcon/);
@@ -401,6 +402,8 @@ test("Settings page rename, default-collapsed licenses, installed asset uninstal
   assert.match(maintSrc, /computeAssetUninstallPlan/);
   assert.match(maintSrc, /case "rime-core":[\s\S]*?removeRimeCoreAssets\(\)/);
   assert.match(maintSrc, /case "rime-runtime-only":[\s\S]*?removeRuntimeBundle\(\)/);
+  assert.match(maintSrc, /case "rime-wanxiang-gram":[\s\S]*?removeBundle\(target\.assetId\)/);
+  assert.match(maintSrc, /rimeGrammar:\s*"#f59e0b"/);
   assert.match(maintSrc, /uninstallRepo\(target\.repoId\)/);
   assert.match(maintSrc, /removeKeyboardWallpaper\(target\.wallpaperId\)/);
   assert.match(maintSrc, /storageConfirmTracesTitle/);
@@ -544,11 +547,12 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
     repositories: [{ id: "rime-ice", kind: "schema-pack", installed: false, hasResidue: true, diskBytes: 0, estimatedSize: 20000000 }],
     bundles: [
       { id: "voice-zh-offline", installed: false, hasResidue: true, diskBytes: 0, unpackedSize: 488626535 },
+      { id: "rime-wanxiang-gram", installed: false, hasResidue: true, diskBytes: 0, unpackedSize: 384020000 },
       { id: "swipe-ctc-encoder", installed: false, hasResidue: true, diskBytes: 0, unpackedSize: 4210688, expectedSize: 1500000 },
       { id: "swipe-en-lexicon", installed: false, hasResidue: true, diskBytes: 0, unpackedSize: 244736 },
     ],
   };
-  for (const id of ["voice-zh-offline", "swipe-ctc-encoder", "swipe-en-lexicon", "rime-runtime-only", "rime-core"]) {
+  for (const id of ["voice-zh-offline", "rime-wanxiang-gram", "swipe-ctc-encoder", "swipe-en-lexicon", "rime-runtime-only", "rime-core"]) {
     const plan = computeAssetUninstallPlan(zeroResidueState, id);
     assert.equal(plan.installed, false);
     assert.equal(plan.hasResidue, true);
@@ -796,6 +800,7 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
           compiledSwipeCacheBytes: 1024,
           categories: [
             { id: "offlineVoice", bytes: 488626535, files: 7, percent: 95.4, cleanable: false },
+            { id: "rimeGrammar", bytes: 0, files: 0, percent: 0.0, cleanable: false },
             { id: "downloadCache", bytes: 2048, files: 1, percent: 0.1, cleanable: true },
             { id: "devTraces", bytes: 0, files: 0, percent: 0.0, cleanable: false },
           ],

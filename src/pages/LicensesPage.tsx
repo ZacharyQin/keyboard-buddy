@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaChevronDown, FaChevronUp, FaExternalLinkAlt, FaFileContract } from "react-icons/fa";
-import { getLicenseDocument, getLicenses, setMirrorPrefix } from "../backend";
-import { ActionButton, Card, EmptyState, FocusGrid, TextInputField } from "../components";
+import { getLicenseDocument, getLicenses, setDownloadRegion, setMirrorPrefix } from "../backend";
+import { ActionButton, Card, EmptyState, FocusGrid, SegmentedSwitch, StatusPill, TextInputField } from "../components";
 import { computeRescueScrollTop } from "../diagnosticsProbe";
 import { t, useLocale } from "../i18n";
 import { canNavigateExternalWeb, openExternalWeb } from "../navigation";
 import type {
+  DownloadRegionMode,
   LicenseDocumentPage,
   LicenseInfo,
   LicenseSubDocumentItem,
@@ -450,6 +451,9 @@ export function LicensesPage({
   }
 
   const activeMirror = (state?.mirrorPrefix || "").trim();
+  const downloadRegionMode: DownloadRegionMode = state?.downloadRegion || "auto";
+  const effectiveDownloadRegion = state?.effectiveDownloadRegion ?? (activeMirror ? "cn" : "global");
+  const regionSwitchDisabled = actionBusy || state?.task?.status === "running";
   const externalWebReady = canNavigateExternalWeb();
 
   return (
@@ -482,7 +486,42 @@ export function LicensesPage({
               onFocusCapture={() => scheduleRescueLift()}
               onClick={() => liftRescueAboveKeyboard("smooth")}
             >
-              <Card title={t("mirrorRescueToggle")}>
+              <Card
+                title={t("mirrorRescueToggle")}
+                right={
+                  <StatusPill ok={true}>
+                    {effectiveDownloadRegion === "cn"
+                      ? t("mirrorRegionEffectiveCn")
+                      : t("mirrorRegionEffectiveGlobal")}
+                  </StatusPill>
+                }
+              >
+                <div className="kb-bento-tile" style={{ marginBottom: 10 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span className="kb-list-title">{t("mirrorRegionLabel")}</span>
+                    <SegmentedSwitch
+                      value={downloadRegionMode}
+                      disabled={regionSwitchDisabled}
+                      options={[
+                        { id: "auto", label: t("mirrorRegionAuto") },
+                        { id: "cn", label: t("mirrorRegionCn") },
+                        { id: "global", label: t("mirrorRegionGlobal") },
+                      ]}
+                      onChange={(val) => void runAction(() => setDownloadRegion(val as DownloadRegionMode))}
+                    />
+                  </div>
+                  <div className="kb-list-desc" style={{ marginTop: 4 }}>
+                    {t("mirrorRegionHint")}
+                  </div>
+                </div>
                 <div className="kb-list-desc" style={{ marginBottom: 6 }}>
                   {t("mirrorRescueHint")}
                 </div>
