@@ -7,7 +7,8 @@ import vm from "node:vm";
 
 import esbuild from "esbuild";
 import { Effect, Layer } from "effect";
-import React from "react";
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
 import ReactDOMServer from "react-dom/server";
 import ReactJsxRuntime from "react/jsx-runtime";
 
@@ -118,8 +119,8 @@ function makeBaseState(overrides = {}) {
         installedSha256: "",
         expectedVersion: "2026.05",
         expectedSha256: "b".repeat(64),
-        expectedSize: 176160768,
-        filename: "wanxiang-lts-zh-hans.gram.zst",
+        expectedSize: 383997996,
+        filename: "wanxiang-lts-zh-hans.gram",
         wordCount: 0,
         needsUpdate: false,
       },
@@ -414,7 +415,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
         return function SsrDeckyStub(props) {
           return React.createElement(
             "div",
-            { "data-decky": String(prop), className: props?.className },
+            { "data-decky": String(prop), className: props?.className, "aria-label": props?.["aria-label"] },
             props?.children,
           );
         };
@@ -508,6 +509,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
             installed: false,
             hasResidue: true,
             diskBytes: 0,
+            expectedSize: 0,
           },
         ],
       }),
@@ -515,6 +517,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
     }),
   );
   assert.match(reposUninstalledHtml, new RegExp(zhCn.gramModelTitle));
+  assert.match(reposUninstalledHtml, /下载 366\.2 MB · 占用 366\.2 MB/);
   assert.match(reposUninstalledHtml, new RegExp(zhCn.gramMirrorBadgeCn));
   assert.match(reposUninstalledHtml, /CC-BY-4\.0/);
   assert.match(reposUninstalledHtml, new RegExp(zhCn.gramUnmanagedDetectedBadge));
@@ -606,6 +609,8 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   assert.match(reposInstalledHtml, /kb-bento-tile highlight/);
   assert.match(reposInstalledHtml, /366\.2 MB/);
   assert.match(reposInstalledHtml, /已对当前全拼与双拼方案启用 3-gram 整句上下文增强/);
+  assert.match(reposInstalledHtml, new RegExp(`aria-label="${zhCn.repoUpdateShortBtn} ${zhCn.gramModelTitle}"`));
+  assert.match(reposInstalledHtml, new RegExp(`aria-label="${zhCn.assetDeleteBtn} ${zhCn.gramModelTitle}"`));
 
   // [P2-01] Master switch OFF (state.enabled === false) + gramBundle.installed & enabled -> renders gramInstalledStandbyDesc!
   const reposStandbyHtml = ReactDOMServer.renderToStaticMarkup(
@@ -829,6 +834,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   };
   let getStorageUsageImpl = async () => storageUsagePayload;
   let updateRepoImpl = async () => makeBaseState({ task: { status: "idle", phase: "done", message: "", progress: 100 } });
+  let installBundleImpl = async () => makeBaseState({ task: { status: "idle", phase: "done", message: "", progress: 100 } });
 
   function h(type, props, ...children) {
     const normalizedProps = { ...(props || {}) };
@@ -950,6 +956,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
       if (method === "get_custom_phrases") return [];
       if (method === "get_storage_usage") return getStorageUsageImpl();
       if (method === "update_repo") return updateRepoImpl(...args);
+      if (method === "install_bundle") return installBundleImpl(...args);
       if (method === "get_update_status") {
         return {
           ok: true,
@@ -1133,6 +1140,16 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
     "Toggling installed Wanxiang card must invoke set_bundle_enabled(rime-wanxiang-gram, false)",
   );
 
+  const findGramUpdateBtn = (expectedAriaPrefix) =>
+    collectNodes(
+      tree,
+      (n) =>
+        typeof n.props?.onClick === "function" &&
+        n.props?.["aria-label"] === `${expectedAriaPrefix} ${en.gramModelTitle}`,
+    )[0];
+  const gramUpdateBtnInitial = findGramUpdateBtn(en.repoUpdateShortBtn);
+  assert.ok(gramUpdateBtnInitial, "Must render Update button on installed Wanxiang grammar card");
+
   const reposDeleteBtn = collectNodes(
     tree,
     (n) =>
@@ -1140,6 +1157,38 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
       n.props?.["aria-label"] === `${en.assetDeleteBtn} ${en.gramModelTitle}`,
   )[0];
   assert.ok(reposDeleteBtn, "Must render Delete button on installed Wanxiang grammar card");
+
+  // Click Wanxiang grammar Update button -> invokes install_bundle("rime-wanxiang-gram", "__check_update__")
+  rpcCalls.length = 0;
+  installBundleImpl = async () => ({
+    ...activeState,
+    task: { status: "idle", phase: "up_to_date", message: "Up to date", progress: 100 },
+  });
+  gramUpdateBtnInitial.props.onClick();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(
+    rpcCalls.filter((c) => c.method === "install_bundle"),
+    [{ method: "install_bundle", args: ["rime-wanxiang-gram", "__check_update__"] }],
+    "Clicking Update on installed Wanxiang grammar card must invoke install_bundle(rime-wanxiang-gram, __check_update__)",
+  );
+  const gramUpToDateEn = findGramUpdateBtn(en.updaterUpToDate);
+  assert.ok(gramUpToDateEn, "Wanxiang Update button must transiently show Up to date on task.phase === up_to_date");
+  assert.match(gramUpToDateEn.props.className, /\bkb-btn-active\b/);
+
+  rpcCalls.length = 0;
+  installBundleImpl = async () => ({
+    ...activeState,
+    task: { status: "idle", phase: "done", message: "Updated", progress: 100 },
+  });
+  gramUpToDateEn.props.onClick();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(
+    rpcCalls.filter((c) => c.method === "install_bundle"),
+    [{ method: "install_bundle", args: ["rime-wanxiang-gram", "__check_update__"] }],
+  );
+  const gramUpdatedEn = findGramUpdateBtn(en.repoUpdatedShortBtn);
+  assert.ok(gramUpdatedEn, "Wanxiang Update button must transiently show Updated on task.phase === done");
+  assert.match(gramUpdatedEn.props.className, /\bkb-btn-active\b/);
   reposDeleteBtn.props.onClick();
   assert.equal(openedModals.length, 1);
   const reposModalProps = openedModals[0].props;
@@ -1151,6 +1200,11 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
     rpcCalls.some((c) => c.method === "remove_bundle" && c.args[0] === "rime-wanxiang-gram"),
     "Confirming RepositoriesPage delete modal must invoke remove_bundle(rime-wanxiang-gram)",
   );
+
+  // Trigger unmount cleanup before remounting next RepositoriesPage instance so feedback timers clear cleanly
+  for (const slot of currentHooks) {
+    if (typeof slot?.cleanup === "function") slot.cleanup();
+  }
 
   // RepositoriesPage addon Update button instant feedback: phase="up_to_date" -> "Up to date"/"已是最新" (kb-btn-active), phase="done" -> "Updated"/"已更新" (kb-btn-active)
   const savedActiveStateForStorage = activeState;
@@ -1801,4 +1855,408 @@ test("CSS brace balance & accidental CSS nesting static gate across src/styles/*
     negativeDepthFixture.errors.some((e) => e.includes("negative CSS brace depth")),
     "Must flag unmatched closing brace dropping depth below 0",
   );
+});
+
+test("Real React 19 createRoot + act interactive test: installed rime-wanxiang-gram card renders 更新 & 删除, dispatches install_bundle(__check_update__), and transiently renders 已是最新 / 已更新 with 4s timer reset", async () => {
+  const harnessEntry = `
+    export { RepositoriesPage } from "./src/pages/RepositoriesPage.tsx";
+    export { setLocale } from "./src/i18n.ts";
+  `;
+  const built = await esbuild.build({
+    stdin: {
+      contents: harnessEntry,
+      resolveDir: rootDir,
+      sourcefile: "wanxiang-gram-react19-dom.tsx",
+      loader: "tsx",
+    },
+    bundle: true,
+    write: false,
+    format: "cjs",
+    platform: "browser",
+    external: ["react", "react-dom", "@decky/ui", "@decky/api", "react-icons/*"],
+  });
+
+  const savedGlobals = {
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    window: globalThis.window,
+    document: globalThis.document,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+    location: Object.getOwnPropertyDescriptor(globalThis, "location"),
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+  };
+
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const scheduledFeedbackTimers = new Map();
+  let nextTimerId = 9000;
+
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    if (typeof ms === "number" && ms >= 3000) {
+      const id = ++nextTimerId;
+      scheduledFeedbackTimers.set(id, fn);
+      return id;
+    }
+    return realSetTimeout(fn, ms, ...rest);
+  };
+  globalThis.clearTimeout = (id) => {
+    if (scheduledFeedbackTimers.has(id)) {
+      scheduledFeedbackTimers.delete(id);
+      return;
+    }
+    realClearTimeout(id);
+  };
+
+  class HTMLIFrameElement {}
+  class MiniText {
+    constructor(text, ownerDocument) {
+      this.nodeType = 3;
+      this.nodeValue = String(text);
+      this.ownerDocument = ownerDocument;
+      this.parentNode = null;
+    }
+    get data() {
+      return this.nodeValue;
+    }
+    set data(v) {
+      this.nodeValue = String(v);
+    }
+    get textContent() {
+      return this.nodeValue;
+    }
+    set textContent(v) {
+      this.nodeValue = String(v);
+    }
+  }
+  class MiniElement {
+    constructor(tag, ownerDocument) {
+      this.nodeType = 1;
+      this.tagName = tag.toUpperCase();
+      this.nodeName = this.tagName;
+      this.namespaceURI = "http://www.w3.org/1999/xhtml";
+      this.ownerDocument = ownerDocument;
+      this.parentNode = null;
+      this.childNodes = [];
+      this.attributes = new Map();
+      this.style = {};
+      this.listeners = new Map();
+    }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      if (!ref) return this.appendChild(child);
+      if (child.parentNode) child.parentNode.removeChild(child);
+      const idx = this.childNodes.indexOf(ref);
+      child.parentNode = this;
+      if (idx >= 0) this.childNodes.splice(idx, 0, child);
+      else this.childNodes.push(child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx >= 0) this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+    }
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    }
+    addEventListener(ev, fn) {
+      if (!this.listeners.has(ev)) this.listeners.set(ev, new Set());
+      this.listeners.get(ev).add(fn);
+    }
+    removeEventListener(ev, fn) {
+      this.listeners.get(ev)?.delete(fn);
+    }
+    get firstChild() {
+      return this.childNodes[0] || null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx >= 0 ? this.parentNode.childNodes[idx + 1] || null : null;
+    }
+    get textContent() {
+      return this.childNodes.map((c) => c.textContent).join("");
+    }
+    set textContent(v) {
+      this.childNodes = v ? [new MiniText(v, this.ownerDocument)] : [];
+      for (const c of this.childNodes) c.parentNode = this;
+    }
+    findAll(pred, acc = []) {
+      if (pred(this)) acc.push(this);
+      for (const c of this.childNodes) {
+        if (c.nodeType === 1) c.findAll(pred, acc);
+      }
+      return acc;
+    }
+  }
+
+  let root = null;
+  try {
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    globalThis.HTMLIFrameElement = HTMLIFrameElement;
+    const doc = {
+      nodeType: 9,
+      defaultView: globalThis,
+      activeElement: null,
+      createElement(tag) {
+        return new MiniElement(tag, doc);
+      },
+      createElementNS(_ns, tag) {
+        return new MiniElement(tag, doc);
+      },
+      createTextNode(t) {
+        return new MiniText(t, doc);
+      },
+      createComment(t) {
+        const n = new MiniText(t, doc);
+        n.nodeType = 8;
+        return n;
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    doc.documentElement = new MiniElement("html", doc);
+    doc.body = new MiniElement("body", doc);
+    doc.documentElement.appendChild(doc.body);
+    globalThis.window = globalThis;
+    globalThis.document = doc;
+    Object.defineProperty(globalThis, "navigator", {
+      value: { language: "zh-CN", languages: ["zh-CN"], userAgent: "node" },
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, "location", {
+      value: { search: "?language=schinese" },
+      configurable: true,
+    });
+
+    const rpcCalls = [];
+    let nextInstallBundleTaskPhase = "up_to_date";
+    const installedState = makeBaseState({
+      bundles: [
+        {
+          ...makeBaseState().bundles[0],
+          installed: true,
+          enabled: true,
+          diskBytes: 383997996,
+        },
+      ],
+    });
+
+    const deckyUiStub = new Proxy(
+      {
+        NavEntryPositionPreferences: { MAINTAIN_X: 1, MAINTAIN_Y: 2, FIRST: 0 },
+        GamepadButton: { BUMPER_LEFT: 1, BUMPER_RIGHT: 2, DIR_LEFT: 3, DIR_RIGHT: 4, DIR_UP: 5, DIR_DOWN: 6 },
+        showModal: () => ({ Close: () => {} }),
+        findSP: () => null,
+        findModuleExport: () => null,
+        TextField: (props) => React.createElement("input", { value: props?.value || "", readOnly: true }),
+        Focusable: (props) =>
+          React.createElement(
+            "div",
+            {
+              className: props?.className,
+              role: props?.role,
+              "aria-label": props?.["aria-label"],
+              "aria-disabled": props?.["aria-disabled"],
+              ref: (el) => {
+                if (el) {
+                  el.__kbClick = props?.onActivate || props?.onClick || null;
+                }
+              },
+            },
+            props?.children,
+          ),
+      },
+      {
+        get(target, prop) {
+          if (prop in target) return target[prop];
+          return (props) => React.createElement("div", { className: props?.className }, props?.children);
+        },
+      },
+    );
+
+    const customRequire = (id) => {
+      if (id === "react") return React;
+      if (id === "react/jsx-runtime") return ReactJsxRuntime;
+      if (id === "react-dom") return { createPortal: (n) => n };
+      if (id === "@decky/ui") return deckyUiStub;
+      if (id === "@decky/api") {
+        return {
+          callable: (method) => async (...args) => {
+            rpcCalls.push({ method, args });
+            if (method === "get_custom_phrases") return [];
+            if (method === "install_bundle") {
+              return {
+                ...installedState,
+                task: {
+                  status: "idle",
+                  phase: nextInstallBundleTaskPhase,
+                  message: "",
+                  progress: 100,
+                },
+              };
+            }
+            return installedState;
+          },
+          addEventListener: () => () => {},
+          removeEventListener: () => {},
+          openFilePicker: async () => ({ path: "" }),
+          toaster: { toast: () => {} },
+        };
+      }
+      if (id.startsWith("react-icons/")) {
+        return new Proxy({}, { get: (_t, p) => () => React.createElement("svg", { "data-icon": String(p) }) });
+      }
+      throw new Error(`Unexpected require in React 19 DOM harness: ${id}`);
+    };
+
+    const mod = { exports: {} };
+    const fn = new Function("exports", "require", "module", built.outputFiles[0].text);
+    fn(mod.exports, customRequire, mod);
+    const { RepositoriesPage, setLocale } = mod.exports;
+    setLocale("zh-cn");
+
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    root = createRoot(container);
+
+    const renderWithState = async (st) => {
+      await act(async () => {
+        root.render(
+          React.createElement(RepositoriesPage, {
+            state: st,
+            runAction: async (action) => {
+              await action();
+            },
+          }),
+        );
+      });
+    };
+
+    await renderWithState(installedState);
+
+    const findBtnByAria = (ariaLabel) =>
+      container.findAll((el) => typeof el.__kbClick === "function" && el.getAttribute("aria-label") === ariaLabel)[0];
+
+    // 1. Both 更新 and 删除 buttons render on installed rime-wanxiang-gram card (zh-CN)
+    const updateBtnZh = findBtnByAria(`${zhCn.repoUpdateShortBtn} ${zhCn.gramModelTitle}`);
+    const deleteBtnZh = findBtnByAria(`${zhCn.assetDeleteBtn} ${zhCn.gramModelTitle}`);
+    assert.ok(updateBtnZh, "Installed rime-wanxiang-gram card must render 更新 button");
+    assert.ok(deleteBtnZh, "Installed rime-wanxiang-gram card must render 删除 button");
+    assert.match(updateBtnZh.textContent, new RegExp(zhCn.repoUpdateShortBtn));
+    assert.match(deleteBtnZh.textContent, new RegExp(zhCn.assetDeleteBtn));
+
+    // 2. Clicking 更新 invokes install_bundle("rime-wanxiang-gram", "__check_update__") and transiently shows 已是最新 on phase === "up_to_date"
+    rpcCalls.length = 0;
+    nextInstallBundleTaskPhase = "up_to_date";
+    await act(async () => {
+      updateBtnZh.__kbClick();
+    });
+    assert.deepEqual(
+      rpcCalls.filter((c) => c.method === "install_bundle"),
+      [{ method: "install_bundle", args: ["rime-wanxiang-gram", "__check_update__"] }],
+    );
+    const upToDateBtnZh = findBtnByAria(`${zhCn.updaterUpToDate} ${zhCn.gramModelTitle}`);
+    assert.ok(upToDateBtnZh, "Button must transiently display 已是最新 after phase === up_to_date");
+    assert.match(upToDateBtnZh.textContent, new RegExp(zhCn.updaterUpToDate));
+    assert.match(upToDateBtnZh.getAttribute("class") || upToDateBtnZh.className || "", /\bkb-btn-active\b/);
+
+    // Verify EN label ("Up to date") while transient feedback is active, then fire 4s reset timer -> back to "Update"
+    await act(async () => {
+      setLocale("en");
+      root.render(
+        React.createElement(RepositoriesPage, {
+          state: installedState,
+          runAction: async (action) => {
+            await action();
+          },
+        }),
+      );
+    });
+    const upToDateBtnEn = findBtnByAria(`${en.updaterUpToDate} ${en.gramModelTitle}`);
+    assert.ok(upToDateBtnEn, "Button must transiently display Up to date in EN locale");
+    assert.equal(scheduledFeedbackTimers.size, 1);
+    await act(async () => {
+      for (const [id, cb] of [...scheduledFeedbackTimers.entries()]) {
+        scheduledFeedbackTimers.delete(id);
+        cb();
+      }
+    });
+    assert.ok(
+      findBtnByAria(`${en.repoUpdateShortBtn} ${en.gramModelTitle}`),
+      "After 4000ms feedback timer expires, button must reset back to Update",
+    );
+
+    // 3. Switch back to zh-CN, click 更新 when phase === "done" -> transiently shows 已更新 (and Updated in EN)
+    await act(async () => {
+      setLocale("zh-cn");
+      root.render(
+        React.createElement(RepositoriesPage, {
+          state: installedState,
+          runAction: async (action) => {
+            await action();
+          },
+        }),
+      );
+    });
+    rpcCalls.length = 0;
+    nextInstallBundleTaskPhase = "done";
+    const updateBtnZh2 = findBtnByAria(`${zhCn.repoUpdateShortBtn} ${zhCn.gramModelTitle}`);
+    await act(async () => {
+      updateBtnZh2.__kbClick();
+    });
+    assert.deepEqual(
+      rpcCalls.filter((c) => c.method === "install_bundle"),
+      [{ method: "install_bundle", args: ["rime-wanxiang-gram", "__check_update__"] }],
+    );
+    const updatedBtnZh = findBtnByAria(`${zhCn.repoUpdatedShortBtn} ${zhCn.gramModelTitle}`);
+    assert.ok(updatedBtnZh, "Button must transiently display 已更新 after phase === done");
+    assert.match(updatedBtnZh.textContent, new RegExp(zhCn.repoUpdatedShortBtn));
+
+    await act(async () => {
+      setLocale("en");
+      root.render(
+        React.createElement(RepositoriesPage, {
+          state: installedState,
+          runAction: async (action) => {
+            await action();
+          },
+        }),
+      );
+    });
+    const updatedBtnEn = findBtnByAria(`${en.repoUpdatedShortBtn} ${en.gramModelTitle}`);
+    assert.ok(updatedBtnEn, "Button must transiently display Updated in EN after phase === done");
+  } finally {
+    if (root) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    assert.equal(scheduledFeedbackTimers.size, 0, "Unmounting RepositoriesPage must clear all feedback timers");
+    globalThis.setTimeout = savedGlobals.setTimeout;
+    globalThis.clearTimeout = savedGlobals.clearTimeout;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = savedGlobals.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.HTMLIFrameElement = savedGlobals.HTMLIFrameElement;
+    if (savedGlobals.window === undefined) delete globalThis.window;
+    else globalThis.window = savedGlobals.window;
+    if (savedGlobals.document === undefined) delete globalThis.document;
+    else globalThis.document = savedGlobals.document;
+    if (savedGlobals.navigator) Object.defineProperty(globalThis, "navigator", savedGlobals.navigator);
+    else delete globalThis.navigator;
+    if (savedGlobals.location) Object.defineProperty(globalThis, "location", savedGlobals.location);
+    else delete globalThis.location;
+  }
 });

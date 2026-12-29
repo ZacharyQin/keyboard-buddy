@@ -133,27 +133,34 @@ export function RepositoriesPage({
     });
   };
 
-  const renderRepoUpdateBtn = (repo: RepoItem, isThisBusy: boolean) => {
-    const fb = !isThisBusy ? updateFeedback[repo.id] : undefined;
+  const renderUpdateBtn = (
+    targetId: string,
+    isThisBusy: boolean,
+    runUpdate: () => Promise<PluginState>,
+    targetTitle?: string,
+  ) => {
+    const fb = !isThisBusy ? updateFeedback[targetId] : undefined;
+    const label = fb
+      ? fb === "up-to-date"
+        ? t("updaterUpToDate")
+        : t("repoUpdatedShortBtn")
+      : isThisBusy
+        ? t("repoUpdatingBtn")
+        : t("repoUpdateShortBtn");
     return (
       <ActionButton
         variant={fb ? "active" : "ghost"}
         disabled={taskRunning}
-        onClick={() => triggerRepoUpdate(repo.id, () => updateRepo(repo.id))}
+        ariaLabel={targetTitle ? `${label} ${targetTitle}` : undefined}
+        onClick={() => triggerRepoUpdate(targetId, runUpdate)}
       >
-        {fb ? (
-          <>
-            <FaCheck aria-hidden="true" />{" "}
-            {fb === "up-to-date" ? t("updaterUpToDate") : t("repoUpdatedShortBtn")}
-          </>
-        ) : (
-          <>
-            <FaSyncAlt aria-hidden="true" /> {isThisBusy ? t("repoUpdatingBtn") : t("repoUpdateShortBtn")}
-          </>
-        )}
+        {fb ? <FaCheck aria-hidden="true" /> : <FaSyncAlt aria-hidden="true" />} {label}
       </ActionButton>
     );
   };
+
+  const renderRepoUpdateBtn = (repo: RepoItem, isThisBusy: boolean) =>
+    renderUpdateBtn(repo.id, isThisBusy, () => updateRepo(repo.id));
 
   const canSavePhrase = Boolean(word.trim() && code.trim());
   const savePhrase = () => {
@@ -222,7 +229,7 @@ export function RepositoriesPage({
     const gramBundle = (state.bundles || []).find((b) => b.id === WANXIANG_GRAM_BUNDLE_ID);
     const gramPlan = computeAssetUninstallPlan(state, WANXIANG_GRAM_BUNDLE_ID);
     const effectiveRegion = state.effectiveDownloadRegion ?? (state.mirrorPrefix ? "cn" : "global");
-    const dlSizeText = formatCompactSize(gramBundle?.expectedSize || 176160768);
+    const dlSizeText = formatCompactSize(gramBundle?.expectedSize || 383997996);
     const diskSizeText = formatCompactSize(gramBundle?.unpackedSize || 384020000);
     const taskMsg = state.task.message || "";
     const taskMsgLower = taskMsg.toLowerCase();
@@ -332,6 +339,12 @@ export function RepositoriesPage({
             />
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {renderUpdateBtn(
+              WANXIANG_GRAM_BUNDLE_ID,
+              isGramBusy,
+              () => installBundle(WANXIANG_GRAM_BUNDLE_ID, "__check_update__"),
+              t("gramModelTitle"),
+            )}
             <ActionButton
               variant="danger"
               disabled={taskRunning}
