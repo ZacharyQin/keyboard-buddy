@@ -491,15 +491,16 @@ test("stampKeyboardStructure preserves keycap face when extended popup mounts as
 });
 
 
-test("Appearance Studio preview stage restores original clamp(252px, ...) height and full-width workspace without hardcoded 854x494 inset box", () => {
+test("Appearance Studio preview stage restores original clamp(252px, ...) height and full-width workspace while preserving 1:1 isotropic keyboard aspect ratio", () => {
   // Real SteamOS OSK geometry constants stay exported intact for OskAppearanceController
   assert.equal(STEAM_SCREEN_W, 854);
   assert.equal(STEAM_USABLE_WORKSPACE_H, 494);
 
-  for (const stageW of [780, 783, 960]) {
+  for (const [stageW, stageH] of [[780, 252], [783, 253], [960, 252]]) {
     for (const floating of [true, false]) {
-      for (const widthPct of [44, 62, 85, 100]) {
-        for (const keyHeightPx of [30, 42, 54]) {
+      for (const widthPct of [44, 54, 62, 76, 85, 100]) {
+        for (const keyHeightPx of [30, 40, 44, 54]) {
+          const effWidthPct = floating ? widthPct : 100;
           const compactLayout = floating && widthPct <= 62;
           const keyGapPx = floating ? 4 : 3;
           const row0BaseH = compactLayout ? Math.round(keyHeightPx * 0.96) : keyHeightPx;
@@ -507,7 +508,7 @@ test("Appearance Studio preview stage restores original clamp(252px, ...) height
 
           const m = computeSimStageVerticalMetrics({
             stageW,
-            stageH: 252,
+            stageH,
             floating,
             isVoiceStage: false,
             dragBarEnabled: true,
@@ -521,11 +522,19 @@ test("Appearance Studio preview stage restores original clamp(252px, ...) height
           assert.equal(m.simScreenW, stageW, "stage workspace must span 100% of stageW without sidebars");
           assert.equal(m.simScreenLeft, 0, "stage workspace must have zero horizontal letterbox inset");
           assert.equal(m.simScreenTop, SIM_STAGE_TOP_HUD_PX);
-          assert.equal(m.simScreenH, 252 - SIM_STAGE_TOP_HUD_PX);
+          assert.equal(m.simScreenH, stageH - SIM_STAGE_TOP_HUD_PX);
 
-          if (widthPct === 100 || !floating) {
-            const effPct = floating ? widthPct : 100;
-            assert.equal(Math.round(m.simScreenW * (effPct / 100)), stageW);
+          // 1:1 Isotropic keyboard aspect ratio invariant (both effective widthPct & direct widthPct within <= 3% rounding tolerance)
+          for (const pct of [effWidthPct, widthPct]) {
+            const realW = STEAM_SCREEN_W * (pct / 100);
+            const simPanelW = Math.round(STEAM_SCREEN_W * (pct / 100) * m.unitScale);
+            const realAspect = realW / keysBodyBaseH;
+            const simAspect = simPanelW / m.simKeysBodyH;
+            const relErr = Math.abs(simAspect - realAspect) / realAspect;
+            assert.ok(
+              relErr <= 0.03,
+              `stage=${stageW}x${stageH} floating=${floating} pct=${pct}% keyH=${keyHeightPx}px must stay isotropic within <=3% (sim=${simAspect.toFixed(4)} vs real=${realAspect.toFixed(4)}, err=${(relErr * 100).toFixed(2)}%)`,
+            );
           }
         }
       }
@@ -544,6 +553,13 @@ test("Appearance Studio preview stage restores original clamp(252px, ...) height
   assert.doesNotMatch(layoutCss, /\.kb-sim-screen-aspect-tag/);
 
   assert.match(simPreviewSrc, /useState\(\{\s*w:\s*780,\s*h:\s*252\s*\}\)/);
+  assert.match(simPreviewSrc, /width:\s*`\$\{simPanelW\}px`/);
+  assert.match(simPreviewSrc, /STEAM_SCREEN_W\s*\*\s*\(\(effFloating\s*\?\s*effWidthPct\s*:\s*100\)\s*\/\s*100\)\s*\*\s*unitScale/);
+  assert.match(simPreviewSrc, /scaleX:\s*Math\.max\(0\.25,\s*unitScale\)/);
+  assert.match(simPreviewSrc, /scaleY:\s*Math\.max\(0\.25,\s*unitScale\)/);
+  assert.doesNotMatch(simPreviewSrc, /width:\s*`\$\{effWidthPct\}%`/);
+  assert.doesNotMatch(simPreviewSrc, /width:\s*"100%"/);
+  assert.doesNotMatch(simPreviewSrc, /scaleX:\s*Math\.max\(0\.25,\s*simScreenW\s*\/\s*STEAM_SCREEN_W\)/);
   assert.doesNotMatch(simPreviewSrc, /854×494/);
   assert.doesNotMatch(simPreviewSrc, /kb-sim-screen-aspect-tag/);
   assert.doesNotMatch(simPreviewSrc, /kb-sim-footer-bar/);

@@ -1,5 +1,5 @@
 import { Focusable, NavEntryPositionPreferences, TextField } from "@decky/ui";
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { voiceCancel, voiceStart, voiceStop } from "../backend.ts";
 import { kbApp } from "../effect/live.ts";
 import { bindAppearanceRuntimeApp, unbindAppearanceRuntimeApp } from "./softTriggerBridge.ts";
@@ -760,7 +760,7 @@ export function SimulatedOskPreview({
   const imeRowBaseH = Math.max(25, Math.min(33, Math.round(effKeyHeightPx * 0.66)));
   const imeBottomGapBase = pureStock ? 0 : effFloating ? 5 : 3;
   const row0BaseH = effCompact ? Math.round(effKeyHeightPx * 0.96) : effKeyHeightPx;
-  const panelPadBase = pureStock ? 2.5 : 5;
+  const panelPadBase = pureStock || !effFloating ? 2.5 : 5;
   const keysBodyBaseH =
     panelPadBase * 2 +
     (row0BaseH + effKeyGapPx) +
@@ -774,7 +774,7 @@ export function SimulatedOskPreview({
     isVoiceStage: Boolean(voiceStudio),
     dragBarEnabled: Boolean(effCfg.dragBarEnabled),
     compactLayout: effCompact,
-    pureStock,
+    pureStock: pureStock || !effFloating,
     keyHeightPx: effKeyHeightPx,
     keyGapPx: effKeyGapPx,
     totalWithImeBaseH,
@@ -782,7 +782,6 @@ export function SimulatedOskPreview({
 
   const {
     unitScale,
-    simScreenW,
     simKeyH,
     simRow0H,
     simGap,
@@ -793,13 +792,16 @@ export function SimulatedOskPreview({
     bodyMaxY,
   } = vertMetrics;
 
-  const simPanelW = effFloating ? Math.round(stageSize.w * (effWidthPct / 100)) : stageSize.w;
-  const simImeH = Math.max(14, Number((imeRowBaseH * unitScale).toFixed(1)));
-  const simImeBottomGap = pureStock ? 0 : Math.max(2, Math.round(imeBottomGapBase * unitScale));
+  const simPanelW = Math.max(
+    120,
+    Math.round(STEAM_SCREEN_W * ((effFloating ? effWidthPct : 100) / 100) * unitScale),
+  );
+  const simImeH = Math.max(11, Number((imeRowBaseH * unitScale).toFixed(1)));
+  const simImeBottomGap = pureStock ? 0 : Math.max(1, Math.round(imeBottomGapBase * unitScale));
   const simPad = Number((simGap * 0.5).toFixed(2));
   const simRadius = pureStock ? 0 : Math.max(0, Number((effCfg.keyRadiusPx * unitScale).toFixed(1)));
 
-  const simPreeditLipH = simPreedit ? Math.max(10, Math.round(13 * unitScale)) : 0;
+  const simPreeditLipH = simPreedit ? Math.max(9, Math.round(13 * unitScale)) : 0;
   const simImeTotalH = Math.round(simPreeditLipH + simImeH + simGap + simImeBottomGap);
   const simActualPanelH = simKeysBodyH + (hasActiveIme ? simImeTotalH : 0);
   useEffect(() => {
@@ -827,10 +829,11 @@ export function SimulatedOskPreview({
   const voiceBottomPad = effFloating ? 8 : 0;
   const voiceStageHeightPx = stageTopHud + voiceTopHeadroom + simKeysBodyH + voiceBottomPad;
 
-  let simLeft = 0;
+  const dockedCenteredLeft = Math.max(0, Math.round((stageSize.w - simPanelW) * 0.5));
+  let simLeft = dockedCenteredLeft;
   let baseBodySimTop = bodyMaxY;
   if (voiceStudio) {
-    simLeft = effFloating ? Math.max(0, Math.round((stageSize.w - simPanelW) / 2)) : 0;
+    simLeft = dockedCenteredLeft;
     baseBodySimTop = stageTopHud + voiceTopHeadroom;
   } else if (effFloating) {
     const virt = computeFloatingPlacement({
@@ -988,7 +991,7 @@ export function SimulatedOskPreview({
       startY: e.clientY,
       latestX: e.clientX,
       latestY: e.clientY,
-      scaleX: Math.max(0.25, simScreenW / STEAM_SCREEN_W),
+      scaleX: Math.max(0.25, unitScale),
       scaleY: Math.max(0.25, unitScale),
       startLeft: virtStart.left,
       startBodyTop: virtStart.top,
@@ -1941,6 +1944,26 @@ export function SimulatedOskPreview({
 
   const scaleBadgePct = Math.round(unitScale * 100);
 
+  // Override frozen kbCoreStyles `.kb-fullpage .kb-sim-osk.docked` (!important 100% width) in docked mode
+  useLayoutEffect(() => {
+    const el = oskRef.current;
+    if (!el) return;
+    if (effFloating) {
+      el.style.setProperty("left", `${simLeft}px`);
+      el.style.setProperty("top", `${simTop}px`);
+      el.style.setProperty("right", "auto");
+      el.style.setProperty("bottom", "auto");
+      el.style.setProperty("width", `${simPanelW}px`);
+    } else {
+      const centeredLeft = Math.max(0, Math.round((stageSize.w - simPanelW) * 0.5));
+      el.style.setProperty("left", `${centeredLeft}px`, "important");
+      el.style.setProperty("right", "auto", "important");
+      el.style.setProperty("bottom", "0px", "important");
+      el.style.setProperty("top", "auto", "important");
+      el.style.setProperty("width", `${simPanelW}px`, "important");
+    }
+  });
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       <div
@@ -2087,16 +2110,16 @@ export function SimulatedOskPreview({
                   top: `${simTop}px`,
                   right: "auto",
                   bottom: "auto",
-                  width: `${effWidthPct}%`,
+                  width: `${simPanelW}px`,
                 }
               : {
-                  left: "0px",
-                  right: "0px",
+                  left: `${Math.max(0, Math.round((stageSize.w - simPanelW) * 0.5))}px`,
+                  right: "auto",
                   bottom: "0px",
                   top: "auto",
-                  width: "100%",
+                  width: `${simPanelW}px`,
                 }),
-            padding: pureStock || !effFloating ? "3px 3px 1px 1px" : `${simPanelPad}px`,
+            padding: pureStock || !effFloating ? `${Math.max(1, Math.round(2.5 * unitScale))}px` : `${simPanelPad}px`,
             borderRadius: effFloating ? `${Math.max(8, Math.round(16 * unitScale))}px` : "0px",
             boxShadow: effFloating
               ? "0 16px 42px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.14)"
@@ -2373,7 +2396,7 @@ export function SimulatedOskPreview({
                     style={{
                       top: `${simPreeditLipH + simPad}px`,
                       width: `${expandBtnW}px`,
-                      height: `${Math.max(12, rowH - simPad * 2)}px`,
+                      height: `${Math.max(10, rowH - simPad * 2)}px`,
                       borderRadius: `${pureStock ? 0 : Math.max(2, Number((simRadius * 0.82).toFixed(1)))}px`,
                     }}
                     onPointerDown={(ev) => {

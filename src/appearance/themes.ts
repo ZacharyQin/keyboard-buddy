@@ -396,12 +396,12 @@ export function computeSimStageVerticalMetrics(params: {
   const simScreenLeft = 0;
   const simScreenTop = SIM_STAGE_TOP_HUD_PX;
 
-  const simKeyH = Math.max(16, Number((keyHeightPx * unitScale).toFixed(1)));
-  const simRow0H = compactLayout ? Math.max(15, Number((simKeyH * 0.96).toFixed(1))) : simKeyH;
+  const simKeyH = Math.max(11, Number((keyHeightPx * unitScale).toFixed(1)));
+  const simRow0H = compactLayout ? Math.max(10.5, Number((simKeyH * 0.96).toFixed(1))) : simKeyH;
   const simGap = Number((keyGapPx * unitScale).toFixed(2));
   const simPanelPad = pureStock
-    ? Math.max(1, Math.round(2 * unitScale))
-    : Math.max(3, Math.round(5 * unitScale));
+    ? Math.max(1, Math.round(2.5 * unitScale))
+    : Math.max(2, Math.round(5 * unitScale));
   const simKeysBodyH = Math.round(
     simPanelPad * 2 + (simRow0H + simGap) + 4 * (simKeyH + simGap),
   );
