@@ -48,7 +48,7 @@ export const en = {
   qamRuntimeHint: "Health and packages",
   qamPhrasesHint: "Personal custom_phrase entries",
   qamPreviewHint: "Validate Rime candidates",
-  qamLicensesHint: "Open-source notices",
+  qamLicensesHint: "Settings & maintenance",
   qamSwipeHint: "Configure touchscreen, trackpads and the opt-in English lexicon",
   qamVoiceHint: "Configure OpenAI-compatible or ElevenLabs ASR endpoint, model & voice wave studio",
   qamVoiceConfigBtn: "Configure ASR Endpoint & API Key",
@@ -726,7 +726,7 @@ export const en = {
   mirrorRegionGlobal: "Global Direct",
   mirrorRegionEffectiveCn: "Active: China Mainland Mirror",
   mirrorRegionEffectiveGlobal: "Active: Global Direct",
-  mirrorRegionHint: "China Mainland routing prioritizes domestic mirrors (cnb.cool & hf-mirror.com), while Global routing connects directly to GitHub Releases & HuggingFace; any failed route automatically falls back across regions within 10s.",
+  mirrorRegionHint: "China Mainland routing prioritizes domestic mirrors (mirror.nju.edu.cn, cnb.cool & hf-mirror.com), while Global routing connects directly to GitHub Releases & HuggingFace; any failed route automatically falls back across regions within 10s.",
 } as const;
 
 export type MessageKey = keyof typeof en;

@@ -2031,7 +2031,7 @@ const diagRpcs = await runDiagnosticsAndGeometryPhase();
 const licRpcs = await runRealReact19LicenseReaderPhase();
 const allExercisedRpcs = [...new Set([...diagRpcs, ...licRpcs])];
 
-const outDir = join(root, "artifacts/e2e");
+const outDir = join(root, "test-results");
 mkdirSync(outDir, { recursive: true });
 const report = {
   ok: true,

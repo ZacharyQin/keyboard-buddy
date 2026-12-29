@@ -33,7 +33,7 @@ All raw datasets and generated `.jsonl` files live under `.gitignore`- and `.pac
 # 1. Build all 4 benchmark tracks into dist-runtime/benchmarks/sd_swipe_bench_v1/
 python3 scripts/bench-swipe/build_benchmark.py
 
-# 2. Run Scheme D (tcn-ctc-d-v3) + librime rime_ice evaluation (add --compare-kinematic for Scheme C baseline)
+# 2. Run Scheme D (tcn-ctc-d-v4) + librime rime_ice evaluation (add --compare-kinematic for Scheme C baseline)
 python3 scripts/bench-swipe/run_benchmark.py --compare-kinematic
 ```
 

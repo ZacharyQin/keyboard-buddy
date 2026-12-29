@@ -20,7 +20,7 @@ Runs `cargo test --manifest-path backend-rs/Cargo.toml --locked`, covering:
 pnpm test:python
 ```
 
-Covers SHA-256 archive verification, multi-CDN & HuggingFace/Release URL resolution (`cdn_fetch.py`), recursive single-level `librime` `import_tables` flattening, local Steam VDF v42 game library lexicon extraction, Ed25519 `build-release-manifest.py` signing, maintenance RPCs, and the `test_thin_host.py` single-thread (`Threads: 1`) zero-heavy-import startup invariant.
+Covers SHA-256 `.tar.*` / `.zip` / raw `.gram` verification, multi-CDN & direct upstream URL resolution (`mirror.nju.edu.cn`, `cnb.cool`, HuggingFace, GitHub Releases, and Cloudflare R2 in `cdn_fetch.py`), recursive single-level `librime` `import_tables` flattening, local Steam VDF v42 game library lexicon extraction, Ed25519 `build-release-manifest.py` signing, maintenance RPCs, and the `test_thin_host.py` single-thread (`Threads: 1`) zero-heavy-import startup invariant.
 
 ## 3. Frontend, Effect Runtime & Formal Invariant Tests
 
@@ -30,7 +30,7 @@ pnpm check:release
 pnpm test:frontend
 ```
 
-Validates TypeScript strict types, SemVer/manifest/license/CHANGELOG sync, `en.ts` ↔ `zh-cn.ts` key & placeholder parity, hardcoded CJK & `.slice()` i18n guards, `52,162`-byte core stylesheet lock, `plugin.py < 260` line budget across 7 orthogonal `rpc_*` domain modules, exhaustive `2^13` feature-gate truth-table alignment (`tests/*.tla`), and all 6 non-bricking safety gates.
+Validates TypeScript strict types, SemVer/manifest/license/CHANGELOG sync, `en.ts` ↔ `zh-cn.ts` key & placeholder parity, hardcoded CJK & `.slice()` i18n guards, `52,162`-byte core stylesheet lock, `plugin.py < 260` line budget across 7 orthogonal `rpc_*` domain modules (`+ rpc_host`), exhaustive `2^13` feature-gate truth-table alignment (`tests/formal/*.tla` and `.agents/skills/verify-kb-feature-gates/FeatureDependencyGates.tla`), and all 6 non-bricking safety gates.
 
 ## 4. Built-Bundle E2E & Multi-Layer Coverage
 

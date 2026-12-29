@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="./README.en.md">English</a> · <a href="./README.zh-CN.md">简体中文</a>
+  <a href="./README.en.md">English</a> · <a href="../../README.md">简体中文</a>
 </p>
 <p align="center">
   <a href="#features">核心功能</a> · <a href="#assets">按需资产与分发</a> · <a href="#install">安装与升级</a> · <a href="#build">构建与测试</a> · <a href="#license">开源许可</a> · <a href="../../CHANGELOG.md">更新记录</a>
@@ -30,14 +30,14 @@
 - **悬浮 / 十列精简键盘外观工作台、双层候选翻页与空格移光标**：接管原生模态分支并兼容商店/创意工坊 `BrowserView` 焦点透传，支持 `44%–100%` 流体宽度、`30–54px` 原生键高、6 锚点吸附拖拽、双页 76 符无重叠精简符号面板（`?123` / `#+=`）、收起 5 词 `L1/R1` 步进与展开 30 词多行滚动候选抽屉（真实键盘与三大交互舞台同步）、自定义壁纸毛玻璃及长按空格全键盘光标搓动。
 - **手机局域网扫码输入、应用内 Ed25519 自更新与零输入内容隐私诊断**：支持手机扫码实时打字/粘贴上屏；内置 Ed25519 签名校验多源 OTA 自更新、分类存储空间清理，以及**零击键、零候选、零短语、零语音、零密钥**的白名单诊断包导出与手机扫码反馈微页。
 
-<h2 id="assets">按需资产与四层分发边界</h2>
+<h2 id="assets">按需资产与五层分发边界</h2>
 
 主插件安装包仅 **`~1.8 MB`**（`1.71 MiB`，零捆绑大型 `.so` 或模型权重），所有扩展能力均按需选装并校验 SHA-256：
 
 | 层级 | 组件 | 体积 | 获取方式 |
 | :--- | :--- | :--- | :--- |
 | 插件主包 | 前端 + Python 薄宿主 + `keyboard-buddy-core` (`GLIBC_2.29`) | `~1.8 MB` | GitHub Release / 内置 Ed25519 多源 OTA 热更新 |
-| 核心运行时与滑行包 | `librime 1.19.0`、`TCN-CTC` 编码器、英文滑行表 | `77 KiB – 4.5 MiB` | 多源边缘 CDN（`jsDelivr` / `gh-pages` / Release / 镜像救援） |
+| 核心运行时与滑行包 | `librime 1.19.0`、`TCN-CTC` 编码器、英文滑行表 | `77 KiB – 4.5 MiB` | 多源边缘 CDN（`jsDelivr` / Cloudflare R2 / Release / 镜像救援） |
 | 主词库与 6 类增强词库 | 雾凇 / 万象 / 白霜主词库，以及流行热词、掌机硬核术语、本机 Steam 库、网络流行语、萌娘、维基词典 | `9 KB – 38 MB` | 均直连上游开源实时源（雾凇国内走南大镜像 `mirror.nju.edu.cn`，万象国内走腾讯 `cnb.cool`，其余直连 GitHub 兼容镜像前缀或本机离线扫描提取） |
 | 中文 3-Gram 语法模型 | 万象 LTS 上下文整句语言模型（`rime-wanxiang-gram`） | `366 MiB` | 直连上游国内 `cnb.cool` / GitHub LTS Release 按需拉取与在线更新 |
 | 本地离线语音大包 | 五阶段 `.ort` + INT8 BERT 离线工作流（`voice-zh-offline-v2`） | 压缩 `384 MiB`（落盘 `466 MiB`） | HuggingFace（国内优先走 `hf-mirror.com`）+ GitHub Release 按需拉取 |
@@ -69,4 +69,4 @@ pnpm test:sources
 
 <h2 id="license">开源许可</h2>
 
-[BSD 3-Clause](../../LICENSE)（Copyright © 2026 ZacharyQin）。独立社区开源插件，与 Valve、SteamOS 或 Decky Loader 官方无关；插件内 **设置 → 开源许可** 提供完整离线第三方许可证全文与对应版本的重建源码归档链接（`raw/sources/keyboard-buddy-<version>-sources.zip`）。
+插件代码采用 [BSD 3-Clause](../../LICENSE)（Copyright © 2026 ZacharyQin）；内置独立单字拼音基表 `config/dicts/hanzi_pinyin_base.tsv` 源自中文维基词典，仅该独立 TSV 数据文件适用 [CC-BY-SA-4.0](../../licenses/CC-BY-SA-4.0.txt)；第三方依赖与按需扩展包（含 `@decky/api` LGPL-2.1、`libdbus` AFL-2.1 及离线语音包内 FunASR `MODEL_LICENSE` v1.1 等）均各自适用其上游许可证。独立社区开源插件，与 Valve、SteamOS 或 Decky Loader 官方无关；插件内 **设置 → 查看开源许可** 提供分页离线第三方许可证全文阅读器与对应版本的完整重建源码归档（`raw/sources/keyboard-buddy-<version>-sources.zip`，内附 `third-party/decky-api/` 可重链接源码）。

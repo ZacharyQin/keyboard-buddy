@@ -16,7 +16,7 @@ can be run with `python3 -m unittest discover -s tests -p 'test_*.py' -v`.
 
 ## Release gates
 
-- `package.json`, `plugin.json`, and `py_modules/keyboard_buddy/version.py` share one version.
+- `package.json`, `plugin.json`, `py_modules/keyboard_buddy/version.py`, `backend-rs/Cargo.toml`, `backend-rs/Cargo.lock`, and `backend-rs/src/paths.rs` (plus built `bin/backend.json`) share one SemVer version (`pnpm check:release`).
 - Runtime and source archives are deterministic and use a fixed ZIP timestamp.
 - Runtime archives contain no `.so`, `.so.*`, ELF payload, Rust source, symlink,
   unsafe path, duplicate entry or `sourceMappingURL` marker.
@@ -32,6 +32,6 @@ Keep generated archives in `dist/` and do not commit them.
 Every new feature touching SteamUI, virtual keyboard focus/input, or controller hardware MUST pass `tests/safety_compat.test.mjs` and satisfy the 5 TLC-verified invariants in `tests/formal/OskSafetyHardened.tla`:
 
 1. **`KeyboardAlwaysOperable`**: Never disable stock SteamOS `NavTree` unless `probePassiveFocusContract` verifies every required bridge method exists and `OskSafetyFuse` has not tripped; wrap runtime bridge calls in `safetyFuse.guard(...)` so unexpected future SteamUI errors synchronously restore stock `NavTree`.
-2. **`CrossPluginChainIntact` & `SingleLayerIdempotence`**: Never assign `.Dispatch =` directly; always use `installSafeCallbackInterceptor` (`src/swipe/safety-contract.ts`, depth `<= 1`) so out-of-order reloads never clobber third-party Decky plugins.
+2. **`CrossPluginChainIntact` & `SingleLayerIdempotence`**: Never assign `.Dispatch =` directly; always use `installSafeCallbackInterceptor` (`src/osk-core/safety-contract.ts`, depth `<= 1`) so out-of-order reloads never clobber third-party Decky plugins.
 3. **`TriggerNeverStuck` & `CleanStockRestoreWhenClosed`**: Release held synthetic inputs and close `/dev/hidraw*` handles immediately when the keyboard closes, a feature is disabled, or the plugin unloads.
 4. **Zero host mutation**: Keep `plugin.json` `flags: []` (non-root), never write to Steam client files (`basicui_neptune.vdf`, `steamui/*`) or OS paths, and never open `/dev/hidraw*` with write flags or send HID feature reports.

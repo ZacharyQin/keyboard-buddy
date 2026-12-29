@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please open **Keyboard Buddy → Licenses & Maintenance → Diagnostics & Feedback** (**开源许可 → 设备诊断与反馈**), click **Export Diagnostics** (or scan the **Phone QR Download** code), and attach the exported `keyboard-buddy-diag-*.json` file below or email it to `eliasjohnston2732@gmail.com` with `[KeyboardBuddy]` in the subject.
+        Please open **Keyboard Buddy → Settings → Privacy Diagnostics & Phone QR Feedback** (**设置 → 白名单隐私诊断与手机扫码反馈**), click **Export Diagnostics** (**导出诊断包**) or **Phone QR Pickup** (**手机扫码取包与反馈**), and attach the exported `keyboard-buddy-diag-*.json` file below or email it to `eliasjohnston2732@gmail.com` with `[KeyboardBuddy]` in the subject.
         *(Privacy guarantee: the diagnostic snapshot strictly collects zero keystrokes, zero candidates, zero custom phrases, zero voice audio/transcripts, zero API keys, and zero device serial/IP identifiers.)*
   - type: input
     id: device

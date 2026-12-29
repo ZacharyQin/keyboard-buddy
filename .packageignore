@@ -23,6 +23,7 @@
 backend-rs/target/**
 dist-runtime/**
 dist/*.zip
+artifacts/**
 test-results/**
 coverage/**
 

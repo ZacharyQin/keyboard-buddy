@@ -30,14 +30,14 @@
 - **Undocked Floating / 10-Column Compact Appearance Studio, Dual-Tier Candidate Paging &amp; Spacebar Cursor**: Native modal OSK mode with Steam Store / Workshop `BrowserView` focus pass-through, `44%–100%` fluid width, `30–54px` Flexbox keycaps, 6-anchor drag/resize, 2-page 76-literal non-overlapping compact symbol panel (`?123` / `#+=`), 5-per-page `L1/R1` collapsed paging + 30-per-page expandable multi-row candidate sheet across the real OSK and all 3 interactive stages, custom wallpapers, and hold-and-slide Spacebar caret scrubbing.
 - **LAN Phone QR Typing, Signed Ed25519 Self-Updater &amp; Zero-Input-Content Privacy Diagnostics**: Real-time phone QR companion input, in-app Ed25519-verified OTA plugin updates, categorized storage cleanup, and strict whitelist diagnostics (**zero** keystrokes, candidates, custom phrases, voice audio/transcripts, API keys, or device serials) with 10-minute LAN QR phone pickup.
 
-<h2 id="assets">Opt-in Assets &amp; 4-Tier Distribution</h2>
+<h2 id="assets">Opt-in Assets &amp; 5-Tier Distribution</h2>
 
 The core plugin ZIP stays lightweight at **`~1.8 MB`** (`1.71 MiB`, zero bundled `.so` libraries or model weights); opt-in assets are verified with SHA-256 on demand:
 
 | Tier | Assets | Size | Delivery |
 | :--- | :--- | :--- | :--- |
 | Core Plugin ZIP | Frontend + thin Python host + `keyboard-buddy-core` (`GLIBC_2.29`) | `~1.8 MB` | GitHub Releases &amp; in-app Ed25519 multi-CDN OTA updater |
-| Runtime &amp; Swipe Bundles | `librime 1.19.0`, `TCN-CTC` encoder, EN lexicon | `77 KiB – 4.5 MiB` | Global edge CDNs (`jsDelivr` / `gh-pages` / Releases / mirror prefix) |
+| Runtime &amp; Swipe Bundles | `librime 1.19.0`, `TCN-CTC` encoder, EN lexicon | `77 KiB – 4.5 MiB` | Multi-source edge CDNs (`jsDelivr` / Cloudflare R2 / Releases / mirror prefix) |
 | Primary Schemas &amp; 6 Enhancement Dicts | Rime Ice, Wanxiang &amp; Frost schemas, plus daily trending, Deck tech, local Steam VDF, web slang, Moegirl, Wiktionary | `9 KB – 38 MB` | Direct upstream real-time sources (Rime Ice via NJU `mirror.nju.edu.cn` in CN, Wanxiang via Tencent `cnb.cool` in CN, GitHub Releases &amp; Raw with mirror-prefix support, or local offline extraction) |
 | Chinese 3-Gram Model | Wanxiang LTS Octagram Darts language model (`rime-wanxiang-gram`) | `366 MiB` | Direct upstream `cnb.cool` (CN) / GitHub LTS Release with in-app update check |
 | Offline Voice Bundle | 5-stage `.ort` + INT8 BERT workflow (`voice-zh-offline-v2`) | `384 MiB` (`466 MiB` unpacked) | HuggingFace (`hf-mirror.com` / `huggingface.co`) + GitHub Release |
@@ -69,4 +69,4 @@ See [TESTING.md](../../TESTING.md) for all 5 verification layers, coverage repor
 
 <h2 id="license">License</h2>
 
-[BSD 3-Clause](../../LICENSE) (Copyright © 2026 ZacharyQin). Independent community plugin, not affiliated with Valve, SteamOS, or Decky Loader. Full offline third-party notices and the matching rebuild source archive link (`raw/sources/keyboard-buddy-<version>-sources.zip`) are available in **Settings → Licenses**.
+Plugin code is licensed under [BSD 3-Clause](../../LICENSE) (Copyright © 2026 ZacharyQin). The standalone single-character Pinyin table `config/dicts/hanzi_pinyin_base.tsv` is derived from Chinese Wiktionary and licensed separately under [CC-BY-SA-4.0](../../licenses/CC-BY-SA-4.0.txt). Third-party dependencies and opt-in extension bundles (including `@decky/api` under LGPL-2.1, `libdbus` under AFL-2.1, and FunASR `MODEL_LICENSE` v1.1 inside the offline voice pack) remain under their respective upstream licenses. Independent community open-source plugin, not affiliated with Valve, SteamOS, or Decky Loader; **Settings → View Open-Source Licenses** provides a paginated offline third-party notice reader and the matching rebuild source archive (`raw/sources/keyboard-buddy-<version>-sources.zip`, including relinkable `third-party/decky-api/` sources).

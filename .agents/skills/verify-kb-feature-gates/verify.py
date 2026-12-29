@@ -183,8 +183,8 @@ def run_prove_break(repo: Path, out: Path) -> bool:
         (
             "break-postinit-lock",
             "src/oskState.ts",
-            "return isCoreEngineReady(state);",
-            "return isCoreLexiconActive(state);",
+            "export function canConfigureLexiconAssets(state?: PluginState | null): boolean {\n  return isCoreEngineReady(state);",
+            "export function canConfigureLexiconAssets(state?: PluginState | null): boolean {\n  return isCoreLexiconActive(state);",
         ),
         (
             "break-rpc-preinit-addon",

@@ -35,7 +35,7 @@ Rebuild the unmodified application:
 Runtime archive contents and native linkage:
   - pnpm build invokes scripts/backend_build.py and rollup -c.
   - scripts/backend_build.py compiles the locked Cargo graph with Rust 1.89.0
-    and Zig 0.14.1 targeting x86_64-linux-gnu.2.31 (GLIBC <= 2.31 ABI ceiling),
+    and Zig 0.14.1 targeting x86_64-linux-gnu.2.31 (GLIBC <= 2.31 toolchain target; verified binary max symbol GLIBC_2.29 in bin/backend.json),
     producing the stripped native executable bin/keyboard-buddy-core, build
     metadata bin/backend.json, and crate/stdlib notices bin/rust-notices.json.
   - The installable runtime ZIP (keyboard-buddy-VERSION.zip) includes
