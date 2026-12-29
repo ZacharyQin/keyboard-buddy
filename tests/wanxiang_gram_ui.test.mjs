@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -1383,5 +1384,342 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   assert.ok(
     rpcCalls.some((c) => c.method === "set_download_region" && c.args[0] === "auto"),
     "Selecting Auto Detect must invoke set_download_region(auto)",
+  );
+});
+
+const TOP_LEVEL_CSS_GROUP_AT_RULE_RE = /^@(?:media|container|keyframes|supports)\b/;
+const CONDITIONAL_CSS_GROUP_AT_RULE_RE = /^@(?:media|container|supports)\b/;
+
+function extractCssTemplatesFromTsModule(rel, raw) {
+  const templates = [];
+  const errors = [];
+  let line = 1;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === "\n") {
+      line += 1;
+      continue;
+    }
+    if (ch === "/" && raw[i + 1] === "/") {
+      i += 2;
+      while (i < raw.length && raw[i] !== "\n") i += 1;
+      if (i < raw.length && raw[i] === "\n") line += 1;
+      continue;
+    }
+    if (ch === "/" && raw[i + 1] === "*") {
+      const commentLine = line;
+      i += 2;
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) {
+        if (raw[i] === "\n") line += 1;
+        i += 1;
+      }
+      if (i >= raw.length) {
+        errors.push(`Unclosed block comment in ${rel}:${commentLine}`);
+        break;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < raw.length && raw[i] !== quote) {
+        if (raw[i] === "\\") {
+          i += 1;
+          if (i < raw.length && raw[i] === "\n") line += 1;
+        } else if (raw[i] === "\n") {
+          line += 1;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "`") {
+      const startLine = line;
+      let content = "";
+      let closed = false;
+      i += 1;
+      while (i < raw.length) {
+        if (raw[i] === "`") {
+          closed = true;
+          break;
+        }
+        if (raw[i] === "$" && raw[i + 1] === "{") {
+          errors.push(`Disallowed template interpolation \${...} in ${rel}:${line}`);
+        }
+        if (raw[i] === "\\") {
+          content += raw[i];
+          i += 1;
+          if (i < raw.length) {
+            if (raw[i] === "\n") line += 1;
+            content += raw[i];
+          }
+        } else {
+          if (raw[i] === "\n") line += 1;
+          content += raw[i];
+        }
+        i += 1;
+      }
+      if (!closed) {
+        errors.push(`Unclosed CSS template literal in ${rel}:${startLine}`);
+      } else {
+        templates.push({ content, startLine });
+      }
+    }
+  }
+  if (templates.length === 0) {
+    errors.push(`No CSS template literal found in ${rel}`);
+  }
+  return { templates, errors };
+}
+
+function analyzeCssBracesAndNesting(rel, css, startLine = 1) {
+  const errors = [];
+  const blocks = [];
+  let line = startLine;
+  let depth = 0;
+  let minDepth = 0;
+  const stack = [];
+  let headerBuf = "";
+
+  for (let i = 0; i < css.length; i += 1) {
+    const ch = css[i];
+    if (ch === "\n") {
+      line += 1;
+      headerBuf += " ";
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      const commentLine = line;
+      let closed = false;
+      i += 2;
+      while (i < css.length) {
+        if (css[i] === "*" && css[i + 1] === "/") {
+          closed = true;
+          i += 1;
+          break;
+        }
+        if (css[i] === "\n") line += 1;
+        i += 1;
+      }
+      if (!closed) {
+        errors.push(`Unclosed CSS comment in ${rel}:${commentLine}`);
+        break;
+      }
+      headerBuf += " ";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      const quoteLine = line;
+      let closed = false;
+      i += 1;
+      while (i < css.length) {
+        if (css[i] === quote) {
+          closed = true;
+          break;
+        }
+        if (css[i] === "\\") {
+          i += 1;
+          if (i < css.length && css[i] === "\n") line += 1;
+        } else if (css[i] === "\n") {
+          line += 1;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        errors.push(`Unclosed CSS string literal in ${rel}:${quoteLine}`);
+      }
+      headerBuf += `${quote}${quote}`;
+      continue;
+    }
+    if (ch === "{") {
+      const header = headerBuf.trim().replace(/\s+/g, " ");
+      headerBuf = "";
+      depth += 1;
+      if (depth >= 2) {
+        const topAncestor = stack[0];
+        const parent = stack[stack.length - 1];
+        const topAllowed = Boolean(topAncestor && TOP_LEVEL_CSS_GROUP_AT_RULE_RE.test(topAncestor.header));
+        const parentIsConditional = Boolean(parent && CONDITIONAL_CSS_GROUP_AT_RULE_RE.test(parent.header));
+        const parentIsKeyframes = Boolean(parent && /^@keyframes\b/.test(parent.header));
+        const parentAllowed = parentIsConditional || (parentIsKeyframes && !header.startsWith("@"));
+        if (!topAllowed || !parentAllowed) {
+          const parentDesc = parent ? `"${parent.header.slice(0, 80)}" (line ${parent.line})` : "<none>";
+          errors.push(
+            `Unexpected nested CSS block in ${rel}:${line} at depth ${depth} ("${header.slice(0, 80)}") inside ${parentDesc}`,
+          );
+        }
+      }
+      const entry = { header, line, depth, closedLine: null };
+      stack.push(entry);
+      blocks.push(entry);
+      continue;
+    }
+    if (ch === "}") {
+      headerBuf = "";
+      depth -= 1;
+      if (depth < minDepth) minDepth = depth;
+      if (depth < 0) {
+        errors.push(`Unmatched closing "}" in ${rel}:${line} (negative CSS brace depth)`);
+        depth = 0;
+      } else {
+        const popped = stack.pop();
+        if (popped) popped.closedLine = line;
+      }
+      continue;
+    }
+    if (ch === ";") {
+      headerBuf = "";
+      continue;
+    }
+    headerBuf += ch;
+  }
+
+  if (depth !== 0) {
+    const unclosed = stack[stack.length - 1];
+    const unclosedDesc = unclosed ? ` (unclosed "${unclosed.header.slice(0, 80)}" at line ${unclosed.line})` : "";
+    errors.push(`Unbalanced CSS braces in ${rel}: final depth ${depth} !== 0${unclosedDesc}`);
+  }
+
+  return { errors, finalDepth: depth, minDepth, blocks };
+}
+
+test("CSS brace balance & accidental CSS nesting static gate across src/styles/*.ts and top-level .kb-toggle-bare layout rules", () => {
+  const stylesDir = path.join(rootDir, "src/styles");
+  const styleFiles = fs
+    .readdirSync(stylesDir)
+    .filter((file) => file.endsWith(".ts") && file !== "index.ts")
+    .sort();
+
+  assert.deepEqual(styleFiles, [
+    "bento.ts",
+    "layout.ts",
+    "primitives.ts",
+    "shell.ts",
+    "sim-osk.ts",
+    "studio.ts",
+    "tokens.ts",
+  ]);
+
+  let layoutBlocks = [];
+  for (const file of styleFiles) {
+    const rel = `src/styles/${file}`;
+    const raw = fs.readFileSync(path.join(stylesDir, file), "utf8");
+    const { templates, errors: extractErrors } = extractCssTemplatesFromTsModule(rel, raw);
+    assert.deepEqual(extractErrors, [], `${rel} must extract CSS template literal cleanly`);
+    for (const tpl of templates) {
+      const report = analyzeCssBracesAndNesting(rel, tpl.content, tpl.startLine);
+      assert.ok(report.minDepth >= 0, `${rel} brace depth must never go negative`);
+      assert.equal(report.finalDepth, 0, `${rel} final brace depth must equal 0`);
+      assert.deepEqual(report.errors, [], `${rel} must have zero unbalanced braces or accidental CSS nesting`);
+      if (file === "layout.ts") {
+        layoutBlocks = report.blocks;
+      }
+    }
+  }
+
+  // Verify .kb-lic-error-box closes cleanly at depth 1 and all subsequent rules are strictly top-level (depth === 1)
+  const topLevelHeaders = layoutBlocks.filter((b) => b.depth === 1 && b.closedLine !== null).map((b) => b.header);
+  assert.ok(
+    topLevelHeaders.includes(".kb-lic-error-box"),
+    ".kb-lic-error-box must be a closed top-level rule in src/styles/layout.ts",
+  );
+  assert.ok(
+    topLevelHeaders.some((h) => h.includes(".kb-fullpage .kb-content.kb-rescue-kb-lift")),
+    ".kb-rescue-kb-lift must be a top-level rule (depth === 1), not nested inside .kb-lic-error-box",
+  );
+  assert.ok(
+    topLevelHeaders.includes(".kb-diag-nic-strip"),
+    ".kb-diag-nic-strip must be a top-level rule (depth === 1), not nested inside .kb-lic-error-box",
+  );
+  const topLevelToggleBareRules = topLevelHeaders.filter((h) => h.includes(".kb-toggle-row.kb-toggle-bare"));
+  assert.equal(
+    topLevelToggleBareRules.length,
+    4,
+    "All 4 .kb-toggle-row.kb-toggle-bare rule blocks must be closed top-level rules (depth === 1)",
+  );
+
+  // Positive analyzer fixture: valid @media, @container, @keyframes, @supports + braces inside comments & quoted strings
+  const validFixture = analyzeCssBracesAndNesting(
+    "fixture-valid.css",
+    `
+      /* Unbalanced braces inside comments { { { must be ignored */
+      .kb-card[data-probe="{not-a-block}"]::before {
+        content: "} /* still string */ {";
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .kb-card { animation: none; }
+      }
+      @container kb-page (max-width: 560px) {
+        .kb-grid { grid-template-columns: 1fr; }
+      }
+      @supports (selector(:has(*))) {
+        @media (min-width: 320px) {
+          .kb-has { padding: 0; }
+        }
+      }
+      @keyframes kbPulse {
+        0% { opacity: 0.4; }
+        100% { opacity: 1; }
+      }
+    `,
+  );
+  assert.deepEqual(validFixture.errors, []);
+  assert.equal(validFixture.finalDepth, 0);
+
+  // Negative fixture 1: missing "}" on ordinary selector silently swallowing subsequent rules as CSS Nesting
+  const unclosedSelectorFixture = analyzeCssBracesAndNesting(
+    "fixture-unclosed.css",
+    `
+      .kb-lic-error-box {
+        line-height: 15px;
+      .kb-qam .kb-toggle-row.kb-toggle-bare {
+        padding: 0;
+      }
+    `,
+  );
+  assert.equal(unclosedSelectorFixture.finalDepth, 1);
+  assert.ok(
+    unclosedSelectorFixture.errors.some((e) => e.includes("Unexpected nested CSS block") && e.includes(".kb-lic-error-box")),
+    "Must flag ordinary selector swallowing subsequent rule at depth >= 2",
+  );
+  assert.ok(
+    unclosedSelectorFixture.errors.some((e) => e.includes("final depth 1 !== 0")),
+    "Must flag non-zero final brace depth at EOF",
+  );
+
+  // Negative fixture 2: missing "}" inside @media child rule causing depth 3 nesting under non-at-rule selector
+  const unclosedInsideMediaFixture = analyzeCssBracesAndNesting(
+    "fixture-media-unclosed.css",
+    `
+      @media (max-width: 600px) {
+        .kb-a {
+          color: #fff;
+        .kb-b {
+          padding: 0;
+        }
+      }
+    `,
+  );
+  assert.ok(
+    unclosedInsideMediaFixture.errors.some((e) => e.includes("depth 3") && e.includes(".kb-a")),
+    "Must flag missing closing brace on a selector inside @media/@container/@supports",
+  );
+
+  // Negative fixture 3: stray closing "}" dropping depth below zero
+  const negativeDepthFixture = analyzeCssBracesAndNesting(
+    "fixture-negative.css",
+    `
+      .kb-ok { padding: 0; }
+      }
+      .kb-after { margin: 0; }
+    `,
+  );
+  assert.equal(negativeDepthFixture.minDepth, -1);
+  assert.ok(
+    negativeDepthFixture.errors.some((e) => e.includes("negative CSS brace depth")),
+    "Must flag unmatched closing brace dropping depth below 0",
   );
 });

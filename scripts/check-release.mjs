@@ -211,6 +211,213 @@ for (const file of filesUnder(join(root, "src")).filter((f) => /\.(ts|tsx)$/.tes
   });
 }
 
+// CSS brace balance & accidental CSS nesting static gate across src/styles/*.ts (excluding index.ts)
+const TOP_LEVEL_CSS_GROUP_AT_RULE_RE = /^@(?:media|container|keyframes|supports)\b/;
+const CONDITIONAL_CSS_GROUP_AT_RULE_RE = /^@(?:media|container|supports)\b/;
+
+const extractCssTemplateLiterals = (rel, raw) => {
+  const templates = [];
+  let line = 1;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === "\n") {
+      line += 1;
+      continue;
+    }
+    if (ch === "/" && raw[i + 1] === "/") {
+      i += 2;
+      while (i < raw.length && raw[i] !== "\n") i += 1;
+      if (i < raw.length && raw[i] === "\n") line += 1;
+      continue;
+    }
+    if (ch === "/" && raw[i + 1] === "*") {
+      const commentLine = line;
+      i += 2;
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) {
+        if (raw[i] === "\n") line += 1;
+        i += 1;
+      }
+      if (i >= raw.length) {
+        fail(`Unclosed block comment in ${rel}:${commentLine}`);
+        break;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < raw.length && raw[i] !== quote) {
+        if (raw[i] === "\\") {
+          i += 1;
+          if (i < raw.length && raw[i] === "\n") line += 1;
+        } else if (raw[i] === "\n") {
+          line += 1;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "`") {
+      const startLine = line;
+      let content = "";
+      let closed = false;
+      i += 1;
+      while (i < raw.length) {
+        if (raw[i] === "`") {
+          closed = true;
+          break;
+        }
+        if (raw[i] === "$" && raw[i + 1] === "{") {
+          fail(`Disallowed template interpolation \${...} in CSS style module ${rel}:${line}`);
+        }
+        if (raw[i] === "\\") {
+          content += raw[i];
+          i += 1;
+          if (i < raw.length) {
+            if (raw[i] === "\n") line += 1;
+            content += raw[i];
+          }
+        } else {
+          if (raw[i] === "\n") line += 1;
+          content += raw[i];
+        }
+        i += 1;
+      }
+      if (!closed) {
+        fail(`Unclosed CSS template literal in ${rel}:${startLine}`);
+      } else {
+        templates.push({ content, startLine });
+      }
+    }
+  }
+  if (templates.length === 0) {
+    fail(`No CSS template literal found in ${rel}`);
+  }
+  return templates;
+};
+
+const validateCssBracesAndNesting = (rel, css, startLine = 1) => {
+  let line = startLine;
+  let depth = 0;
+  const stack = [];
+  let headerBuf = "";
+
+  for (let i = 0; i < css.length; i += 1) {
+    const ch = css[i];
+    if (ch === "\n") {
+      line += 1;
+      headerBuf += " ";
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      const commentLine = line;
+      let closed = false;
+      i += 2;
+      while (i < css.length) {
+        if (css[i] === "*" && css[i + 1] === "/") {
+          closed = true;
+          i += 1;
+          break;
+        }
+        if (css[i] === "\n") line += 1;
+        i += 1;
+      }
+      if (!closed) {
+        fail(`Unclosed CSS comment in ${rel}:${commentLine}`);
+        break;
+      }
+      headerBuf += " ";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      const quoteLine = line;
+      let closed = false;
+      i += 1;
+      while (i < css.length) {
+        if (css[i] === quote) {
+          closed = true;
+          break;
+        }
+        if (css[i] === "\\") {
+          i += 1;
+          if (i < css.length && css[i] === "\n") line += 1;
+        } else if (css[i] === "\n") {
+          line += 1;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        fail(`Unclosed CSS string literal in ${rel}:${quoteLine}`);
+      }
+      headerBuf += `${quote}${quote}`;
+      continue;
+    }
+    if (ch === "{") {
+      const header = headerBuf.trim().replace(/\s+/g, " ");
+      headerBuf = "";
+      depth += 1;
+      if (depth >= 2) {
+        const topAncestor = stack[0];
+        const parent = stack[stack.length - 1];
+        const topAllowed = Boolean(topAncestor && TOP_LEVEL_CSS_GROUP_AT_RULE_RE.test(topAncestor.header));
+        const parentIsConditional = Boolean(parent && CONDITIONAL_CSS_GROUP_AT_RULE_RE.test(parent.header));
+        const parentIsKeyframes = Boolean(parent && /^@keyframes\b/.test(parent.header));
+        const parentAllowed = parentIsConditional || (parentIsKeyframes && !header.startsWith("@"));
+        if (!topAllowed || !parentAllowed) {
+          const parentDesc = parent ? `"${parent.header.slice(0, 80)}" (line ${parent.line})` : "<none>";
+          fail(
+            `Unexpected nested CSS block in ${rel}:${line} at depth ${depth} ("${header.slice(0, 80)}") inside ${parentDesc}; missing "}" or disallowed CSS nesting outside top-level @media/@container/@keyframes/@supports`,
+          );
+        }
+      }
+      stack.push({ header, line, depth });
+      continue;
+    }
+    if (ch === "}") {
+      headerBuf = "";
+      depth -= 1;
+      if (depth < 0) {
+        fail(`Unmatched closing "}" in ${rel}:${line} (negative CSS brace depth)`);
+        depth = 0;
+      } else {
+        stack.pop();
+      }
+      continue;
+    }
+    if (ch === ";") {
+      headerBuf = "";
+      continue;
+    }
+    headerBuf += ch;
+  }
+
+  if (depth !== 0) {
+    const unclosed = stack[stack.length - 1];
+    const unclosedDesc = unclosed ? ` (unclosed "${unclosed.header.slice(0, 80)}" at line ${unclosed.line})` : "";
+    fail(`Unbalanced CSS braces in ${rel}: final depth ${depth} !== 0${unclosedDesc}`);
+  }
+};
+
+const stylesDir = join(root, "src/styles");
+if (!existsSync(stylesDir)) {
+  fail("Missing src/styles directory");
+} else {
+  const styleFiles = readdirSync(stylesDir)
+    .filter((file) => file.endsWith(".ts") && file !== "index.ts")
+    .sort();
+  if (!styleFiles.length) fail("src/styles has no CSS module .ts files");
+  for (const file of styleFiles) {
+    const rel = `src/styles/${file}`;
+    const raw = read(rel);
+    for (const tpl of extractCssTemplateLiterals(rel, raw)) {
+      validateCssBracesAndNesting(rel, tpl.content, tpl.startLine);
+    }
+  }
+}
+
 // Required maintenance & release infrastructure files check
 for (const reqFile of [
   "scripts/build-release-manifest.py",

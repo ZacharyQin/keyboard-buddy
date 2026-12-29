@@ -1836,6 +1836,7 @@ export const kbLayoutUtilityStyles = `
   color: #ffd0c0;
   font-size: 10.5px;
   line-height: 15px;
+}
 /* Mirror Rescue bottom input scroll runway above docked / floating virtual keyboard (px-only) */
 .kb-fullpage .kb-content.kb-rescue-kb-lift,
 .kb-fullpage .kb-content:has([data-kb-mirror-rescue="1"]) {
