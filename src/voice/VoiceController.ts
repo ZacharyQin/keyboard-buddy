@@ -159,13 +159,13 @@ export class VoiceController {
   }
 
   private handleWaveformAutoReset(): void {
-    const hadActiveWork = this.hasActiveVoiceWork;
+    const shouldCancel = this.hasActiveVoiceWork;
     this.pttHeld = false;
     this.inFlightTranscribing = false;
     for (const entry of this.attached.values()) {
       entry.resetHolds(false);
     }
-    if (hadActiveWork) {
+    if (shouldCancel) {
       this.pttGen += 1;
       void this.app
         .runRpc((rpc) => (rpc.voiceCancel ? rpc.voiceCancel() : Effect.succeed({ ok: false })))
@@ -468,13 +468,16 @@ export class VoiceController {
       touchVoiceId = undefined;
       touchVoiceLatched = false;
 
-      const hadPadHold = padVoiceHand !== undefined;
-      if (hadPadHold) {
-        releasePadVoiceHold(true);
-      }
+      clearTimer(padVoiceTimer);
+      padVoiceTimer = undefined;
+      const hadPadLatch = padVoiceLatched;
+      padVoiceHand = undefined;
+      padVoiceEl = undefined;
+      padVoiceLatched = false;
+
       const hadChord = chordTracker.forceReleaseIfActive() === "stop";
       const ownsActiveVoice = this.activeVoiceBinding?.id === binding.id && this.hasActiveVoiceWork;
-      if (cancelActivePtt && (hadTouchLatch || hadChord || ownsActiveVoice)) {
+      if (cancelActivePtt && (hadTouchLatch || hadPadLatch || hadChord || ownsActiveVoice)) {
         this.cancelVoicePtt();
       }
     };

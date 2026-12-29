@@ -1486,6 +1486,37 @@ test("VoiceController releases Gamepad A (button=1) PTT cleanly, ignores D-pad o
   await sleep(10);
   assert.deepEqual(injectedVirtualText, [], "CSS visibility:hidden panel must block HandleVirtualKeyDown");
 
+  // 7. [Astra Final A.5] Gamepad hold STILL held (`padVoiceLatched === true`, `pttHeld === true`) when waveform
+  //    `onAutoReset` fires MUST send `voiceCancel` RPC EXACTLY ONCE (not twice via `resetHolds(false)` + `handleWaveformAutoReset`)!
+  computedVisibility = "visible";
+  panel.style.visibility = "visible";
+  for (const cb of mutationCallbacks) cb([]);
+  await sleep(10);
+
+  const startsBeforeHoldTimeout = rpcCalls.filter((c) => c.op === "start").length;
+  panelTarget.dispatch(makeVgpEvent("vgp_onbuttondown", 1, 1));
+  await sleep(VOICE_KEY_HOLD_MS + 35);
+  assert.equal(rpcCalls.filter((c) => c.op === "start").length, startsBeforeHoldTimeout + 1);
+  const cancelsBeforeHoldAutoReset = rpcCalls.filter((c) => c.op === "cancel").length;
+  const stopsBeforeHoldAutoReset = rpcCalls.filter((c) => c.op === "stop").length;
+
+  // Advance clock past VOICE_STALE_LISTENING_MS (3,500ms) while gamepad button 1 is STILL held down!
+  fakeClockOffsetMs += 4_500;
+  assert.equal(typeof lastRafCb, "function", "waveform rAF loop must be active while listening");
+  lastRafCb(mockWin.performance.now());
+  await sleep(25);
+  assert.equal(
+    rpcCalls.filter((c) => c.op === "cancel").length,
+    cancelsBeforeHoldAutoReset + 1,
+    "A.5: waveform onAutoReset during active gamepad hold MUST emit exactly 1 voiceCancel RPC (zero duplicates!)",
+  );
+
+  // Releasing gamepad button 1 after auto-reset must be a clean no-op (0 extra stop or cancel RPCs)
+  docTarget.dispatch(makeVgpEvent("vgp_onbuttonup", 1, 1, panel));
+  await sleep(20);
+  assert.equal(rpcCalls.filter((c) => c.op === "cancel").length, cancelsBeforeHoldAutoReset + 1);
+  assert.equal(rpcCalls.filter((c) => c.op === "stop").length, stopsBeforeHoldAutoReset);
+
   vc.dispose();
   await app.dispose();
 });

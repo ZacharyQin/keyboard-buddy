@@ -142,16 +142,16 @@ def stream_from_local_sim_cdn(
                 if on_progress:
                     eff_total = max(report_total, progress_offset + downloaded) if report_total > 0 else downloaded
                     on_progress(progress_offset + downloaded, eff_total)
-    except Exception:
+
+        actual = h.hexdigest().lower()
+        if expected_sha256 and actual != expected_sha256.lower():
+            raise ValueError(f"Local simulated CDN SHA-256 mismatch: expected {expected_sha256}, got {actual}")
+
+        part_file.replace(dest_file)
+    except BaseException:
         part_file.unlink(missing_ok=True)
         raise
 
-    actual = h.hexdigest().lower()
-    if expected_sha256 and actual != expected_sha256.lower():
-        part_file.unlink(missing_ok=True)
-        raise ValueError(f"Local simulated CDN SHA-256 mismatch: expected {expected_sha256}, got {actual}")
-
-    part_file.replace(dest_file)
     return actual
 
 
@@ -688,6 +688,14 @@ def fetch_verified_asset(
                 completed_bytes += cpath.stat().st_size
                 chunk_paths.append(cpath)
 
+            assembled_expected_bytes = max(int(expected_size or 0), int(completed_bytes))
+            ensure_disk_space(
+                dest_archive.parent,
+                assembled_expected_bytes + INSTALL_DISK_MARGIN_BYTES,
+                label=f"assemble {asset_id}",
+                min_post_install_free_bytes=0,
+            )
+
             h_all = hashlib.sha256()
             with dest_archive.open("wb") as out_fh:
                 for cp in chunk_paths:
@@ -710,6 +718,12 @@ def fetch_verified_asset(
                 raise
             if not filename:
                 raise
+            shutil.rmtree(chunk_root, ignore_errors=True)
+            if chunk_root.exists():
+                lingering_bytes = sum(
+                    p.stat().st_size for p in chunk_root.rglob("*") if p.is_file() and not p.is_symlink()
+                )
+                eff_max_dl = max(0, eff_max_dl - lingering_bytes)
 
     cands = build_asset_candidate_urls(
         filename,

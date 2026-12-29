@@ -1078,5 +1078,268 @@ class AbiStorageAndLeaseTests(unittest.TestCase):
             self.assertIn("almalinux:8@sha256:", prov["buildContainer"]["image"])
 
 
+    def test_astra_final_chunk_merge_space_and_fallback_cleanup_and_local_sim_part_cleanup(self) -> None:
+        """[Astra Final B.6 & B.9] Chunk assembly checks >= merge_size + 256 MiB, cleans chunks before fallback, and cleans .part on replace OSError."""
+        import hashlib
+        from keyboard_buddy.cdn_fetch import stream_from_local_sim_cdn
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+
+            # [B.9] stream_from_local_sim_cdn cleans `.part` when `part_file.replace(dest_file)` raises OSError!
+            src_sim = troot / "sim-src.bin"
+            payload_sim = b"LOCAL_SIM_CDN_PAYLOAD_" * 512
+            src_sim.write_bytes(payload_sim)
+            dest_sim = troot / "sim-out" / "target.tar.zst"
+            expected_sim_sha = hashlib.sha256(payload_sim).hexdigest()
+
+            orig_replace = Path.replace
+
+            def _fail_replace_on_part(self_p: Path, target_p: Path) -> Path:
+                if self_p.name.endswith(".part"):
+                    raise OSError(errno.EXDEV, "simulated cross-device replace failure")
+                return orig_replace(self_p, target_p)
+
+            with patch.object(Path, "replace", _fail_replace_on_part):
+                with self.assertRaises(OSError) as ctx_rep:
+                    stream_from_local_sim_cdn(src_sim, dest_sim, expected_sha256=expected_sim_sha)
+                self.assertEqual(ctx_rep.exception.errno, errno.EXDEV)
+            part_leftovers = list(dest_sim.parent.glob("*.part"))
+            self.assertEqual(part_leftovers, [], f"B.9: .part must be unlinked when replace() raises OSError: {part_leftovers}")
+
+            # [B.6 Part 1] Chunk download succeeds per-chunk, then live free space before merge is < assembled + 256 MiB -> ENOSPC & zero residue!
+            cdn_dir = troot / "chunk-cdn"
+            cdn_dir.mkdir()
+            full_blob = b"CHUNK_MERGE_PAYLOAD_" * 4096
+            full_sha = hashlib.sha256(full_blob).hexdigest()
+            half = len(full_blob) // 2
+            c0_bytes, c1_bytes = full_blob[:half], full_blob[half:]
+            (cdn_dir / "arc.part00").write_bytes(c0_bytes)
+            (cdn_dir / "arc.part01").write_bytes(c1_bytes)
+            chunks_meta = [
+                {"filename": "arc.part00", "size": len(c0_bytes), "sha256": hashlib.sha256(c0_bytes).hexdigest()},
+                {"filename": "arc.part01", "size": len(c1_bytes), "sha256": hashlib.sha256(c1_bytes).hexdigest()},
+            ]
+
+            work_b6 = troot / "work-b6"
+            cache_b6 = troot / "cache-b6"
+            # Free space = 256 MiB + half (enough for individual chunks if max_download_bytes=len(full_blob),
+            # NOT enough for `len(full_blob) + 256 MiB` assembly headroom!)
+            class LowAssembleStatVfs:
+                f_bavail = (256 * 1024 * 1024) + half
+                f_frsize = 1
+
+            with patch("os.statvfs", return_value=LowAssembleStatVfs()):
+                with self.assertRaises(OSError) as ctx_asm:
+                    fetch_verified_asset(
+                        asset_id="b6-asm",
+                        filename="arc.tar.zst",
+                        expected_sha256=full_sha,
+                        expected_size=len(full_blob),
+                        work_dir=work_b6,
+                        cache_dir=cache_b6,
+                        chunks=chunks_meta,
+                        user_cdn_base=cdn_dir.as_uri(),
+                        max_download_bytes=len(full_blob) + 1024,
+                    )
+                self.assertEqual(ctx_asm.exception.errno, errno.ENOSPC)
+            self.assertEqual(list(cache_b6.glob(".chunks-*")), [], "B.6: chunk_root must be removed on assembly ENOSPC")
+            self.assertEqual(list(work_b6.iterdir()), [], "B.6: dest_archive must not linger on assembly ENOSPC")
+
+            # [B.6 Part 2] Non-ENOSPC chunk failure (chunk 1 corrupt) MUST clean `chunk_root` BEFORE falling back to single-stream full archive!
+            (cdn_dir / "arc.part01").write_bytes(b"CORRUPT_CHUNK_1")
+            (cdn_dir / "arc.tar.zst").write_bytes(full_blob)
+            saw_chunks_during_fallback: list[bool] = []
+            from keyboard_buddy import cdn_fetch as _cdn_mod
+            real_dl_single = _cdn_mod._download_single_with_fallback
+
+            def _spy_single_fallback(cand_urls, dest_fp, **kwargs):
+                if dest_fp.parent == work_b6:
+                    saw_chunks_during_fallback.append(bool(list(cache_b6.glob(".chunks-*"))))
+                return real_dl_single(cand_urls, dest_fp, **kwargs)
+
+            class GenerousStatVfs:
+                f_bavail = (4 * 1024 * 1024 * 1024) // 4096
+                f_frsize = 4096
+
+            with (
+                patch("os.statvfs", return_value=GenerousStatVfs()),
+                patch("keyboard_buddy.cdn_fetch._download_single_with_fallback", side_effect=_spy_single_fallback),
+            ):
+                out_arc = fetch_verified_asset(
+                    asset_id="b6-fallback",
+                    filename="arc.tar.zst",
+                    expected_sha256=full_sha,
+                    expected_size=len(full_blob),
+                    work_dir=work_b6,
+                    cache_dir=cache_b6,
+                    chunks=chunks_meta,
+                    user_cdn_base=cdn_dir.as_uri(),
+                )
+            self.assertTrue(out_arc.is_file())
+            self.assertEqual(sha256_file(out_arc), full_sha)
+            self.assertEqual(
+                saw_chunks_during_fallback,
+                [False],
+                "B.6: temporary .chunks-* directory MUST be purged BEFORE single-stream fallback begins!",
+            )
+
+    def test_astra_final_backup_reclaim_permissions_and_cross_partition_gate1(self) -> None:
+        """[Astra Final B.7 & B.8] Pre-rename read-only old target rejection, post-rename rmtree failure statvfs check, and cross-partition Gate 1."""
+        import shutil
+        from keyboard_buddy.bundles import download_and_install_bundle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            paths = KBPaths.resolve(troot / "kb-b7-b8")
+
+            arc_v1 = troot / "v1.tar"
+            sha_v1, unp_v1 = _build_voice_bundle_tar(arc_v1, marker=b"V1_LIVE", extra_payload_bytes=8 * 1024 * 1024)
+            arc_v2 = troot / "v2.tar"
+            sha_v2, unp_v2 = _build_voice_bundle_tar(arc_v2, marker=b"V2_NEXT", extra_payload_bytes=8 * 1024 * 1024)
+
+            class GenerousStatVfs:
+                f_bavail = (8 * 1024 * 1024 * 1024) // 4096
+                f_frsize = 4096
+
+            with patch("os.statvfs", return_value=GenerousStatVfs()):
+                install_bundle_archive(
+                    arc_v1,
+                    paths,
+                    bundle_id="voice-zh-offline",
+                    expected_sha256=sha_v1,
+                    version="v1",
+                    unpacked_size=unp_v1,
+                )
+            bdir = paths.bundles_dir / "voice-zh-offline"
+            snap_v1 = _snapshot_tree_digests(bdir)
+
+            # [B.7 Part 1] Make `bdir / "paraformer"` read-only (0o555) while live free space at Gate 3 is 1020 MiB
+            # (< 1024 MiB post-install floor, relying on ~8 MiB `old_target_reclaim` so 1020 + 8 = 1028 >= 1024 MiB!).
+            # Must fail BEFORE renaming `bdir`, keeping `v1` 100% intact!
+            ro_sub = bdir / "paraformer"
+            os.chmod(ro_sub, 0o555)
+            try:
+                class TightReclaimStatVfs:
+                    f_bavail = 1020 * 1024 * 1024
+                    f_frsize = 1
+
+                # Note: Gate 2 needs `unpacked + 1024 - 8` ~= 1025 MiB before staging; Gate 3 sees live 1020 MiB after staging!
+                gate_calls = [0]
+
+                def _statvfs_tight(_p):
+                    gate_calls[0] += 1
+                    if gate_calls[0] == 1:
+                        s = TightReclaimStatVfs()
+                        s.f_bavail = 1040 * 1024 * 1024
+                        return s
+                    return TightReclaimStatVfs()
+
+                with patch("os.statvfs", side_effect=_statvfs_tight):
+                    with self.assertRaises(PermissionError):
+                        install_bundle_archive(
+                            arc_v2,
+                            paths,
+                            bundle_id="voice-zh-offline",
+                            expected_sha256=sha_v2,
+                            version="v2",
+                            unpacked_size=unp_v2,
+                        )
+            finally:
+                os.chmod(ro_sub, 0o755)
+            self.assertEqual(_snapshot_tree_digests(bdir), snap_v1, "B.7: pre-rename permission failure must keep v1 untouched!")
+
+            # [B.7 Part 2] Post-rename `shutil.rmtree(backup)` failure when live post-install free < 1 GiB MUST raise ENOSPC!
+            real_rmtree = shutil.rmtree
+
+            def _fail_backup_rmtree(p_arg, *a, **kw):
+                if ".voice-zh-offline.old-" in str(p_arg) and not kw.get("ignore_errors", False):
+                    raise OSError(errno.EACCES, "simulated post-swap backup rmtree failure")
+                return real_rmtree(p_arg, *a, **kw)
+
+            gate_calls_2 = [0]
+
+            def _statvfs_post_fail(_p):
+                gate_calls_2[0] += 1
+                s = TightReclaimStatVfs()
+                s.f_bavail = (1040 * 1024 * 1024) if gate_calls_2[0] == 1 else (1020 * 1024 * 1024)
+                return s
+
+            with (
+                patch("os.statvfs", side_effect=_statvfs_post_fail),
+                patch("shutil.rmtree", side_effect=_fail_backup_rmtree),
+            ):
+                with self.assertRaises(OSError) as ctx_b7_post:
+                    install_bundle_archive(
+                        arc_v2,
+                        paths,
+                        bundle_id="voice-zh-offline",
+                        expected_sha256=sha_v2,
+                        version="v2",
+                        unpacked_size=unp_v2,
+                    )
+                self.assertEqual(ctx_b7_post.exception.errno, errno.ENOSPC)
+
+            # [B.8] Cross-mountpoint Gate 1 (`paths.data_dir` st_dev=101 != `paths.bundles_dir` st_dev=202):
+            paths_xdev = KBPaths.resolve(troot / "kb-xdev")
+            paths_xdev.data_dir.mkdir(parents=True, exist_ok=True)
+            paths_xdev.bundles_dir.mkdir(parents=True, exist_ok=True)
+
+            def _fake_resolve_dev(p: Path) -> int:
+                return 202 if (p == paths_xdev.bundles_dir or paths_xdev.bundles_dir in p.parents) else 101
+
+            # Case A: `data_dir` has 5 GiB free, `bundles_dir` only has 1.1 GiB free (< unpacked ~489 MiB + 1 GiB floor)
+            # -> Gate 1 MUST reject `bundles_dir` with ENOSPC BEFORE calling `fetch_verified_asset`!
+            def _statvfs_target_low(p):
+                p_obj = Path(p)
+                s = TightReclaimStatVfs()
+                if p_obj == paths_xdev.bundles_dir or paths_xdev.bundles_dir in p_obj.parents:
+                    s.f_bavail = 1100 * 1024 * 1024
+                else:
+                    s.f_bavail = 5 * 1024 * 1024 * 1024
+                return s
+
+            with (
+                patch("keyboard_buddy.bundles._resolve_target_dev", side_effect=_fake_resolve_dev),
+                patch("os.statvfs", side_effect=_statvfs_target_low),
+                patch("keyboard_buddy.cdn_fetch.fetch_verified_asset") as spy_fetch_xdev,
+            ):
+                with self.assertRaises(OSError) as ctx_xdev_low:
+                    download_and_install_bundle(REPO_ROOT, paths_xdev, "voice-zh-offline")
+                self.assertEqual(ctx_xdev_low.exception.errno, errno.ENOSPC)
+                self.assertEqual(spy_fetch_xdev.call_count, 0, "B.8: low bundles_dir partition must fail at Gate 1 before download!")
+
+            # Case B: `data_dir` has 650 MiB free (>= ~315 MiB archive + 256 MiB margin, < 1 GiB!) while `bundles_dir`
+            # has 3 GiB free -> Gate 1 MUST allow download on `data_dir` without imposing `bundles_dir`'s 1 GiB floor on `data_dir`!
+            def _statvfs_dl_650m_target_3g(p):
+                p_obj = Path(p)
+                s = TightReclaimStatVfs()
+                if p_obj == paths_xdev.bundles_dir or paths_xdev.bundles_dir in p_obj.parents:
+                    s.f_bavail = 3 * 1024 * 1024 * 1024
+                else:
+                    s.f_bavail = 650 * 1024 * 1024
+                return s
+
+            def _fake_xdev_fetch(**kwargs):
+                dl_out = paths_xdev.data_dir / ".dl-xdev-test.tar"
+                shutil.copyfile(arc_v2, dl_out)
+                return dl_out
+
+            with (
+                patch("keyboard_buddy.bundles._resolve_target_dev", side_effect=_fake_resolve_dev),
+                patch("os.statvfs", side_effect=_statvfs_dl_650m_target_3g),
+                patch("keyboard_buddy.cdn_fetch.fetch_verified_asset", side_effect=_fake_xdev_fetch) as spy_ok_xdev,
+            ):
+                res_xdev = download_and_install_bundle(
+                    REPO_ROOT,
+                    paths_xdev,
+                    "voice-zh-offline",
+                    custom_url="https://mirror.example.com/voice-v2.tar",
+                    custom_sha256=sha_v2,
+                )
+            self.assertEqual(spy_ok_xdev.call_count, 1)
+            self.assertEqual(res_xdev["sha256"], sha_v2)
+
+
 if __name__ == "__main__":
     unittest.main()

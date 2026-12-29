@@ -19,6 +19,7 @@ from .paths import (
     INSTALL_DISK_MARGIN_BYTES,
     KBPaths,
     MIN_POST_INSTALL_FREE_BYTES,
+    _statvfs_available_bytes_strict,
     atomic_write_json,
     compute_install_space_needed,
     cached_tree_bytes,
@@ -135,6 +136,72 @@ def _measure_stage_allocated_bytes(root: Path) -> int:
         except OSError:
             continue
     return total
+
+
+def _ensure_tree_removable_no_follow(target: Path, parent_dir: Path, bundle_id: str) -> None:
+    """Verify parent_dir and every non-symlink directory inside target have W_OK|X_OK so backup rmtree can succeed."""
+    try:
+        st_parent = os.lstat(parent_dir)
+    except OSError as exc:
+        raise PermissionError(
+            errno.EACCES,
+            f"Cannot verify parent directory permissions for bundle {bundle_id} ({parent_dir}): {exc}",
+        ) from exc
+    if (
+        _stat.S_ISLNK(st_parent.st_mode)
+        or not _stat.S_ISDIR(st_parent.st_mode)
+        or (st_parent.st_mode & 0o222) == 0
+        or (st_parent.st_mode & 0o111) == 0
+        or not os.access(parent_dir, os.W_OK | os.X_OK)
+    ):
+        raise PermissionError(
+            errno.EACCES,
+            f"Bundle root directory is not writable/searchable for replacing {bundle_id}: {parent_dir}",
+        )
+
+    if not os.path.lexists(target):
+        return
+    try:
+        st_root = os.lstat(target)
+    except FileNotFoundError:
+        return
+    if _stat.S_ISLNK(st_root.st_mode) or not _stat.S_ISDIR(st_root.st_mode):
+        return
+
+    stack = [target]
+    while stack:
+        cur_dir = stack.pop()
+        try:
+            st_cur = os.lstat(cur_dir)
+        except OSError as exc:
+            raise PermissionError(
+                errno.EACCES,
+                f"Cannot inspect existing bundle directory for reclamation ({cur_dir}): {exc}",
+            ) from exc
+        if _stat.S_ISLNK(st_cur.st_mode) or not _stat.S_ISDIR(st_cur.st_mode):
+            continue
+        if (
+            (st_cur.st_mode & 0o222) == 0
+            or (st_cur.st_mode & 0o111) == 0
+            or not os.access(cur_dir, os.W_OK | os.X_OK)
+        ):
+            raise PermissionError(
+                errno.EACCES,
+                f"Existing bundle directory contains non-removable read-only directory ({cur_dir}); "
+                f"cannot guarantee post-install free disk space floor for {bundle_id}",
+            )
+        try:
+            with os.scandir(cur_dir) as it:
+                for ent in it:
+                    if ent.is_symlink():
+                        continue
+                    if ent.is_dir(follow_symlinks=False):
+                        stack.append(Path(ent.path))
+        except OSError as exc:
+            raise PermissionError(
+                errno.EACCES,
+                f"Cannot traverse existing bundle directory for reclamation ({cur_dir}): {exc}",
+            ) from exc
 
 
 def _measure_reclaimable_tree_bytes(root: Path, target_dev: int | None = None) -> int:
@@ -842,7 +909,7 @@ def install_bundle_archive(
                     # Gate 3 (post-stage, pre-replace): enforce BOTH >= 256 MiB live peak headroom
                     # AND >= 1 GiB post-install free floor against live statvfs & block-aligned .stage footprint.
                     actual_stage_bytes = _measure_stage_allocated_bytes(staging)
-                    ensure_disk_space(
+                    avail_now = ensure_disk_space(
                         bundle_root,
                         INSTALL_DISK_MARGIN_BYTES,
                         label=f"bundle {safe_id}",
@@ -860,14 +927,42 @@ def install_bundle_archive(
                         min_post_install_free_bytes=min_post_install_free_bytes,
                     )
 
+                    eff_floor = max(0, int(min_post_install_free_bytes))
+                    if (target.exists() or target.is_symlink()) and avail_now < eff_floor:
+                        _ensure_tree_removable_no_follow(target, bundle_root, safe_id)
+
                     if target.exists() or target.is_symlink():
                         backup = bundle_root / f".{safe_id}.old-{time.time_ns()}"
                         target.rename(backup)
                     staging.rename(target)
                     ensure_owned_by_target_user(target, paths.user)
                     if backup and backup.exists():
-                        shutil.rmtree(backup, ignore_errors=True)
-                        backup = None
+                        backup_cleanup_err: OSError | None = None
+                        try:
+                            shutil.rmtree(backup)
+                            backup = None
+                        except OSError as exc:
+                            backup_cleanup_err = exc
+                        if backup_cleanup_err is not None:
+                            import sys
+
+                            print(
+                                f"[keyboard-buddy] warning: failed to remove old bundle backup {backup}: {backup_cleanup_err}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            avail_after = _statvfs_available_bytes_strict(
+                                bundle_root,
+                                label=f"post-install bundle {safe_id}",
+                            )
+                            if avail_after < eff_floor:
+                                raise OSError(
+                                    errno.ENOSPC,
+                                    f"旧版本包目录回收失败（{backup}: {backup_cleanup_err}），导致安装后剩余磁盘空间低于安全下限 "
+                                    f"({avail_after / (1024.0 * 1024.0):.1f} MiB < {eff_floor / (1024.0 * 1024.0):.0f} MiB) / "
+                                    f"Failed to reclaim previous bundle backup ({backup}: {backup_cleanup_err}), "
+                                    f"leaving post-install free space below floor",
+                                ) from backup_cleanup_err
                 invalidate_tree_bytes_cache(bundle_root)
             except Exception:
                 if staging.exists():
@@ -941,23 +1036,48 @@ def download_and_install_bundle(
         expected,
         str(custom_url or "").strip(),
     )
+    data_dev = _resolve_target_dev(paths.data_dir)
     target_dev = _resolve_target_dev(paths.bundles_dir)
     existing_target = _bundle_path(paths, bundle_id)
     with _acquire_existing_bundle_exclusive_lease(existing_target, bundle_id, user=paths.user):
         old_target_reclaim = _measure_reclaimable_tree_bytes(existing_target, target_dev=target_dev)
-    peak_needed = compute_install_space_needed(
-        expected_size,
-        pre_dl_unpacked_est,
-        archive_already_on_disk=already_cached,
-        reclaimable_bytes=old_target_reclaim,
-    )
-    avail_before_download = ensure_disk_space(
-        paths.data_dir,
-        peak_needed,
-        label=f"bundle {bundle_id}",
-        net_install_bytes=pre_dl_unpacked_est,
-        reclaimable_bytes=old_target_reclaim,
-    )
+    if data_dev == target_dev:
+        peak_needed = compute_install_space_needed(
+            expected_size,
+            pre_dl_unpacked_est,
+            archive_already_on_disk=already_cached,
+            reclaimable_bytes=old_target_reclaim,
+        )
+        avail_before_download = ensure_disk_space(
+            paths.data_dir,
+            peak_needed,
+            label=f"bundle {bundle_id}",
+            net_install_bytes=pre_dl_unpacked_est,
+            reclaimable_bytes=old_target_reclaim,
+        )
+    else:
+        dl_peak_needed = (0 if already_cached else max(0, int(expected_size))) + INSTALL_DISK_MARGIN_BYTES
+        avail_before_download = ensure_disk_space(
+            paths.data_dir,
+            dl_peak_needed,
+            label=f"download bundle {bundle_id}",
+            net_install_bytes=0,
+            reclaimable_bytes=0,
+            min_post_install_free_bytes=0,
+        )
+        target_peak_needed = compute_install_space_needed(
+            0,
+            pre_dl_unpacked_est,
+            archive_already_on_disk=True,
+            reclaimable_bytes=old_target_reclaim,
+        )
+        ensure_disk_space(
+            paths.bundles_dir,
+            target_peak_needed,
+            label=f"bundle {bundle_id}",
+            net_install_bytes=pre_dl_unpacked_est,
+            reclaimable_bytes=old_target_reclaim,
+        )
     max_download_bytes = max(0, avail_before_download - INSTALL_DISK_MARGIN_BYTES)
     dl_path = fetch_verified_asset(
         asset_id=f"bundle-{bundle_id}",

@@ -1089,7 +1089,7 @@ impl BertModel {
         }
         scratch.row_bounds.clear();
         let mut max_win = 0usize;
-        for wi in 0..windows.len() {
+        for wi in 0..capped_windows.len() {
             let s = scratch.offsets[wi];
             let l = scratch.offsets[wi + 1] - s;
             if l > max_win {

@@ -4018,3 +4018,170 @@ fn test_round2_audit_b01_b02_b03_b09_and_bert_scratch_empty_windows() {
     drop(finished_daemon);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+
+#[test]
+fn test_astra_final_review_bert_scratch_513_live_mic_prewarm_gen_timeout_and_crash_before_cancel() {
+    let _fork_port_guard = TEST_SUBPROCESS_PORT_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    use crate::offline_voice::bert_clean::{
+        BERT_SCRATCH_MAX_BYTES, BERT_SCRATCH_MAX_PACKED_ROWS, BertModel, BertScratch,
+    };
+    use crate::voice::{VoiceEngine, VoiceInputContext};
+    use std::sync::atomic::Ordering;
+
+    let root = make_isolated_test_root_matching_fs(None, "astra-final-voice-closures");
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, root.join("_home"), root.clone());
+    populate_mock_or_real_offline_bundle(&paths, None);
+    std::fs::write(
+        paths.state_file(),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "enabled": true,
+            "voice": { "enabled": true, "mode": "local" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // [A.1] BertScratch > 512 non-empty windows (513 non-empty windows) AND mixed empty/non-empty > 512 windows!
+    {
+        let mlm_path = root.join("synth_mlm_513_oob.aicb");
+        std::fs::write(&mlm_path, build_synthetic_aicb_v1_model_bytes(1, 1, 128, 128)).unwrap();
+        let mlm_model = BertModel::load(&mlm_path).expect("load synthetic MLM model");
+        let mut scratch = BertScratch::new();
+
+        // Case 1: 513 non-empty 1-token windows -> must clamp cleanly to 512 rows with ZERO OOB panic!
+        let one_tok_windows: Vec<[u16; 1]> = (0..513usize).map(|i| [((i % 110) + 1) as u16]).collect();
+        let refs_513: Vec<&[u16]> = one_tok_windows.iter().map(|w| &w[..]).collect();
+        let rows_513 = mlm_model.encode_packed_into(&refs_513, &mut scratch);
+        assert_eq!(rows_513, BERT_SCRATCH_MAX_PACKED_ROWS);
+        assert_eq!(scratch.offsets.len(), BERT_SCRATCH_MAX_PACKED_ROWS + 1);
+        assert_eq!(scratch.row_bounds.len(), BERT_SCRATCH_MAX_PACKED_ROWS);
+        let (ref_h_512, ref_offs_512) = mlm_model.encode_packed_unbuffered_reference(&refs_513[..512]);
+        assert_eq!(ref_offs_512, scratch.offsets);
+        for (idx, (&r, &s)) in ref_h_512.iter().zip(scratch.hidden.iter()).enumerate() {
+            assert_eq!(r.to_bits(), s.to_bits(), "513-window clamped output mismatch at {idx}");
+        }
+        assert!(scratch.peak_allocated_bytes() <= BERT_SCRATCH_MAX_BYTES);
+
+        // Case 2: Mixed empty + non-empty > 512 windows (900 total windows, first 512 have 200 non-empty rows)
+        let empty_w: &[u16] = &[];
+        let w1: [u16; 1] = [19];
+        let w2: [u16; 2] = [31, 47];
+        let mut mixed_900: Vec<&[u16]> = Vec::with_capacity(900);
+        for _ in 0..200 {
+            mixed_900.push(empty_w);
+        }
+        for _ in 0..200 {
+            mixed_900.push(&w1[..]);
+        }
+        for _ in 0..300 {
+            mixed_900.push(empty_w);
+        }
+        for _ in 0..200 {
+            mixed_900.push(&w2[..]);
+        }
+        assert_eq!(mixed_900.len(), 900);
+        let rows_mixed = mlm_model.encode_packed_into(&mixed_900, &mut scratch);
+        assert_eq!(rows_mixed, 200);
+        let (ref_h_mix, ref_offs_mix) = mlm_model.encode_packed_unbuffered_reference(&mixed_900[..512]);
+        assert_eq!(ref_offs_mix, scratch.offsets);
+        for (idx, (&r, &s)) in ref_h_mix.iter().zip(scratch.hidden.iter()).enumerate() {
+            assert_eq!(r.to_bits(), s.to_bits(), "mixed >512 window output mismatch at {idx}");
+        }
+        assert!(scratch.peak_allocated_bytes() <= BERT_SCRATCH_MAX_BYTES);
+    }
+
+    // [A.2] Live microphone (`synthetic_pcm == None`) unified `>= 4,800` sample prewarm threshold!
+    {
+        let mut eng = VoiceEngine::new();
+        eng.set_worker_fault_injection_for_test(Some("mock_ok".to_string()));
+
+        // (a) Live mic delivers only 4,608 samples (< 4,800) by 340ms (>= 300ms wall clock!), then user stops/cancels
+        //     -> MUST trigger 0 prewarms and 0 worker spawns!
+        eng.set_live_mic_simulator_for_test(|stop_f, cancel_f, feed| {
+            feed(&vec![1200i16; 4608]);
+            while !stop_f.load(Ordering::Acquire) && !cancel_f.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let s_short_samples = eng.start_session(&paths, false, VoiceInputContext::Prose, None);
+        assert_eq!(s_short_samples["ok"], true);
+        std::thread::sleep(std::time::Duration::from_millis(345));
+        assert_eq!(
+            eng.prewarm_dispatch_count(),
+            0,
+            "A.2: live mic with 4,608 < 4,800 samples at 345ms MUST NOT dispatch prewarm early!"
+        );
+        let _ = eng.stop_session();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let _ = eng.drain_events();
+        assert_eq!(eng.prewarm_dispatch_count(), 0);
+        assert_eq!(eng.worker_spawn_count(), 0);
+
+        // (b) Live mic has 4,608 samples at 320ms (0 prewarms yet), then delivers 512 more samples (5,120 >= 4,800)
+        //     while user continues holding PTT -> prewarm thread waits in 10ms steps and dispatches once >= 4,800!
+        let allow_final_chunk = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let allow_clone = std::sync::Arc::clone(&allow_final_chunk);
+        eng.set_live_mic_simulator_for_test(move |stop_f, cancel_f, feed| {
+            feed(&vec![1200i16; 4608]);
+            while !stop_f.load(Ordering::Acquire) && !cancel_f.load(Ordering::Acquire) {
+                if allow_clone.swap(false, Ordering::AcqRel) {
+                    feed(&vec![1200i16; 512]);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let s_delayed = eng.start_session(&paths, false, VoiceInputContext::Prose, None);
+        assert_eq!(s_delayed["ok"], true);
+        std::thread::sleep(std::time::Duration::from_millis(325));
+        assert_eq!(eng.prewarm_dispatch_count(), 0);
+        allow_final_chunk.store(true, Ordering::Release);
+        let t_pw = std::time::Instant::now();
+        while eng.prewarm_dispatch_count() == 0 && t_pw.elapsed() < std::time::Duration::from_millis(250) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            eng.prewarm_dispatch_count(),
+            1,
+            "A.2: live mic reaching 5,120 >= 4,800 samples after 300ms MUST trigger delayed prewarm!"
+        );
+        let _ = eng.cancel_session();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        eng.shutdown_worker();
+    }
+
+    // [A.3] Generation-bound & owner-token-bound serial timeout preemption never kills successor worker!
+    {
+        let eng = VoiceEngine::new();
+        eng.set_worker_fault_injection_for_test(Some("mock_ok".to_string()));
+        eng.verify_generation_bound_serial_timeout_handoff_for_test(&paths)
+            .expect("A.3 generation-bound serial timeout handoff verification");
+    }
+
+    // [A.4] Pre-existing abnormal worker termination BEFORE user cancel MUST NOT be masked
+    //       by `UserCancelGraceTimeout` or `UserCancelSupersede`!
+    {
+        let eng = VoiceEngine::new();
+        eng.set_worker_fault_injection_for_test(Some("mock_ok".to_string()));
+
+        // Strike 1: Worker dies of fatal signal (SIGTERM; non-coredumping for instant test completion)
+        //           BEFORE `force_sigkill_and_reap(UserCancelGraceTimeout)` runs!
+        eng.simulate_crash_before_user_cancel_for_test(&paths, libc::SIGTERM, false)
+            .expect("simulate pre-cancel crash strike 1");
+        assert!(
+            !eng.is_circuit_breaker_open(&paths),
+            "1st pre-cancel crash records strike 1 without tripping 2-strike circuit breaker yet"
+        );
+
+        // Strike 2: Worker dies of external SIGKILL BEFORE `force_sigkill_and_reap(UserCancelSupersede)` runs
+        //           -> `try_wait()` detects pre-existing abnormal death and trips 2-strike circuit breaker!
+        eng.simulate_crash_before_user_cancel_for_test(&paths, libc::SIGKILL, true)
+            .expect("simulate pre-cancel crash strike 2");
+        assert!(
+            eng.is_circuit_breaker_open(&paths),
+            "A.4: Worker crashes occurring BEFORE UserCancelGraceTimeout/UserCancelSupersede MUST count toward circuit breaker!"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
