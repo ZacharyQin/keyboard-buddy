@@ -35,7 +35,7 @@ The core plugin ZIP stays at **`~1.8 MB`** (`1.72 MiB`, zero bundled `.so` libra
 | Tier | Assets | Size | Delivery |
 | :--- | :--- | :--- | :--- |
 | Core Plugin ZIP | Frontend + thin Python host + `keyboard-buddy-core` (`GLIBC_2.29`) | `~1.8 MB` | GitHub Releases &amp; in-app Ed25519 verified updater |
-| Runtime &amp; Swipe Bundles | `librime 1.19.0`, `TCN-CTC` encoder, EN lexicon | `77 KiB – 4.5 MiB` | `jsDelivr` / Cloudflare R2 / Releases / mirror prefix |
+| Runtime &amp; Swipe Bundles | `librime 1.19.0`, `TCN-CTC` encoder, EN lexicon | `77 KiB – 4.5 MiB` | `jsDelivr` / `gh-pages` / Releases / mirror prefix |
 | Primary Schemas &amp; Add-on Dicts | Rime Ice, Wanxiang &amp; Frost, plus Deck tech, local Steam library, web slang, Moegirl, Wiktionary | `9 KB – 38 MB` | Direct upstream sources (NJU `mirror.nju.edu.cn` &amp; `cnb.cool` in CN, GitHub, or local offline extraction) |
 | Chinese 3-Gram Model | Wanxiang LTS contextual language model (`rime-wanxiang-gram`) | `366 MiB` | Direct upstream `cnb.cool` / GitHub LTS Release with update check |
 | Offline Voice Pack | 5-stage offline speech &amp; homophone workflow (`voice-zh-offline-v2`) | `384 MiB` (`466 MiB` unpacked) | HuggingFace (`hf-mirror.com` / `huggingface.co`) + GitHub Release |

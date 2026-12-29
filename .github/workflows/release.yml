@@ -130,12 +130,21 @@ jobs:
           r2_bucket = os.environ.get("R2_BUCKET_NAME", "").strip()
           has_r2_s3 = bool(r2_ep and r2_bucket and os.environ.get("AWS_ACCESS_KEY_ID") and os.environ.get("AWS_SECRET_ACCESS_KEY"))
 
+          gh_repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
           for fn, urls, dests in targets:
               primary_dst = dests[0] / fn
               fetched = False
               if has_r2_s3:
                   res = subprocess.run(
                       ["aws", "s3", "cp", f"s3://{r2_bucket}/keyboard-buddy/assets/{fn}", str(primary_dst), "--endpoint-url", r2_ep],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                  )
+                  if res.returncode == 0 and primary_dst.is_file() and primary_dst.stat().st_size > 0:
+                      fetched = True
+              if not fetched and gh_repo and os.environ.get("GH_TOKEN"):
+                  res = subprocess.run(
+                      ["gh", "release", "download", "assets-v1", "--repo", gh_repo, "--pattern", fn, "--output", str(primary_dst), "--clobber"],
                       stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL,
                   )

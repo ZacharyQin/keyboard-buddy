@@ -35,7 +35,7 @@
 | 层级 | 组件 | 体积 | 获取渠道 |
 | :--- | :--- | :--- | :--- |
 | 插件主包 | 前端 + Python 薄宿主 + `keyboard-buddy-core` (`GLIBC_2.29`) | `~1.8 MB` | GitHub Release / 内置 Ed25519 多源验签更新 |
-| 运行时与滑行包 | `librime 1.19.0`、`TCN-CTC` 编码器、英文滑行词表 | `77 KiB – 4.5 MiB` | `jsDelivr` / Cloudflare R2 / Release / 镜像前缀 |
+| 运行时与滑行包 | `librime 1.19.0`、`TCN-CTC` 编码器、英文滑行词表 | `77 KiB – 4.5 MiB` | `jsDelivr` / `gh-pages` / Release / 镜像前缀 |
 | 主词库与增强词典 | 雾凇 / 万象 / 白霜，及掌机术语、本机 Steam 库、流行语、萌娘、维基词典 | `9 KB – 38 MB` | 直连上游实时源（国内走南大 `mirror.nju.edu.cn` 与 `cnb.cool`）或本机离线提取 |
 | 中文 3-Gram 模型 | 万象 LTS 上下文整句语言模型（`rime-wanxiang-gram`） | `366 MiB` | 直连上游 `cnb.cool` / GitHub LTS Release 与在线更新 |
 | 本地离线语音包 | 五阶段离线识别与同音消歧工作流（`voice-zh-offline-v2`） | `384 MiB`（落盘 `466 MiB`） | HuggingFace（国内优先 `hf-mirror.com`）+ GitHub Release |
