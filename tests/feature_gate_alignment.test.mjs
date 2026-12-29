@@ -248,7 +248,7 @@ test("Cross-Surface Gate Parity & Block-Level <LockedSection> Audit across QAM, 
   const destMatch = manager.match(/const destinations:[\s\S]*?=\s*\[([\s\S]*?)\];/);
   assert.ok(destMatch, "ManagerPage must declare destinations array");
   const navIds = Array.from(destMatch[1].matchAll(/id:\s*"([^"]+)"/g), (m) => m[1]);
-  assert.deepEqual(navIds, ["repos", "shuangpin", "swipe", "voice", "appearance", "licenses"]);
+  assert.deepEqual(navIds, ["repos", "swipe", "voice", "shuangpin", "appearance", "licenses"]);
   assert.match(shuangpinPage, /canConfigureShuangpin/);
   assert.match(shuangpinPage, /isShuangpinEffectivelyActive/);
   assert.match(shuangpinPage, /locked=\{stageCardLocked\}/);
