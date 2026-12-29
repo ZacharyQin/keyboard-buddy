@@ -852,12 +852,10 @@ export function SimulatedOskPreview({
     simLeft = Math.round(minX + nx * (maxX - minX));
     baseBodySimTop = Math.round(bodyMinY + ny * (bodyMaxY - bodyMinY));
   }
-  const appearanceStageHeightPx = !effFloating
-    ? Math.max(effectiveStageH, SIM_STAGE_TOP_HUD_PX + 8 + simActualPanelH)
-    : baseBodySimTop - (hasActiveIme ? simImeTotalH : 0) < minSimPanelTop ||
-        minSimPanelTop + simActualPanelH + 6 > effectiveStageH
-      ? Math.max(effectiveStageH, minSimPanelTop + simActualPanelH + 18)
-      : effectiveStageH;
+  const neededWithImeH = effFloating
+    ? minSimPanelTop + simActualPanelH + 6
+    : SIM_STAGE_TOP_HUD_PX + 4 + simActualPanelH;
+  const appearanceStageHeightPx = Math.max(effectiveStageH, neededWithImeH);
 
   const simTop = voiceStudio
     ? voiceStageHeightPx - voiceBottomPad - simActualPanelH

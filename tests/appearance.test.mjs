@@ -248,59 +248,76 @@ test("Appearance Studio HUD exposes live scale ratio badge, interactive TextFiel
   assert.match(simSrc, /className=\{`kb-sim-hud-realbtn/);
 });
 
-test("Appearance Studio floating dragbar preserves full vertical travel across 30..54px key heights and decouples unitScale from keyHeightPx", () => {
-  const calc = (keyHeightPx, stageW = 782, stageH = 252, floating = true) => {
+test("Appearance Studio floating dragbar keeps stage height fixed at 252px until keyboard overflows and decouples unitScale from keyHeightPx", () => {
+  const calc = (keyHeightPx, stageW = 782, stageH = 252, floating = true, keyGapPx = 3) => {
     const imeRowBaseH = Math.max(25, Math.min(33, Math.round(keyHeightPx * 0.66)));
-    const row0BaseH = Math.round(keyHeightPx * 0.96);
-    const keysBodyBaseH = 10 + (row0BaseH + 3) + 4 * (keyHeightPx + 3);
-    const totalWithImeBaseH = keysBodyBaseH + (imeRowBaseH + 3 + 5);
+    const compactLayout = floating;
+    const pureStock = !floating;
+    const panelPadBase = pureStock ? 2.5 : 5;
+    const row0BaseH = compactLayout ? Math.round(keyHeightPx * 0.96) : keyHeightPx;
+    const keysBodyBaseH = panelPadBase * 2 + (row0BaseH + keyGapPx) + 4 * (keyHeightPx + keyGapPx);
+    const totalWithImeBaseH = keysBodyBaseH + (imeRowBaseH + keyGapPx + (floating ? 5 : 3));
     return computeSimStageVerticalMetrics({
       stageW,
       stageH, // Base floor height on Steam Deck 854x534 logical viewport
       floating,
       isVoiceStage: false,
       dragBarEnabled: true,
-      compactLayout: true,
-      pureStock: false,
+      compactLayout,
+      pureStock,
       keyHeightPx,
-      keyGapPx: 3,
+      keyGapPx,
       totalWithImeBaseH,
     });
   };
 
   const m30 = calc(30);
+  const m36 = calc(36);
+  const m38At783 = calc(38, 783, 252, true, 4);
   const m42 = calc(42);
   const m54 = calc(54);
-  const mDocked42 = calc(42, 782, 252, false);
+  const mDocked44 = calc(44, 782, 252, false, 3);
+  const mDocked44At783 = calc(44, 783, 252, false, 3);
   const mExpandedSidebar30 = calc(30, 612, 252, true);
 
   // 1. unitScale is permanently locked to stageW / STEAM_SCREEN_W (782 / 854 = 0.9157), invariant across keyHeightPx and floating
   assert.equal(m30.unitScale, Number((782 / STEAM_SCREEN_W).toFixed(4)));
   assert.equal(m30.unitScale, 0.9157);
+  assert.equal(m30.unitScale, m36.unitScale);
   assert.equal(m30.unitScale, m42.unitScale);
   assert.equal(m42.unitScale, m54.unitScale);
-  assert.equal(mDocked42.unitScale, m42.unitScale);
-  assert.ok(m30.simKeysBodyH < m42.simKeysBodyH && m42.simKeysBodyH < m54.simKeysBodyH);
+  assert.equal(mDocked44.unitScale, m42.unitScale);
+  assert.ok(m30.simKeysBodyH < m36.simKeysBodyH && m36.simKeysBodyH < m42.simKeysBodyH && m42.simKeysBodyH < m54.simKeysBodyH);
 
-  // 2. effectiveStageH stays compact at 252px when content fits (expanded sidebar 612px @ 30px keys)
-  //    and adaptively expands (m54.effectiveStageH > m42.effectiveStageH > 252) when taller keyboards need more vertical space
+  // 2. Zero proportional stage-height coupling when keyboard fits inside baseFloorH (252px):
+  //    30px..38px floating keys and 44px docked keys (keyGapPx=3) all keep effectiveStageH === 252
   assert.equal(mExpandedSidebar30.effectiveStageH, 252);
+  assert.equal(m30.effectiveStageH, 252);
+  assert.equal(m36.effectiveStageH, 252);
+  assert.equal(m38At783.effectiveStageH, 252);
+  assert.equal(mDocked44.effectiveStageH, 252);
+  assert.equal(mDocked44At783.effectiveStageH, 252);
+
+  // 3. Stage expands ONLY when the keyboard physical height overflows 252px (m54 > m42 > 252)
   assert.ok(
-    m54.effectiveStageH > m42.effectiveStageH && m42.effectiveStageH > 252,
+    m42.effectiveStageH > 252 && m54.effectiveStageH > m42.effectiveStageH,
     `expected m54 (${m54.effectiveStageH}) > m42 (${m42.effectiveStageH}) > 252`,
   );
 
-  // 3. Vertical drag range (bodyMaxY - bodyMinY) stays positive across all key heights (travel30 > travel42 > travel54 >= 28)
+  // 4. When neededStageH < 252 (30px, 36px), vertical drag travel equals natural free vertical room inside 252px;
+  //    when neededStageH >= 252 (42px, 54px), bodyMaxY >= bodyMinY with zero top/bottom clipping
   const travel30 = m30.bodyMaxY - m30.bodyMinY;
-  const travel42 = m42.bodyMaxY - m42.bodyMinY;
-  const travel54 = m54.bodyMaxY - m54.bodyMinY;
-  assert.ok(travel54 >= 36 && travel54 >= 28, `even max 54px key height must allow vertical drag (>=36px), got ${travel54}`);
-  assert.ok(travel42 >= 50, `default 42px key height must allow >=50px vertical drag, got ${travel42}`);
-  assert.ok(travel30 >= 65, `compact 30px key height must allow >=65px vertical drag, got ${travel30}`);
-  assert.ok(travel30 > travel42 && travel42 > travel54);
+  const travel36 = m36.bodyMaxY - m36.bodyMinY;
+  assert.ok(travel30 >= 35, `compact 30px key height inside 252px stage must retain >=35px natural vertical travel, got ${travel30}`);
+  assert.ok(travel30 > travel36 && travel36 > 0, `expected travel30 (${travel30}) > travel36 (${travel36}) > 0`);
+  assert.equal(travel30, 252 - (m30.minSimPanelTop + m30.simKeysBodyH + 6));
+  assert.equal(travel36, 252 - (m36.minSimPanelTop + m36.simKeysBodyH + 6));
 
-  // 4. Topmost drag position keeps .kb-sim-dragbar (top: -13px) clear of the 28px top HUD
-  assert.ok(m42.bodyMinY - 13 >= SIM_STAGE_TOP_HUD_PX, `dragbar top (${m42.bodyMinY - 13}) must stay below HUD (${SIM_STAGE_TOP_HUD_PX})`);
+  for (const m of [m42, m54]) {
+    assert.ok(m.bodyMaxY >= m.bodyMinY);
+    assert.ok(m.bodyMinY - 13 >= SIM_STAGE_TOP_HUD_PX, `dragbar top (${m.bodyMinY - 13}) must stay below HUD (${SIM_STAGE_TOP_HUD_PX})`);
+    assert.equal(m.bodyMaxY + m.simKeysBodyH + 6, m.effectiveStageH);
+  }
 });
 
 test("Real OSK floating stylesheet avoids -valve-app-region: pass-through X11 ShapeInput DPI hole and keeps dragbar reachable", () => {
@@ -509,7 +526,7 @@ test("Appearance Studio preview stage locks unitScale to stageW / STEAM_SCREEN_W
   assert.equal(STEAM_SCREEN_W, 854);
   assert.equal(STEAM_USABLE_WORKSPACE_H, 494);
 
-  for (const [stageW, stageH] of [[612, 252], [780, 252], [782, 252], [783, 253], [960, 252]]) {
+  for (const [stageW, stageH] of [[612, 252], [780, 252], [782, 252], [783, 252], [783, 253], [960, 252]]) {
     const expectedScale = Number((stageW / STEAM_SCREEN_W).toFixed(4));
     if (stageW === 782) assert.equal(expectedScale, 0.9157);
     if (stageW === 783) assert.equal(expectedScale, 0.9169);
@@ -519,9 +536,11 @@ test("Appearance Studio preview stage locks unitScale to stageW / STEAM_SCREEN_W
         for (const keyHeightPx of [30, 40, 44, 54]) {
           const effWidthPct = floating ? widthPct : 100;
           const compactLayout = floating && widthPct <= 62;
+          const pureStock = !floating;
+          const panelPadBase = pureStock ? 2.5 : 5;
           const keyGapPx = floating ? 4 : 3;
           const row0BaseH = compactLayout ? Math.round(keyHeightPx * 0.96) : keyHeightPx;
-          const keysBodyBaseH = 10 + (row0BaseH + keyGapPx) + 4 * (keyHeightPx + keyGapPx);
+          const keysBodyBaseH = panelPadBase * 2 + (row0BaseH + keyGapPx) + 4 * (keyHeightPx + keyGapPx);
 
           const m = computeSimStageVerticalMetrics({
             stageW,
@@ -530,14 +549,25 @@ test("Appearance Studio preview stage locks unitScale to stageW / STEAM_SCREEN_W
             isVoiceStage: false,
             dragBarEnabled: true,
             compactLayout,
-            pureStock: false,
+            pureStock,
             keyHeightPx,
             keyGapPx,
             totalWithImeBaseH: keysBodyBaseH + 36,
           });
 
+          const baseFloorH = Math.max(252, stageH);
+          const expectedNeededH = floating
+            ? m.minSimPanelTop + m.simKeysBodyH + 6
+            : SIM_STAGE_TOP_HUD_PX + 4 + m.simKeysBodyH;
           assert.equal(m.unitScale, expectedScale, "unitScale must permanently equal stageW / STEAM_SCREEN_W");
-          assert.ok(m.effectiveStageH >= Math.max(252, stageH));
+          assert.equal(
+            m.effectiveStageH,
+            Math.max(baseFloorH, expectedNeededH),
+            "effectiveStageH must stay fixed at baseFloorH unless keyboard physically overflows",
+          );
+          if (stageW <= 783 && stageH === 252 && ((floating && keyHeightPx === 30) || (!floating && keyHeightPx <= 44))) {
+            assert.equal(m.effectiveStageH, 252);
+          }
           assert.equal(m.simScreenW, stageW, "stage workspace must span 100% of stageW without sidebars");
           assert.equal(m.simScreenLeft, 0, "stage workspace must have zero horizontal letterbox inset");
           assert.equal(m.simScreenTop, SIM_STAGE_TOP_HUD_PX);
@@ -567,6 +597,11 @@ test("Appearance Studio preview stage locks unitScale to stageW / STEAM_SCREEN_W
   const simOskCss = fs.readFileSync(path.join(rootDir, "src/styles/sim-osk.ts"), "utf8");
   const layoutCss = fs.readFileSync(path.join(rootDir, "src/styles/layout.ts"), "utf8");
   const simPreviewSrc = fs.readFileSync(path.join(rootDir, "src/appearance/SimulatedOskPreview.tsx"), "utf8");
+  const themesSrc = fs.readFileSync(path.join(rootDir, "src/appearance/themes.ts"), "utf8");
+
+  assert.doesNotMatch(themesSrc, /floatDragHeadroom/, "stage height must not add artificial floatDragHeadroom when keyboard fits inside 252px");
+  assert.match(simPreviewSrc, /const\s+neededWithImeH\s*=\s*effFloating/);
+  assert.match(simPreviewSrc, /const\s+appearanceStageHeightPx\s*=\s*Math\.max\(effectiveStageH,\s*neededWithImeH\)/);
 
   assert.match(simOskCss, /\.kb-fullpage\s+\.kb-sim-stage\s*\{[\s\S]*?height:\s*clamp\(252px,\s*calc\(100vh\s*-\s*282px\),\s*440px\);/);
   assert.doesNotMatch(layoutCss, /\.kb-sim-stage:not\(\.is-voice-stage\)/);

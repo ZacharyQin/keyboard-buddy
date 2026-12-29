@@ -336,9 +336,9 @@ export const SIM_FLOAT_VIRTUAL_SCREEN_H = 360;
  * - In Appearance Studio (`!isVoiceStage`), `unitScale` is permanently locked to `stageW / STEAM_SCREEN_W`
  *   (clamped to `[0.25, 1.25]`), invariant across `keyHeightPx`, `widthPct`, and `floating`, so every keyboard
  *   renders at near-1:1 (~92% with collapsed sidebar) physical size and exact 1:1 isotropic aspect ratio.
- * - When internal keyboard height needs more vertical space than `baseFloorH`, `effectiveStageH` adaptively
- *   expands `.kb-sim-stage` rather than shrinking `unitScale`, preserving vertical drag headroom (`>= 36px`)
- *   and keeping `.kb-sim-dragbar` (`top: -13px`) clear of the `28px` `.kb-sim-hud`.
+ * - `effectiveStageH` stays strictly fixed at `baseFloorH` (`252px`) with zero proportional height coupling
+ *   whenever the keyboard physically fits inside the stage, and expands to `neededStageH` ONLY when the
+ *   keyboard height overflows `baseFloorH`, keeping `.kb-sim-dragbar` (`top: -13px`) clear of `.kb-sim-hud`.
  */
 export function computeSimStageVerticalMetrics(params: {
   stageW: number;
@@ -398,17 +398,9 @@ export function computeSimStageVerticalMetrics(params: {
   const minSimPanelTop = SIM_STAGE_TOP_HUD_PX + dragTopClearance;
   const bottomPad = floating ? 6 : 0;
 
-  let neededStageH: number;
-  if (floating) {
-    const floatDragHeadroom = Math.max(
-      36,
-      Math.round(68 - Math.max(0, keyHeightPx - 30) * 1.1),
-    );
-    neededStageH = minSimPanelTop + simKeysBodyH + bottomPad + floatDragHeadroom;
-  } else {
-    const dockedTopBreathing = 8;
-    neededStageH = SIM_STAGE_TOP_HUD_PX + dockedTopBreathing + simKeysBodyH;
-  }
+  const neededStageH = floating
+    ? minSimPanelTop + simKeysBodyH + bottomPad
+    : SIM_STAGE_TOP_HUD_PX + 4 + simKeysBodyH;
   const effectiveStageH = isVoiceStage ? stageH : Math.max(baseFloorH, neededStageH);
 
   const simScreenW = stageW;
