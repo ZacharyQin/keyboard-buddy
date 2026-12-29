@@ -80,8 +80,8 @@ function makeBaseState(overrides = {}) {
         versionRef: "main",
       },
       {
-        id: "sogou-popular-current",
-        name: "Sogou Daily Trending",
+        id: "zhwiki-web-slang",
+        name: "Chinese Web Slang",
         repository: "amzxyz/RIME-LMDG",
         url: "https://github.com/amzxyz/RIME-LMDG",
         kind: "dict-addon",
@@ -523,7 +523,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   assert.match(reposUninstalledHtml, new RegExp(zhCn.gramUnmanagedDetectedBadge));
   assert.match(reposUninstalledHtml, new RegExp(zhCn.storageCleanResidueBtn));
   assert.ok(
-    reposUninstalledHtml.indexOf(zhCn.gramModelTitle) < reposUninstalledHtml.indexOf("Sogou Daily Trending"),
+    reposUninstalledHtml.indexOf(zhCn.gramModelTitle) < reposUninstalledHtml.indexOf("Chinese Web Slang"),
     "Wanxiang LTS grammar model card must appear at the top of Optional Enhancements above dict-addon items",
   );
 
@@ -656,9 +656,9 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   const reposBothAddonsInstalledHtml = ReactDOMServer.renderToStaticMarkup(
     React.createElement(ssrModule.exports.RepositoriesPage, {
       state: makeBaseState({
-        enabledAddons: ["sogou-popular-current"],
+        enabledAddons: ["zhwiki-web-slang"],
         repositories: makeBaseState().repositories.map((r) =>
-          r.id === "sogou-popular-current"
+          r.id === "zhwiki-web-slang"
             ? { ...r, installed: true, active: true, diskBytes: 2097152 }
             : r,
         ),
@@ -691,7 +691,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   );
   assert.match(
     enhSectionHtml,
-    /Sogou Daily Trending[\s\S]*?class="kb-preset-badge"[\s\S]*?2\.00 MB[\s\S]*?CC-BY-4\.0[\s\S]*?class="kb-list-desc" style="margin-top:3px"/,
+    /Chinese Web Slang[\s\S]*?class="kb-preset-badge"[\s\S]*?2\.00 MB[\s\S]*?CC-BY-4\.0[\s\S]*?class="kb-list-desc" style="margin-top:3px"/,
     "Installed dict-addon must preserve recommended, size, and license badges plus marginTop:3 kb-list-desc parity",
   );
 
@@ -700,9 +700,9 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
     React.createElement(ssrModule.exports.RepositoriesPage, {
       state: makeBaseState({
         enabled: false,
-        enabledAddons: ["sogou-popular-current"],
+        enabledAddons: ["zhwiki-web-slang"],
         repositories: makeBaseState().repositories.map((r) =>
-          r.id === "sogou-popular-current"
+          r.id === "zhwiki-web-slang"
             ? { ...r, installed: true, active: true, diskBytes: 2097152 }
             : r,
         ),
@@ -1209,9 +1209,9 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   // RepositoriesPage addon Update button instant feedback: phase="up_to_date" -> "Up to date"/"已是最新" (kb-btn-active), phase="done" -> "Updated"/"已更新" (kb-btn-active)
   const savedActiveStateForStorage = activeState;
   activeState = makeBaseState({
-    enabledAddons: ["sogou-popular-current"],
+    enabledAddons: ["zhwiki-web-slang"],
     repositories: makeBaseState().repositories.map((r) =>
-      r.id === "sogou-popular-current"
+      r.id === "zhwiki-web-slang"
         ? { ...r, installed: true, active: true, diskBytes: 2097152 }
         : r,
     ),
@@ -1245,8 +1245,8 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   addonUpdateBtnsInitial[1].props.onClick();
   await new Promise((r) => setTimeout(r, 15));
   assert.ok(
-    rpcCalls.some((c) => c.method === "update_repo" && c.args[0] === "sogou-popular-current"),
-    "Clicking addon Update button must invoke update_repo(sogou-popular-current)",
+    rpcCalls.some((c) => c.method === "update_repo" && c.args[0] === "zhwiki-web-slang"),
+    "Clicking addon Update button must invoke update_repo(zhwiki-web-slang)",
   );
   const upToDateBtnEn = findAddonUpdateBtn(en.updaterUpToDate)[0];
   assert.ok(upToDateBtnEn, "Addon Update button must immediately render Up to date when task.phase === up_to_date");

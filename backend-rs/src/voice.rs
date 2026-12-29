@@ -549,10 +549,9 @@ fn build_online_hotword_prompt(paths: &KBPaths, st: &serde_json::Map<String, Val
     let rank = |id: &str| -> u8 {
         match id {
             "steam-local-library" => 0,
-            "sogou-popular-current" => 1,
-            "zhwiki-web-slang" => 2,
-            "deck-tech-gaming" => 3,
-            _ => 4,
+            "zhwiki-web-slang" => 1,
+            "deck-tech-gaming" => 2,
+            _ => 3,
         }
     };
     enabled.sort_by_key(|a| rank(a));
@@ -560,7 +559,7 @@ fn build_online_hotword_prompt(paths: &KBPaths, st: &serde_json::Map<String, Val
     for aid in &enabled {
         if !matches!(
             aid.as_str(),
-            "steam-local-library" | "sogou-popular-current" | "zhwiki-web-slang" | "deck-tech-gaming"
+            "steam-local-library" | "zhwiki-web-slang" | "deck-tech-gaming"
         ) {
             continue;
         }

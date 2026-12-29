@@ -171,7 +171,7 @@ def _has_cjk(text: str) -> bool:
 
 def _split_builder_and_data_license(license_id: str) -> tuple[str, str]:
     """Split recommended-repos catalog composite license strings such as
-    `Unlicense (builder) / CC-BY-SA-4.0 (Wikimedia data)` or `MIT (converter) / Upstream Sogou SCEL`
+    `Unlicense (builder) / CC-BY-SA-4.0 (Wikimedia data)` or `MIT (mw2fcitx tool) / CC-BY-NC-SA-3.0 (Moegirlpedia data)`
     into `(builder_license, data_license)`. Returns `("", license_id)` when undivided.
     """
     raw = str(license_id or "").strip()

@@ -476,10 +476,9 @@ impl VoiceLexiconOverlay {
             match id {
                 "steam-local-library" => 0,
                 "deck-tech-gaming" => 1,
-                "sogou-popular-current" => 2,
-                "zhwiki-web-slang" => 3,
-                "mw2fcitx-moegirl" => 4,
-                _ => 5,
+                "zhwiki-web-slang" => 2,
+                "mw2fcitx-moegirl" => 3,
+                _ => 4,
             }
         };
         raw_enabled.sort_by_key(|a| addon_rank(a));
@@ -493,7 +492,7 @@ impl VoiceLexiconOverlay {
             let adir = data_dir.join("repos").join(aid);
             let is_curated = matches!(
                 aid.as_str(),
-                "steam-local-library" | "deck-tech-gaming" | "sogou-popular-current" | "zhwiki-web-slang"
+                "steam-local-library" | "deck-tech-gaming" | "zhwiki-web-slang"
             );
             if let Ok(rd) = std::fs::read_dir(&adir) {
                 let mut dfs: Vec<PathBuf> = rd

@@ -476,12 +476,12 @@ class TestM3(unittest.TestCase):
                 "女武神\tnü wu shen\t188\n",
                 encoding="utf-8",
             )
-            clean_dict = tdir / "sogou_popular_current.dict.yaml"
-            ver, kept = normalize_addon_dict_yaml(raw_dict, clean_dict, "sogou_popular_current")
+            clean_dict = tdir / "zhwiki_web_slang.dict.yaml"
+            ver, kept = normalize_addon_dict_yaml(raw_dict, clean_dict, "zhwiki_web_slang")
             self.assertEqual(ver, "2026.12.26")
             self.assertEqual(kept, 4)
             clean_txt = clean_dict.read_text(encoding="utf-8")
-            self.assertIn("name: sogou_popular_current\n", clean_txt)
+            self.assertIn("name: zhwiki_web_slang\n", clean_txt)
             self.assertIn("use_preset_vocabulary: false\n", clean_txt)
             self.assertNotIn("--eh", clean_txt)
             self.assertNotIn("-ability", clean_txt)

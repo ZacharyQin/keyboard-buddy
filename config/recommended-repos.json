@@ -45,19 +45,6 @@
       "defaultBranch": "master"
     },
     {
-      "id": "sogou-popular-current",
-      "name": "日常流行热词（搜狗热词每日同步）",
-      "repository": "ASC8384/SogouPopularDict",
-      "url": "https://github.com/ASC8384/SogouPopularDict",
-      "kind": "dict-addon",
-      "recommended": true,
-      "license": "MIT (converter) / Upstream Sogou SCEL",
-      "description": "转换脚本 MIT 开源，词条源自搜狗拼音细胞词库网络流行新词，同步增强拼音打字、划词与语音纠错。",
-      "estimatedSize": 118000,
-      "directAssetUrl": "https://raw.githubusercontent.com/ASC8384/SogouPopularDict/main/data/luna_pinyin.sogoupopular.current.dict.yaml",
-      "targetDictName": "sogou_popular_current"
-    },
-    {
       "id": "deck-tech-gaming",
       "name": "Steam Deck 掌机与游戏硬核术语包",
       "repository": "ZacharyQin/keyboard-buddy",

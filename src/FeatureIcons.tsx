@@ -248,14 +248,6 @@ export function RimeSchemaIcon({ repoId, active }: { repoId: string; active: boo
 }
 
 export function MoegirlAddonIcon({ active, repoId }: { active: boolean; repoId?: string }) {
-  if (repoId === "sogou-popular-current") {
-    return (
-      <svg className={`kb-ficon ${active ? "is-on" : "is-off"}`} width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-        <path d="M9.6 2.2C9.8 4.4 8.3 5.6 7.5 6.8C6.6 8.1 7.1 9.6 8.4 10.1C7.9 9.1 8.4 7.9 9.5 7.2C11.5 8.6 12.6 10.8 11.8 13.1C11.1 14.9 9.3 15.8 7.4 15.6C5.1 15.3 3.5 13.4 3.7 11.1C3.9 8.7 5.7 6.7 7.4 4.8C8.3 3.8 9.1 3.1 9.6 2.2Z" fill="currentColor" fillOpacity={active ? "0.2" : "0.06"} stroke="currentColor" strokeOpacity={active ? "0.95" : "0.66"} strokeWidth="1.25" strokeLinejoin="round" />
-        <path className={active ? "kb-ico-sparkle" : undefined} d="M14.2 2.2L14.7 3.5L16 4L14.7 4.5L14.2 5.8L13.7 4.5L12.4 4L13.7 3.5L14.2 2.2Z" fill="currentColor" fillOpacity={active ? "1" : "0.48"} />
-      </svg>
-    );
-  }
   if (repoId === "deck-tech-gaming") {
     return (
       <svg className={`kb-ficon ${active ? "is-on" : "is-off"}`} width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">

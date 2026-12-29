@@ -945,7 +945,7 @@ class TestLicenseCompliance(unittest.TestCase):
                     self.assertIn(req_opt, opt_by_id, f"Missing optionalAsset {req_opt}")
                     self.assertTrue(opt_by_id[req_opt]["license"].strip())
                     self.assertTrue(opt_by_id[req_opt]["source"].strip())
-                self.assertEqual(len(catalog["repositories"]), 9)
+                self.assertEqual(len(catalog["repositories"]), 8)
 
                 rime_ice_entry = next(r for r in catalog["repositories"] if r["id"] == "rime-ice")
                 self.assertTrue(rime_ice_entry["installed"])

@@ -21,7 +21,7 @@
 
 <h2 id="features">Features</h2>
 
-- **Rime Engine &amp; 6 Deck Lexicons**: Unprivileged user-space Rime with one-click Rime Ice, Wanxiang, or Frost deployment, an optional Wanxiang 3-Gram sentence model, and 6 enhancement packs (trending terms, Deck gaming tech, local Steam library title extractor, web slang, Moegirl, and Wiktionary).
+- **Rime Engine &amp; 5 Deck Lexicons**: Unprivileged user-space Rime with one-click Rime Ice, Wanxiang, or Frost deployment, an optional Wanxiang 3-Gram sentence model, and 5 open-source enhancement packs (Deck gaming tech, local Steam library title extractor, web slang, Moegirl, and Wiktionary).
 - **4-Scheme Shuangpin &amp; Drill Stage**: Instant `~35 ms` hot-switching across Xiaohe (Flypy), Ziranma, Microsoft, and Sogou using your active dictionary, with adaptive keycap mnemonics and a 26-key interactive drill &amp; swipe stage.
 - **Dual-Trackpad &amp; Touch Swipe**: Touchscreen gliding plus dual-trackpad hover-to-aim and press or `L2/R2` soft-pull bimanual swiping, with an optional neural CTC encoder and mixed Chinese / English swiping.
 - **Offline &amp; Online Voice Input**: Opt-in local offline Mandarin voice pack (`0 MB` idle RAM, up to 60s continuous speech, under-key acoustic waveform) alongside OpenAI-compatible and ElevenLabs online ASR.
@@ -36,7 +36,7 @@ The core plugin ZIP stays at **`~1.8 MB`** (`1.72 MiB`, zero bundled `.so` libra
 | :--- | :--- | :--- | :--- |
 | Core Plugin ZIP | Frontend + thin Python host + `keyboard-buddy-core` (`GLIBC_2.29`) | `~1.8 MB` | GitHub Releases &amp; in-app Ed25519 verified updater |
 | Runtime &amp; Swipe Bundles | `librime 1.19.0`, `TCN-CTC` encoder, EN lexicon | `77 KiB – 4.5 MiB` | `jsDelivr` / Cloudflare R2 / Releases / mirror prefix |
-| Primary Schemas &amp; Add-on Dicts | Rime Ice, Wanxiang &amp; Frost, plus trending, Deck tech, local Steam library, web slang, Moegirl, Wiktionary | `9 KB – 38 MB` | Direct upstream sources (NJU `mirror.nju.edu.cn` &amp; `cnb.cool` in CN, GitHub, or local offline extraction) |
+| Primary Schemas &amp; Add-on Dicts | Rime Ice, Wanxiang &amp; Frost, plus Deck tech, local Steam library, web slang, Moegirl, Wiktionary | `9 KB – 38 MB` | Direct upstream sources (NJU `mirror.nju.edu.cn` &amp; `cnb.cool` in CN, GitHub, or local offline extraction) |
 | Chinese 3-Gram Model | Wanxiang LTS contextual language model (`rime-wanxiang-gram`) | `366 MiB` | Direct upstream `cnb.cool` / GitHub LTS Release with update check |
 | Offline Voice Pack | 5-stage offline speech &amp; homophone workflow (`voice-zh-offline-v2`) | `384 MiB` (`466 MiB` unpacked) | HuggingFace (`hf-mirror.com` / `huggingface.co`) + GitHub Release |
 
