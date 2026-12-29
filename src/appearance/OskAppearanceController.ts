@@ -31,6 +31,7 @@ import {
   ALL_SIX_LOCATIONS,
   asRec,
   isEditableDomElement,
+  KB_IME_EXPANDED_CHANGE_EVENT,
   KB_ROOT_VAR_NAMES,
   nowMs,
   PAD_BTN_BUMPER_LEFT,
@@ -45,6 +46,7 @@ import {
   PAD_BTN_TRIGGER_RIGHT,
   removeStylePropIfPresent,
   REPEATABLE_PAD_KEYS,
+  setOskImeExpanded,
   setStylePropIfChanged,
   type ShuangpinStampOptions,
   shouldUseCompactModifierIcons,
@@ -59,6 +61,8 @@ import { mountCompactSymbolPanel, type CompactSymbolPanelInstance } from "./comp
 import { collapseOskImeExpanded, measureOskImeExtraHeight, mountOskImeChrome } from "./ime-chrome.ts";
 
 export const KEY_KB_LUT_SELECT_BASE = 0x0100f800;
+export const KEY_KB_IME_EXPAND_OFF = 0x0100f900;
+export const KEY_KB_IME_EXPAND_ON = 0x0100f901;
 import { buildOskStyleSheetText } from "./osk-stylesheet.ts";
 import { computeQamFloatingOverlayPlan, type ApertureBox } from "./qam-aperture.ts";
 import {
@@ -188,6 +192,7 @@ export class OskAppearanceController {
   private panelResizers = new Map<HTMLElement, ResizeObserver>();
   private dragCleanups = new Map<HTMLElement, () => void>();
   private imeCleanups = new Map<HTMLElement, () => void>();
+  private imeExpandBridgeCleanups = new Map<HTMLElement, () => void>();
   private symPanels = new Map<HTMLElement, CompactSymbolPanelInstance>();
   private focusGuardCleanups = new Map<HTMLElement, () => void>();
   private focusGuardTrackpadInputs = new WeakMap<HTMLElement, object>();
@@ -1418,6 +1423,9 @@ export class OskAppearanceController {
     installInputHooks = true,
   ): void {
     if (!stampDom) {
+      collapseOskImeExpanded(panel);
+      this.imeExpandBridgeCleanups.get(panel)?.();
+      this.imeExpandBridgeCleanups.delete(panel);
       this.panelObservers.get(panel)?.disconnect();
       this.panelObservers.delete(panel);
       unstampKeyboardStructure(panel);
@@ -1606,14 +1614,19 @@ export class OskAppearanceController {
             } else if (strKey.startsWith("IME_LUT_Select_")) {
               const slot = Number.parseInt(strKey.slice(15), 10);
               if (Number.isInteger(slot) && slot >= 0 && slot <= 255) {
-                if (livePanel?.getAttribute?.("data-kb-ime-expanded") === "1") {
-                  collapseOskImeExpanded(livePanel);
-                }
                 const imeCtx = kbNode.context ?? kbNode.m_imeContext;
                 if (slot >= 5 && typeof imeCtx?.process_key_event === "function") {
                   imeCtx.process_key_event(KEY_KB_LUT_SELECT_BASE + slot, 0, 0);
+                  if (livePanel?.getAttribute?.("data-kb-ime-expanded") === "1") {
+                    setOskImeExpanded(livePanel, false, { notify: false });
+                  }
                   return;
                 }
+                const ret = origTypeKeyInternal.apply(kbNode, args);
+                if (livePanel?.getAttribute?.("data-kb-ime-expanded") === "1") {
+                  setOskImeExpanded(livePanel, false, { notify: false });
+                }
+                return ret;
               }
             }
           }
@@ -3100,6 +3113,25 @@ export class OskAppearanceController {
     removeStylePropIfPresent(panel, "transform");
   }
 
+  private ensureImeExpandedBridge(kbRoot: HTMLElement, panel: HTMLElement): void {
+    if (this.imeExpandBridgeCleanups.has(panel)) return;
+    const onExpandedChange = (ev: Event) => {
+      const expanded = Boolean((ev as CustomEvent<{ expanded?: boolean }>)?.detail?.expanded);
+      if (expanded && (this.disposed || this.safetyFuse.isTripped() || !this.cfg.enabled)) {
+        return;
+      }
+      const liveKbNode = this.findKeyboardStateNode(kbRoot);
+      const imeCtx = liveKbNode?.context ?? liveKbNode?.m_imeContext;
+      if (typeof imeCtx?.process_key_event === "function") {
+        imeCtx.process_key_event(expanded ? KEY_KB_IME_EXPAND_ON : KEY_KB_IME_EXPAND_OFF, 0, 0);
+      }
+    };
+    panel.addEventListener(KB_IME_EXPANDED_CHANGE_EVENT, onExpandedChange as EventListener);
+    this.imeExpandBridgeCleanups.set(panel, () => {
+      panel.removeEventListener(KB_IME_EXPANDED_CHANGE_EVENT, onExpandedChange as EventListener);
+    });
+  }
+
   private cleanupKeyboardDom(inst: Record<string, any> | undefined, doc: Document, kbRoot: HTMLElement): void {
     kbRoot.removeAttribute("data-kb-styled");
     kbRoot.removeAttribute("data-kb-floating");
@@ -3119,9 +3151,12 @@ export class OskAppearanceController {
     }
     const panel = kbRoot.querySelector<HTMLElement>('[data-kb-osk-panel="1"]') || this.findPanel(kbRoot);
     if (panel) {
+      collapseOskImeExpanded(panel);
       this.reconcilePassiveTouchFocus(inst, doc, kbRoot, panel, false);
       this.symPanels.get(panel)?.dispose();
       this.symPanels.delete(panel);
+      this.imeExpandBridgeCleanups.get(panel)?.();
+      this.imeExpandBridgeCleanups.delete(panel);
       this.imeCleanups.get(panel)?.();
       this.imeCleanups.delete(panel);
       this.dragCleanups.get(panel)?.();
@@ -3277,6 +3312,7 @@ export class OskAppearanceController {
         if (!isSteamVkmShowing(winVkm)) {
           toggleAttr(kbRoot, "data-kb-dragging", false);
           toggleAttr(kbRoot, "data-kb-resize-mode", false);
+          collapseOskImeExpanded(panel);
         }
 
         toggleAttr(kbRoot, "data-kb-styled", true);
@@ -3412,11 +3448,15 @@ export class OskAppearanceController {
           rgbaString(theme.accentRgb, this.cfg.pointerOpacity),
         );
 
+        this.ensureImeExpandedBridge(kbRoot, panel);
         mountOskImeChrome(doc, panel, this.imeCleanups);
         this.reconcileKeyboardStructureAndHooks(kbRoot, panel, instance, doc);
         const panelVisibleNow = getPanelVisibleCached(panel);
         activePanelVisible = panelVisibleNow;
         const kbVisibleNow = (!winVkm || isSteamVkmShowing(winVkm)) && panelVisibleNow;
+        if (!kbVisibleNow && panel.getAttribute("data-kb-ime-expanded") === "1") {
+          collapseOskImeExpanded(panel);
+        }
         this.ensureCompactSymbolPanel(instance, doc, kbRoot, panel, compactHere, kbVisibleNow);
         this.ensureUnderlayStack(doc, panel);
         this.ensureDragBar(instance, doc, kbRoot, panel, floatingHere && this.cfg.dragBarEnabled);
@@ -3460,6 +3500,12 @@ export class OskAppearanceController {
       if (!p.isConnected) {
         cleanup();
         this.dragCleanups.delete(p);
+      }
+    }
+    for (const [p, cleanup] of Array.from(this.imeExpandBridgeCleanups.entries())) {
+      if (!p.isConnected) {
+        cleanup();
+        this.imeExpandBridgeCleanups.delete(p);
       }
     }
     for (const [p, cleanup] of Array.from(this.imeCleanups.entries())) {
@@ -3519,6 +3565,12 @@ export class OskAppearanceController {
 
     for (const fn of this.dragCleanups.values()) fn();
     this.dragCleanups.clear();
+
+    for (const panel of Array.from(this.imeExpandBridgeCleanups.keys())) {
+      collapseOskImeExpanded(panel);
+    }
+    for (const fn of this.imeExpandBridgeCleanups.values()) fn();
+    this.imeExpandBridgeCleanups.clear();
 
     for (const fn of this.imeCleanups.values()) fn();
     this.imeCleanups.clear();

@@ -4190,7 +4190,8 @@ fn test_astra_final_review_bert_scratch_513_live_mic_prewarm_gen_timeout_and_cra
 #[test]
 fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
     use crate::engine_state::{
-        KEY_0, KEY_6, KEY_9, KEY_KB_LUT_SELECT_BASE, MOD_MOD1_MASK, PinyinEngineInstance,
+        KEY_0, KEY_6, KEY_9, KEY_KB_IME_EXPAND_OFF, KEY_KB_IME_EXPAND_ON, KEY_KB_LUT_SELECT_BASE,
+        KEY_PAGE_DOWN, KEY_PAGE_UP, MOD_MOD1_MASK, MOD_RELEASE_MASK, PinyinEngineInstance,
         resolve_osk_lookup_page_size,
     };
     use crate::rime_ffi::{
@@ -4645,7 +4646,7 @@ fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
     let mut py_eng = PinyinEngineInstance::new(1, "/org/freedesktop/IBus/Engine/1".into(), "rime_ice", 0);
     let mut acts = Vec::new();
 
-    // Tap 's' -> composing with 45 total candidates -> page 0 emits 30 candidates!
+    // Scheme A Step 1: Collapsed styled OSK starts at page_size = 5 (NOT 30!), even when max_styled_page_size == 30!
     assert!(py_eng.on_process_key_event(
         &paths,
         &rec,
@@ -4656,45 +4657,144 @@ fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
         0,
         &mut acts
     ));
-    assert_eq!(py_eng.osk_page_size, 30);
-    let lut0 = acts
-        .iter()
-        .rev()
-        .find_map(|a| match a {
-            UiAction::UpdateLookupTable { page_size, cursor_pos, entries, visible } => {
-                Some((*page_size, *cursor_pos, entries.clone(), *visible))
-            }
-            _ => None,
-        })
-        .expect("UpdateLookupTable on page 0");
-    assert_eq!(lut0.0, 30);
-    assert_eq!(lut0.1, 0);
-    assert_eq!(lut0.2.len(), 30);
-    assert_eq!(lut0.2[0], "词00");
-    assert_eq!(lut0.2[29], "词29");
-    assert!(lut0.3);
+    assert_eq!(py_eng.max_styled_page_size, 30);
+    assert!(!py_eng.ime_expanded);
+    assert_eq!(py_eng.effective_page_size(), 5);
+    let extract_lut = |actions: &[UiAction]| -> (u32, u32, Vec<String>, bool) {
+        actions
+            .iter()
+            .rev()
+            .find_map(|a| match a {
+                UiAction::UpdateLookupTable {
+                    page_size,
+                    cursor_pos,
+                    entries,
+                    visible,
+                } => Some((*page_size, *cursor_pos, entries.clone(), *visible)),
+                _ => None,
+            })
+            .expect("expected UpdateLookupTable")
+    };
+    let lut_c0 = extract_lut(&acts);
+    assert_eq!(lut_c0.0, 5);
+    assert_eq!(lut_c0.1, 0);
+    assert_eq!(lut_c0.2, vec!["词00", "词01", "词02", "词03", "词04"]);
+    assert!(lut_c0.3);
 
-    // Page down -> page 1 emits remaining 15 candidates at indices 30..45 (cursor_pos = 30)
+    // R1 (PageDown) in collapsed mode advances 0..4 -> 5..9 -> 10..14 with zero skipped words!
+    acts.clear();
+    assert!(py_eng.on_process_key_event(
+        &paths,
+        &rec,
+        &mut rime_opt,
+        &mut probe_sid,
+        KEY_PAGE_DOWN,
+        0,
+        0,
+        &mut acts
+    ));
+    assert_eq!(py_eng.window_offset, 5);
+    let lut_c1 = extract_lut(&acts);
+    assert_eq!(lut_c1.0, 5);
+    assert_eq!(lut_c1.1, 5);
+    assert_eq!(&lut_c1.2[5..10], &["词05", "词06", "词07", "词08", "词09"]);
+
+    acts.clear();
+    assert!(py_eng.on_process_key_event(
+        &paths,
+        &rec,
+        &mut rime_opt,
+        &mut probe_sid,
+        KEY_PAGE_DOWN,
+        0,
+        0,
+        &mut acts
+    ));
+    assert_eq!(py_eng.window_offset, 10);
+    let lut_c2 = extract_lut(&acts);
+    assert_eq!(lut_c2.0, 5);
+    assert_eq!(lut_c2.1, 10);
+    assert_eq!(&lut_c2.2[10..15], &["词10", "词11", "词12", "词13", "词14"]);
+
+    // L1 (PageUp) returns from 10..14 -> 5..9, and Spacebar on page 2 commits candidate #5 ("词05")!
+    acts.clear();
+    assert!(py_eng.on_process_key_event(
+        &paths,
+        &rec,
+        &mut rime_opt,
+        &mut probe_sid,
+        KEY_PAGE_UP,
+        0,
+        0,
+        &mut acts
+    ));
+    assert_eq!(py_eng.window_offset, 5);
+    acts.clear();
+    assert!(py_eng.on_process_key_event(
+        &paths,
+        &rec,
+        &mut rime_opt,
+        &mut probe_sid,
+        KEY_SPACE,
+        65,
+        0,
+        &mut acts
+    ));
+    assert!(acts.contains(&UiAction::CommitText("词05".into())));
+    assert_eq!(py_eng.window_offset, 0);
+    assert!(!py_eng.ime_expanded);
+
+    // Scheme A Step 2: Expanding at window_offset = 0 emits 30 candidates [0..29]; release event is a safe no-op
+    reset_mock_rime(45, false);
+    acts.clear();
+    let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, b's' as u32, 31, 0, &mut acts);
+    acts.clear();
+    assert!(py_eng.on_process_key_event(
+        &paths,
+        &rec,
+        &mut rime_opt,
+        &mut probe_sid,
+        KEY_KB_IME_EXPAND_ON,
+        0,
+        0,
+        &mut acts
+    ));
+    assert!(py_eng.ime_expanded);
+    assert_eq!(py_eng.effective_page_size(), 30);
+    let lut_e0 = extract_lut(&acts);
+    assert_eq!(lut_e0.0, 30);
+    assert_eq!(lut_e0.1, 0);
+    assert_eq!(lut_e0.2.len(), 30);
+    assert_eq!(lut_e0.2[0], "词00");
+    assert_eq!(lut_e0.2[29], "词29");
+
+    // Key-release on KEY_KB_IME_EXPAND_OFF must return true without collapsing
+    acts.clear();
+    assert!(py_eng.on_process_key_event(
+        &paths,
+        &rec,
+        &mut rime_opt,
+        &mut probe_sid,
+        KEY_KB_IME_EXPAND_OFF,
+        0,
+        MOD_RELEASE_MASK,
+        &mut acts
+    ));
+    assert!(py_eng.ime_expanded);
+    assert!(acts.is_empty());
+
+    // Page down while expanded -> window_offset = 30, emits remaining 15 candidates at indices 30..45 (cursor_pos = 30)
     acts.clear();
     py_eng.on_page_down(&paths, &rec, rime_opt.as_ref(), &mut probe_sid, &mut acts);
-    assert_eq!(py_eng.osk_page_no, 1);
-    let lut1 = acts
-        .iter()
-        .rev()
-        .find_map(|a| match a {
-            UiAction::UpdateLookupTable { page_size, cursor_pos, entries, .. } => {
-                Some((*page_size, *cursor_pos, entries.clone()))
-            }
-            _ => None,
-        })
-        .expect("UpdateLookupTable on page 1");
-    assert_eq!(lut1.0, 30);
-    assert_eq!(lut1.1, 30);
-    assert_eq!(lut1.2.len(), 45);
-    assert_eq!(lut1.2[30], "词30");
-    assert_eq!(lut1.2[44], "词44");
+    assert_eq!(py_eng.window_offset, 30);
+    let lut_e1 = extract_lut(&acts);
+    assert_eq!(lut_e1.0, 30);
+    assert_eq!(lut_e1.1, 30);
+    assert_eq!(lut_e1.2.len(), 45);
+    assert_eq!(lut_e1.2[30], "词30");
+    assert_eq!(lut_e1.2[44], "词44");
 
-    // Select slot 12 on page 1 via private PUA keysym (even with MOD_MOD1_MASK!) -> commits global index 42 ("词42")!
+    // Select slot 12 on expanded page 1 via private PUA keysym (even with MOD_MOD1_MASK!) -> commits global index 42 ("词42") and resets!
     acts.clear();
     assert!(py_eng.on_process_key_event(
         &paths,
@@ -4707,12 +4807,77 @@ fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
         &mut acts
     ));
     assert!(acts.contains(&UiAction::CommitText("词42".into())));
-    assert_eq!(py_eng.osk_page_no, 0);
+    assert_eq!(py_eng.window_offset, 0);
+    assert!(!py_eng.ime_expanded);
 
-    // Verify SteamUI M() native keycode 7..11 ('6'..'9' -> slots 5..8, '0' -> slot 9) vs physical '6' (keycode 15)
+    // Scheme A Step 3: Arbitrary window_offset preservation across 5 <-> 30 tier transitions!
+    // Tap 's', R1 once in collapsed mode (window_offset = 5), then EXPAND -> [5..34] with cursor_pos = 30!
     reset_mock_rime(45, false);
     acts.clear();
     let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, b's' as u32, 31, 0, &mut acts);
+    py_eng.on_page_down(&paths, &rec, rime_opt.as_ref(), &mut probe_sid, &mut acts);
+    assert_eq!(py_eng.window_offset, 5);
+    acts.clear();
+    assert!(py_eng.on_process_key_event(
+        &paths,
+        &rec,
+        &mut rime_opt,
+        &mut probe_sid,
+        KEY_KB_IME_EXPAND_ON,
+        0,
+        0,
+        &mut acts
+    ));
+    assert!(py_eng.ime_expanded);
+    assert_eq!(py_eng.window_offset, 5);
+    let lut_e_at_5 = extract_lut(&acts);
+    assert_eq!(lut_e_at_5.0, 30);
+    assert_eq!(lut_e_at_5.1, 30, "synthetic_page_no=1 -> cursor_pos=30 so SteamUI shows '<' button when window_offset=5");
+    assert_eq!(lut_e_at_5.2.len(), 60);
+    assert_eq!(lut_e_at_5.2[30], "词05");
+    assert_eq!(lut_e_at_5.2[59], "词34");
+
+    // Collapsing via KEY_KB_IME_EXPAND_OFF returns to page_size = 5 while preserving window_offset = 5!
+    acts.clear();
+    assert!(py_eng.on_process_key_event(
+        &paths,
+        &rec,
+        &mut rime_opt,
+        &mut probe_sid,
+        KEY_KB_IME_EXPAND_OFF,
+        0,
+        0,
+        &mut acts
+    ));
+    assert!(!py_eng.ime_expanded);
+    assert_eq!(py_eng.window_offset, 5);
+    let lut_c_at_5 = extract_lut(&acts);
+    assert_eq!(lut_c_at_5.0, 5);
+    assert_eq!(lut_c_at_5.1, 5);
+    assert_eq!(&lut_c_at_5.2[5..10], &["词05", "词06", "词07", "词08", "词09"]);
+
+    // Re-expand at window_offset = 5 and select slot = 14 -> selects candidate 5 + 14 = #19 ("词19") and resets!
+    let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, KEY_KB_IME_EXPAND_ON, 0, 0, &mut acts);
+    acts.clear();
+    assert!(py_eng.on_process_key_event(
+        &paths,
+        &rec,
+        &mut rime_opt,
+        &mut probe_sid,
+        KEY_KB_LUT_SELECT_BASE + 14,
+        0,
+        0,
+        &mut acts
+    ));
+    assert!(acts.contains(&UiAction::CommitText("词19".into())));
+    assert!(!py_eng.ime_expanded);
+    assert_eq!(py_eng.window_offset, 0);
+
+    // Verify SteamUI M() native keycode 7..11 ('6'..'9' -> slots 5..8, '0' -> slot 9) while expanded vs physical '6' (keycode 15)
+    reset_mock_rime(45, false);
+    acts.clear();
+    let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, b's' as u32, 31, 0, &mut acts);
+    let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, KEY_KB_IME_EXPAND_ON, 0, 0, &mut acts);
     acts.clear();
     // Physical '6' (X11 keycode 15) must NOT trigger slot 5 selection
     let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, KEY_6, 15, 0, &mut acts);
@@ -4725,16 +4890,19 @@ fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
     reset_mock_rime(45, false);
     acts.clear();
     let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, b's' as u32, 31, 0, &mut acts);
+    let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, KEY_KB_IME_EXPAND_ON, 0, 0, &mut acts);
     acts.clear();
     assert!(py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, KEY_9, 10, 0, &mut acts));
     assert!(acts.contains(&UiAction::CommitText("词08".into())));
 
-    // Verify partial multi-syllable selection on page 1 resets osk_page_no to 0!
+    // Verify partial multi-syllable selection while expanded at window_offset = 5 resets BOTH ime_expanded and window_offset!
     reset_mock_rime(45, true);
     acts.clear();
     let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, b'n' as u32, 49, 0, &mut acts);
     py_eng.on_page_down(&paths, &rec, rime_opt.as_ref(), &mut probe_sid, &mut acts);
-    assert_eq!(py_eng.osk_page_no, 1);
+    let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, KEY_KB_IME_EXPAND_ON, 0, 0, &mut acts);
+    assert_eq!(py_eng.window_offset, 5);
+    assert!(py_eng.ime_expanded);
     acts.clear();
     assert!(py_eng.on_process_key_event(
         &paths,
@@ -4746,10 +4914,11 @@ fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
         0,
         &mut acts
     ));
-    assert_eq!(py_eng.osk_page_no, 0);
+    assert_eq!(py_eng.window_offset, 0);
+    assert!(!py_eng.ime_expanded);
     assert!(!acts.iter().any(|a| matches!(a, UiAction::CommitText(_))));
 
-    // Verify swipe override_page0 + 30 deduplicated candidates & exact global index mapping for slot >= ov.len()
+    // Verify swipe override_page0 + Rime deduplicated stream across collapsed 5-word paging AND expanded 30-word sheet!
     reset_mock_rime(45, false);
     acts.clear();
     let reranked = PinyinRerankResult {
@@ -4766,17 +4935,39 @@ fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
         &reranked,
         &mut acts,
     );
-    assert_eq!(shown.len(), 30);
-    assert_eq!(shown[0], "词03");
-    assert_eq!(shown[1], "women");
-    assert_eq!(shown[2], "外词");
-    assert_eq!(shown[3], "词00");
-    assert_eq!(shown[4], "词01");
-    assert_eq!(shown[5], "词02");
-    assert_eq!(shown[6], "词04"); // "词03" was deduplicated!
-    assert_eq!(shown[29], "词27");
+    assert_eq!(shown, vec!["词03", "women", "外词", "词00", "词01"]);
 
-    // Selecting slot 6 ("词04") must select Rime global index 4 (not 6!)
+    // R1 in collapsed mode after swipe seamlessly shows deduplicated stream[5..10] ("词03" skipped as duplicate!)
+    acts.clear();
+    py_eng.on_page_down(&paths, &rec, rime_opt.as_ref(), &mut probe_sid, &mut acts);
+    let lut_sw_p1 = extract_lut(&acts);
+    assert_eq!(&lut_sw_p1.2[5..10], &["词02", "词04", "词05", "词06", "词07"]);
+    py_eng.on_page_up(&paths, &rec, rime_opt.as_ref(), &mut probe_sid, &mut acts);
+    assert_eq!(py_eng.window_offset, 0);
+
+    // Expanding at window_offset = 0 shows all 30 merged candidates, and selecting slot 6 ("词04") selects Rime global index 4!
+    acts.clear();
+    assert!(py_eng.on_process_key_event(
+        &paths,
+        &rec,
+        &mut rime_opt,
+        &mut probe_sid,
+        KEY_KB_IME_EXPAND_ON,
+        0,
+        0,
+        &mut acts
+    ));
+    let lut_sw_exp = extract_lut(&acts);
+    assert_eq!(lut_sw_exp.2.len(), 30);
+    assert_eq!(lut_sw_exp.2[0], "词03");
+    assert_eq!(lut_sw_exp.2[1], "women");
+    assert_eq!(lut_sw_exp.2[2], "外词");
+    assert_eq!(lut_sw_exp.2[3], "词00");
+    assert_eq!(lut_sw_exp.2[4], "词01");
+    assert_eq!(lut_sw_exp.2[5], "词02");
+    assert_eq!(lut_sw_exp.2[6], "词04");
+    assert_eq!(lut_sw_exp.2[29], "词27");
+
     acts.clear();
     assert!(py_eng.on_process_key_event(
         &paths,
@@ -4794,7 +4985,7 @@ fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
         Some(4)
     );
 
-    // Hot-switching state.json back to pure native stock revertslookup window to 5!
+    // Hot-switching state.json back to pure native stock clamps max_styled_page_size = 5 and rejects KEY_KB_IME_EXPAND_ON!
     atomic_write_bytes(
         &paths.state_file(),
         serde_json::to_string(&json!({
@@ -4814,18 +5005,13 @@ fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
     reset_mock_rime(45, false);
     acts.clear();
     let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, b's' as u32, 31, 0, &mut acts);
-    assert_eq!(py_eng.osk_page_size, 5);
-    let lut_stock = acts
-        .iter()
-        .rev()
-        .find_map(|a| match a {
-            UiAction::UpdateLookupTable { page_size, entries, .. } => Some((*page_size, entries.len())),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(lut_stock, (5, 5));
+    assert_eq!(py_eng.max_styled_page_size, 5);
+    assert_eq!(py_eng.effective_page_size(), 5);
+    let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, KEY_KB_IME_EXPAND_ON, 0, 0, &mut acts);
+    assert!(!py_eng.ime_expanded);
+    assert_eq!(py_eng.effective_page_size(), 5);
 
-    // 3. EnglishEngineInstance styled 30-candidate sync + slot >= 10 PUA keysym selection
+    // 3. EnglishEngineInstance Scheme A dual-tier 5/30 paging, Spacebar on page 2, and offset-preserving expansion
     atomic_write_bytes(
         &paths.state_file(),
         serde_json::to_string(&json!({
@@ -4838,20 +5024,37 @@ fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
     )
     .unwrap();
     let mut en_eng = EnglishEngineInstance::new(2, "/org/freedesktop/IBus/Engine/2".into());
-    let en_words: Vec<String> = (0..24).map(|i| format!("word{i:02}")).collect();
+    let en_words: Vec<String> = (0..35).map(|i| format!("word{i:02}")).collect();
     acts.clear();
     let _ = en_eng.apply_english_swipe(&paths, &rec, &en_words, &mut acts);
+    assert_eq!(en_eng.max_styled_page_size, 30);
+    assert_eq!(en_eng.effective_page_size(), 5);
+    let en_lut0 = extract_lut(&acts);
+    assert_eq!(en_lut0.0, 5);
+    assert_eq!(en_lut0.2, vec!["word00", "word01", "word02", "word03", "word04"]);
+
+    // R1 to page 2 (window_offset = 5), then Spacebar commits "word05 "!
+    acts.clear();
+    assert!(en_eng.on_process_key_event(&paths, &rec, KEY_PAGE_DOWN, 0, 0, &mut acts));
+    assert_eq!(en_eng.session.window_offset, 5);
+    acts.clear();
+    assert!(en_eng.on_process_key_event(&paths, &rec, KEY_SPACE, 65, 0, &mut acts));
+    assert!(acts.contains(&UiAction::CommitText("word05 ".into())));
+    assert_eq!(en_eng.session.window_offset, 0);
+
+    // New swipe -> R1 to window_offset = 5 -> Expand -> [5..34] -> select slot 17 -> commits "word22" and resets!
+    let _ = en_eng.apply_english_swipe(&paths, &rec, &en_words, &mut acts);
+    let _ = en_eng.on_process_key_event(&paths, &rec, KEY_PAGE_DOWN, 0, 0, &mut acts);
+    acts.clear();
+    assert!(en_eng.on_process_key_event(&paths, &rec, KEY_KB_IME_EXPAND_ON, 0, 0, &mut acts));
+    assert!(en_eng.ime_expanded);
     assert_eq!(en_eng.session.page_size, 30);
-    let en_lut = acts
-        .iter()
-        .rev()
-        .find_map(|a| match a {
-            UiAction::UpdateLookupTable { page_size, entries, .. } => Some((*page_size, entries.clone())),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(en_lut.0, 30);
-    assert_eq!(en_lut.1.len(), 24);
+    let en_lut_exp = extract_lut(&acts);
+    assert_eq!(en_lut_exp.0, 30);
+    assert_eq!(en_lut_exp.1, 30);
+    assert_eq!(en_lut_exp.2[30], "word05");
+    assert_eq!(en_lut_exp.2[59], "word34");
+
     acts.clear();
     assert!(en_eng.on_process_key_event(
         &paths,
@@ -4861,9 +5064,12 @@ fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
         0,
         &mut acts
     ));
-    assert!(acts.contains(&UiAction::CommitText("word17".into())));
+    assert!(acts.contains(&UiAction::CommitText("word22".into())));
+    assert!(!en_eng.ime_expanded);
+    assert_eq!(en_eng.session.window_offset, 0);
+    assert_eq!(en_eng.effective_page_size(), 5);
 
-    // 4. Real librime.so ABI & 30-candidate live verification with self-contained 40-word schema (menu/page_size: 5)
+    // 4. Real librime.so ABI & 60+ candidate live verification with self-contained 65-word schema (menu/page_size: 5)
     let sys_so = std::path::Path::new("/usr/lib/librime.so");
     if sys_so.is_file() {
         let rime_shared = td.join("real_rime_shared");
@@ -4887,7 +5093,7 @@ fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
         )
         .unwrap();
         let mut dict_body = String::from("---\nname: kb_test\nversion: '1.0'\nsort: by_weight\n...\n");
-        for i in 0..40 {
+        for i in 0..65 {
             dict_body.push_str(&format!("实测词{i:02}\tshi\t{}\n", 1000 - i));
         }
         fs::write(rime_shared.join("kb_test.dict.yaml"), dict_body).unwrap();
@@ -4908,11 +5114,11 @@ fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
         let snap5 = real_lib.get_context_snapshot(sid);
         assert!(snap5.is_composing);
         assert_eq!(snap5.candidates.len(), 5, "compiled menu/page_size is 5");
-        let win31 = real_lib.list_candidates_from(sid, 0, 31);
-        assert_eq!(win31.len(), 31, "read-only candidate_list_from_index yields 31+ real candidates despite menu/page_size: 5");
-        assert_eq!(win31[0].text, "实测词00");
-        assert_eq!(win31[18].text, "实测词18");
-        assert_eq!(win31[30].text, "实测词30");
+        let win65 = real_lib.list_candidates_from(sid, 0, 65);
+        assert_eq!(win65.len(), 65, "read-only candidate_list_from_index yields 65 real candidates despite menu/page_size: 5");
+        assert_eq!(win65[0].text, "实测词00");
+        assert_eq!(win65[18].text, "实测词18");
+        assert_eq!(win65[59].text, "实测词59");
         assert!(real_lib.select_candidate_global(sid, 18));
         assert_eq!(real_lib.poll_commit(sid).as_deref(), Some("实测词18"));
         real_lib.destroy_session(sid);

@@ -472,11 +472,92 @@ export function stampImeRow(imeRow: HTMLElement): { auxText: string; candCount: 
   return { auxText, candCount };
 }
 
+export const KB_IME_EXPANDED_CHANGE_EVENT = "kb:ime-expanded-change";
+
+export interface SetOskImeExpandedOptions {
+  notify?: boolean;
+  resetScroll?: boolean;
+}
+
+export function setOskImeExpanded(
+  panel: HTMLElement | undefined | null,
+  nextExpanded: boolean,
+  options?: SetOskImeExpandedOptions,
+): boolean {
+  if (!panel) return false;
+  const wasExpanded = panel.getAttribute("data-kb-ime-expanded") === "1";
+  toggleAttr(panel, "data-kb-ime-expanded", nextExpanded);
+  const btn =
+    typeof panel.querySelector === "function"
+      ? panel.querySelector<HTMLElement>(".kb-osk-ime-expand-btn")
+      : null;
+  if (btn) {
+    const canExpand = !btn.hasAttribute("data-kb-visible") || btn.getAttribute("data-kb-visible") === "1";
+    toggleAttr(btn, "data-kb-expanded", nextExpanded && canExpand);
+  }
+  if (options?.resetScroll !== false && (wasExpanded !== nextExpanded || !nextExpanded)) {
+    const imeRow =
+      typeof panel.querySelector === "function"
+        ? panel.querySelector<HTMLElement>(".Row_IME")
+        : null;
+    if (imeRow) {
+      imeRow.scrollLeft = 0;
+      imeRow.scrollTop = 0;
+    }
+  }
+  const changed = wasExpanded !== nextExpanded;
+  if (changed && options?.notify !== false && typeof panel.dispatchEvent === "function") {
+    const view = panel.ownerDocument?.defaultView as Record<string, any> | null | undefined;
+    const ViewEventTarget = view?.EventTarget;
+    const ViewCustomEvent = view?.CustomEvent;
+    let ev: any;
+    if (
+      typeof ViewCustomEvent === "function" &&
+      (typeof ViewEventTarget !== "function" || panel instanceof ViewEventTarget)
+    ) {
+      ev = new ViewCustomEvent(KB_IME_EXPANDED_CHANGE_EVENT, {
+        bubbles: false,
+        detail: { expanded: nextExpanded },
+      });
+    } else if (
+      typeof (globalThis as any).CustomEvent === "function" &&
+      typeof (globalThis as any).EventTarget === "function" &&
+      panel instanceof (globalThis as any).EventTarget
+    ) {
+      ev = new (globalThis as any).CustomEvent(KB_IME_EXPANDED_CHANGE_EVENT, {
+        bubbles: false,
+        detail: { expanded: nextExpanded },
+      });
+    } else {
+      ev = {
+        type: KB_IME_EXPANDED_CHANGE_EVENT,
+        bubbles: false,
+        detail: { expanded: nextExpanded },
+        defaultPrevented: false,
+        _stopped: false,
+        _stoppedImmediate: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        stopPropagation() {
+          this._stopped = true;
+        },
+        stopImmediatePropagation() {
+          this._stopped = true;
+          this._stoppedImmediate = true;
+        },
+      };
+    }
+    panel.dispatchEvent(ev as Event);
+  }
+  return changed;
+}
+
 export function syncImeChromeOverlay(panel: HTMLElement, hasIme: boolean, auxText: string, candCount: number): void {
   toggleAttr(panel, "data-kb-has-ime", hasIme);
   toggleAttr(panel, "data-kb-ime-has-aux", hasIme && auxText.length > 0);
   if (!hasIme || candCount === 0) {
-    toggleAttr(panel, "data-kb-ime-expanded", false);
+    setOskImeExpanded(panel, false);
   }
   const lip = panel.querySelector<HTMLElement>(':scope > .kb-osk-ime-chrome > .kb-osk-ime-preedit-lip');
   if (lip && lip.textContent !== auxText) {

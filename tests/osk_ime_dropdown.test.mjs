@@ -2,8 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { buildOskStyleSheetText } from "../src/appearance/osk-stylesheet.ts";
-import { collapseOskImeExpanded, mountOskImeChrome } from "../src/appearance/ime-chrome.ts";
 import {
+  KB_IME_EXPANDED_CHANGE_EVENT,
+  collapseOskImeExpanded,
+  mountOskImeChrome,
+} from "../src/appearance/ime-chrome.ts";
+import {
+  KEY_KB_IME_EXPAND_OFF,
+  KEY_KB_IME_EXPAND_ON,
   KEY_KB_LUT_SELECT_BASE,
   OskAppearanceController,
 } from "../src/appearance/OskAppearanceController.ts";
@@ -333,16 +339,15 @@ class MiniElement {
         l.fn.call(node, ev);
       }
     }
-    // Bubble phase (target -> top)
-    if (ev.bubbles !== false) {
-      for (let i = 0; i < path.length; i++) {
-        if (ev._stopped) break;
-        const node = path[i];
-        ev.currentTarget = node;
-        for (const l of node._getListeners(ev.type, false)) {
-          if (ev._stoppedImmediate) break;
-          l.fn.call(node, ev);
-        }
+    // Target + Bubble phase (AT_TARGET always runs non-capture listeners per W3C DOM; ancestors require bubbles !== false)
+    const maxBubbleIdx = ev.bubbles === false ? Math.min(1, path.length) : path.length;
+    for (let i = 0; i < maxBubbleIdx; i++) {
+      if (ev._stopped) break;
+      const node = path[i];
+      ev.currentTarget = node;
+      for (const l of node._getListeners(ev.type, false)) {
+        if (ev._stoppedImmediate) break;
+        l.fn.call(node, ev);
       }
     }
     return !ev.defaultPrevented;
@@ -895,5 +900,171 @@ test("NativeTouchCapture and DualPadSwipeCapture never hijack touches or trackpa
   } finally {
     touchCap.dispose();
     padCap.dispose();
+  }
+});
+
+test("Scheme A Real OSK dual-tier bridge: expand button sends 0x0100F901, candidate IME_LUT_Select_14 sends 0x0100F80E BEFORE collapsing without clobbering ps=30, re-click collapse sends 0x0100F900, and OSK hide notifies 0x0100F900", async () => {
+  const { doc, kbRoot, panel, cells } = buildMockOskDom(30);
+
+  const imeEvents = [];
+  const expandedChangeLog = [];
+  panel.addEventListener(KB_IME_EXPANDED_CHANGE_EVENT, (ev) => {
+    expandedChangeLog.push(Boolean(ev?.detail?.expanded));
+  });
+
+  const origTypeKeyInternal = function (keyObj) {
+    const s = typeof keyObj?.strKey === "string" ? keyObj.strKey : "";
+    if (s.startsWith("IME_LUT_Select_")) {
+      const r = Number.parseInt(s.slice(15), 10);
+      if (r < 0 || r > 9) return;
+      const n = ((r + 1) % 10).toString();
+      this.context.process_key_event(n.charCodeAt(0), r + 2, 0);
+    }
+  };
+
+  const kbNode = {
+    m_keyboardDiv: panel,
+    context: {
+      process_key_event(keyval, keycode, state) {
+        imeEvents.push({ keyval, keycode, state, domExpandedAtCall: panel.getAttribute("data-kb-ime-expanded") });
+      },
+    },
+    TypeKeyInternal: origTypeKeyInternal,
+    OnTrackpadHover() {},
+    OnTrackpadAnalogInternal() {},
+  };
+  kbRoot.__reactFiber$mock = { stateNode: kbNode, return: null };
+
+  // Wire candidate cell click bubble handler just like SteamUI's Key button -> kbNode.TypeKeyInternal
+  cells[14].addEventListener("click", () => {
+    kbNode.TypeKeyInternal({ strKey: "IME_LUT_Select_14" });
+  });
+
+  class MockMutationObserver {
+    observe() {}
+    disconnect() {}
+  }
+
+  const prevWin = globalThis.window;
+  const prevMo = globalThis.MutationObserver;
+  const steamInstance = {
+    BrowserWindow: null,
+    MainRunningApp: null,
+    VirtualKeyboardManager: {
+      m_bIsShowing: true,
+      SetVirtualKeyboardVisible() {},
+      SetVirtualKeyboardHidden() {},
+    },
+    IsStandaloneKeyboardWindow: () => false,
+    IsDesktopOverlayWindow: () => false,
+  };
+  const win = {
+    document: doc,
+    innerWidth: 1280,
+    innerHeight: 800,
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1", marginTop: "0", marginBottom: "5" }),
+    SteamUIStore: {
+      WindowStore: { SteamUIWindows: [steamInstance] },
+    },
+  };
+  steamInstance.BrowserWindow = win;
+  doc.defaultView = win;
+  globalThis.window = win;
+  globalThis.MutationObserver = MockMutationObserver;
+
+  const ctrl = new OskAppearanceController();
+  try {
+    ctrl.setState({
+      enabled: true,
+      activeSchema: "rime_ice",
+      appearance: {
+        enabled: true,
+        floating: true,
+        themeId: "kb-slate-glass",
+        widthPct: 75,
+        keyHeightPx: 42,
+        keyGapPx: 4,
+        keyRadiusPx: 8,
+        backdropBlurPx: 10,
+        bgOpacity: 0.88,
+        keyOpacity: 0.9,
+        pointerOpacity: 0.85,
+        wallpaperId: "",
+        wallpaperFit: "cover",
+        wallpaperPosY: 50,
+        wallpaperScrim: 0.6,
+        wallpaperBlurPx: 0,
+        compactLayout: false,
+        passiveTouchFocus: true,
+        dragBarEnabled: false,
+        posXNorm: 0.5,
+        posYNorm: 0.88,
+        trackpadDirectEnabled: true,
+        trackpadScaleX: 1.65,
+        trackpadScaleY: 1.55,
+        trackpadThumbBias: 0.06,
+        trackpadTriggerSoftPullPct: 35,
+      },
+    });
+
+    const expandBtn = panel.querySelector(".kb-osk-ime-expand-btn");
+    assert.ok(expandBtn, "expand button mounted");
+
+    // 1. Clicking .kb-osk-ime-expand-btn sends KEY_KB_IME_EXPAND_ON (0x0100F901)
+    let fakeClock = 1000;
+    const origPerfNow = performance.now;
+    performance.now = () => fakeClock;
+    try {
+      expandBtn.dispatchEvent(makeSimEvent("click"));
+      assert.equal(panel.getAttribute("data-kb-ime-expanded"), "1");
+      assert.equal(imeEvents.length, 1);
+      assert.equal(imeEvents[0].keyval, KEY_KB_IME_EXPAND_ON);
+      assert.deepEqual(expandedChangeLog, [true]);
+
+      // 2. Clicking candidate IME_LUT_Select_14 sends 0x0100F80E BEFORE collapsing UI (NEVER sending 0x0100F900 before selection!)
+      cells[14].dispatchEvent(makeSimEvent("click"));
+      await Promise.resolve();
+      assert.equal(panel.getAttribute("data-kb-ime-expanded"), null);
+      assert.equal(expandBtn.getAttribute("data-kb-expanded"), null);
+      assert.equal(imeEvents.length, 2, "must emit ONLY selection 0x0100F80E without premature/duplicate 0x0100F900");
+      assert.equal(imeEvents[1].keyval, KEY_KB_LUT_SELECT_BASE + 14);
+      assert.equal(imeEvents[1].domExpandedAtCall, "1", "selection fires BEFORE DOM collapses");
+
+      // 3. Re-expanding and clicking .kb-osk-ime-expand-btn again to collapse sends KEY_KB_IME_EXPAND_OFF (0x0100F900)
+      fakeClock += 200;
+      expandBtn.dispatchEvent(makeSimEvent("click"));
+      assert.equal(panel.getAttribute("data-kb-ime-expanded"), "1");
+      assert.equal(imeEvents.length, 3);
+      assert.equal(imeEvents[2].keyval, KEY_KB_IME_EXPAND_ON);
+
+      fakeClock += 200;
+      expandBtn.dispatchEvent(makeSimEvent("click"));
+      assert.equal(panel.getAttribute("data-kb-ime-expanded"), null);
+      assert.equal(imeEvents.length, 4);
+      assert.equal(imeEvents[3].keyval, KEY_KB_IME_EXPAND_OFF);
+
+      // 4. Hiding real OSK while expanded collapses DOM and notifies backend with KEY_KB_IME_EXPAND_OFF (0x0100F900)
+      fakeClock += 200;
+      expandBtn.dispatchEvent(makeSimEvent("click"));
+      assert.equal(panel.getAttribute("data-kb-ime-expanded"), "1");
+      assert.equal(imeEvents.length, 5);
+      assert.equal(imeEvents[4].keyval, KEY_KB_IME_EXPAND_ON);
+
+      steamInstance.VirtualKeyboardManager.m_bIsShowing = false;
+      ctrl.reconcileAll();
+      assert.equal(panel.getAttribute("data-kb-ime-expanded"), null);
+      assert.equal(imeEvents.length, 6);
+      assert.equal(imeEvents[5].keyval, KEY_KB_IME_EXPAND_OFF);
+    } finally {
+      performance.now = origPerfNow;
+    }
+  } finally {
+    ctrl.dispose();
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (prevMo === undefined) delete globalThis.MutationObserver;
+    else globalThis.MutationObserver = prevMo;
   }
 });

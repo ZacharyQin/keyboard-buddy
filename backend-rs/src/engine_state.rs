@@ -29,6 +29,18 @@ pub const KEY_6: u32 = 0x0036;
 pub const KEY_9: u32 = 0x0039;
 pub const KEY_KB_LUT_SELECT_BASE: u32 = 0x0100_F800;
 pub const KEY_KB_LUT_SELECT_MAX: u32 = 0x0100_F8FF;
+pub const KEY_KB_IME_EXPAND_OFF: u32 = 0x0100_F900;
+pub const KEY_KB_IME_EXPAND_ON: u32 = 0x0100_F901;
+
+#[inline]
+pub fn synthetic_lookup_page_no(window_offset: usize, ps: usize) -> usize {
+    let ps = ps.max(1);
+    if window_offset == 0 {
+        0
+    } else {
+        (window_offset - 1) / ps + 1
+    }
+}
 
 pub const MOD_SHIFT_MASK: u32 = 1 << 0;
 pub const MOD_CONTROL_MASK: u32 = 1 << 2;
@@ -224,7 +236,7 @@ pub fn hide_all_actions(out: &mut Vec<UiAction>) {
 pub struct EnglishSwipeSession {
     pub page_size: usize,
     pub candidates: Vec<String>,
-    pub page_no: usize,
+    pub window_offset: usize,
     pub after_committed_word: bool,
 }
 
@@ -233,7 +245,7 @@ impl EnglishSwipeSession {
         Self {
             page_size: page_size.max(1),
             candidates: Vec::new(),
-            page_no: 0,
+            window_offset: 0,
             after_committed_word: false,
         }
     }
@@ -242,7 +254,6 @@ impl EnglishSwipeSession {
         let clamped = next_ps.max(1);
         if self.page_size != clamped {
             self.page_size = clamped;
-            self.page_no = 0;
         }
     }
 
@@ -254,13 +265,13 @@ impl EnglishSwipeSession {
         if self.candidates.is_empty() {
             return String::new();
         }
-        let idx = (self.page_no * self.page_size).min(self.candidates.len() - 1);
+        let idx = self.window_offset.min(self.candidates.len() - 1);
         self.candidates[idx].clone()
     }
 
     pub fn reset(&mut self) {
         self.candidates.clear();
-        self.page_no = 0;
+        self.window_offset = 0;
         self.after_committed_word = false;
     }
 
@@ -268,8 +279,9 @@ impl EnglishSwipeSession {
         if self.candidates.is_empty() {
             return (Vec::new(), 0);
         }
-        let start = self.page_no * self.page_size;
-        let end = (start + self.page_size).min(self.candidates.len());
+        let ps = self.page_size.max(1);
+        let start = self.window_offset.min(self.candidates.len().saturating_sub(1));
+        let end = (start + ps).min(self.candidates.len());
         let page_slice: Vec<CandidateItem> = self.candidates[start..end]
             .iter()
             .map(|w| CandidateItem {
@@ -277,8 +289,9 @@ impl EnglishSwipeSession {
                 comment: String::new(),
             })
             .collect();
-        let is_last = (start + self.page_size) >= self.candidates.len();
-        compute_steam_lookup_window(&page_slice, self.page_no, is_last, 0, self.page_size)
+        let is_last = (start + ps) >= self.candidates.len();
+        let syn_page = synthetic_lookup_page_no(start, ps);
+        compute_steam_lookup_window(&page_slice, syn_page, is_last, 0, ps)
     }
 
     pub fn begin_swipe(&mut self, words: &[String]) -> (String, Vec<String>, u32) {
@@ -294,17 +307,17 @@ impl EnglishSwipeSession {
         }
         let mut auto_commit = String::new();
         if !self.candidates.is_empty() {
-            let prev = &self.candidates[0];
+            let prev = self.pending_word();
             auto_commit = if self.after_committed_word {
                 format!(" {prev}")
             } else {
-                prev.clone()
+                prev
             };
             self.after_committed_word = true;
         }
-        deduped.truncate(self.page_size.max(15));
+        deduped.truncate(self.page_size.max(STEAM_OSK_STYLED_PAGE_SIZE).max(60));
         self.candidates = deduped;
-        self.page_no = 0;
+        self.window_offset = 0;
         let (entries, cursor_pos) = self.lookup_window();
         (auto_commit, entries, cursor_pos)
     }
@@ -313,7 +326,7 @@ impl EnglishSwipeSession {
         if self.candidates.is_empty() || slot >= self.page_size {
             return None;
         }
-        let idx = self.page_no * self.page_size + slot;
+        let idx = self.window_offset + slot;
         if idx >= self.candidates.len() {
             return None;
         }
@@ -324,7 +337,7 @@ impl EnglishSwipeSession {
             chosen.clone()
         };
         self.candidates.clear();
-        self.page_no = 0;
+        self.window_offset = 0;
         self.after_committed_word = true;
         Some(commit_str)
     }
@@ -344,7 +357,7 @@ impl EnglishSwipeSession {
             format!("{chosen} ")
         };
         self.candidates.clear();
-        self.page_no = 0;
+        self.window_offset = 0;
         self.after_committed_word = false;
         Some(commit_str)
     }
@@ -354,14 +367,17 @@ impl EnglishSwipeSession {
             self.after_committed_word = false;
             return String::new();
         }
-        let chosen = &self.candidates[0];
+        let chosen = {
+            let pw = self.pending_word();
+            if pw.is_empty() { self.candidates[0].clone() } else { pw }
+        };
         let commit_str = if self.after_committed_word {
             format!(" {chosen}")
         } else {
-            chosen.clone()
+            chosen
         };
         self.candidates.clear();
-        self.page_no = 0;
+        self.window_offset = 0;
         self.after_committed_word = false;
         commit_str
     }
@@ -370,26 +386,27 @@ impl EnglishSwipeSession {
         if self.candidates.is_empty() {
             return false;
         }
-        let max_page = (self.candidates.len() - 1) / self.page_size;
-        let nxt = if backward {
-            if self.page_no == 0 {
+        let ps = self.page_size.max(1);
+        if backward {
+            if self.window_offset == 0 {
                 return false;
             }
-            self.page_no - 1
+            self.window_offset = self.window_offset.saturating_sub(ps);
+            true
         } else {
-            if self.page_no >= max_page {
+            let next_offset = self.window_offset + ps;
+            if next_offset >= self.candidates.len() {
                 return false;
             }
-            self.page_no + 1
-        };
-        self.page_no = nxt;
-        true
+            self.window_offset = next_offset;
+            true
+        }
     }
 
     pub fn cancel_pending(&mut self) -> bool {
         if !self.candidates.is_empty() {
             self.candidates.clear();
-            self.page_no = 0;
+            self.window_offset = 0;
             return true;
         }
         self.after_committed_word = false;
@@ -405,15 +422,15 @@ pub struct PinyinEngineInstance {
     state_mtime_ns: i64,
     page_size_mtime_ns: i64,
     reload_epoch: i64,
-    pub osk_page_size: usize,
-    pub osk_page_no: usize,
+    pub max_styled_page_size: usize,
+    pub ime_expanded: bool,
+    pub window_offset: usize,
     last_rime_input: String,
     pub schema_id: String,
     pub session_id: RimeSessionId,
     pub last_input_was_swipe: bool,
     pub swipe_override_page0: Option<Vec<String>>,
     pub standalone_candidates: Vec<String>,
-    pub standalone_page_no: usize,
     pub last_swipe_committed_ascii: bool,
     pub sensitive_context: bool,
     pub content_purpose: u32,
@@ -436,15 +453,15 @@ impl PinyinEngineInstance {
             state_mtime_ns: -1,
             page_size_mtime_ns: -1,
             reload_epoch: initial_epoch,
-            osk_page_size: STEAM_OSK_PAGE_SIZE,
-            osk_page_no: 0,
+            max_styled_page_size: STEAM_OSK_PAGE_SIZE,
+            ime_expanded: false,
+            window_offset: 0,
             last_rime_input: String::new(),
             schema_id: initial_schema.to_string(),
             session_id: 0,
             last_input_was_swipe: false,
             swipe_override_page0: None,
             standalone_candidates: Vec::new(),
-            standalone_page_no: 0,
             last_swipe_committed_ascii: false,
             sensitive_context: false,
             content_purpose: 0,
@@ -458,12 +475,20 @@ impl PinyinEngineInstance {
         }
     }
 
+    #[inline]
+    pub fn effective_page_size(&self) -> usize {
+        if self.ime_expanded && self.max_styled_page_size >= STEAM_OSK_STYLED_PAGE_SIZE {
+            STEAM_OSK_STYLED_PAGE_SIZE
+        } else {
+            STEAM_OSK_PAGE_SIZE
+        }
+    }
+
     pub fn apply_resolved_page_size(&mut self, page_size: usize) {
         let clamped = page_size.max(1);
-        if self.osk_page_size != clamped {
-            self.osk_page_size = clamped;
-            self.osk_page_no = 0;
-            self.standalone_page_no = 0;
+        self.max_styled_page_size = clamped;
+        if self.max_styled_page_size < STEAM_OSK_STYLED_PAGE_SIZE {
+            self.ime_expanded = false;
         }
     }
 
@@ -507,8 +532,8 @@ impl PinyinEngineInstance {
         self.last_input_was_swipe = false;
         self.swipe_override_page0 = None;
         self.standalone_candidates.clear();
-        self.standalone_page_no = 0;
-        self.osk_page_no = 0;
+        self.ime_expanded = false;
+        self.window_offset = 0;
         self.last_rime_input.clear();
     }
 
@@ -584,8 +609,14 @@ impl PinyinEngineInstance {
 
     pub fn current_composition_tokens(&self, rime: Option<&RimeLibrary>) -> Vec<String> {
         let mut out = Vec::new();
+        if let Some(cur) = self.standalone_candidates.get(self.window_offset)
+            && !cur.is_empty()
+        {
+            out.push(cur.clone());
+        }
         if let Some(first) = self.standalone_candidates.first()
             && !first.is_empty()
+            && !out.contains(first)
         {
             out.push(first.clone());
         }
@@ -737,9 +768,11 @@ impl PinyinEngineInstance {
             hide_all_actions(actions);
             return;
         }
-        let ps = self.osk_page_size.max(1);
+        let ps = self.effective_page_size();
         actions.push(UiAction::HidePreedit);
-        let start = self.standalone_page_no * ps;
+        let start = self
+            .window_offset
+            .min(self.standalone_candidates.len().saturating_sub(1));
         let end = (start + ps).min(self.standalone_candidates.len());
         let page_slice: Vec<CandidateItem> = self.standalone_candidates[start..end]
             .iter()
@@ -749,8 +782,9 @@ impl PinyinEngineInstance {
             })
             .collect();
         let is_last = (start + ps) >= self.standalone_candidates.len();
+        let syn_page = synthetic_lookup_page_no(start, ps);
         let (entries, cursor_pos) =
-            compute_steam_lookup_window(&page_slice, self.standalone_page_no, is_last, 0, ps);
+            compute_steam_lookup_window(&page_slice, syn_page, is_last, 0, ps);
         if entries.is_empty() {
             hide_all_actions(actions);
             return;
@@ -768,7 +802,7 @@ impl PinyinEngineInstance {
         &self,
         rime: &RimeLibrary,
         sid: RimeSessionId,
-        page_no: usize,
+        window_offset: usize,
         ps: usize,
     ) -> Option<(Vec<ResolvedRimeCandidate>, bool)> {
         if !rime.supports_candidate_list() {
@@ -778,7 +812,7 @@ impl PinyinEngineInstance {
         if let Some(ov) = &self.swipe_override_page0
             && !ov.is_empty()
         {
-            let needed = (page_no + 1) * ps + 1;
+            let needed = window_offset + ps + 1;
             let raw = rime.list_candidates_from(sid, 0, needed + ov.len() + 8);
             let mut stream: Vec<ResolvedRimeCandidate> = Vec::with_capacity(needed);
             let mut seen: HashSet<String> = HashSet::with_capacity(needed + ov.len());
@@ -811,17 +845,15 @@ impl PinyinEngineInstance {
                     });
                 }
             }
-            let start = page_no * ps;
-            if start >= stream.len() {
+            if window_offset >= stream.len() {
                 return Some((Vec::new(), true));
             }
-            let is_last = stream.len() <= start + ps;
-            let page_items = stream.into_iter().skip(start).take(ps).collect();
+            let is_last = stream.len() <= window_offset + ps;
+            let page_items = stream.into_iter().skip(window_offset).take(ps).collect();
             return Some((page_items, is_last));
         }
 
-        let start = page_no * ps;
-        let raw = rime.list_candidates_from(sid, start, ps + 1);
+        let raw = rime.list_candidates_from(sid, window_offset, ps + 1);
         let is_last = raw.len() <= ps;
         let page_items = raw
             .into_iter()
@@ -829,7 +861,7 @@ impl PinyinEngineInstance {
             .enumerate()
             .map(|(k, item)| ResolvedRimeCandidate::RimeGlobal {
                 item,
-                global_index: start + k,
+                global_index: window_offset + k,
             })
             .collect();
         Some((page_items, is_last))
@@ -864,7 +896,10 @@ impl PinyinEngineInstance {
 
         let cur_input_sig = format!("{}{}", rime.get_input(sid), snap.preedit);
         if cur_input_sig != self.last_rime_input {
-            self.osk_page_no = 0;
+            if !self.last_rime_input.is_empty() {
+                self.window_offset = 0;
+                self.ime_expanded = false;
+            }
             self.last_rime_input = cur_input_sig;
         }
 
@@ -875,13 +910,13 @@ impl PinyinEngineInstance {
             actions.push(UiAction::HideAuxiliary);
         }
 
-        let ps = self.osk_page_size.max(1);
+        let ps = self.effective_page_size();
         let (cands_for_page, page_no, is_last, highlighted) =
             if let Some((mut page_items, mut last_flag)) =
-                self.resolve_rime_window(rime, sid, self.osk_page_no, ps)
+                self.resolve_rime_window(rime, sid, self.window_offset, ps)
             {
-                if page_items.is_empty() && self.osk_page_no > 0 {
-                    self.osk_page_no = 0;
+                if page_items.is_empty() && self.window_offset > 0 {
+                    self.window_offset = 0;
                     if let Some((p0_items, p0_last)) = self.resolve_rime_window(rime, sid, 0, ps) {
                         page_items = p0_items;
                         last_flag = p0_last;
@@ -891,12 +926,13 @@ impl PinyinEngineInstance {
                     .iter()
                     .map(ResolvedRimeCandidate::to_candidate_item)
                     .collect();
-                let hi = if self.osk_page_no == 0 && self.swipe_override_page0.is_none() {
+                let hi = if self.window_offset == 0 && self.swipe_override_page0.is_none() {
                     snap.highlighted_index.min(cands.len().saturating_sub(1))
                 } else {
                     0
                 };
-                (cands, self.osk_page_no, last_flag, hi)
+                let syn_page = synthetic_lookup_page_no(self.window_offset, ps);
+                (cands, syn_page, last_flag, hi)
             } else {
                 let cands: Vec<CandidateItem> = if snap.page_no == 0
                     && let Some(ov) = &self.swipe_override_page0
@@ -938,12 +974,12 @@ impl PinyinEngineInstance {
         via: &str,
         actions: &mut Vec<UiAction>,
     ) -> bool {
-        let ps = self.osk_page_size.max(1);
+        let ps = self.effective_page_size();
         if slot >= ps {
             return false;
         }
         if !self.standalone_candidates.is_empty() {
-            let idx = self.standalone_page_no * ps + slot;
+            let idx = self.window_offset + slot;
             if idx < self.standalone_candidates.len() {
                 let chosen = self.standalone_candidates[idx].clone();
                 self.accept_pending_trace(paths, recorder, &chosen, Some(idx as i64), via);
@@ -957,12 +993,12 @@ impl PinyinEngineInstance {
         if sid == 0 {
             return false;
         }
-        let cur_page = self.osk_page_no;
-        if let Some((page_items, _)) = self.resolve_rime_window(rime, sid, cur_page, ps) {
+        let cur_offset = self.window_offset;
+        if let Some((page_items, _)) = self.resolve_rime_window(rime, sid, cur_offset, ps) {
             let Some(target) = page_items.get(slot) else {
                 return false;
             };
-            let ui_idx = (cur_page * ps + slot) as i64;
+            let ui_idx = (cur_offset + slot) as i64;
             match target {
                 ResolvedRimeCandidate::OverrideOnly { text } => {
                     let chosen = text.clone();
@@ -979,7 +1015,7 @@ impl PinyinEngineInstance {
                     self.clear_swipe_flags();
                     let handled = if rime.select_candidate_global(sid, g_idx) {
                         true
-                    } else if cur_page == 0 && g_idx < STEAM_OSK_PAGE_SIZE {
+                    } else if cur_offset == 0 && g_idx < STEAM_OSK_PAGE_SIZE {
                         rime.select_candidate_on_page(sid, g_idx)
                     } else {
                         false
@@ -1029,9 +1065,9 @@ impl PinyinEngineInstance {
         sid: RimeSessionId,
         actions: &mut Vec<UiAction>,
     ) {
-        let ps = self.osk_page_size.max(1);
+        let ps = self.effective_page_size();
         if !self.standalone_candidates.is_empty() {
-            let idx = (self.standalone_page_no * ps).min(self.standalone_candidates.len() - 1);
+            let idx = self.window_offset.min(self.standalone_candidates.len() - 1);
             let chosen = self.standalone_candidates[idx].clone();
             self.accept_pending_trace(paths, recorder, &chosen, Some(idx as i64), "next_swipe");
             self.clear_swipe_flags();
@@ -1039,12 +1075,12 @@ impl PinyinEngineInstance {
             return;
         }
         if sid != 0 && rime.is_composing(sid) {
-            if self.osk_page_no > 0
-                && let Some((page_items, _)) = self.resolve_rime_window(rime, sid, self.osk_page_no, ps)
+            if self.window_offset > 0
+                && let Some((page_items, _)) = self.resolve_rime_window(rime, sid, self.window_offset, ps)
                 && let Some(first) = page_items.first()
             {
                 let chosen = first.to_candidate_item().text;
-                let idx = (self.osk_page_no * ps) as i64;
+                let idx = self.window_offset as i64;
                 self.accept_pending_trace(paths, recorder, &chosen, Some(idx), "next_swipe");
                 rime.clear_composition(sid);
                 self.clear_swipe_flags();
@@ -1052,7 +1088,7 @@ impl PinyinEngineInstance {
                 return;
             }
             let snap = rime.get_context_snapshot(sid);
-            if self.osk_page_no == 0
+            if self.window_offset == 0
                 && snap.page_no == 0
                 && let Some(ov) = &self.swipe_override_page0
                 && !ov.is_empty()
@@ -1114,7 +1150,6 @@ impl PinyinEngineInstance {
         actions: &mut Vec<UiAction>,
     ) -> Vec<String> {
         self.sync_page_size_if_changed(paths);
-        let ps = self.osk_page_size.max(1);
         let sid = self.ensure_session(rime, probe_sid);
         if sid == 0 {
             return Vec::new();
@@ -1122,6 +1157,9 @@ impl PinyinEngineInstance {
         if flush_prior {
             self.flush_pending_previous_swipe(paths, recorder, rime, sid, actions);
         }
+        self.ime_expanded = false;
+        self.window_offset = 0;
+        let ps = self.effective_page_size();
         self.bump_composition_seq();
 
         if reranked.best_pinyin.is_empty() {
@@ -1132,9 +1170,7 @@ impl PinyinEngineInstance {
                 reranked.override_page0.clone()
             };
             self.standalone_candidates
-                .truncate(ps.max(STEAM_OSK_STYLED_PAGE_SIZE));
-            self.standalone_page_no = 0;
-            self.osk_page_no = 0;
+                .truncate(STEAM_OSK_STYLED_PAGE_SIZE.max(60));
             self.render_standalone_ui(actions);
             return self
                 .standalone_candidates
@@ -1147,7 +1183,6 @@ impl PinyinEngineInstance {
         let rime_input = crate::shuangpin::encode_skeleton_for_rime_schema(&reranked.best_pinyin, &self.schema_id);
         rime.set_input(sid, &rime_input);
         self.last_input_was_swipe = true;
-        self.osk_page_no = 0;
         self.swipe_override_page0 = Some(reranked.override_page0.clone());
         self.flush_commit_and_ui(paths, recorder, rime, sid, actions);
         if let Some(UiAction::UpdateLookupTable { entries, .. }) = actions
@@ -1193,6 +1228,8 @@ impl PinyinEngineInstance {
         probe_sid: &mut RimeSessionId,
         actions: &mut Vec<UiAction>,
     ) {
+        self.ime_expanded = false;
+        self.window_offset = 0;
         self.sync_state_if_changed(paths, rime, probe_sid, actions);
         if self.enabled_flag
             && let Some(lib) = rime.as_ref()
@@ -1212,6 +1249,8 @@ impl PinyinEngineInstance {
         probe_sid: &mut RimeSessionId,
         actions: &mut Vec<UiAction>,
     ) {
+        self.ime_expanded = false;
+        self.window_offset = 0;
         self.sync_state_if_changed(paths, rime, probe_sid, actions);
         actions.push(UiAction::RegisterProperties {
             has_simp_toggle: true,
@@ -1285,7 +1324,7 @@ impl PinyinEngineInstance {
             return;
         }
         self.active_swipe_token = None;
-        let ps = self.osk_page_size.max(1);
+        let ps = self.effective_page_size();
         let sid = self.ensure_session(lib, probe_sid);
         if !self.standalone_candidates.is_empty() || lib.is_composing(sid) {
             let _ = self.select_slot_with_override(
@@ -1313,22 +1352,19 @@ impl PinyinEngineInstance {
         if !self.enabled_flag {
             return;
         }
+        let ps = self.effective_page_size();
         if !self.standalone_candidates.is_empty() {
-            if self.standalone_page_no > 0 {
-                self.standalone_page_no -= 1;
+            if self.window_offset > 0 {
+                self.window_offset = self.window_offset.saturating_sub(ps);
                 self.render_standalone_ui(actions);
             }
             return;
         }
-        let ps = self.osk_page_size.max(1);
         let sid = self.ensure_session(lib, probe_sid);
         if lib.is_composing(sid) {
             if lib.supports_candidate_list() {
-                if self.osk_page_no > 0 {
-                    self.osk_page_no -= 1;
-                    if ps == STEAM_OSK_PAGE_SIZE && self.swipe_override_page0.is_none() {
-                        lib.change_page(sid, true);
-                    }
+                if self.window_offset > 0 {
+                    self.window_offset = self.window_offset.saturating_sub(ps);
                     self.flush_commit_and_ui(paths, recorder, lib, sid, actions);
                 }
             } else {
@@ -1352,11 +1388,11 @@ impl PinyinEngineInstance {
         if !self.enabled_flag {
             return;
         }
-        let ps = self.osk_page_size.max(1);
+        let ps = self.effective_page_size();
         if !self.standalone_candidates.is_empty() {
-            let max_p = (self.standalone_candidates.len() - 1) / ps;
-            if self.standalone_page_no < max_p {
-                self.standalone_page_no += 1;
+            let next_offset = self.window_offset + ps;
+            if next_offset < self.standalone_candidates.len() {
+                self.window_offset = next_offset;
                 self.render_standalone_ui(actions);
             }
             return;
@@ -1364,14 +1400,11 @@ impl PinyinEngineInstance {
         let sid = self.ensure_session(lib, probe_sid);
         if lib.is_composing(sid) {
             if lib.supports_candidate_list() {
-                let next_page = self.osk_page_no + 1;
-                if let Some((next_items, _)) = self.resolve_rime_window(lib, sid, next_page, ps)
+                let next_offset = self.window_offset + ps;
+                if let Some((next_items, _)) = self.resolve_rime_window(lib, sid, next_offset, ps)
                     && !next_items.is_empty()
                 {
-                    self.osk_page_no = next_page;
-                    if ps == STEAM_OSK_PAGE_SIZE && self.swipe_override_page0.is_none() {
-                        lib.change_page(sid, false);
-                    }
+                    self.window_offset = next_offset;
                     self.flush_commit_and_ui(paths, recorder, lib, sid, actions);
                 }
             } else {
@@ -1394,6 +1427,53 @@ impl PinyinEngineInstance {
         state: u32,
         actions: &mut Vec<UiAction>,
     ) -> bool {
+        if matches!(keyval, KEY_KB_IME_EXPAND_OFF | KEY_KB_IME_EXPAND_ON) {
+            if (state & MOD_RELEASE_MASK) != 0 {
+                return true;
+            }
+            self.sync_state_if_changed(paths, rime, probe_sid, actions);
+            self.sync_page_size_if_changed(paths);
+            if !self.enabled_flag {
+                self.ime_expanded = false;
+                return true;
+            }
+            let has_standalone = !self.standalone_candidates.is_empty();
+            let sid = if let Some(lib) = rime.as_ref() {
+                self.ensure_session(lib, probe_sid)
+            } else {
+                0
+            };
+            let composing = if let Some(lib) = rime.as_ref() {
+                sid != 0 && lib.is_composing(sid)
+            } else {
+                false
+            };
+            if keyval == KEY_KB_IME_EXPAND_ON {
+                if (has_standalone || composing)
+                    && self.max_styled_page_size >= STEAM_OSK_STYLED_PAGE_SIZE
+                {
+                    self.ime_expanded = true;
+                    if has_standalone {
+                        self.render_standalone_ui(actions);
+                    } else if let Some(lib) = rime.as_ref() {
+                        self.flush_commit_and_ui(paths, recorder, lib, sid, actions);
+                    }
+                } else {
+                    self.ime_expanded = false;
+                }
+                return true;
+            }
+            self.ime_expanded = false;
+            if has_standalone {
+                self.render_standalone_ui(actions);
+            } else if composing
+                && let Some(lib) = rime.as_ref()
+            {
+                self.flush_commit_and_ui(paths, recorder, lib, sid, actions);
+            }
+            return true;
+        }
+
         if (state & MOD_RELEASE_MASK) != 0 {
             return false;
         }
@@ -1412,7 +1492,7 @@ impl PinyinEngineInstance {
         let sid = self.ensure_session(lib, probe_sid);
         let has_standalone = !self.standalone_candidates.is_empty();
         let mut composing = lib.is_composing(sid);
-        let ps = self.osk_page_size.max(1);
+        let ps = self.effective_page_size();
 
         if (has_standalone || composing)
             && (KEY_KB_LUT_SELECT_BASE..=KEY_KB_LUT_SELECT_MAX).contains(&keyval)
@@ -1449,7 +1529,10 @@ impl PinyinEngineInstance {
                 return true;
             }
             if keyval == KEY_SPACE
-                && (has_standalone || self.swipe_override_page0.is_some() || self.osk_page_no > 0)
+                && (has_standalone
+                    || self.swipe_override_page0.is_some()
+                    || self.window_offset > 0
+                    || self.ime_expanded)
             {
                 return self.select_slot_with_override(paths, recorder, lib, sid, 0, "space", actions);
             }
@@ -1500,7 +1583,6 @@ impl PinyinEngineInstance {
         }
 
         self.last_committed_trace_id = None;
-        self.clear_swipe_flags();
         let mut rime_mask = 0i32;
         if (state & MOD_SHIFT_MASK) != 0 {
             rime_mask |= 1 << 0;
@@ -1512,6 +1594,9 @@ impl PinyinEngineInstance {
             rime_mask |= 1 << 3;
         }
         let handled = lib.process_key(sid, keyval as i32, rime_mask);
+        if handled {
+            self.clear_swipe_flags();
+        }
         self.flush_commit_and_ui(paths, recorder, lib, sid, actions);
         handled
     }
@@ -1521,6 +1606,8 @@ pub struct EnglishEngineInstance {
     pub id: u32,
     pub path: String,
     page_size_mtime_ns: i64,
+    pub max_styled_page_size: usize,
+    pub ime_expanded: bool,
     pub session: EnglishSwipeSession,
     pub sensitive_context: bool,
     pub content_purpose: u32,
@@ -1536,6 +1623,8 @@ impl EnglishEngineInstance {
             id,
             path,
             page_size_mtime_ns: -1,
+            max_styled_page_size: STEAM_OSK_PAGE_SIZE,
+            ime_expanded: false,
             session: EnglishSwipeSession::new(STEAM_OSK_PAGE_SIZE),
             sensitive_context: false,
             content_purpose: 0,
@@ -1546,15 +1635,35 @@ impl EnglishEngineInstance {
         }
     }
 
+    #[inline]
+    pub fn effective_page_size(&self) -> usize {
+        if self.ime_expanded && self.max_styled_page_size >= STEAM_OSK_STYLED_PAGE_SIZE {
+            STEAM_OSK_STYLED_PAGE_SIZE
+        } else {
+            STEAM_OSK_PAGE_SIZE
+        }
+    }
+
+    pub fn set_ime_expanded(&mut self, expanded: bool) {
+        self.ime_expanded = expanded && self.max_styled_page_size >= STEAM_OSK_STYLED_PAGE_SIZE;
+        let ps = self.effective_page_size();
+        self.session.set_page_size(ps);
+    }
+
     pub fn apply_resolved_page_size(&mut self, page_size: usize) {
-        self.session.set_page_size(page_size);
+        self.max_styled_page_size = page_size.max(1);
+        if self.max_styled_page_size < STEAM_OSK_STYLED_PAGE_SIZE {
+            self.ime_expanded = false;
+        }
+        let ps = self.effective_page_size();
+        self.session.set_page_size(ps);
     }
 
     pub fn sync_page_size_if_changed(&mut self, paths: &KBPaths) {
         let Some(fp) = state_file_fingerprint(paths) else {
             if self.page_size_mtime_ns != -2 {
                 self.page_size_mtime_ns = -2;
-                self.session.set_page_size(STEAM_OSK_PAGE_SIZE);
+                self.apply_resolved_page_size(STEAM_OSK_PAGE_SIZE);
             }
             return;
         };
@@ -1563,7 +1672,7 @@ impl EnglishEngineInstance {
         }
         self.page_size_mtime_ns = fp;
         let cfg = load_state(paths);
-        self.session.set_page_size(resolve_osk_lookup_page_size(&cfg));
+        self.apply_resolved_page_size(resolve_osk_lookup_page_size(&cfg));
     }
 
     pub fn bump_composition_seq(&mut self) -> u64 {
@@ -1622,6 +1731,7 @@ impl EnglishEngineInstance {
         self.active_swipe_token = None;
         self.bump_composition_seq();
         self.reject_pending_trace(paths, recorder, "canceled_panel");
+        self.set_ime_expanded(false);
         self.session.reset();
         hide_all_actions(actions);
         true
@@ -1675,9 +1785,11 @@ impl EnglishEngineInstance {
     ) -> String {
         self.sync_page_size_if_changed(paths);
         self.bump_composition_seq();
+        let prev_idx = self.session.window_offset as i64;
+        self.set_ime_expanded(false);
         let (auto_commit, entries, _cursor) = self.session.begin_swipe(candidates);
         if !auto_commit.is_empty() {
-            self.accept_pending_trace(paths, recorder, &auto_commit, Some(0), "next_swipe");
+            self.accept_pending_trace(paths, recorder, &auto_commit, Some(prev_idx), "next_swipe");
             actions.push(UiAction::CommitText(auto_commit));
         }
         if !entries.is_empty() {
@@ -1694,8 +1806,9 @@ impl EnglishEngineInstance {
         actions: &mut Vec<UiAction>,
     ) -> String {
         self.bump_composition_seq();
+        self.set_ime_expanded(false);
         self.session.candidates.clear();
-        self.session.page_no = 0;
+        self.session.window_offset = 0;
         let (_auto_commit, entries, _cursor) = self.session.begin_swipe(candidates);
         if !entries.is_empty() {
             self.render_lookup(actions);
@@ -1713,10 +1826,11 @@ impl EnglishEngineInstance {
         via: &str,
         actions: &mut Vec<UiAction>,
     ) -> bool {
-        let actual_idx = (self.session.page_no * self.session.page_size + slot) as i64;
+        let actual_idx = (self.session.window_offset + slot) as i64;
         let Some(commit_str) = self.session.select_slot_on_page(slot) else {
             return false;
         };
+        self.set_ime_expanded(false);
         self.accept_pending_trace(paths, recorder, &commit_str, Some(actual_idx), via);
         hide_all_actions(actions);
         if !commit_str.is_empty() {
@@ -1733,6 +1847,7 @@ impl EnglishEngineInstance {
     pub fn on_enable(&mut self, actions: &mut Vec<UiAction>) {
         self.active_swipe_token = None;
         self.bump_composition_seq();
+        self.set_ime_expanded(false);
         self.session.reset();
         self.clear_trace_tracking();
         hide_all_actions(actions);
@@ -1743,6 +1858,8 @@ impl EnglishEngineInstance {
     }
 
     pub fn on_focus_in(&mut self, actions: &mut Vec<UiAction>) {
+        self.set_ime_expanded(false);
+        self.session.window_offset = 0;
         actions.push(UiAction::RegisterProperties {
             has_simp_toggle: false,
             simplified: true,
@@ -1755,6 +1872,7 @@ impl EnglishEngineInstance {
         self.sensitive_context = false;
         self.content_purpose = 0;
         self.clear_trace_tracking();
+        self.set_ime_expanded(false);
         self.session.reset();
         hide_all_actions(actions);
     }
@@ -1763,6 +1881,7 @@ impl EnglishEngineInstance {
         self.active_swipe_token = None;
         self.bump_composition_seq();
         self.clear_trace_tracking();
+        self.set_ime_expanded(false);
         self.session.reset();
         hide_all_actions(actions);
     }
@@ -1810,6 +1929,29 @@ impl EnglishEngineInstance {
         state: u32,
         actions: &mut Vec<UiAction>,
     ) -> bool {
+        if matches!(keyval, KEY_KB_IME_EXPAND_OFF | KEY_KB_IME_EXPAND_ON) {
+            if (state & MOD_RELEASE_MASK) != 0 {
+                return true;
+            }
+            self.sync_page_size_if_changed(paths);
+            if keyval == KEY_KB_IME_EXPAND_ON {
+                if self.session.has_menu()
+                    && self.max_styled_page_size >= STEAM_OSK_STYLED_PAGE_SIZE
+                {
+                    self.set_ime_expanded(true);
+                    self.render_lookup(actions);
+                } else {
+                    self.set_ime_expanded(false);
+                }
+                return true;
+            }
+            self.set_ime_expanded(false);
+            if self.session.has_menu() {
+                self.render_lookup(actions);
+            }
+            return true;
+        }
+
         if (state & MOD_RELEASE_MASK) != 0 {
             return false;
         }
@@ -1822,7 +1964,7 @@ impl EnglishEngineInstance {
         {
             return false;
         }
-        let ps = self.session.page_size.max(1);
+        let ps = self.effective_page_size();
         if self.session.has_menu() && (KEY_KB_LUT_SELECT_BASE..=KEY_KB_LUT_SELECT_MAX).contains(&keyval) {
             let slot = (keyval - KEY_KB_LUT_SELECT_BASE) as usize;
             if slot < ps {
@@ -1852,8 +1994,9 @@ impl EnglishEngineInstance {
                 return true;
             }
             if keyval == KEY_SPACE {
-                let slot_idx = (self.session.page_no * ps) as i64;
+                let slot_idx = self.session.window_offset as i64;
                 let commit_str = self.session.commit_on_space();
+                self.set_ime_expanded(false);
                 hide_all_actions(actions);
                 if let Some(c) = commit_str
                     && !c.is_empty()
@@ -1866,14 +2009,17 @@ impl EnglishEngineInstance {
             if keyval == KEY_BACKSPACE || keyval == KEY_ESCAPE {
                 self.reject_pending_trace(paths, recorder, "cancel_pending");
                 self.session.cancel_pending();
+                self.set_ime_expanded(false);
                 hide_all_actions(actions);
                 return true;
             }
             if !matches!(keyval, KEY_SHIFT_L | KEY_SHIFT_R | KEY_CAPS_LOCK) {
+                let flushed_idx = self.session.window_offset as i64;
                 let flushed = self.session.flush_before_passthrough_key();
+                self.set_ime_expanded(false);
                 hide_all_actions(actions);
                 if !flushed.is_empty() {
-                    self.accept_pending_trace(paths, recorder, &flushed, Some(0), "passthrough");
+                    self.accept_pending_trace(paths, recorder, &flushed, Some(flushed_idx), "passthrough");
                     self.last_committed_trace_id = None;
                     actions.push(UiAction::CommitText(flushed));
                 }

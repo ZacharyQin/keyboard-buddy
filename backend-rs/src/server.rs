@@ -158,8 +158,9 @@ impl CoreDaemon {
     #[cfg(test)]
     pub fn set_mock_english_pending_for_test(&mut self, id: u32, cands: &[String], swipe_token: Option<u64>) {
         if let Some(en) = self.english_engines.iter_mut().find(|e| e.id == id) {
+            en.set_ime_expanded(false);
             en.session.candidates.clear();
-            en.session.page_no = 0;
+            en.session.window_offset = 0;
             let _ = en.session.begin_swipe(cands);
             en.active_swipe_token = swipe_token;
             en.bump_composition_seq();
@@ -179,7 +180,8 @@ impl CoreDaemon {
     pub fn set_mock_pinyin_standalone_for_test(&mut self, id: u32, cands: Vec<String>, swipe_token: Option<u64>) {
         if let Some(py) = self.pinyin_engines.iter_mut().find(|e| e.id == id) {
             py.standalone_candidates = cands;
-            py.standalone_page_no = 0;
+            py.ime_expanded = false;
+            py.window_offset = 0;
             py.last_input_was_swipe = !py.standalone_candidates.is_empty();
             py.active_swipe_token = swipe_token;
             py.bump_composition_seq();
@@ -628,6 +630,7 @@ impl CoreDaemon {
             FocusedKind::English(id) => {
                 if let Some(idx) = self.english_engines.iter().position(|e| e.id == id) {
                     let mut acts = Vec::new();
+                    self.english_engines[idx].set_ime_expanded(false);
                     self.english_engines[idx].session.reset();
                     crate::engine_state::hide_all_actions(&mut acts);
                     acts.push(UiAction::CommitText(text.to_string()));
@@ -1863,9 +1866,8 @@ impl CoreDaemon {
                     } else {
                         let eng = &mut self.pinyin_engines[py_idx];
                         eng.sync_page_size_if_changed(&self.paths);
-                        let ps = eng.osk_page_size.max(1);
                         if allow_prior_commit && !eng.standalone_candidates.is_empty() {
-                            let idx = (eng.standalone_page_no * ps).min(eng.standalone_candidates.len() - 1);
+                            let idx = eng.window_offset.min(eng.standalone_candidates.len() - 1);
                             let chosen = eng.standalone_candidates[idx].clone();
                             eng.accept_pending_trace(&self.paths, &self.recorder, &chosen, Some(idx as i64), "next_swipe");
                             eng.clear_swipe_flags();
@@ -1873,6 +1875,9 @@ impl CoreDaemon {
                         }
                         eng.bump_composition_seq();
                         eng.last_input_was_swipe = true;
+                        eng.ime_expanded = false;
+                        eng.window_offset = 0;
+                        let ps = eng.effective_page_size();
                         eng.standalone_candidates = if !fused.candidates.is_empty() {
                             fused.candidates.clone()
                         } else if !fused.override_page0.is_empty() {
@@ -1880,8 +1885,7 @@ impl CoreDaemon {
                         } else {
                             vec![fused.best_pinyin.clone()]
                         };
-                        eng.standalone_candidates.truncate(ps.max(crate::rime_ffi::STEAM_OSK_STYLED_PAGE_SIZE));
-                        eng.standalone_page_no = 0;
+                        eng.standalone_candidates.truncate(crate::rime_ffi::STEAM_OSK_STYLED_PAGE_SIZE.max(60));
                         eng.render_standalone_ui(&mut ui_acts);
                         eng.standalone_candidates.iter().take(ps).cloned().collect()
                     };
@@ -2062,9 +2066,9 @@ impl CoreDaemon {
 
                     let en_top_k = if let Some(idx) = en_idx {
                         self.english_engines[idx].sync_page_size_if_changed(&self.paths);
-                        self.english_engines[idx].session.page_size.max(12)
+                        self.english_engines[idx].max_styled_page_size.max(35)
                     } else {
-                        resolve_osk_lookup_page_size(&load_state(&self.paths)).max(12)
+                        resolve_osk_lookup_page_size(&load_state(&self.paths)).max(35)
                     };
                     let words: Vec<String> = if let Some(CachedDecodedSwipe {
                         payload: CachedDecodedSwipePayload::English { words },
@@ -2306,37 +2310,58 @@ impl CoreDaemon {
                         }
                         return json!({"ok": false, "language": "pinyin", "candidates": [], "error": "No valid Pinyin or English swipe match"});
                     };
-                    let mut cands_out: Vec<String> = if !fused.candidates.is_empty() {
-                        fused.candidates.iter().take(15).cloned().collect()
+                    let seed = if !fused.candidates.is_empty() {
+                        &fused.candidates
                     } else {
-                        fused.override_page0.iter().take(15).cloned().collect()
+                        &fused.override_page0
                     };
+                    let mut cands_out: Vec<String> = Vec::with_capacity(60);
+                    for w in seed {
+                        if !w.is_empty() && !cands_out.contains(w) {
+                            cands_out.push(w.clone());
+                            if cands_out.len() >= 60 {
+                                break;
+                            }
+                        }
+                    }
                     if has_rime
                         && self.probe_sid != 0
                         && !fused.best_pinyin.is_empty()
-                        && cands_out.len() < 5
+                        && cands_out.len() < 60
                         && let Some(lib) = self.rime.as_ref()
                     {
                         lib.clear_composition(self.probe_sid);
                         let rime_input = crate::shuangpin::encode_skeleton_for_rime_schema(&fused.best_pinyin, &eff_schema);
                         lib.set_input(self.probe_sid, &rime_input);
-                        let mut snap = lib.get_context_snapshot(self.probe_sid);
-                        for _ in 0..3 {
-                            for c in &snap.candidates {
+                        let listed = lib.list_candidates_from(self.probe_sid, 0, 65);
+                        if !listed.is_empty() {
+                            for c in listed {
                                 if !c.text.is_empty() && !cands_out.contains(&c.text) {
-                                    cands_out.push(c.text.clone());
-                                    if cands_out.len() >= 15 {
+                                    cands_out.push(c.text);
+                                    if cands_out.len() >= 60 {
                                         break;
                                     }
                                 }
                             }
-                            if snap.is_last_page
-                                || cands_out.len() >= 15
-                                || !lib.change_page(self.probe_sid, false)
-                            {
-                                break;
+                        } else {
+                            let mut snap = lib.get_context_snapshot(self.probe_sid);
+                            for _ in 0..13 {
+                                for c in &snap.candidates {
+                                    if !c.text.is_empty() && !cands_out.contains(&c.text) {
+                                        cands_out.push(c.text.clone());
+                                        if cands_out.len() >= 60 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if snap.is_last_page
+                                    || cands_out.len() >= 60
+                                    || !lib.change_page(self.probe_sid, false)
+                                {
+                                    break;
+                                }
+                                snap = lib.get_context_snapshot(self.probe_sid);
                             }
-                            snap = lib.get_context_snapshot(self.probe_sid);
                         }
                         lib.clear_composition(self.probe_sid);
                     }
@@ -2363,7 +2388,7 @@ impl CoreDaemon {
                     }
                     let words: Vec<String> = self
                         .swipe
-                        .decode_english_only(&self.paths, trace, keys, 12)
+                        .decode_english_only(&self.paths, trace, keys, 35)
                         .into_iter()
                         .map(|c| c.text)
                         .collect();
@@ -2414,19 +2439,34 @@ impl CoreDaemon {
                 let mut snap = lib.get_context_snapshot(self.probe_sid);
                 let out_preedit = snap.preedit.clone();
                 let mut out_cands = Vec::new();
-                for _ in 0..3 {
-                    for c in &snap.candidates {
+                let listed = lib.list_candidates_from(self.probe_sid, 0, 65);
+                if !listed.is_empty() {
+                    for c in listed {
                         if !c.text.is_empty() && !out_cands.contains(&c.text) {
-                            out_cands.push(c.text.clone());
+                            out_cands.push(c.text);
+                            if out_cands.len() >= 60 {
+                                break;
+                            }
                         }
                     }
-                    if snap.is_last_page
-                        || out_cands.len() >= 15
-                        || !lib.change_page(self.probe_sid, false)
-                    {
-                        break;
+                } else {
+                    for _ in 0..13 {
+                        for c in &snap.candidates {
+                            if !c.text.is_empty() && !out_cands.contains(&c.text) {
+                                out_cands.push(c.text.clone());
+                                if out_cands.len() >= 60 {
+                                    break;
+                                }
+                            }
+                        }
+                        if snap.is_last_page
+                            || out_cands.len() >= 60
+                            || !lib.change_page(self.probe_sid, false)
+                        {
+                            break;
+                        }
+                        snap = lib.get_context_snapshot(self.probe_sid);
                     }
-                    snap = lib.get_context_snapshot(self.probe_sid);
                 }
                 lib.clear_composition(self.probe_sid);
                 if trad {
@@ -2525,6 +2565,7 @@ impl CoreDaemon {
                 if let Some(idx) = self.active_english_idx() {
                     let mut acts = Vec::new();
                     self.english_engines[idx].active_swipe_token = None;
+                    self.english_engines[idx].set_ime_expanded(false);
                     self.english_engines[idx].session.reset();
                     crate::engine_state::hide_all_actions(&mut acts);
                     acts.push(UiAction::CommitText(text.to_string()));
@@ -2657,6 +2698,7 @@ impl CoreDaemon {
                         self.english_engines[idx].active_swipe_token = None;
                         self.english_engines[idx].bump_composition_seq();
                         self.english_engines[idx].clear_trace_tracking();
+                        self.english_engines[idx].set_ime_expanded(false);
                         self.english_engines[idx].session.reset();
                         crate::engine_state::hide_all_actions(&mut acts);
                         let ep = self.english_engines[idx].path.clone();
@@ -2699,6 +2741,7 @@ impl CoreDaemon {
                         self.english_engines[idx].active_swipe_token = None;
                         self.english_engines[idx].bump_composition_seq();
                         self.english_engines[idx].clear_trace_tracking();
+                        self.english_engines[idx].set_ime_expanded(false);
                         self.english_engines[idx].session.reset();
                         crate::engine_state::hide_all_actions(&mut acts);
                         let ep = self.english_engines[idx].path.clone();

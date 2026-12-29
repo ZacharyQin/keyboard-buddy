@@ -1,24 +1,19 @@
 import type { AppearanceConfig } from "../types.ts";
-import { nowMs, stampKeyboardStructure, toggleAttr } from "./dom-stamper.ts";
+import {
+  KB_IME_EXPANDED_CHANGE_EVENT,
+  type SetOskImeExpandedOptions,
+  nowMs,
+  setOskImeExpanded,
+  stampKeyboardStructure,
+} from "./dom-stamper.ts";
 
-export function collapseOskImeExpanded(panel: HTMLElement | undefined): void {
-  if (!panel) return;
-  toggleAttr(panel, "data-kb-ime-expanded", false);
-  const btn =
-    typeof panel.querySelector === "function"
-      ? panel.querySelector<HTMLElement>(".kb-osk-ime-expand-btn")
-      : null;
-  if (btn) {
-    toggleAttr(btn, "data-kb-expanded", false);
-  }
-  const imeRow =
-    typeof panel.querySelector === "function"
-      ? panel.querySelector<HTMLElement>(".Row_IME")
-      : null;
-  if (imeRow) {
-    imeRow.scrollLeft = 0;
-    imeRow.scrollTop = 0;
-  }
+export { KB_IME_EXPANDED_CHANGE_EVENT, type SetOskImeExpandedOptions, setOskImeExpanded };
+
+export function collapseOskImeExpanded(
+  panel: HTMLElement | undefined,
+  options?: SetOskImeExpandedOptions,
+): boolean {
+  return setOskImeExpanded(panel, false, { resetScroll: true, ...options });
 }
 
 export function measureOskImeExtraHeight(panel: HTMLElement, cfg: AppearanceConfig): number {
@@ -84,13 +79,7 @@ export function mountOskImeChrome(doc: Document, panel: HTMLElement, imeCleanups
       if (tNow - lastToggleAt < 90) return;
       lastToggleAt = tNow;
       const next = panel.getAttribute("data-kb-ime-expanded") !== "1";
-      toggleAttr(panel, "data-kb-ime-expanded", next);
-      toggleAttr(btn, "data-kb-expanded", next);
-      const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
-      if (imeRow) {
-        imeRow.scrollLeft = 0;
-        imeRow.scrollTop = 0;
-      }
+      setOskImeExpanded(panel, next);
     };
     const preventFocus = (ev: Event) => {
       ev.preventDefault?.();
@@ -129,7 +118,7 @@ export function mountOskImeChrome(doc: Document, panel: HTMLElement, imeCleanups
       const cell = target.closest?.('[data-kb-ime-cell="1"]') as HTMLElement | null;
       if (cell && panel.contains(cell)) {
         queueMicrotask(() => {
-          collapseOskImeExpanded(panel);
+          collapseOskImeExpanded(panel, { notify: false });
         });
       }
     };
