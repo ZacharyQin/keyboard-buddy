@@ -67,7 +67,6 @@ import {
   resolveOskTheme,
   rgbaString,
   SIM_STAGE_TOP_HUD_PX,
-  STEAM_BOTTOM_FOOTER_BAR_PX,
   STEAM_SCREEN_H,
   STEAM_SCREEN_W,
 } from "./themes.ts";
@@ -140,7 +139,7 @@ export function SimulatedOskPreview({
   const rightPadLayerRef = useRef<HTMLDivElement | null>(null);
   const leftPadCursorRef = useRef<SVGSVGElement | null>(null);
   const rightPadCursorRef = useRef<SVGSVGElement | null>(null);
-  const [stageSize, setStageSize] = useState({ w: 780, h: 308 });
+  const [stageSize, setStageSize] = useState({ w: 780, h: 252 });
   const [wpDataUrl, setWpDataUrl] = useState<string>("");
 
   const [isDraggingBar, setIsDraggingBar] = useState(false);
@@ -784,9 +783,6 @@ export function SimulatedOskPreview({
   const {
     unitScale,
     simScreenW,
-    simScreenH,
-    simScreenLeft,
-    simScreenTop,
     simKeyH,
     simRow0H,
     simGap,
@@ -797,13 +793,13 @@ export function SimulatedOskPreview({
     bodyMaxY,
   } = vertMetrics;
 
-  const simPanelW = effFloating ? Math.round(simScreenW * (effWidthPct / 100)) : simScreenW;
-  const simImeH = Math.max(11, Number((imeRowBaseH * unitScale).toFixed(1)));
+  const simPanelW = effFloating ? Math.round(stageSize.w * (effWidthPct / 100)) : stageSize.w;
+  const simImeH = Math.max(14, Number((imeRowBaseH * unitScale).toFixed(1)));
   const simImeBottomGap = pureStock ? 0 : Math.max(2, Math.round(imeBottomGapBase * unitScale));
   const simPad = Number((simGap * 0.5).toFixed(2));
   const simRadius = pureStock ? 0 : Math.max(0, Number((effCfg.keyRadiusPx * unitScale).toFixed(1)));
 
-  const simPreeditLipH = simPreedit ? Math.max(9, Math.round(13 * unitScale)) : 0;
+  const simPreeditLipH = simPreedit ? Math.max(10, Math.round(13 * unitScale)) : 0;
   const simImeTotalH = Math.round(simPreeditLipH + simImeH + simGap + simImeBottomGap);
   const simActualPanelH = simKeysBodyH + (hasActiveIme ? simImeTotalH : 0);
   useEffect(() => {
@@ -814,12 +810,9 @@ export function SimulatedOskPreview({
   const activeCustomX = effCfg.customX;
   const activeCustomY = effCfg.customY;
 
-  const simEdgeMargin = effFloating ? Math.max(3, Math.round(8 * unitScale)) : 0;
-  const minX = simEdgeMargin;
-  const maxX = Math.max(minX, simScreenW - simPanelW - simEdgeMargin);
-  const localMinTop = Math.max(2, minSimPanelTop - simScreenTop);
-  const localBodyMinY = Math.max(0, bodyMinY - simScreenTop);
-  const localBodyMaxY = Math.max(localBodyMinY, bodyMaxY - simScreenTop);
+  const simEdgeMargin = effFloating ? 8 : 0;
+  const minX = Math.min(simEdgeMargin, Math.max(0, Math.round((stageSize.w - simPanelW) * 0.5)));
+  const maxX = Math.max(minX, stageSize.w - simPanelW - simEdgeMargin);
 
   const hasPhysSpotlight = Boolean(
     voiceStudio &&
@@ -833,13 +826,12 @@ export function SimulatedOskPreview({
     : voiceBaseTopHeadroom;
   const voiceBottomPad = effFloating ? 8 : 0;
   const voiceStageHeightPx = stageTopHud + voiceTopHeadroom + simKeysBodyH + voiceBottomPad;
-  const frameHeightPx = voiceStudio ? voiceStageHeightPx - stageTopHud : simScreenH;
 
   let simLeft = 0;
-  let baseBodySimTop = localBodyMaxY;
+  let baseBodySimTop = bodyMaxY;
   if (voiceStudio) {
-    simLeft = effFloating ? Math.max(0, Math.round((simScreenW - simPanelW) / 2)) : 0;
-    baseBodySimTop = voiceTopHeadroom;
+    simLeft = effFloating ? Math.max(0, Math.round((stageSize.w - simPanelW) / 2)) : 0;
+    baseBodySimTop = stageTopHud + voiceTopHeadroom;
   } else if (effFloating) {
     const virt = computeFloatingPlacement({
       viewportWidth: STEAM_SCREEN_W,
@@ -853,13 +845,13 @@ export function SimulatedOskPreview({
     const nx = activeAnchor === "custom" ? activeCustomX : virt.normX;
     const ny = activeAnchor === "custom" ? activeCustomY : virt.normY;
     simLeft = Math.round(minX + nx * (maxX - minX));
-    baseBodySimTop = Math.round(localBodyMinY + ny * (localBodyMaxY - localBodyMinY));
+    baseBodySimTop = Math.round(bodyMinY + ny * (bodyMaxY - bodyMinY));
   }
   const simTop = voiceStudio
-    ? frameHeightPx - voiceBottomPad - simActualPanelH
+    ? voiceStageHeightPx - voiceBottomPad - simActualPanelH
     : effFloating
-      ? Math.max(localMinTop, Math.min(simScreenH - simActualPanelH - 2, baseBodySimTop - (hasActiveIme ? simImeTotalH : 0)))
-      : simScreenH - simActualPanelH;
+      ? Math.max(minSimPanelTop, Math.min(stageSize.h - simActualPanelH - 2, baseBodySimTop - (hasActiveIme ? simImeTotalH : 0)))
+      : stageSize.h - simActualPanelH;
 
   const hasWallpaper = Boolean(cfg.enabled && !pureStock && wpDataUrl);
   const scrimAlpha = pureStock ? 1 : hasWallpaper ? effCfg.wallpaperScrim : effCfg.bgOpacity;
@@ -1094,8 +1086,8 @@ export function SimulatedOskPreview({
       startBodyTop: baseBodySimTop,
       minX,
       maxX,
-      bodyMinY: localBodyMinY,
-      bodyMaxY: localBodyMaxY,
+      bodyMinY,
+      bodyMaxY,
     };
     setIsDraggingBar(true);
   };
@@ -2030,32 +2022,8 @@ export function SimulatedOskPreview({
           </Focusable>
         </Focusable>
 
-        {!voiceStudio && (
-          <span className="kb-sim-screen-aspect-tag" aria-hidden="true">
-            854×494
-          </span>
-        )}
-
-        {/* Scheme A: 1:1 Isotropic Usable Steam Deck Workspace Frame (854x494, excluding 40px top status bar) */}
-        <div
-          className={`kb-sim-screen-frame${voiceStudio ? " is-voice-frame" : ""}`}
-          style={{
-            left: `${simScreenLeft}px`,
-            top: `${voiceStudio ? stageTopHud : simScreenTop}px`,
-            width: `${simScreenW}px`,
-            height: `${frameHeightPx}px`,
-          }}
-        >
-        {/* Colorful Mock Steam Workshop Backdrop (854x454 app content zone above 40px bottom system footer) */}
-        <div
-          className="kb-sim-backdrop"
-          aria-hidden="true"
-          style={
-            !voiceStudio
-              ? { bottom: `${Math.max(14, Math.round(STEAM_BOTTOM_FOOTER_BAR_PX * unitScale)) + 6}px` }
-              : undefined
-          }
-        >
+        {/* Colorful Mock Steam Workshop Backdrop */}
+        <div className="kb-sim-backdrop" aria-hidden="true">
           <div className="kb-sim-workshop-card c1">
             <div className="kb-sim-art" />
             <span style={{ width: "74%" }} />
@@ -2072,19 +2040,6 @@ export function SimulatedOskPreview({
             <span style={{ width: "46%" }} />
           </div>
         </div>
-        {!voiceStudio && effFloating && (
-          <div
-            className="kb-sim-footer-bar"
-            aria-hidden="true"
-            style={{ height: `${Math.max(14, Math.round(STEAM_BOTTOM_FOOTER_BAR_PX * unitScale))}px` }}
-          >
-            <span className="kb-sim-footer-pill" />
-            <span className="kb-sim-footer-hints">
-              <i />
-              <i />
-            </span>
-          </div>
-        )}
 
         {/* Upper 3 Snap Anchor Hotspots (2D X-Maintaining Row 1 — Appearance Studio only) */}
         {!voiceStudio && effFloating && (
@@ -2667,7 +2622,6 @@ export function SimulatedOskPreview({
             ))}
           </Focusable>
         )}
-        </div>
       </div>
     </div>
   );
