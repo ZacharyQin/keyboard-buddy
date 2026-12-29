@@ -1,6 +1,6 @@
 use std::time::Instant;
 use crate::diagnostics::{DaemonLiveSnapshot, DiagnosticShareManager};
-use crate::engine_state::{EnglishEngineInstance, FocusedEngineKind, PinyinEngineInstance, UiAction, VoiceFocusSnapshot, is_password_or_pin_purpose};
+use crate::engine_state::{EnglishEngineInstance, FocusedEngineKind, PinyinEngineInstance, UiAction, VoiceFocusSnapshot, is_password_or_pin_purpose, resolve_osk_lookup_page_size};
 use crate::updater::{LoopbackHandoffServer, start_loopback_handoff};
 use crate::lan_input::{LanInputEngine, LanInputWorkerEvent};
 use crate::ibus_dbus::{
@@ -1051,7 +1051,9 @@ impl CoreDaemon {
                         .unwrap_or(&self.active_schema);
 
                     if eng_name == "xkb:us::eng" || eng_name.contains("eng") {
-                        self.english_engines.push(EnglishEngineInstance::new(id, obj_path.clone()));
+                        let mut inst = EnglishEngineInstance::new(id, obj_path.clone());
+                        inst.sync_page_size_if_changed(&self.paths);
+                        self.english_engines.push(inst);
                     } else {
                         let mut inst = PinyinEngineInstance::new(id, obj_path.clone(), sc, epoch);
                         let mut acts = Vec::new();
@@ -1337,9 +1339,11 @@ impl CoreDaemon {
                     );
                 }
                 "PageUp" => {
+                    self.english_engines[pos].sync_page_size_if_changed(&self.paths);
                     self.english_engines[pos].on_page_up(&mut actions);
                 }
                 "PageDown" => {
+                    self.english_engines[pos].sync_page_size_if_changed(&self.paths);
                     self.english_engines[pos].on_page_down(&mut actions);
                 }
                 _ => {}
@@ -1858,8 +1862,10 @@ impl CoreDaemon {
                         }
                     } else {
                         let eng = &mut self.pinyin_engines[py_idx];
+                        eng.sync_page_size_if_changed(&self.paths);
+                        let ps = eng.osk_page_size.max(1);
                         if allow_prior_commit && !eng.standalone_candidates.is_empty() {
-                            let idx = (eng.standalone_page_no * 9).min(eng.standalone_candidates.len() - 1);
+                            let idx = (eng.standalone_page_no * ps).min(eng.standalone_candidates.len() - 1);
                             let chosen = eng.standalone_candidates[idx].clone();
                             eng.accept_pending_trace(&self.paths, &self.recorder, &chosen, Some(idx as i64), "next_swipe");
                             eng.clear_swipe_flags();
@@ -1867,16 +1873,17 @@ impl CoreDaemon {
                         }
                         eng.bump_composition_seq();
                         eng.last_input_was_swipe = true;
-                        eng.standalone_candidates = if !fused.override_page0.is_empty() {
-                            fused.override_page0.clone()
-                        } else if !fused.candidates.is_empty() {
+                        eng.standalone_candidates = if !fused.candidates.is_empty() {
                             fused.candidates.clone()
+                        } else if !fused.override_page0.is_empty() {
+                            fused.override_page0.clone()
                         } else {
                             vec![fused.best_pinyin.clone()]
                         };
+                        eng.standalone_candidates.truncate(ps.max(crate::rime_ffi::STEAM_OSK_STYLED_PAGE_SIZE));
                         eng.standalone_page_no = 0;
                         eng.render_standalone_ui(&mut ui_acts);
-                        eng.standalone_candidates.iter().take(9).cloned().collect()
+                        eng.standalone_candidates.iter().take(ps).cloned().collect()
                     };
                     let swipe_tok = self.next_swipe_token;
                     self.next_swipe_token += 1;
@@ -2053,6 +2060,12 @@ impl CoreDaemon {
                         None
                     };
 
+                    let en_top_k = if let Some(idx) = en_idx {
+                        self.english_engines[idx].sync_page_size_if_changed(&self.paths);
+                        self.english_engines[idx].session.page_size.max(12)
+                    } else {
+                        resolve_osk_lookup_page_size(&load_state(&self.paths)).max(12)
+                    };
                     let words: Vec<String> = if let Some(CachedDecodedSwipe {
                         payload: CachedDecodedSwipePayload::English { words },
                         ..
@@ -2061,7 +2074,7 @@ impl CoreDaemon {
                         words
                     } else {
                         self.swipe
-                            .decode_english_only(&self.paths, trace, keys, 12)
+                            .decode_english_only(&self.paths, trace, keys, en_top_k)
                             .into_iter()
                             .map(|c| c.text)
                             .collect()
@@ -2149,6 +2162,7 @@ impl CoreDaemon {
                     let mut post_cseq: u64 = 0;
                     if let Some(idx) = en_idx {
                         let mut ui_acts = Vec::new();
+                        self.english_engines[idx].sync_page_size_if_changed(&self.paths);
                         pending_word = if allow_prior_commit {
                             self.english_engines[idx].apply_english_swipe(
                                 &self.paths,
@@ -2999,6 +3013,13 @@ impl CoreDaemon {
                 self.voice.on_reload_state(&self.paths);
                 self.bump_focus_epoch();
                 let st = load_state(&self.paths);
+                let resolved_ps = resolve_osk_lookup_page_size(&st);
+                for eng in &mut self.pinyin_engines {
+                    eng.apply_resolved_page_size(resolved_ps);
+                }
+                for eng in &mut self.english_engines {
+                    eng.apply_resolved_page_size(resolved_ps);
+                }
                 if let Some(pct) = st
                     .get("appearance")
                     .and_then(Value::as_object)

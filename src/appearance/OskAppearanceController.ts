@@ -56,7 +56,9 @@ import {
   unstampKeyboardStructure,
 } from "./dom-stamper.ts";
 import { mountCompactSymbolPanel, type CompactSymbolPanelInstance } from "./compact-symbol-panel.ts";
-import { measureOskImeExtraHeight, mountOskImeChrome } from "./ime-chrome.ts";
+import { collapseOskImeExpanded, measureOskImeExtraHeight, mountOskImeChrome } from "./ime-chrome.ts";
+
+export const KEY_KB_LUT_SELECT_BASE = 0x0100f800;
 import { buildOskStyleSheetText } from "./osk-stylesheet.ts";
 import { computeQamFloatingOverlayPlan, type ApertureBox } from "./qam-aperture.ts";
 import {
@@ -95,6 +97,7 @@ interface PatchedNavTreeRecord {
 interface PatchedKbNodeRecord {
   origHover?: (...args: any[]) => any;
   origAnalog?: (...args: any[]) => any;
+  origTypeKeyInternal?: (...args: any[]) => any;
   analogInterceptor?: SafeInterceptorHandle;
   softTriggerArb?: SoftTriggerArbitrator;
   unsubSoftTrigger?: () => void;
@@ -1423,6 +1426,9 @@ export class OskAppearanceController {
       panel.removeAttribute("data-kb-sym-page");
     } else {
       stampKeyboardStructure(panel, this.getSpStampOptions(kbRoot));
+      if (panel.getAttribute("data-kb-ime-expanded") === "1" && panel.getAttribute("data-kb-has-ime") !== "1") {
+        collapseOskImeExpanded(panel);
+      }
     }
 
     if (stampDom && !this.panelObservers.has(panel) && typeof MutationObserver !== "undefined") {
@@ -1446,6 +1452,20 @@ export class OskAppearanceController {
           cur = cur.parentNode;
         }
         return false;
+      };
+      let lastExpandedCandSig = "";
+      const computeImeCandSig = (row: HTMLElement | null): string => {
+        if (!row) return "";
+        const cells =
+          typeof row.querySelectorAll === "function"
+            ? row.querySelectorAll('[data-kb-ime-cell="1"]')
+            : [];
+        if (!cells || cells.length === 0) return "";
+        let sig = `${cells.length}:`;
+        for (let i = 0; i < cells.length; i++) {
+          sig += `${cells[i].textContent || ""}\x1f`;
+        }
+        return sig;
       };
       const obs = new MutationObserver((mutations) => {
         if (this.disposed || !panel.isConnected || !panel.hasAttribute("data-kb-osk-panel")) return;
@@ -1492,8 +1512,26 @@ export class OskAppearanceController {
           const liveInstForSym = inst ?? asRec(this.findKeyboardStateNode(kbRoot)?.props?.VirtualKeyboardManager)?.m_Instance;
           const liveVisibleNow = this.isKeyboardLiveVisible(liveInstForSym, doc ?? panel.ownerDocument, kbRoot, panel);
           this.symPanels.get(panel)?.syncHostState(liveVisibleNow, panel.getAttribute("data-kb-std-layout") === "1");
-          const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
-          if (imeRow) imeRow.scrollLeft = 0;
+          if (panel.getAttribute("data-kb-ime-expanded") === "1" && panel.getAttribute("data-kb-has-ime") !== "1") {
+            collapseOskImeExpanded(panel);
+            lastExpandedCandSig = "";
+          } else {
+            const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
+            if (imeRow) {
+              if (panel.getAttribute("data-kb-ime-expanded") === "1") {
+                const nextSig = computeImeCandSig(imeRow);
+                if (lastExpandedCandSig && nextSig !== lastExpandedCandSig) {
+                  imeRow.scrollTop = 0;
+                }
+                lastExpandedCandSig = nextSig;
+              } else {
+                lastExpandedCandSig = "";
+                imeRow.scrollLeft = 0;
+              }
+            } else {
+              lastExpandedCandSig = "";
+            }
+          }
           const liveKb = this.findKeyboardStateNode(kbRoot);
           if (liveKb) {
             this.patchedKbNodes.get(liveKb)?.invalidateAndReprojectPads?.();
@@ -1535,6 +1573,7 @@ export class OskAppearanceController {
       rec.analogInterceptor?.uninstall();
       if (rec.origHover && kbNode.OnTrackpadHover) kbNode.OnTrackpadHover = rec.origHover;
       if (rec.origAnalog && kbNode.OnTrackpadAnalogInternal) kbNode.OnTrackpadAnalogInternal = rec.origAnalog;
+      if (rec.origTypeKeyInternal && kbNode.TypeKeyInternal) kbNode.TypeKeyInternal = rec.origTypeKeyInternal;
       unregisterTrackpadSub(rec.unsubTpTouchReset);
       this.patchedKbNodes.delete(kbNode);
       return;
@@ -1545,6 +1584,42 @@ export class OskAppearanceController {
       const origHover = typeof kbNode.OnTrackpadHover === "function" ? kbNode.OnTrackpadHover : undefined;
       const origAnalog =
         typeof kbNode.OnTrackpadAnalogInternal === "function" ? kbNode.OnTrackpadAnalogInternal : undefined;
+      const origTypeKeyInternal =
+        typeof kbNode.TypeKeyInternal === "function" ? kbNode.TypeKeyInternal : undefined;
+
+      if (origTypeKeyInternal) {
+        kbNode.TypeKeyInternal = (...args: any[]) => {
+          if (!this.disposed && !this.safetyFuse.isTripped() && this.cfg.enabled) {
+            const keyArg = args[0];
+            const strKey =
+              typeof keyArg === "string"
+                ? keyArg
+                : typeof keyArg?.strKey === "string"
+                  ? keyArg.strKey
+                  : "";
+            const livePanel = (kbNode.m_keyboardDiv as HTMLElement | undefined) ?? panel;
+            if (strKey === "IME_LUT_Up" || strKey === "IME_LUT_Down") {
+              if (livePanel?.getAttribute?.("data-kb-ime-expanded") === "1") {
+                const imeRow = livePanel.querySelector?.<HTMLElement>(".Row_IME");
+                if (imeRow) imeRow.scrollTop = 0;
+              }
+            } else if (strKey.startsWith("IME_LUT_Select_")) {
+              const slot = Number.parseInt(strKey.slice(15), 10);
+              if (Number.isInteger(slot) && slot >= 0 && slot <= 255) {
+                if (livePanel?.getAttribute?.("data-kb-ime-expanded") === "1") {
+                  collapseOskImeExpanded(livePanel);
+                }
+                const imeCtx = kbNode.context ?? kbNode.m_imeContext;
+                if (slot >= 5 && typeof imeCtx?.process_key_event === "function") {
+                  imeCtx.process_key_event(KEY_KB_LUT_SELECT_BASE + slot, 0, 0);
+                  return;
+                }
+              }
+            }
+          }
+          return origTypeKeyInternal.apply(kbNode, args);
+        };
+      }
 
       if (origHover) {
         kbNode.OnTrackpadHover = (prevEl: HTMLElement | undefined, nextEl: HTMLElement | undefined) => {
@@ -1839,6 +1914,7 @@ export class OskAppearanceController {
       this.patchedKbNodes.set(kbNode, {
         origHover,
         origAnalog,
+        origTypeKeyInternal,
         analogInterceptor,
         softTriggerArb,
         unsubSoftTrigger,
@@ -3065,6 +3141,7 @@ export class OskAppearanceController {
           rec.analogInterceptor?.uninstall();
           if (rec.origHover) kbNode.OnTrackpadHover = rec.origHover;
           if (rec.origAnalog) kbNode.OnTrackpadAnalogInternal = rec.origAnalog;
+          if (rec.origTypeKeyInternal) kbNode.TypeKeyInternal = rec.origTypeKeyInternal;
           unregisterTrackpadSub(rec.unsubTpTouchReset);
           this.patchedKbNodes.delete(kbNode);
         }

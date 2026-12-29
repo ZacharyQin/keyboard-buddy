@@ -13,6 +13,17 @@ import {
   resolvePopupElementAt,
 } from "../osk-core/long-press-popup.ts";
 
+function isInsideOskImeRowOrChrome(el: HTMLElement | null | undefined): boolean {
+  if (!el || typeof el.closest !== "function") return false;
+  const hit = el.closest<HTMLElement>(".Row_IME, [data-kb-ime-row], .kb-osk-ime-chrome");
+  if (!hit) return false;
+  return Boolean(
+    hit.classList?.contains?.("Row_IME") ||
+      hit.classList?.contains?.("kb-osk-ime-chrome") ||
+      hit.getAttribute?.("data-kb-ime-row") === "1",
+  );
+}
+
 export interface TouchCaptureOptions {
   feedback?: CaptureFeedback | (() => CaptureFeedback | undefined);
   longPressDelayMs?: number;
@@ -106,6 +117,19 @@ export class NativeTouchCapture {
     }
   }
 
+  private isImeSheetExpanded(): boolean {
+    const panel = this.binding.keyboard?.m_keyboardDiv;
+    if (panel?.getAttribute?.("data-kb-ime-expanded") === "1") return true;
+    if (this.binding.root?.getAttribute?.("data-kb-ime-expanded") === "1") return true;
+    if (typeof this.binding.root?.querySelector === "function") {
+      const found = this.binding.root.querySelector(
+        '[data-kb-osk-panel="1"][data-kb-ime-expanded="1"], [data-kb-ime-expanded="1"]',
+      );
+      if (found?.getAttribute?.("data-kb-ime-expanded") === "1") return true;
+    }
+    return false;
+  }
+
   cancelActive(reason = "symbol panel open"): void {
     if (this.sequence) {
       this.finish("canceled", reason);
@@ -117,7 +141,8 @@ export class NativeTouchCapture {
     if (!seq) return;
     const effectiveStatus =
       status === "completed" &&
-      isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)
+      (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv) ||
+        this.isImeSheetExpanded())
         ? "canceled"
         : status;
     const effectiveReason =
@@ -147,6 +172,10 @@ export class NativeTouchCapture {
       if (this.sequence) this.finish("canceled", "symbol panel open");
       return;
     }
+    if (this.isImeSheetExpanded()) {
+      if (this.sequence) this.finish("canceled", "ime sheet expanded");
+      return;
+    }
     if (this.options.isLayoutActive && !this.options.isLayoutActive()) return;
     if (this.sequence) {
       if (!this.sequence.claimed && event.touches.length > 1) {
@@ -160,6 +189,9 @@ export class NativeTouchCapture {
     const touch = event.changedTouches[0];
     const target = touch.target as HTMLElement | null;
     if (findExtendedPopupElement(target)) return;
+    if (isInsideOskImeRowOrChrome(target)) {
+      return;
+    }
 
     const synced = this.options.syncGeometry?.() ?? refreshSwipeGeometryIfMoved(this.binding.root, this.geometry)?.geometry;
     if (synced) this.geometry = synced;
@@ -217,6 +249,10 @@ export class NativeTouchCapture {
     if (!seq) return;
     if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
       this.finish("canceled", "symbol panel open");
+      return;
+    }
+    if (this.isImeSheetExpanded()) {
+      this.finish("canceled", "ime sheet expanded");
       return;
     }
     if (!seq.claimed && event.touches.length > 1) {
@@ -308,6 +344,10 @@ export class NativeTouchCapture {
     if (!seq) return;
     if (isCompactSymbolPanelOpen(this.binding.root, this.binding.keyboard?.m_keyboardDiv)) {
       this.finish("canceled", "symbol panel open");
+      return;
+    }
+    if (this.isImeSheetExpanded()) {
+      this.finish("canceled", "ime sheet expanded");
       return;
     }
     const touch = Array.from(event.changedTouches).find(item => item.identifier === seq.id);
