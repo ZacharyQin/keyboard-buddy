@@ -14,3 +14,7 @@ scripts/build-voice-offline/target/
 test-results/
 coverage/
 **/target/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv*/

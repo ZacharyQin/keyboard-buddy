@@ -27,19 +27,20 @@
 - **5-Stage Low-RAM Offline Voice + Online ASR + Glimm Border Waveform**:
   - **Local Offline Workflow**: `FireRedVAD → Paraformer-zh INT8 (read-only .ort mmap) → Dynamic English Restorer → MIT Lexicon + INT8 BERT Homophone Cleaner → FireRedPunc`, using `0%` idle CPU / `0 MB` resident model RAM and only `~23 MB` peak anonymous RAM (`~12.4%` CPU) during speech release before deterministic `munmap` / `malloc_trim` teardown.
   - **Online ASR**: OpenAI-compatible &amp; ElevenLabs Scribe endpoints with dynamic custom-phrase hotword prompts.
-- **Undocked Floating / 10-Column Compact Appearance Studio &amp; Spacebar Cursor**: Native modal OSK mode with Steam Store / Workshop `BrowserView` focus pass-through, `44%–100%` fluid width, `30–54px` Flexbox keycaps, 6-anchor drag/resize, custom wallpapers, and hold-and-slide Spacebar caret scrubbing.
+- **Undocked Floating / 10-Column Compact Appearance Studio, Dual-Tier Candidate Paging &amp; Spacebar Cursor**: Native modal OSK mode with Steam Store / Workshop `BrowserView` focus pass-through, `44%–100%` fluid width, `30–54px` Flexbox keycaps, 6-anchor drag/resize, 2-page 76-literal non-overlapping compact symbol panel (`?123` / `#+=`), 5-per-page `L1/R1` collapsed paging + 30-per-page expandable multi-row candidate sheet across the real OSK and all 3 interactive stages, custom wallpapers, and hold-and-slide Spacebar caret scrubbing.
 - **LAN Phone QR Typing, Signed Ed25519 Self-Updater &amp; Zero-Input-Content Privacy Diagnostics**: Real-time phone QR companion input, in-app Ed25519-verified OTA plugin updates, categorized storage cleanup, and strict whitelist diagnostics (**zero** keystrokes, candidates, custom phrases, voice audio/transcripts, API keys, or device serials) with 10-minute LAN QR phone pickup.
 
 <h2 id="assets">Opt-in Assets &amp; 4-Tier Distribution</h2>
 
-The core plugin ZIP stays lightweight at **`~1.4 MB`** (zero bundled `.so` libraries or model weights); opt-in assets are verified with SHA-256 on demand:
+The core plugin ZIP stays lightweight at **`~1.8 MB`** (`1.71 MiB`, zero bundled `.so` libraries or model weights); opt-in assets are verified with SHA-256 on demand:
 
 | Tier | Assets | Size | Delivery |
 | :--- | :--- | :--- | :--- |
-| Core Plugin ZIP | Frontend + thin Python host + `keyboard-buddy-core` (`GLIBC_2.29`) | `~1.4 MB` | GitHub Releases &amp; in-app Ed25519 multi-CDN OTA updater |
-| Runtime &amp; Swipe Bundles | `librime 1.19.0`, schema snapshots, `TCN-CTC` encoder, EN lexicon | `78 KB – 18 MB` | Global edge CDNs (`jsDelivr` / `gh-pages` / Releases / mirror prefix) |
+| Core Plugin ZIP | Frontend + thin Python host + `keyboard-buddy-core` (`GLIBC_2.29`) | `~1.8 MB` | GitHub Releases &amp; in-app Ed25519 multi-CDN OTA updater |
+| Runtime &amp; Swipe Bundles | `librime 1.19.0`, schema snapshots, `TCN-CTC` encoder, EN lexicon | `77 KiB – 14 MiB` | Global edge CDNs (`jsDelivr` / `gh-pages` / Releases / mirror prefix) |
 | 6 Enhancement Dicts | Daily trending, Deck tech, local Steam VDF, web slang, Moegirl, Wiktionary | `9 KB – 5.8 MB` | Direct upstream open-source Releases/Raw or local offline extraction |
-| Offline Voice Bundle | 5-stage `.ort` + INT8 BERT workflow (`voice-zh-offline-v2`) | `368 MiB` (`466 MiB` unpacked) | HuggingFace (`hf-mirror.com` / `huggingface.co`) + GitHub Release |
+| Chinese 3-Gram Model | Wanxiang LTS Octagram Darts language model (`rime-wanxiang-gram`) | `319 MiB` (`366 MiB` unpacked) | HuggingFace / `cnb.cool` / GitHub Release |
+| Offline Voice Bundle | 5-stage `.ort` + INT8 BERT workflow (`voice-zh-offline-v2`) | `384 MiB` (`466 MiB` unpacked) | HuggingFace (`hf-mirror.com` / `huggingface.co`) + GitHub Release |
 
 <h2 id="install">Install &amp; Update</h2>
 
@@ -47,7 +48,7 @@ Requires [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader#instal
 
 1. Download **`keyboard-buddy-<version>.zip`** from the [latest release](https://github.com/ZacharyQin/keyboard-buddy/releases/latest) *(do **not** select `-sources.zip` or `Source code`)*.
 2. Enable **Developer Mode** in **Decky Settings → General**, then open **Developer → Install Plugin from ZIP File** and select the ZIP.
-3. Future releases can be verified and installed in one click under **Keyboard Buddy → Licenses → Plugin Self-Update**. User data lives in `~/.local/share/keyboard-buddy/` with per-category storage cleanup in Settings.
+3. Future releases can be verified and installed in one click under **Keyboard Buddy → Settings → Plugin Self-Update**. User data lives in `~/.local/share/keyboard-buddy/` with per-category storage cleanup in Settings.
 
 <h2 id="build">Build &amp; Test</h2>
 

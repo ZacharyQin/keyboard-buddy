@@ -1,10 +1,10 @@
 # Changelog
 
-## 0.1.0 (2026-12-27)
+## 0.1.0 (2026-12-30)
 
 ### English
 
-- Consolidated the IBus D-Bus IME daemon, `librime` FFI + acoustic-margin-pruned reranker, `mmap`-backed zero-dirty-RAM Syllable-Factorized Phrase-Trie (`pinyin-ptrie-v5.bin`), single-pass shared AVX2 TCN-CTC & unified single/dual-trackpad swipe decoder, async background trace recorder, and read-only Neptune `0x09` `hidraw` soft-trigger monitor into a single portable Rust native core (`bin/keyboard-buddy-core`, `GLIBC_2.28` ABI) paired with a thin Decky Python host shim and a line-1 fail-safe `execv` stock-engine crash guard.
+- Consolidated the IBus D-Bus IME daemon, `librime` FFI + acoustic-margin-pruned reranker, `mmap`-backed zero-dirty-RAM Syllable-Factorized Phrase-Trie (`pinyin-ptrie-v5.bin`), single-pass shared AVX2 TCN-CTC & unified single/dual-trackpad swipe decoder, async background trace recorder, and read-only Neptune `0x09` `hidraw` soft-trigger monitor into a single portable Rust native core (`bin/keyboard-buddy-core`, `GLIBC_2.29` ABI) paired with a thin Decky Python host shim and a line-1 fail-safe `execv` stock-engine crash guard.
 - Added a self-contained librime runtime manifest with SHA-256 verification.
 - Added dual-engine user-space IBus integration (`pinyin` + `xkb:us::eng`), Rime repository management and custom phrases.
 - Added touchscreen zero-trigger swipe detection and Scheme B dual-trackpad press-drag swiping (hover to aim, press pad/L2/R2 to glide across both halves while preserving native trackpad press candidate selection and single-key taps), with Route 2 unified 900ms delayed native top-bar popups across all 26 `[a-z]` keys (`[ # | D | d ]`, accents, secondary symbols) plus vertical-pull trackpad breakout (`|ΔrawY| >= 0.42`), off-bar touch glide breakout, and in-place `Row_IME` resize survival (`Unregister` subscription cleanup).
@@ -19,10 +19,12 @@
 - Added dual-mode Voice Dictation (`VoicePage` + `VoiceController`): an opt-in 5-stage zero-Python CPU offline workflow (`voice-zh-offline-v2`, pre-compiled read-only `.ort` `mmap` Paraformer-zh INT8 + `FireRedVAD` + dynamic English restorer + MIT lexicon & INT8 BERT homophone cleaner + `FireRedPunc` at `~12.4%` CPU and `~23 MB` peak anonymous RAM with deterministic per-stage memory release), OpenAI-compatible & ElevenLabs online ASR, and a Glimm under-key acoustic border waveform.
 - Added LAN Phone QR real-time companion typing & clipboard input (`lan_input.rs` + ISO/IEC 18004 SVG QR generator) and hold-and-slide Spacebar caret scrubbing.
 - Added an in-app RFC 8032 Ed25519-verified multi-CDN plugin OTA self-updater (`updater.rs` + `ed25519.rs` + `build-release-manifest.py` with Decky native loopback installer handoff and SemVer anti-downgrade guard), categorized local storage usage & safe cache cleanup (`storage.rs`), and a strict zero-input-content privacy-whitelisted diagnostic bundle exporter with 10-minute LAN QR phone pickup (`diagnostics.rs`).
+- Added opt-in Wanxiang LTS 3-gram Octagram Darts language model support (`rime-wanxiang-gram`) shared across Rime Ice, Wanxiang, Frost, and all 4 Shuangpin schemas, plus `contentSha256` workspace sync short-circuiting on repository updates.
+- Added a zero-overlap 2-page 10-column mobile symbol panel (`?123` / `#+=`, `38 + 38 = 76` disjoint symbols with locked `--kb-std-body-height` subpanel transitions), an aspect-locked (`stageW / 854`) overflow-adaptive Studio preview stage, and dual-tier `5 / 30` candidate paging (`L1 / R1` 5-per-page collapsed stepping plus instant `0x0100_F901` 30-per-page scrollable multi-row sheet with `librime` global iterator commit) unified across the real SteamOS OSK and all 3 interactive stages (`AppearancePage`, `VoicePage`, and `ShuangpinPage`).
 
 ### 中文
 
-- 将 IBus D-Bus 输入法守护进程、`librime` 动态 FFI 与声学分差剪枝重排、`mmap` 零私有脏内存音节词组前缀树（`pinyin-ptrie-v5.bin`）、单遍共享 AVX2 TCN-CTC 帧概率矩阵与单/双触摸板统一原生滑动解码、后台异步轨迹落盘以及 Neptune `0x09` `hidraw` 只读半扣扳机监听统一收拢为单一便携 Rust 原生核心进程（`bin/keyboard-buddy-core`，`GLIBC_2.28` 兼容 ABI）+ 极薄 Decky Python 转发宿主，并在入口内置首行 `execv` 原生引擎防坏机熔断降级守卫。
+- 将 IBus D-Bus 输入法守护进程、`librime` 动态 FFI 与声学分差剪枝重排、`mmap` 零私有脏内存音节词组前缀树（`pinyin-ptrie-v5.bin`）、单遍共享 AVX2 TCN-CTC 帧概率矩阵与单/双触摸板统一原生滑动解码、后台异步轨迹落盘以及 Neptune `0x09` `hidraw` 只读半扣扳机监听统一收拢为单一便携 Rust 原生核心进程（`bin/keyboard-buddy-core`，`GLIBC_2.29` 兼容 ABI）+ 极薄 Decky Python 转发宿主，并在入口内置首行 `execv` 原生引擎防坏机熔断降级守卫。
 - 新增自包含 librime 运行时清单与 SHA-256 校验。
 - 新增用户态双引擎 IBus 集成（`pinyin` + `xkb:us::eng`）、Rime 词库管理和个人短语。
 - 新增触屏免触发键点滑分流与双触控板 B 方案按压滑行（轻触悬停预瞄、按压微动或软扣 L2/R2 跨双板协同落笔，100% 保留双板原生按下选词与单键敲击），并实现路线 2 长按上方横条与滑行共存机制（全语种 26 键统一延迟至 900ms 弹出原生满血锁框横条如 `[ # | D | d ]`，0~899ms 内零弹窗任意方向起滑，按满 900ms 弹窗后支持双板纵向破框 `|ΔrawY| >= 0.42` 与触屏滑出横条无缝转入滑行，并修复 `Row_IME` 候选栏伸缩时的原位几何更新与 `Unregister` 句柄清理）。
@@ -36,3 +38,5 @@
 - 新增双模语音输入与键缝声波导光（`VoicePage` + `VoiceController`）：提供按需选装的五阶段零 Python 本地离线工作流（`voice-zh-offline-v2`，采用预转换只读 `.ort` 零拷贝映射 `Paraformer-zh INT8` + `FireRedVAD` + 动态英文专名还原 + MIT 词表与 INT8 BERT 同音消歧 + `FireRedPunc`，整机 CPU `~12.4%`、峰值匿名内存仅 `~23 MB` 且逐级即时释放）与 OpenAI 兼容 / ElevenLabs 在线转写方案。
 - 新增局域网手机扫码实时协同打字/粘贴输入（`lan_input.rs`）与长按空格全键盘光标搓动控制。
 - 补齐对标 `Power Timeline` 的发版与自维护工程闭环：内置 RFC 8032 Ed25519 离线验签多源 OTA 自更新（`updater.rs` + `ed25519.rs` + Decky 原生安装器本地回环移交与 SemVer 防降级守卫）、分类存储空间统计与安全缓存清理（`storage.rs`），以及严格零输入内容白名单隐私诊断包导出与 10 分钟局域网手机扫码反馈微页（`diagnostics.rs`）。
+- 新增可选万象 LTS 中文 3-Gram 上下文语言模型包（`rime-wanxiang-gram`），统一赋能雾凇、万象、白霜及四套双拼整句组词，并新增词库更新 `contentSha256` 内容哈希比对短路提示。
+- 新增 10 列精简布局双页 76 符无重叠符号面板（`?123` / `#+=`，锁定 `--kb-std-body-height` 切页零抖动）、按屏宽 `stageW / 854` 等比锁定且仅在溢出时自适应升高的预览舞台，以及真实系统键盘与三大交互舞台（外观、语音、双拼）统一对齐的双层 `5 / 30` 候选翻页机制（收起态固定每页 5 词支持 `L1 / R1` 零漏词步进，点击下拉通过私有键码 `0x0100_F901` 原地锚定切换 30 词滚动面板并直调 `librime` 全局游标精准上屏）。

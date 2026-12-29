@@ -7,9 +7,14 @@
   "publish": {
     "tags": [
       "input",
+      "keyboard",
       "chinese",
-      "rime"
+      "rime",
+      "pinyin",
+      "shuangpin",
+      "swipe",
+      "voice"
     ],
-    "description": "Lightweight Rime-powered Chinese IME enhancement for Steam Deck's native keyboard."
+    "description": "Full-modality Chinese & bilingual input suite for Steam Deck's native keyboard: Rime Pinyin & Shuangpin, dual-trackpad/touch neural swipe, offline/online voice dictation, floating compact OSK studio, and LAN phone QR input."
   }
 }

@@ -27,19 +27,20 @@
 - **本地五阶段离线语音 + 在线 ASR + 键缝声波导光**：
   - **本地离线工作流**：`FireRedVAD → Paraformer-zh INT8 (.ort 只读零拷贝映射) → 英文拼写与动态专名还原 → MIT 词表 + INT8 BERT 同音消歧（含动态词库覆盖层）→ FireRedPunc 标点恢复`，平时 `0%` CPU / `0 MB` 常驻内存，说话松手瞬间峰值匿名内存仅 `~23 MB`、整机 CPU `~12.4%`，出字后逐级立即释放。
   - **在线服务方案**：支持 OpenAI 兼容协议与 ElevenLabs Scribe 协议，自动附带个人短语与热词 `prompt`。
-- **悬浮 / 十列精简键盘外观工作台与空格移光标**：接管原生模态分支并兼容商店/创意工坊 `BrowserView` 焦点透传，支持 `44%–100%` 流体宽度、`30–54px` 原生键高、6 锚点吸附拖拽、自定义壁纸毛玻璃及长按空格全键盘光标搓动。
+- **悬浮 / 十列精简键盘外观工作台、双层候选翻页与空格移光标**：接管原生模态分支并兼容商店/创意工坊 `BrowserView` 焦点透传，支持 `44%–100%` 流体宽度、`30–54px` 原生键高、6 锚点吸附拖拽、双页 76 符无重叠精简符号面板（`?123` / `#+=`）、收起 5 词 `L1/R1` 步进与展开 30 词多行滚动候选抽屉（真实键盘与三大交互舞台同步）、自定义壁纸毛玻璃及长按空格全键盘光标搓动。
 - **手机局域网扫码输入、应用内 Ed25519 自更新与零输入内容隐私诊断**：支持手机扫码实时打字/粘贴上屏；内置 Ed25519 签名校验多源 OTA 自更新、分类存储空间清理，以及**零击键、零候选、零短语、零语音、零密钥**的白名单诊断包导出与手机扫码反馈微页。
 
 <h2 id="assets">按需资产与四层分发边界</h2>
 
-主插件安装包仅 **`~1.4 MB`**（零捆绑大型 `.so` 或模型权重），所有扩展能力均按需选装并校验 SHA-256：
+主插件安装包仅 **`~1.8 MB`**（`1.71 MiB`，零捆绑大型 `.so` 或模型权重），所有扩展能力均按需选装并校验 SHA-256：
 
 | 层级 | 组件 | 体积 | 获取方式 |
 | :--- | :--- | :--- | :--- |
-| 插件主包 | 前端 + Python 薄宿主 + `keyboard-buddy-core` (`GLIBC_2.29`) | `~1.4 MB` | GitHub Release / 内置 Ed25519 多源 OTA 热更新 |
-| 核心运行时与滑行包 | `librime 1.19.0`、主词库快照、`TCN-CTC` 编码器、英文滑行表 | `78 KB – 18 MB` | 多源边缘 CDN（`jsDelivr` / `gh-pages` / Release / 镜像救援） |
+| 插件主包 | 前端 + Python 薄宿主 + `keyboard-buddy-core` (`GLIBC_2.29`) | `~1.8 MB` | GitHub Release / 内置 Ed25519 多源 OTA 热更新 |
+| 核心运行时与滑行包 | `librime 1.19.0`、主词库快照、`TCN-CTC` 编码器、英文滑行表 | `77 KiB – 14 MiB` | 多源边缘 CDN（`jsDelivr` / `gh-pages` / Release / 镜像救援） |
 | 6 类增强词库 | 流行热词、掌机硬核术语、本机 Steam 库、网络流行语、萌娘、维基词典 | `9 KB – 5.8 MB` | 直连上游开源仓库（兼容镜像前缀）或本机离线扫描提取 |
-| 本地离线语音大包 | 五阶段 `.ort` + INT8 BERT 离线工作流（`voice-zh-offline-v2`） | 压缩 `368 MiB`（落盘 `466 MiB`） | HuggingFace（国内优先走 `hf-mirror.com`）+ GitHub Release 按需拉取 |
+| 中文 3-Gram 语法模型 | 万象 LTS 上下文整句语言模型（`rime-wanxiang-gram`） | 压缩 `319 MiB`（落盘 `366 MiB`） | HuggingFace / 上游国内 `cnb.cool` / GitHub Release 按需拉取 |
+| 本地离线语音大包 | 五阶段 `.ort` + INT8 BERT 离线工作流（`voice-zh-offline-v2`） | 压缩 `384 MiB`（落盘 `466 MiB`） | HuggingFace（国内优先走 `hf-mirror.com`）+ GitHub Release 按需拉取 |
 
 <h2 id="install">安装与升级</h2>
 
@@ -47,7 +48,7 @@
 
 1. 前往 [最新 Release](https://github.com/ZacharyQin/keyboard-buddy/releases/latest) 下载 **`keyboard-buddy-<version>.zip`**（**切勿**选择 `-sources.zip` 或 `Source code`）。
 2. 在 **Decky 设置 → 通用** 中开启**开发者模式**，进入 **开发者 → 从 ZIP 文件安装插件** 选中该 ZIP。
-3. 后续版本可直接在 **Keyboard Buddy → 开源许可 → 插件版本与在线自更新** 中一键验签热更新。用户词库、个人短语与配置保存在 `~/.local/share/keyboard-buddy/`，可在设置页按分类查看空间占用并清理缓存。
+3. 后续版本可直接在 **Keyboard Buddy → 设置 → 插件版本与在线自更新** 中一键验签热更新。用户词库、个人短语与配置保存在 `~/.local/share/keyboard-buddy/`，可在设置页按分类查看空间占用并清理缓存。
 
 <h2 id="build">构建与测试</h2>
 
