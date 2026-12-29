@@ -116,6 +116,8 @@ jobs:
               (rt_art["filename"], [f"{cdn_base}/{rt_art['filename']}", f"{r2_base}/{rt_art['filename']}"], [cdn_dir]),
           ]
           for bid, b in b_manifest["bundles"].items():
+              if b.get("directRaw"):
+                  continue
               fn = b["filename"]
               urls = list(b.get("urls") or [])
               if not b.get("skipDefaultCdn"):

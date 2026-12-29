@@ -771,17 +771,90 @@ def _load_canonical_cc_by_40_bytes(plugin_dir: Path | None = None) -> bytes:
     raise FileNotFoundError("Canonical licenses/CC-BY-4.0.txt not found in plugin directory")
 
 
+_MIN_UPSTREAM_WANXIANG_GRAM_BYTES = 16 * 1024 * 1024
+
+
+def probe_upstream_wanxiang_gram_release(
+    mirror_prefix: str = "",
+    effective_region: str = "global",
+    timeout_sec: float = 4.0,
+) -> tuple[str, int] | None:
+    """Query GitHub LTS release metadata for wanxiang-lts-zh-hans.gram and return (sha256_lower, size_int) or None."""
+    import urllib.request
+
+    _ = (mirror_prefix, effective_region)
+    api_url = "https://api.github.com/repos/amzxyz/rime-wanxiang-data/releases/tags/LTS"
+    try:
+        req = urllib.request.Request(
+            api_url,
+            headers={
+                "User-Agent": "KeyboardBuddy/0.1",
+                "Accept": "application/vnd.github+json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=float(timeout_sec), context=create_ssl_context()) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        assets = payload.get("assets")
+        if not isinstance(assets, list):
+            return None
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            if str(asset.get("name") or "").strip() != WANXIANG_GRAM_FILENAME:
+                continue
+            digest_raw = str(asset.get("digest") or "").strip()
+            if not digest_raw.lower().startswith("sha256:"):
+                return None
+            sha_hex = digest_raw.split(":", 1)[1].strip().lower()
+            if not _SHA256_RE.fullmatch(sha_hex):
+                return None
+            size_val = asset.get("size")
+            if isinstance(size_val, bool) or not isinstance(size_val, int) or size_val < _MIN_UPSTREAM_WANXIANG_GRAM_BYTES:
+                return None
+            return (sha_hex, int(size_val))
+    except Exception:
+        return None
+    return None
+
+
 def materialize_wanxiang_gram_licenses(
     target_dir: Path,
     *,
     plugin_dir: Path | None = None,
     user: Any = None,
+    actual_sha256: str = "",
+    actual_size: int = 0,
+    version: str = "",
 ) -> None:
     """Write byte-for-byte canonical CC-BY-4.0.txt, Wanxiang-LTS-NOTICE.md, and PROVENANCE.json into target_dir."""
     ensure_real_directory_chain(target_dir, target_dir / "licenses", create=True)
     cc_by_bytes = _load_canonical_cc_by_40_bytes(plugin_dir)
     notice_bytes = _WANXIANG_LTS_NOTICE_MD.encode("utf-8")
-    provenance_bytes = (json.dumps(_WANXIANG_PROVENANCE_OBJ, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    eff_sha = (
+        actual_sha256.strip().lower()
+        if (actual_sha256 and _SHA256_RE.fullmatch(actual_sha256.strip()))
+        else WANXIANG_GRAM_RAW_SHA256
+    )
+    eff_size = int(actual_size) if int(actual_size or 0) > 0 else WANXIANG_GRAM_RAW_SIZE
+    eff_ver = str(version or "").strip() or WANXIANG_GRAM_VERSION
+    prov_obj = {
+        **_WANXIANG_PROVENANCE_OBJ,
+        "version": eff_ver,
+        "input": {
+            "filename": WANXIANG_GRAM_FILENAME,
+            "size": eff_size,
+            "sha256": eff_sha,
+        },
+        "output": {
+            "archivePath": WANXIANG_GRAM_FILENAME,
+            "size": eff_size,
+            "sha256": eff_sha,
+        },
+    }
+    provenance_bytes = (json.dumps(prov_obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
     atomic_write_bytes_no_follow(
         target_dir / "licenses" / "CC-BY-4.0.txt",
@@ -867,6 +940,14 @@ def get_bundle_statuses(plugin_dir: Path, paths: KBPaths) -> list[dict[str, Any]
         raw_fb_meta = entry.get("rawFallback") if isinstance(entry.get("rawFallback"), dict) else {}
         raw_fb_sha = str(raw_fb_meta.get("sha256") or "").strip().lower()
         valid_current_shas = {s for s in (expected_sha, raw_fb_sha) if s}
+        if (
+            bundle_id == WANXIANG_GRAM_BUNDLE_ID
+            and installed
+            and bool(receipt.get("upstreamVerifiedOctagram"))
+            and str(receipt.get("manifestBaselineSha256") or "").strip().lower() in valid_current_shas
+            and _SHA256_RE.fullmatch(installed_sha)
+        ):
+            valid_current_shas.add(installed_sha)
         statuses.append(
             {
                 "id": bundle_id,
@@ -1134,6 +1215,7 @@ def _install_raw_wanxiang_gram_file(
     plugin_dir: Path | None = None,
     bundle_id: str = WANXIANG_GRAM_BUNDLE_ID,
     expected_sha256: str = WANXIANG_GRAM_RAW_SHA256,
+    manifest_baseline_sha256: str = "",
     version: str = "",
     unpacked_size: int | None = None,
     reclaimable_bytes: int = 0,
@@ -1209,7 +1291,25 @@ def _install_raw_wanxiang_gram_file(
                     user=paths.user,
                     anchor_root=staging,
                 )
-                materialize_wanxiang_gram_licenses(staging, plugin_dir=plugin_dir, user=paths.user)
+                baseline_sha = str(manifest_baseline_sha256 or "").strip().lower()
+                if not baseline_sha and plugin_dir is not None:
+                    try:
+                        ent_meta = _bundle_entry(Path(plugin_dir), safe_id)
+                        rfb_meta = ent_meta.get("rawFallback") if isinstance(ent_meta.get("rawFallback"), dict) else {}
+                        baseline_sha = str(rfb_meta.get("sha256") or ent_meta.get("sha256") or "").strip().lower()
+                    except Exception:
+                        baseline_sha = ""
+                if not _SHA256_RE.fullmatch(baseline_sha):
+                    baseline_sha = expected or WANXIANG_GRAM_RAW_SHA256
+
+                materialize_wanxiang_gram_licenses(
+                    staging,
+                    plugin_dir=plugin_dir,
+                    user=paths.user,
+                    actual_sha256=actual,
+                    actual_size=raw_size,
+                    version=version or WANXIANG_GRAM_VERSION,
+                )
                 if not is_wanxiang_gram_bundle_ready(staging):
                     raise ValueError(f"Staged raw grammar bundle {safe_id} failed post-copy verification")
 
@@ -1222,8 +1322,11 @@ def _install_raw_wanxiang_gram_file(
                     {
                         "version": version or "custom",
                         "sha256": actual,
+                        "size": raw_size,
                         "rawGramSha256": actual,
                         "installFormat": "raw-gram",
+                        "upstreamVerifiedOctagram": True,
+                        "manifestBaselineSha256": baseline_sha,
                         "installedAt": int(time.time()),
                         "wordCount": 0,
                     },
@@ -1390,6 +1493,274 @@ def import_local_bundle(
     )
 
 
+def _download_and_install_raw_wanxiang_gram(
+    plugin_dir: Path,
+    paths: KBPaths,
+    bundle_id: str,
+    entry: dict[str, Any],
+    raw_fb: dict[str, Any],
+    *,
+    effective_region: str,
+    mirror_prefix: str,
+    is_update_check: bool,
+    already_ready: bool,
+    cur_installed_sha: str,
+    on_progress: Callable[[int, int], None] | None = None,
+    fallback_exc: Exception | None = None,
+) -> dict[str, Any]:
+    from .cdn_fetch import (
+        _download_single_with_fallback,
+        is_verified_cache_reusable,
+        resolve_local_sim_cdn_dir,
+        sha256_file,
+        stream_from_local_sim_cdn,
+    )
+    from .repos import _is_valid_gram_model_file
+
+    raw_fname = str(raw_fb.get("filename") or entry.get("filename") or WANXIANG_GRAM_FILENAME).strip()
+    raw_sha = _validate_sha256(
+        str(raw_fb.get("sha256") or entry.get("sha256") or WANXIANG_GRAM_RAW_SHA256),
+        "rawFallback SHA-256",
+    )
+    raw_size = int(raw_fb.get("size") or entry.get("size") or WANXIANG_GRAM_RAW_SIZE)
+    expected_manifest_sha = raw_sha
+    version_str = str(entry.get("version") or "lts")
+    raw_unpacked = int(entry.get("unpackedSize") or 0) or None
+    manifest_unpacked = _estimate_bundle_unpacked_bytes(bundle_id, raw_size, raw_unpacked)
+    pre_dl_unpacked_est = manifest_unpacked + _BUNDLE_FS_METADATA_OVERHEAD_BYTES
+
+    local_sim = resolve_local_sim_cdn_dir(paths.data_dir)
+    local_raw = (local_sim / Path(raw_fname).name) if local_sim is not None else None
+    has_local_raw = bool(local_raw is not None and local_raw.is_file() and not local_raw.is_symlink())
+
+    live_meta: tuple[str, int] | None = None
+    live_probed = False
+    if has_local_raw and local_raw is not None:
+        if is_update_check and already_ready and cur_installed_sha:
+            if sha256_file(local_raw).lower() == cur_installed_sha:
+                return {
+                    "sha256": cur_installed_sha,
+                    "version": version_str,
+                    "wordCount": 0,
+                    "unchanged": True,
+                }
+    elif is_update_check and already_ready and cur_installed_sha:
+        live_meta = probe_upstream_wanxiang_gram_release(mirror_prefix, effective_region)
+        live_probed = True
+        if live_meta is not None and live_meta[0] == cur_installed_sha:
+            return {
+                "sha256": cur_installed_sha,
+                "version": version_str,
+                "wordCount": 0,
+                "unchanged": True,
+            }
+
+    if is_update_check and live_meta is not None:
+        pin_sha, pin_size = live_meta
+    else:
+        pin_sha, pin_size = raw_sha, raw_size
+
+    data_dev = _resolve_target_dev(paths.data_dir)
+    target_dev = _resolve_target_dev(paths.bundles_dir)
+    existing_target = _bundle_path(paths, bundle_id)
+    with _acquire_existing_bundle_exclusive_lease(existing_target, bundle_id, user=paths.user):
+        old_target_reclaim = _measure_reclaimable_tree_bytes(existing_target, target_dev=target_dev)
+
+    eff_unpacked_est = max(pre_dl_unpacked_est, pin_size + 32768 + _BUNDLE_FS_METADATA_OVERHEAD_BYTES)
+    raw_cached = (not is_update_check) and is_verified_cache_reusable(paths.cache_dir, raw_fname, pin_sha, "")
+    if data_dev == target_dev:
+        raw_peak = compute_install_space_needed(
+            pin_size,
+            eff_unpacked_est,
+            archive_already_on_disk=raw_cached,
+            reclaimable_bytes=old_target_reclaim,
+        )
+        avail_raw = ensure_disk_space(
+            paths.data_dir,
+            raw_peak,
+            label=f"bundle {bundle_id} (rawFallback)",
+            net_install_bytes=eff_unpacked_est,
+            reclaimable_bytes=old_target_reclaim,
+        )
+    else:
+        raw_dl_peak = (0 if raw_cached else max(0, pin_size)) + INSTALL_DISK_MARGIN_BYTES
+        avail_raw = ensure_disk_space(
+            paths.data_dir,
+            raw_dl_peak,
+            label=f"download bundle {bundle_id} (rawFallback)",
+            net_install_bytes=0,
+            reclaimable_bytes=0,
+            min_post_install_free_bytes=0,
+        )
+        ensure_disk_space(
+            paths.bundles_dir,
+            compute_install_space_needed(
+                0,
+                eff_unpacked_est,
+                archive_already_on_disk=True,
+                reclaimable_bytes=old_target_reclaim,
+            ),
+            label=f"bundle {bundle_id} (rawFallback)",
+            net_install_bytes=eff_unpacked_est,
+            reclaimable_bytes=old_target_reclaim,
+        )
+    raw_max_dl = max(0, avail_raw - INSTALL_DISK_MARGIN_BYTES)
+    eff_raw_max_dl = min(raw_max_dl, pin_size) if pin_size > 0 else raw_max_dl
+    paths.data_dir.mkdir(parents=True, exist_ok=True)
+
+    if raw_cached:
+        raw_dl_path = paths.cache_dir / raw_fname
+        if on_progress:
+            sz_c = raw_dl_path.stat().st_size
+            on_progress(sz_c, sz_c)
+    else:
+        raw_dl_path = paths.data_dir / f".dl-raw-{bundle_id}-{os.getpid()}-{raw_fname}"
+        if has_local_raw and local_raw is not None:
+            if is_update_check:
+                local_sz = int(local_raw.stat().st_size)
+                local_sha = sha256_file(local_raw).lower()
+                stream_from_local_sim_cdn(
+                    local_raw,
+                    raw_dl_path,
+                    expected_sha256=local_sha,
+                    grand_total=local_sz,
+                    max_download_bytes=min(raw_max_dl, local_sz) if local_sz > 0 else raw_max_dl,
+                    on_progress=on_progress,
+                )
+            else:
+                stream_from_local_sim_cdn(
+                    local_raw,
+                    raw_dl_path,
+                    expected_sha256=pin_sha,
+                    grand_total=pin_size,
+                    max_download_bytes=eff_raw_max_dl,
+                    on_progress=on_progress,
+                )
+        else:
+            raw_cands = _build_raw_fallback_candidates(
+                raw_fb,
+                effective_region=effective_region,
+                mirror_prefix=mirror_prefix,
+            )
+            if not raw_cands:
+                if fallback_exc is not None:
+                    raise fallback_exc
+                raise ValueError(f"No download candidate URLs available for {bundle_id}")
+            try:
+                _download_single_with_fallback(
+                    raw_cands,
+                    raw_dl_path,
+                    expected_sha256=pin_sha,
+                    expected_size=pin_size,
+                    connect_timeout_sec=10.0,
+                    timeout_sec=60,
+                    max_download_bytes=eff_raw_max_dl,
+                    on_progress=on_progress,
+                )
+            except Exception as dl_exc:
+                raw_dl_path.unlink(missing_ok=True)
+                raw_dl_path.with_name(f"{raw_dl_path.name}.part").unlink(missing_ok=True)
+                err_msg = str(dl_exc)
+                is_sha_mismatch = isinstance(dl_exc, (ValueError, RuntimeError)) and ("SHA-256 mismatch" in err_msg)
+                is_pin_cap_exceeded = (
+                    isinstance(dl_exc, OSError)
+                    and dl_exc.errno == errno.ENOSPC
+                    and pin_size > 0
+                    and raw_max_dl > pin_size
+                    and ("exceed" in err_msg or "超出" in err_msg)
+                )
+                if not (is_sha_mismatch or is_pin_cap_exceeded):
+                    raise
+
+                if not live_probed:
+                    live_meta = probe_upstream_wanxiang_gram_release(mirror_prefix, effective_region)
+                    live_probed = True
+
+                try:
+                    if live_meta is not None:
+                        live_sha, live_size = live_meta
+                        if (live_sha, live_size) == (pin_sha, pin_size):
+                            raise dl_exc
+                        if live_size > raw_max_dl:
+                            raise OSError(
+                                errno.ENOSPC,
+                                f"下载体积超出可用磁盘安全预算（{live_size} B > {raw_max_dl} B）",
+                            ) from dl_exc
+                        _download_single_with_fallback(
+                            raw_cands,
+                            raw_dl_path,
+                            expected_sha256=live_sha,
+                            expected_size=live_size,
+                            connect_timeout_sec=10.0,
+                            timeout_sec=60,
+                            max_download_bytes=min(raw_max_dl, live_size),
+                            on_progress=on_progress,
+                        )
+                    else:
+                        rolling_max_dl = min(raw_max_dl, 768 * 1024 * 1024)
+                        if rolling_max_dl < _MIN_UPSTREAM_WANXIANG_GRAM_BYTES:
+                            raise dl_exc
+                        _download_single_with_fallback(
+                            raw_cands,
+                            raw_dl_path,
+                            expected_sha256="",
+                            expected_size=0,
+                            connect_timeout_sec=10.0,
+                            timeout_sec=60,
+                            max_download_bytes=rolling_max_dl,
+                            on_progress=on_progress,
+                        )
+                        if (
+                            not raw_dl_path.is_file()
+                            or raw_dl_path.is_symlink()
+                            or raw_dl_path.stat().st_size < _MIN_UPSTREAM_WANXIANG_GRAM_BYTES
+                            or not _is_valid_gram_model_file(raw_dl_path)
+                        ):
+                            raw_dl_path.unlink(missing_ok=True)
+                            raise ValueError(
+                                "Invalid rolling upstream grammar model: failed >= 16 MiB size or Rime::Grammar/1.0 Darts header check"
+                            )
+                except Exception:
+                    raw_dl_path.unlink(missing_ok=True)
+                    raw_dl_path.with_name(f"{raw_dl_path.name}.part").unlink(missing_ok=True)
+                    raise
+
+    raw_is_cached = paths.cache_dir in raw_dl_path.parents
+    try:
+        actual_sha = sha256_file(raw_dl_path).lower()
+        if is_update_check and already_ready and cur_installed_sha and actual_sha == cur_installed_sha:
+            return {
+                "sha256": actual_sha,
+                "version": version_str,
+                "wordCount": 0,
+                "unchanged": True,
+            }
+        actual_dl_size = int(raw_dl_path.stat().st_size)
+        eff_unpacked_actual = max(manifest_unpacked, actual_dl_size + 32768)
+        reclaim_raw_bytes = (
+            0
+            if raw_is_cached
+            else _measure_reclaimable_file_bytes(raw_dl_path, _resolve_target_dev(paths.bundles_dir))
+        )
+        res = _install_raw_wanxiang_gram_file(
+            raw_dl_path,
+            paths,
+            plugin_dir=Path(plugin_dir),
+            bundle_id=bundle_id,
+            expected_sha256=actual_sha,
+            manifest_baseline_sha256=expected_manifest_sha,
+            version=str(entry.get("version") or "custom"),
+            unpacked_size=eff_unpacked_actual,
+            reclaimable_bytes=reclaim_raw_bytes,
+        )
+        if is_update_check:
+            return {**res, "unchanged": False}
+        return res
+    finally:
+        if not raw_is_cached and raw_dl_path.exists():
+            raw_dl_path.unlink(missing_ok=True)
+
+
 def download_and_install_bundle(
     plugin_dir: Path,
     paths: KBPaths,
@@ -1398,18 +1769,18 @@ def download_and_install_bundle(
     custom_sha256: str = "",
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
-    """Download a manifest bundle across the region-aware multi-CDN chain (with rawFallback for rime-wanxiang-gram) and install it."""
+    """Download a manifest bundle across the region-aware multi-CDN chain (with directRaw / rawFallback for rime-wanxiang-gram) and install it."""
     from .cdn_fetch import (
-        _download_single_with_fallback,
         fetch_verified_asset,
         is_verified_cache_reusable,
         resolve_effective_download_region,
-        resolve_local_sim_cdn_dir,
-        stream_from_local_sim_cdn,
     )
 
+    bundle_id = _validate_bundle_id(bundle_id)
     entry = _bundle_entry(Path(plugin_dir), bundle_id)
-    requested_custom_url = bool(str(custom_url or "").strip())
+    is_update_check = (str(custom_url or "").strip() == "__check_update__")
+    eff_custom_url = "" if is_update_check else str(custom_url or "").strip()
+    requested_custom_url = bool(eff_custom_url)
     supplied_sha = str(custom_sha256 or "").strip().lower()
     if requested_custom_url:
         if supplied_sha and not _SHA256_RE.fullmatch(supplied_sha):
@@ -1421,6 +1792,40 @@ def download_and_install_bundle(
     state = load_state(paths)
     effective_region = resolve_effective_download_region(state)
     mirror_prefix = str(state.get("mirrorPrefix") or "").strip()
+    existing_target = _bundle_path(paths, bundle_id)
+    already_ready = (
+        is_wanxiang_gram_bundle_ready(existing_target)
+        if bundle_id == WANXIANG_GRAM_BUNDLE_ID
+        else False
+    )
+    cur_receipt = _read_receipt(existing_target) if already_ready else {}
+    cur_installed_sha = str(cur_receipt.get("sha256") or "").strip().lower()
+
+    raw_fb = (
+        entry.get("rawFallback")
+        if (not requested_custom_url and isinstance(entry.get("rawFallback"), dict))
+        else None
+    )
+    if (
+        bundle_id == WANXIANG_GRAM_BUNDLE_ID
+        and (bool(entry.get("directRaw")) or is_update_check)
+        and not requested_custom_url
+        and raw_fb is not None
+    ):
+        return _download_and_install_raw_wanxiang_gram(
+            Path(plugin_dir),
+            paths,
+            bundle_id,
+            entry,
+            raw_fb,
+            effective_region=effective_region,
+            mirror_prefix=mirror_prefix,
+            is_update_check=is_update_check,
+            already_ready=already_ready,
+            cur_installed_sha=cur_installed_sha,
+            on_progress=on_progress,
+        )
+
     manifest = load_bundles_manifest(Path(plugin_dir))
     filename = str(entry.get("filename") or "")
     expected_size = int(entry.get("size") or 0)
@@ -1433,11 +1838,10 @@ def download_and_install_bundle(
         paths.cache_dir,
         filename,
         expected,
-        str(custom_url or "").strip(),
+        eff_custom_url,
     )
     data_dev = _resolve_target_dev(paths.data_dir)
     target_dev = _resolve_target_dev(paths.bundles_dir)
-    existing_target = _bundle_path(paths, bundle_id)
     with _acquire_existing_bundle_exclusive_lease(existing_target, bundle_id, user=paths.user):
         old_target_reclaim = _measure_reclaimable_tree_bytes(existing_target, target_dev=target_dev)
     if data_dev == target_dev:
@@ -1479,12 +1883,6 @@ def download_and_install_bundle(
         )
     max_download_bytes = max(0, avail_before_download - INSTALL_DISK_MARGIN_BYTES)
 
-    raw_fb = (
-        entry.get("rawFallback")
-        if (not requested_custom_url and isinstance(entry.get("rawFallback"), dict))
-        else None
-    )
-
     try:
         dl_path = fetch_verified_asset(
             asset_id=f"bundle-{bundle_id}",
@@ -1494,7 +1892,7 @@ def download_and_install_bundle(
             work_dir=paths.data_dir,
             cache_dir=paths.cache_dir,
             chunks=chunks,
-            custom_url=str(custom_url or "").strip(),
+            custom_url=eff_custom_url,
             user_cdn_base=str(state.get("cdnBaseUrl") or "").strip(),
             manifest_cdn_base=str(manifest.get("cdnBaseUrl") or "").strip(),
             direct_url=str(entry.get("downloadUrl") or "").strip(),
@@ -1509,114 +1907,20 @@ def download_and_install_bundle(
     except Exception as archive_exc:
         if (isinstance(archive_exc, OSError) and archive_exc.errno == errno.ENOSPC) or raw_fb is None:
             raise
-
-        # Seamless regional rawFallback (.gram direct upstream mirrors locked by SHA-256)
-        raw_fname = str(raw_fb.get("filename") or WANXIANG_GRAM_FILENAME).strip()
-        raw_sha = _validate_sha256(str(raw_fb.get("sha256") or WANXIANG_GRAM_RAW_SHA256), "rawFallback SHA-256")
-        raw_size = int(raw_fb.get("size") or WANXIANG_GRAM_RAW_SIZE)
-        raw_cached = is_verified_cache_reusable(paths.cache_dir, raw_fname, raw_sha, "")
-        if data_dev == target_dev:
-            raw_peak = compute_install_space_needed(
-                raw_size,
-                pre_dl_unpacked_est,
-                archive_already_on_disk=raw_cached,
-                reclaimable_bytes=old_target_reclaim,
-            )
-            avail_raw = ensure_disk_space(
-                paths.data_dir,
-                raw_peak,
-                label=f"bundle {bundle_id} (rawFallback)",
-                net_install_bytes=pre_dl_unpacked_est,
-                reclaimable_bytes=old_target_reclaim,
-            )
-        else:
-            raw_dl_peak = (0 if raw_cached else max(0, raw_size)) + INSTALL_DISK_MARGIN_BYTES
-            avail_raw = ensure_disk_space(
-                paths.data_dir,
-                raw_dl_peak,
-                label=f"download bundle {bundle_id} (rawFallback)",
-                net_install_bytes=0,
-                reclaimable_bytes=0,
-                min_post_install_free_bytes=0,
-            )
-            ensure_disk_space(
-                paths.bundles_dir,
-                compute_install_space_needed(
-                    0,
-                    pre_dl_unpacked_est,
-                    archive_already_on_disk=True,
-                    reclaimable_bytes=old_target_reclaim,
-                ),
-                label=f"bundle {bundle_id} (rawFallback)",
-                net_install_bytes=pre_dl_unpacked_est,
-                reclaimable_bytes=old_target_reclaim,
-            )
-        raw_max_dl = max(0, avail_raw - INSTALL_DISK_MARGIN_BYTES)
-        eff_raw_max_dl = min(raw_max_dl, raw_size) if raw_size > 0 else raw_max_dl
-        paths.data_dir.mkdir(parents=True, exist_ok=True)
-
-        if raw_cached:
-            raw_dl_path = paths.cache_dir / raw_fname
-            if on_progress:
-                sz_c = raw_dl_path.stat().st_size
-                on_progress(sz_c, sz_c)
-        else:
-            raw_dl_path = paths.data_dir / f".dl-raw-{bundle_id}-{os.getpid()}-{raw_fname}"
-            local_sim = resolve_local_sim_cdn_dir(paths.data_dir)
-            local_raw = (local_sim / Path(raw_fname).name) if local_sim is not None else None
-            if local_raw is not None and local_raw.is_file() and not local_raw.is_symlink():
-                stream_from_local_sim_cdn(
-                    local_raw,
-                    raw_dl_path,
-                    expected_sha256=raw_sha,
-                    grand_total=raw_size,
-                    max_download_bytes=eff_raw_max_dl,
-                    on_progress=on_progress,
-                )
-            else:
-                raw_cands = _build_raw_fallback_candidates(
-                    raw_fb,
-                    effective_region=effective_region,
-                    mirror_prefix=mirror_prefix,
-                )
-                if not raw_cands:
-                    raise archive_exc
-                try:
-                    _download_single_with_fallback(
-                        raw_cands,
-                        raw_dl_path,
-                        expected_sha256=raw_sha,
-                        expected_size=raw_size,
-                        connect_timeout_sec=10.0,
-                        timeout_sec=60,
-                        max_download_bytes=eff_raw_max_dl,
-                        on_progress=on_progress,
-                    )
-                except Exception:
-                    raw_dl_path.unlink(missing_ok=True)
-                    raw_dl_path.with_name(f"{raw_dl_path.name}.part").unlink(missing_ok=True)
-                    raise
-
-        raw_is_cached = paths.cache_dir in raw_dl_path.parents
-        reclaim_raw_bytes = (
-            0
-            if raw_is_cached
-            else _measure_reclaimable_file_bytes(raw_dl_path, _resolve_target_dev(paths.bundles_dir))
+        return _download_and_install_raw_wanxiang_gram(
+            Path(plugin_dir),
+            paths,
+            bundle_id,
+            entry,
+            raw_fb,
+            effective_region=effective_region,
+            mirror_prefix=mirror_prefix,
+            is_update_check=is_update_check,
+            already_ready=already_ready,
+            cur_installed_sha=cur_installed_sha,
+            on_progress=on_progress,
+            fallback_exc=archive_exc,
         )
-        try:
-            return _install_raw_wanxiang_gram_file(
-                raw_dl_path,
-                paths,
-                plugin_dir=Path(plugin_dir),
-                bundle_id=bundle_id,
-                expected_sha256=raw_sha,
-                version=str(entry.get("version") or "custom"),
-                unpacked_size=manifest_unpacked,
-                reclaimable_bytes=reclaim_raw_bytes,
-            )
-        finally:
-            if not raw_is_cached and raw_dl_path.exists():
-                raw_dl_path.unlink(missing_ok=True)
 
     is_cached = paths.cache_dir in dl_path.parents
     reclaim_dl_bytes = (

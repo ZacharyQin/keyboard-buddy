@@ -522,5 +522,167 @@ class FeatureGateStateMachineTests(unittest.TestCase):
                 self.assertEqual(host.task.get("status"), "error")
 
 
+    def test_schema_pack_upstream_routing_rime_ice_update_trap_wanxiang_cnb_and_frost_master(self) -> None:
+        import os
+        import tarfile
+        from unittest.mock import patch
+        from keyboard_buddy import repos
+
+        catalog = {r["id"]: r for r in repos.load_recommended_repos(REPO_ROOT)}
+        self.assertEqual(catalog["rime-ice"].get("cdnArchive"), "rime-ice-snapshot.tar.zst")
+        self.assertEqual(catalog["rime-ice"].get("defaultBranch"), "main")
+        self.assertNotIn("cdnArchive", catalog["rime-wanxiang"])
+        self.assertEqual(catalog["rime-wanxiang"].get("defaultBranch"), "wanxiang")
+        self.assertEqual(
+            catalog["rime-wanxiang"].get("cnUpstreamArchiveUrl"),
+            "https://cnb.cool/amzxyz/rime-wanxiang/-/git/archive/wanxiang.tar.gz",
+        )
+        self.assertNotIn("cdnArchive", catalog["rime-frost"])
+        self.assertEqual(catalog["rime-frost"].get("defaultBranch"), "master")
+
+        def _build_schema_tar_gz(tmp_root: Path, name: str, schema_id: str, *, include_cnb_meta: bool = False) -> bytes:
+            tree = tmp_root / f"src-{name}"
+            tree.mkdir(parents=True, exist_ok=True)
+            (tree / f"{schema_id}.schema.yaml").write_text(f"schema:\n  schema_id: {schema_id}\n", encoding="utf-8")
+            (tree / f"{schema_id}.dict.yaml").write_text(
+                f'---\nname: {schema_id}\nversion: "1.0"\n...\n# ' + os.urandom(2048).hex() + "\n测试词条\tce shi ci tiao\t100\n",
+                encoding="utf-8",
+            )
+            if include_cnb_meta:
+                (tree / ".cnb.yml").write_text("main:\n  push: []\n", encoding="utf-8")
+                (tree / ".cnb").mkdir(exist_ok=True)
+                (tree / ".cnb" / "settings.yml").write_text("ci: true\n", encoding="utf-8")
+                (tree / ".github").mkdir(exist_ok=True)
+                (tree / ".github" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+            out_tar = tmp_root / f"{name}.tar.gz"
+            with tarfile.open(out_tar, "w:gz") as tf:
+                tf.add(tree, arcname=f"{name}-branch")
+            data = out_tar.read_bytes()
+            self.assertGreater(len(data), 1024)
+            return data
+
+        with tempfile.TemporaryDirectory() as td:
+            troot = Path(td)
+            ice_bytes = _build_schema_tar_gz(troot, "rime-ice", "rime_ice")
+            wx_bytes = _build_schema_tar_gz(troot, "rime-wanxiang", "wanxiang", include_cnb_meta=True)
+            frost_bytes = _build_schema_tar_gz(troot, "rime-frost", "rime_frost")
+
+            # 1) rime-ice: initial install (prefer_upstream=False) tries jsDelivr rime-ice-snapshot.tar.zst first;
+            #    update (prefer_upstream=True) tries ONLY upstream GitHub main/master codeload and NEVER falls back to snapshot!
+            paths_ice = KBPaths.resolve(troot / "data-ice")
+            save_state(paths_ice, {"downloadRegion": "global"})
+            install_urls: list[str] = []
+
+            def _dl_ice_install(url: str, dest: Path, **_kw: object) -> None:
+                install_urls.append(url)
+                dest.write_bytes(ice_bytes)
+
+            with (
+                patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
+                patch("keyboard_buddy.repos._download_file", side_effect=_dl_ice_install),
+            ):
+                res_inst = repos.download_repo(REPO_ROOT, paths_ice, "rime-ice", prefer_upstream=False)
+            self.assertFalse(res_inst["unchanged"])
+            self.assertEqual(len(install_urls), 1)
+            self.assertIn("jsdelivr.net", install_urls[0])
+            self.assertTrue(install_urls[0].endswith("/rime-ice-snapshot.tar.zst"))
+
+            # Stage a stale local-sim-cdn snapshot AND fail all upstream codeload URLs during prefer_upstream=True:
+            # MUST ignore local-sim-cdn, attempt ONLY codeload.github.com (main then master), and raise RuntimeError!
+            sim_cdn = troot / "sim-cdn"
+            sim_cdn.mkdir()
+            (sim_cdn / "rime-ice-snapshot.tar.zst").write_bytes(ice_bytes)
+            update_fail_urls: list[str] = []
+
+            def _dl_ice_update_fail(url: str, _dest: Path, **_kw: object) -> None:
+                update_fail_urls.append(url)
+                raise OSError("upstream github unreachable")
+
+            with (
+                patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": str(sim_cdn)}, clear=False),
+                patch("keyboard_buddy.repos._download_file", side_effect=_dl_ice_update_fail),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "无法下载词库方案 iDvel/rime-ice"):
+                    repos.download_repo(REPO_ROOT, paths_ice, "rime-ice", prefer_upstream=True)
+
+            self.assertEqual(
+                update_fail_urls,
+                [
+                    "https://codeload.github.com/iDvel/rime-ice/tar.gz/refs/heads/main",
+                    "https://codeload.github.com/iDvel/rime-ice/tar.gz/refs/heads/master",
+                ],
+                "prefer_upstream=True must ONLY try upstream codeload (main -> master) and NEVER touch rime-ice-snapshot.tar.zst!",
+            )
+
+            # 2) rime-wanxiang: CN region tries cnb.cool first for BOTH install & update and strips .cnb / .cnb.yml;
+            #    Global region tries GitHub wanxiang codeload first with cnb.cool tail fallback.
+            for prefer_up in (False, True):
+                paths_wx_cn = KBPaths.resolve(troot / f"data-wx-cn-{prefer_up}")
+                save_state(paths_wx_cn, {"downloadRegion": "cn", "mirrorPrefix": "https://gh-proxy.com"})
+                wx_cn_urls: list[str] = []
+
+                def _dl_wx_cn(url: str, dest: Path, **_kw: object) -> None:
+                    wx_cn_urls.append(url)
+                    dest.write_bytes(wx_bytes)
+
+                with (
+                    patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
+                    patch("keyboard_buddy.repos._download_file", side_effect=_dl_wx_cn),
+                ):
+                    repos.download_repo(REPO_ROOT, paths_wx_cn, "rime-wanxiang", prefer_upstream=prefer_up)
+                self.assertEqual(
+                    wx_cn_urls,
+                    ["https://cnb.cool/amzxyz/rime-wanxiang/-/git/archive/wanxiang.tar.gz"],
+                )
+                wx_repo_dir = paths_wx_cn.repos_dir / "rime-wanxiang"
+                self.assertTrue((wx_repo_dir / "wanxiang.schema.yaml").is_file())
+                self.assertFalse((wx_repo_dir / ".cnb").exists(), ".cnb directory must be stripped on extraction")
+                self.assertFalse((wx_repo_dir / ".cnb.yml").exists(), ".cnb.yml file must be stripped on extraction")
+                self.assertFalse((wx_repo_dir / ".github").exists())
+
+            paths_wx_gl = KBPaths.resolve(troot / "data-wx-gl")
+            save_state(paths_wx_gl, {"downloadRegion": "global"})
+            wx_gl_urls: list[str] = []
+
+            def _dl_wx_gl_fallback_to_cnb(url: str, dest: Path, **_kw: object) -> None:
+                wx_gl_urls.append(url)
+                if "codeload.github.com" in url:
+                    raise OSError("github 503")
+                dest.write_bytes(wx_bytes)
+
+            with (
+                patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
+                patch("keyboard_buddy.repos._download_file", side_effect=_dl_wx_gl_fallback_to_cnb),
+            ):
+                repos.download_repo(REPO_ROOT, paths_wx_gl, "rime-wanxiang", prefer_upstream=False)
+            self.assertEqual(
+                wx_gl_urls[0],
+                "https://codeload.github.com/amzxyz/rime-wanxiang/tar.gz/refs/heads/wanxiang",
+            )
+            self.assertEqual(
+                wx_gl_urls[-1],
+                "https://cnb.cool/amzxyz/rime-wanxiang/-/git/archive/wanxiang.tar.gz",
+            )
+
+            # 3) rime-frost: tries master branch directly first without cdnArchive or wasted main 404!
+            for prefer_up in (False, True):
+                paths_frost = KBPaths.resolve(troot / f"data-frost-{prefer_up}")
+                save_state(paths_frost, {"downloadRegion": "global"})
+                frost_urls: list[str] = []
+
+                def _dl_frost(url: str, dest: Path, **_kw: object) -> None:
+                    frost_urls.append(url)
+                    dest.write_bytes(frost_bytes)
+
+                with (
+                    patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
+                    patch("keyboard_buddy.repos._download_file", side_effect=_dl_frost),
+                ):
+                    repos.download_repo(REPO_ROOT, paths_frost, "rime-frost", prefer_upstream=prefer_up)
+                self.assertEqual(
+                    frost_urls,
+                    ["https://codeload.github.com/gaboolic/rime-frost/tar.gz/refs/heads/master"],
+                )
+
 if __name__ == "__main__":
     unittest.main()

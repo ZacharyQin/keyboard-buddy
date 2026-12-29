@@ -331,8 +331,10 @@ async def _run_gram_install_transaction(
     *,
     done_message: str,
     install_step: Callable[[], Awaitable[Any]],
+    is_update_check: bool = False,
+    up_to_date_message: str = "",
 ) -> None:
-    from .bundles import remove_bundle as _remove_bundle_on_disk
+    from .bundles import WANXIANG_GRAM_FILENAME, remove_bundle as _remove_bundle_on_disk
     from .repos import (
         assemble_rime_workspace,
         ensure_managed_manifest_migrated,
@@ -344,6 +346,13 @@ async def _run_gram_install_transaction(
     )
 
     st_before = load_state(paths)
+    was_enabled = bundle_id in {str(x) for x in (st_before.get("enabledBundles") or []) if isinstance(x, str)}
+    ws_gram = paths.rime_user_dir / WANXIANG_GRAM_FILENAME
+    ws_synced = (
+        (not was_enabled)
+        or (not is_active_primary_repo_installed(paths))
+        or (ws_gram.is_file() and not ws_gram.is_symlink() and not bool(st_before.get("rimeNeedsRedeploy")))
+    )
     snap_present, snap_absent = _capture_gram_state_snapshot(st_before)
     tx_token = f"{os.getpid()}-{time.time_ns()}"
     target_bundle_dir = paths.bundles_dir / bundle_id
@@ -367,37 +376,51 @@ async def _run_gram_install_transaction(
             await run_ephemeral_worker(snapshot_rime_user_tree, target_bundle_dir, backup_prev_bundle)
             prev_bundle_snapshotted = True
 
-        await install_step()
+        dl_res = await install_step()
+        if is_update_check and isinstance(dl_res, dict) and bool(dl_res.get("unchanged")) and ws_synced:
+            if backup_stage_registered:
+                unregister_active_stage_path(backup_prev_bundle)
+                backup_stage_registered = False
+            if prev_bundle_snapshotted and (backup_prev_bundle.exists() or backup_prev_bundle.is_symlink()):
+                try:
+                    await run_ephemeral_worker(purge_entry_no_follow, backup_prev_bundle, paths.bundles_dir)
+                except BaseException:
+                    pass
+            host.set_task("idle", "up_to_date", up_to_date_message or done_message, 100)
+            return
+
         bundle_installed_this_tx = True
+        should_enable = (not is_update_check) or was_enabled
 
-        primary_installed = is_active_primary_repo_installed(paths)
-        if primary_installed:
-            host.set_task("running", "deploying", "正在挂载万象语法模型并重编译 Rime 方案...", 92)
-            pause_attempted = True
-            await host.pause_core_before_rime_deploy(paths)
-            if paths.rime_user_dir.is_dir() and not paths.rime_user_dir.is_symlink():
-                await run_ephemeral_worker(ensure_managed_manifest_migrated, paths)
-                await run_ephemeral_worker(snapshot_rime_user_tree, paths.rime_user_dir, backup_rime_user)
-                snapshot_created = True
+        if should_enable:
+            primary_installed = is_active_primary_repo_installed(paths)
+            if primary_installed:
+                host.set_task("running", "deploying", "正在挂载万象语法模型并重编译 Rime 方案...", 92)
+                pause_attempted = True
+                await host.pause_core_before_rime_deploy(paths)
+                if paths.rime_user_dir.is_dir() and not paths.rime_user_dir.is_symlink():
+                    await run_ephemeral_worker(ensure_managed_manifest_migrated, paths)
+                    await run_ephemeral_worker(snapshot_rime_user_tree, paths.rime_user_dir, backup_rime_user)
+                    snapshot_created = True
 
-        state_attempted = True
-        enable_bundle_flag(paths, bundle_id)
+            state_attempted = True
+            enable_bundle_flag(paths, bundle_id)
 
-        if primary_installed:
-            rime_user_touched = True
-            await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
-            if paths.librime_so.is_file():
-                await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
-            else:
-                update_state_atomic(
-                    paths,
-                    lambda cur: {
-                        "rimeNeedsRedeploy": True,
-                        "reloadEpoch": int(cur.get("reloadEpoch") or 0) + 1,
-                    },
-                )
-                await run_ephemeral_worker(purge_rime_build_dir_safely, paths)
-        await check_reconcile_ibus(host, paths, force_restart=True)
+            if primary_installed:
+                rime_user_touched = True
+                await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
+                if paths.librime_so.is_file():
+                    await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
+                else:
+                    update_state_atomic(
+                        paths,
+                        lambda cur: {
+                            "rimeNeedsRedeploy": True,
+                            "reloadEpoch": int(cur.get("reloadEpoch") or 0) + 1,
+                        },
+                    )
+                    await run_ephemeral_worker(purge_rime_build_dir_safely, paths)
+            await check_reconcile_ibus(host, paths, force_restart=True)
     except BaseException as exc:
         rb_errors: list[str] = []
         if pause_attempted or getattr(host, "_deploy_suspended", False):
@@ -517,26 +540,35 @@ async def install_bundle(host: HostContext, bundle_id: str, custom_url: str = ""
             "rime-wanxiang-gram": "万象 LTS 中文语法模型",
         }
         pkg_label = pkg_labels.get(bundle_id, f"可选扩展包 {bundle_id}")
-        host.set_task("running", "downloading", f"正在安装{pkg_label}...", 5)
+        is_update_check = (bundle_id == WANXIANG_GRAM_BUNDLE_ID and custom_url.strip() == "__check_update__")
+        host.set_task(
+            "running",
+            "downloading",
+            f"正在检查{pkg_label}更新..." if is_update_check else f"正在安装{pkg_label}...",
+            5,
+        )
 
         def _progress(done: int, total: int) -> None:
             pct = int(done * 90 / total) if total > 0 else 50
+            verb = "正在更新" if is_update_check else "正在下载"
             if total >= 1024 * 1024:
                 host.set_task(
                     "running",
                     "downloading",
-                    f"正在下载{pkg_label} ({done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MiB)...",
+                    f"{verb}{pkg_label} ({done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MiB)...",
                     pct,
                 )
             else:
-                host.set_task("running", "downloading", f"正在下载{pkg_label} ({done // 1024} KiB)...", pct)
+                host.set_task("running", "downloading", f"{verb}{pkg_label} ({done // 1024} KiB)...", pct)
 
         if bundle_id == WANXIANG_GRAM_BUNDLE_ID:
             await _run_gram_install_transaction(
                 host,
                 paths,
                 bundle_id,
-                done_message=f"{pkg_label}安装完成",
+                done_message=f"{pkg_label}更新完成" if is_update_check else f"{pkg_label}安装完成",
+                up_to_date_message=f"{pkg_label}已是最新",
+                is_update_check=is_update_check,
                 install_step=lambda: run_ephemeral_worker(
                     download_and_install_bundle,
                     host.plugin_dir,

@@ -46,13 +46,15 @@ def resolve_release_archives_or_skip(tc: unittest.TestCase) -> tuple[Path, Path,
     cdn_dir = Path(env_cdn) if env_cdn is not None else DEFAULT_HOST_CDN_DIR
     rt_arc = cdn_dir / "librime-runtime-linux-x86_64.tar.zst"
     ice_arc = cdn_dir / "rime-ice-snapshot.tar.zst"
-    gram_arc = cdn_dir / "rime-wanxiang-gram-zh-hans-v1.tar.zst"
+    raw_gram = cdn_dir / WANXIANG_GRAM_FILENAME
+    legacy_gram_arc = cdn_dir / "rime-wanxiang-gram-zh-hans-v1.tar.zst"
+    gram_src = raw_gram if raw_gram.is_file() else legacy_gram_arc
     if os.environ.get("KB_REQUIRE_RELEASE_ARCHIVES") == "1":
-        for req in (rt_arc, ice_arc, gram_arc):
+        for req in (rt_arc, ice_arc, gram_src):
             tc.assertTrue(req.is_file(), f"Missing host release archive required for E2E test: {req}")
-    elif not (cdn_dir.is_dir() and rt_arc.is_file() and ice_arc.is_file() and gram_arc.is_file()):
+    elif not (cdn_dir.is_dir() and rt_arc.is_file() and ice_arc.is_file() and gram_src.is_file()):
         tc.skipTest("Host release archives not staged in standard CI")
-    return rt_arc, ice_arc, gram_arc
+    return rt_arc, ice_arc, gram_src
 
 
 def make_synthetic_valid_gram_bytes(extra_payload: bytes = b"") -> bytes:
@@ -145,30 +147,35 @@ class TestWanxiangGramBackend(unittest.TestCase):
 
         asyncio.run(_check_rpc())
 
-        # Verify voice-zh-offline & rime-wanxiang-gram URL ordering in 'cn' vs 'global'
+        # Verify voice-zh-offline archive URL ordering & rime-wanxiang-gram directRaw manifest config
         manifest = load_bundles_manifest(REPO_ROOT)["bundles"]
-        for bid in ("voice-zh-offline", "rime-wanxiang-gram"):
-            entry = manifest[bid]
-            cands_cn = cdn_fetch.build_asset_candidate_urls(
-                entry["filename"],
-                expected_size=entry["size"],
-                direct_urls=entry["urls"],
-                skip_default_cdn=bool(entry.get("skipDefaultCdn")),
-                region="cn",
-            )
-            cands_gl = cdn_fetch.build_asset_candidate_urls(
-                entry["filename"],
-                expected_size=entry["size"],
-                direct_urls=entry["urls"],
-                skip_default_cdn=bool(entry.get("skipDefaultCdn")),
-                region="global",
-            )
-            urls_cn = [u for _, u in cands_cn]
-            urls_gl = [u for _, u in cands_gl]
-            self.assertIn("hf-mirror.com", urls_cn[0], f"{bid} CN first hop must be hf-mirror.com")
-            self.assertIn("huggingface.co", urls_gl[0], f"{bid} Global first hop must be huggingface.co")
-            self.assertIn("github.com", urls_gl[1], f"{bid} Global second hop must be github.com")
-            self.assertEqual(set(urls_cn), set(urls_gl), "Cross-region fallback must never drop candidate URLs")
+        voice_entry = manifest["voice-zh-offline"]
+        cands_cn = cdn_fetch.build_asset_candidate_urls(
+            voice_entry["filename"],
+            expected_size=voice_entry["size"],
+            direct_urls=voice_entry["urls"],
+            skip_default_cdn=bool(voice_entry.get("skipDefaultCdn")),
+            region="cn",
+        )
+        cands_gl = cdn_fetch.build_asset_candidate_urls(
+            voice_entry["filename"],
+            expected_size=voice_entry["size"],
+            direct_urls=voice_entry["urls"],
+            skip_default_cdn=bool(voice_entry.get("skipDefaultCdn")),
+            region="global",
+        )
+        urls_cn = [u for _, u in cands_cn]
+        urls_gl = [u for _, u in cands_gl]
+        self.assertIn("hf-mirror.com", urls_cn[0], "voice-zh-offline CN first hop must be hf-mirror.com")
+        self.assertIn("huggingface.co", urls_gl[0], "voice-zh-offline Global first hop must be huggingface.co")
+        self.assertIn("github.com", urls_gl[1], "voice-zh-offline Global second hop must be github.com")
+        self.assertEqual(set(urls_cn), set(urls_gl), "Cross-region fallback must never drop candidate URLs")
+
+        gram_entry = manifest["rime-wanxiang-gram"]
+        self.assertTrue(bool(gram_entry.get("directRaw")), "rime-wanxiang-gram must enable directRaw")
+        self.assertTrue(bool(gram_entry.get("skipDefaultCdn")))
+        self.assertEqual(gram_entry["urls"], [])
+        self.assertEqual(gram_entry["filename"], WANXIANG_GRAM_FILENAME)
 
         # Verify rawFallback candidate ordering for rime-wanxiang-gram in 'cn' vs 'global'
         raw_fb = manifest["rime-wanxiang-gram"]["rawFallback"]
@@ -251,59 +258,76 @@ class TestWanxiangGramBackend(unittest.TestCase):
             self.assertEqual(observed_timeouts["connect_timeout"], 10.0)
             self.assertEqual(observed_timeouts["read_timeout"], 60.0)
 
-        # 2) Verify rawFallback when .tar.zst 404s in both CN and Global modes + raw .gram import_local_bundle
-        for reg, expected_first_host in (("cn", "cnb.cool"), ("global", "github.com")):
-            with tempfile.TemporaryDirectory() as tmp:
-                troot = Path(tmp)
-                pdir = troot / "plugin"
-                (pdir / "config").mkdir(parents=True)
-                (pdir / "licenses").mkdir(parents=True)
-                (pdir / "licenses" / "CC-BY-4.0.txt").write_bytes((REPO_ROOT / "licenses" / "CC-BY-4.0.txt").read_bytes())
-                mf = load_bundles_manifest(REPO_ROOT)
-                mf["bundles"]["rime-wanxiang-gram"]["rawFallback"]["sha256"] = gram_sha
-                mf["bundles"]["rime-wanxiang-gram"]["rawFallback"]["size"] = len(gram_bytes)
-                mf["bundles"]["rime-wanxiang-gram"]["unpackedSize"] = len(gram_bytes) + 21209
-                (pdir / "config" / "bundles-manifest.json").write_text(json.dumps(mf), encoding="utf-8")
+        # 2) Verify directRaw=True zero-.tar.zst direct .gram install (and directRaw=False .tar.zst 404 -> rawFallback)
+        for direct_raw_mode in (True, False):
+            for reg, expected_first_host in (("cn", "cnb.cool"), ("global", "github.com")):
+                with tempfile.TemporaryDirectory() as tmp:
+                    troot = Path(tmp)
+                    pdir = troot / "plugin"
+                    (pdir / "config").mkdir(parents=True)
+                    (pdir / "licenses").mkdir(parents=True)
+                    (pdir / "licenses" / "CC-BY-4.0.txt").write_bytes((REPO_ROOT / "licenses" / "CC-BY-4.0.txt").read_bytes())
+                    mf = load_bundles_manifest(REPO_ROOT)
+                    mf["bundles"]["rime-wanxiang-gram"]["directRaw"] = direct_raw_mode
+                    if not direct_raw_mode:
+                        mf["bundles"]["rime-wanxiang-gram"]["filename"] = "rime-wanxiang-gram-zh-hans-v1.tar.zst"
+                        mf["bundles"]["rime-wanxiang-gram"]["urls"] = [
+                            "https://github.com/ZacharyQin/keyboard-buddy/releases/download/assets-v1/rime-wanxiang-gram-zh-hans-v1.tar.zst"
+                        ]
+                    else:
+                        mf["bundles"]["rime-wanxiang-gram"]["sha256"] = gram_sha
+                        mf["bundles"]["rime-wanxiang-gram"]["size"] = len(gram_bytes)
+                    mf["bundles"]["rime-wanxiang-gram"]["rawFallback"]["sha256"] = gram_sha
+                    mf["bundles"]["rime-wanxiang-gram"]["rawFallback"]["size"] = len(gram_bytes)
+                    mf["bundles"]["rime-wanxiang-gram"]["unpackedSize"] = len(gram_bytes) + 21209
+                    (pdir / "config" / "bundles-manifest.json").write_text(json.dumps(mf), encoding="utf-8")
 
-                paths = KBPaths.resolve(troot / "data")
-                save_state(paths, {"downloadRegion": reg})
-                attempted_urls: list[str] = []
+                    paths = KBPaths.resolve(troot / "data")
+                    save_state(paths, {"downloadRegion": reg})
+                    attempted_urls: list[str] = []
 
-                def fake_urlopen_fallback(req: object, timeout: float = 0, **_kw: object) -> FakeResp:
-                    import urllib.error
+                    def fake_urlopen_fallback(req: object, timeout: float = 0, **_kw: object) -> FakeResp:
+                        import urllib.error
 
-                    url = getattr(req, "full_url", str(req))
-                    attempted_urls.append(url)
-                    if url.endswith(".tar.zst"):
-                        raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))  # type: ignore[arg-type]
-                    return FakeResp(gram_bytes)
+                        url = getattr(req, "full_url", str(req))
+                        attempted_urls.append(url)
+                        if url.endswith(".tar.zst"):
+                            raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))  # type: ignore[arg-type]
+                        return FakeResp(gram_bytes)
 
-                with (
-                    mock.patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
-                    mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_fallback),
-                ):
-                    res = bundles.download_and_install_bundle(pdir, paths, "rime-wanxiang-gram")
+                    with (
+                        mock.patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
+                        mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_fallback),
+                    ):
+                        res = bundles.download_and_install_bundle(pdir, paths, "rime-wanxiang-gram")
 
-                self.assertEqual(res["sha256"], gram_sha)
-                raw_attempts = [u for u in attempted_urls if u.endswith(".gram")]
-                self.assertGreaterEqual(len(raw_attempts), 1)
-                self.assertIn(expected_first_host, raw_attempts[0])
+                    self.assertEqual(res["sha256"], gram_sha)
+                    if direct_raw_mode:
+                        self.assertFalse(
+                            any(u.endswith(".tar.zst") for u in attempted_urls),
+                            "directRaw=True must NEVER request non-existent .tar.zst URLs",
+                        )
+                    else:
+                        self.assertTrue(any(u.endswith(".tar.zst") for u in attempted_urls))
+                    raw_attempts = [u for u in attempted_urls if u.endswith(".gram")]
+                    self.assertGreaterEqual(len(raw_attempts), 1)
+                    self.assertIn(expected_first_host, raw_attempts[0])
 
-                bdir = paths.bundles_dir / "rime-wanxiang-gram"
-                self.assertTrue(is_wanxiang_gram_bundle_ready(bdir))
-                self.assertTrue((bdir / "PROVENANCE.json").is_file())
-                self.assertTrue((bdir / "licenses" / "Wanxiang-LTS-NOTICE.md").is_file())
-                st_map = {b["id"]: b for b in bundles.get_bundle_statuses(pdir, paths)}
-                self.assertTrue(st_map["rime-wanxiang-gram"]["installed"])
-                self.assertFalse(st_map["rime-wanxiang-gram"]["needsUpdate"])
+                    bdir = paths.bundles_dir / "rime-wanxiang-gram"
+                    self.assertTrue(is_wanxiang_gram_bundle_ready(bdir))
+                    self.assertTrue((bdir / "PROVENANCE.json").is_file())
+                    self.assertTrue((bdir / "licenses" / "Wanxiang-LTS-NOTICE.md").is_file())
+                    st_map = {b["id"]: b for b in bundles.get_bundle_statuses(pdir, paths)}
+                    self.assertTrue(st_map["rime-wanxiang-gram"]["installed"])
+                    self.assertFalse(st_map["rime-wanxiang-gram"]["needsUpdate"])
 
-                # Also verify direct local raw .gram import_local_bundle
-                bundles.remove_bundle(paths, "rime-wanxiang-gram")
-                local_raw = troot / "wanxiang-lts-zh-hans.gram"
-                local_raw.write_bytes(gram_bytes)
-                imp_res = bundles.import_local_bundle(pdir, paths, "rime-wanxiang-gram", local_raw)
-                self.assertEqual(imp_res["sha256"], gram_sha)
-                self.assertTrue(is_wanxiang_gram_bundle_ready(bdir))
+                    # Also verify direct local raw .gram import_local_bundle
+                    bundles.remove_bundle(paths, "rime-wanxiang-gram")
+                    local_raw = troot / "wanxiang-lts-zh-hans.gram"
+                    local_raw.write_bytes(gram_bytes)
+                    imp_res = bundles.import_local_bundle(pdir, paths, "rime-wanxiang-gram", local_raw)
+                    self.assertEqual(imp_res["sha256"], gram_sha)
+                    self.assertTrue(is_wanxiang_gram_bundle_ready(bdir))
 
     def test_cross_schema_three_state_custom_yaml_patches(self) -> None:
         """Verify 3-state grammar patch generation across rime_ice, wanxiang, rime_frost and all 4 Shuangpin schemas."""
@@ -346,25 +370,33 @@ class TestWanxiangGramBackend(unittest.TestCase):
 
     def test_end_to_end_real_librime_octagram_hardlink_toggle_remove_unmanaged_and_cascades(self) -> None:
         """Full E2E verification with real librime.so + octagram + rime-ice + rime-wanxiang-gram-zh-hans-v1.tar.zst."""
-        rt_arc, ice_arc, gram_arc = resolve_release_archives_or_skip(self)
+        rt_arc, ice_arc, gram_src = resolve_release_archives_or_skip(self)
 
         async def _scenario() -> None:
             with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
                 troot = Path(tmp)
                 sim_cdn = troot / "sim-cdn"
                 sim_cdn.mkdir()
-                for arc in (rt_arc, ice_arc, gram_arc):
-                    os.symlink(arc, sim_cdn / arc.name)
-                # Note: resolve_local_sim_cdn_dir checks `not cand.is_symlink()` on dir and `not src_file.is_symlink()` on file!
-                # Hardlink or link inside /var/tmp if same device, else symlink check: let's hardlink!
-                for p in list(sim_cdn.iterdir()):
-                    target = Path(os.readlink(p))
-                    p.unlink()
+                for arc in (rt_arc, ice_arc):
+                    dst_p = sim_cdn / arc.name
                     try:
-                        os.link(target, p)
+                        os.link(arc, dst_p)
                     except OSError:
                         import shutil
-                        shutil.copy2(target, p)
+                        shutil.copy2(arc, dst_p)
+                gram_arc = sim_cdn / WANXIANG_GRAM_FILENAME
+                if gram_src.name == WANXIANG_GRAM_FILENAME:
+                    try:
+                        os.link(gram_src, gram_arc)
+                    except OSError:
+                        import shutil
+                        shutil.copy2(gram_src, gram_arc)
+                else:
+                    import subprocess
+                    subprocess.run(
+                        ["tar", "--zstd", "-xf", str(gram_src), "-C", str(sim_cdn), WANXIANG_GRAM_FILENAME],
+                        check=True,
+                    )
 
                 data_dir = troot / "kb-data"
                 plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
@@ -619,6 +651,8 @@ class TestWanxiangGramBackend(unittest.TestCase):
         for cf in (REPO_ROOT / "config").iterdir():
             if cf.name == "bundles-manifest.json":
                 mf = load_bundles_manifest(REPO_ROOT)
+                mf["bundles"][WANXIANG_GRAM_BUNDLE_ID]["sha256"] = gram_sha
+                mf["bundles"][WANXIANG_GRAM_BUNDLE_ID]["size"] = len(gram_bytes)
                 mf["bundles"][WANXIANG_GRAM_BUNDLE_ID]["rawFallback"]["sha256"] = gram_sha
                 mf["bundles"][WANXIANG_GRAM_BUNDLE_ID]["rawFallback"]["size"] = len(gram_bytes)
                 mf["bundles"][WANXIANG_GRAM_BUNDLE_ID]["unpackedSize"] = len(gram_bytes) + 21209
@@ -1174,6 +1208,8 @@ class TestWanxiangGramBackend(unittest.TestCase):
                 def _set_manifest_raw_gram(sha: str, size: int) -> None:
                     mf_path = plugin._host.plugin_dir / "config" / "bundles-manifest.json"
                     mf_obj = json.loads(mf_path.read_text("utf-8"))
+                    mf_obj["bundles"][WANXIANG_GRAM_BUNDLE_ID]["sha256"] = sha
+                    mf_obj["bundles"][WANXIANG_GRAM_BUNDLE_ID]["size"] = size
                     mf_obj["bundles"][WANXIANG_GRAM_BUNDLE_ID]["rawFallback"]["sha256"] = sha
                     mf_obj["bundles"][WANXIANG_GRAM_BUNDLE_ID]["rawFallback"]["size"] = size
                     mf_obj["bundles"][WANXIANG_GRAM_BUNDLE_ID]["unpackedSize"] = size + 21209
@@ -1578,6 +1614,176 @@ class TestWanxiangGramBackend(unittest.TestCase):
             self.assertEqual(net_attempts, 2, "Network socket EPERM on mirror #1 must fall back to mirror #2")
             self.assertTrue((p_net.repos_dir / "rime-ice" / "rime_ice.schema.yaml").is_file())
 
+
+    def test_direct_raw_gram_check_update_zero_byte_shortcircuit_and_rolling_lts_evolution(self) -> None:
+        """Verify __check_update__ 0-byte short-circuit, GitHub LTS rolling SHA evolution, CN API-offline Octagram fallback, and disabled state preservation."""
+        # Use >= 16 MiB valid Rime::Grammar/1.0 payloads so real 16 MiB minimum rolling bounds are exercised without mocking constants
+        v1_bytes = make_synthetic_valid_gram_bytes(b"V1-LTS-BASELINE-" + (b"\x01" * (16 * 1024 * 1024)))
+        v1_sha = hashlib.sha256(v1_bytes).hexdigest()
+        # Make v2 larger than v1 so pin_size cap expansion on rolling LTS release is also exercised!
+        v2_bytes = make_synthetic_valid_gram_bytes(b"V2-LTS-ROLLED-LARGER-" + (b"\x02" * (16 * 1024 * 1024 + 65536)))
+        v2_sha = hashlib.sha256(v2_bytes).hexdigest()
+        v3_bytes = make_synthetic_valid_gram_bytes(b"V3-CNB-ROLLED-OFFLINE-API-" + (b"\x03" * (16 * 1024 * 1024 + 131072)))
+        v3_sha = hashlib.sha256(v3_bytes).hexdigest()
+
+        class _FakeStream:
+            def __init__(self, payload: bytes, status: int = 200) -> None:
+                self._bio = io.BytesIO(payload)
+                self.status = status
+                self.headers = {"Content-Length": str(len(payload))}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._bio.read(n)
+
+            def __enter__(self) -> "_FakeStream":
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                pass
+
+        async def _scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                troot = Path(tmp)
+                plugin, paths, _raw_fp, _gb, _gsha = self._setup_synthetic_plugin_env(troot)
+                mf_path = plugin._host.plugin_dir / "config" / "bundles-manifest.json"
+                mf_obj = json.loads(mf_path.read_text("utf-8"))
+                mf_obj["bundles"][WANXIANG_GRAM_BUNDLE_ID]["directRaw"] = True
+                mf_obj["bundles"][WANXIANG_GRAM_BUNDLE_ID]["sha256"] = v1_sha
+                mf_obj["bundles"][WANXIANG_GRAM_BUNDLE_ID]["size"] = len(v1_bytes)
+                mf_obj["bundles"][WANXIANG_GRAM_BUNDLE_ID]["rawFallback"]["sha256"] = v1_sha
+                mf_obj["bundles"][WANXIANG_GRAM_BUNDLE_ID]["rawFallback"]["size"] = len(v1_bytes)
+                mf_obj["bundles"][WANXIANG_GRAM_BUNDLE_ID]["unpackedSize"] = len(v1_bytes) + 21209
+                mf_path.write_text(json.dumps(mf_obj), encoding="utf-8")
+
+                bundle_dir = paths.bundles_dir / WANXIANG_GRAM_BUNDLE_ID
+                bundle_gram = bundle_dir / WANXIANG_GRAM_FILENAME
+                mounted_gram = paths.rime_user_dir / WANXIANG_GRAM_FILENAME
+
+                live_api_payload: dict[str, object] | None = {
+                    "tag_name": "LTS",
+                    "assets": [
+                        {
+                            "name": WANXIANG_GRAM_FILENAME,
+                            "size": len(v1_bytes),
+                            "digest": f"sha256:{v1_sha}",
+                        }
+                    ],
+                }
+                remote_gram_payload = v1_bytes
+                requested_urls: list[str] = []
+                deploy_count = 0
+
+                def _counting_deploy(pdir: Path, p: KBPaths, timeout: float = 180.0) -> None:
+                    nonlocal deploy_count
+                    deploy_count += 1
+                    self._fake_rime_deploy(pdir, p, timeout)
+
+                def _fake_urlopen(req: object, timeout: float = 0, **_kw: object) -> _FakeStream:
+                    url = getattr(req, "full_url", str(req))
+                    requested_urls.append(url)
+                    if "api.github.com/repos/amzxyz/rime-wanxiang-data/releases/tags/LTS" in url:
+                        if live_api_payload is None:
+                            raise OSError("api.github.com unreachable in CN")
+                        return _FakeStream(json.dumps(live_api_payload).encode("utf-8"))
+                    if url.endswith(".gram"):
+                        return _FakeStream(remote_gram_payload)
+                    raise AssertionError(f"Unexpected URL requested: {url}")
+
+                try:
+                    save_state(paths, {"downloadRegion": "cn"})
+                    with (
+                        mock.patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
+                        mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+                        mock.patch("keyboard_buddy.repos.run_rime_deploy_subprocess", side_effect=_counting_deploy),
+                        mock.patch.object(plugin._host, "pause_core_before_rime_deploy", new=mock.AsyncMock()),
+                        mock.patch.object(plugin._host, "reconcile_ibus", new=mock.AsyncMock(return_value=True)),
+                    ):
+                        # (1) Direct raw .gram initial install in CN -> cnb.cool first, 0 .tar.zst requests, 0 API probes
+                        await plugin.install_bundle(WANXIANG_GRAM_BUNDLE_ID)
+                        self.assertEqual(len(requested_urls), 1)
+                        self.assertIn("cnb.cool", requested_urls[0])
+                        self.assertEqual(deploy_count, 1)
+                        self.assertTrue(mounted_gram.is_file())
+                        self.assertEqual(os.lstat(bundle_gram).st_ino, os.lstat(mounted_gram).st_ino)
+                        rec1 = json.loads((bundle_dir / ".installed.json").read_text("utf-8"))
+                        self.assertEqual(rec1["sha256"], v1_sha)
+                        self.assertTrue(rec1["upstreamVerifiedOctagram"])
+                        self.assertEqual(rec1["manifestBaselineSha256"], v1_sha)
+
+                        # (2) __check_update__ when GitHub LTS API digest matches v1_sha -> 0-byte .gram download, 0 deploys, phase='up_to_date'
+                        requested_urls.clear()
+                        deploy_count = 0
+                        await plugin.install_bundle(WANXIANG_GRAM_BUNDLE_ID, "__check_update__")
+                        self.assertEqual(len(requested_urls), 1)
+                        self.assertIn("api.github.com", requested_urls[0])
+                        self.assertFalse(any(u.endswith(".gram") for u in requested_urls), "Must NOT download .gram when API SHA matches!")
+                        self.assertEqual(deploy_count, 0, "up_to_date check must NOT redeploy Rime")
+                        self.assertEqual(plugin._host.task["phase"], "up_to_date")
+                        self.assertIn("已是最新", plugin._host.task["message"])
+
+                        # (3) Upstream GitHub LTS rolls to larger v2_bytes -> __check_update__ downloads v2, redeploys enabled bundle, needsUpdate=False!
+                        live_api_payload = {
+                            "tag_name": "LTS",
+                            "assets": [
+                                {
+                                    "name": WANXIANG_GRAM_FILENAME,
+                                    "size": len(v2_bytes),
+                                    "digest": f"sha256:{v2_sha}",
+                                }
+                            ],
+                        }
+                        remote_gram_payload = v2_bytes
+                        requested_urls.clear()
+                        deploy_count = 0
+                        await plugin.install_bundle(WANXIANG_GRAM_BUNDLE_ID, "__check_update__")
+                        self.assertEqual(deploy_count, 1)
+                        self.assertEqual(plugin._host.task["phase"], "done")
+                        self.assertIn("更新完成", plugin._host.task["message"])
+                        self.assertEqual(hashlib.sha256(bundle_gram.read_bytes()).hexdigest(), v2_sha)
+                        self.assertEqual(os.lstat(bundle_gram).st_ino, os.lstat(mounted_gram).st_ino)
+                        rec2 = json.loads((bundle_dir / ".installed.json").read_text("utf-8"))
+                        self.assertEqual(rec2["sha256"], v2_sha)
+                        self.assertEqual(rec2["size"], len(v2_bytes))
+                        self.assertEqual(rec2["manifestBaselineSha256"], v1_sha)
+                        prov2 = json.loads((bundle_dir / "PROVENANCE.json").read_text("utf-8"))
+                        self.assertEqual(prov2["output"]["sha256"], v2_sha)
+                        self.assertEqual(prov2["output"]["size"], len(v2_bytes))
+                        st_v2 = {b["id"]: b for b in bundles.get_bundle_statuses(plugin._host.plugin_dir, paths)}
+                        self.assertFalse(st_v2[WANXIANG_GRAM_BUNDLE_ID]["needsUpdate"], "Rolled upstream LTS .gram must NOT trigger false needsUpdate!")
+
+                        # (4) Disable grammar bundle, then roll CNB to v3 while api.github.com is unreachable (None):
+                        #     __check_update__ accepts valid >= 16 MiB Octagram v3 AND keeps bundle disabled (0 Rime redeploys)!
+                        await plugin.set_bundle_enabled(WANXIANG_GRAM_BUNDLE_ID, False)
+                        self.assertNotIn(WANXIANG_GRAM_BUNDLE_ID, load_state(paths).get("enabledBundles") or [])
+                        self.assertFalse(mounted_gram.exists())
+
+                        live_api_payload = None
+                        remote_gram_payload = v3_bytes
+                        requested_urls.clear()
+                        deploy_count = 0
+                        await plugin.install_bundle(WANXIANG_GRAM_BUNDLE_ID, "__check_update__")
+                        self.assertEqual(deploy_count, 0, "Updating a disabled grammar bundle must keep it disabled without Rime redeploy")
+                        self.assertNotIn(WANXIANG_GRAM_BUNDLE_ID, load_state(paths).get("enabledBundles") or [])
+                        self.assertFalse(mounted_gram.exists())
+                        self.assertEqual(hashlib.sha256(bundle_gram.read_bytes()).hexdigest(), v3_sha)
+                        st_v3 = {b["id"]: b for b in bundles.get_bundle_statuses(plugin._host.plugin_dir, paths)}
+                        self.assertTrue(st_v3[WANXIANG_GRAM_BUNDLE_ID]["installed"])
+                        self.assertFalse(st_v3[WANXIANG_GRAM_BUNDLE_ID]["enabled"])
+                        self.assertFalse(st_v3[WANXIANG_GRAM_BUNDLE_ID]["needsUpdate"])
+
+                        # (5) Negative security guard: corrupt/non-Octagram >= 16 MiB payload while api.github.com is unreachable MUST be rejected & preserve v3!
+                        remote_gram_payload = b"NOT-AN-OCTAGRAM-BINARY-" + (b"\xff" * (16 * 1024 * 1024))
+                        with self.assertRaisesRegex(ValueError, "Invalid rolling upstream grammar model"):
+                            await plugin.install_bundle(WANXIANG_GRAM_BUNDLE_ID, "__check_update__")
+                        self.assertEqual(hashlib.sha256(bundle_gram.read_bytes()).hexdigest(), v3_sha)
+                        self.assertFalse(
+                            any(p.name.startswith(".dl-raw-") for p in paths.data_dir.iterdir()),
+                            "Rejected rolling download temp file must be unlinked immediately",
+                        )
+                finally:
+                    await plugin._unload()
+
+        asyncio.run(_scenario())
 
 if __name__ == "__main__":
     unittest.main()

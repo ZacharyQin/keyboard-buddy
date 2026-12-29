@@ -58,17 +58,13 @@
       "license": "CC-BY-4.0",
       "source": "https://github.com/amzxyz/rime-wanxiang-data/releases/tag/LTS ; https://github.com/amzxyz/RIME-LMDG",
       "version": "wanxiang-lts-20251207-r1",
-      "filename": "rime-wanxiang-gram-zh-hans-v1.tar.zst",
-      "sha256": "9291cd4556241db17852bbf27b38f1a18296a1713339274d5debddb2a0fe9ac6",
-      "size": 334175940,
+      "filename": "wanxiang-lts-zh-hans.gram",
+      "sha256": "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b",
+      "size": 383997996,
       "unpackedSize": 384019205,
       "wordCount": 0,
       "skipDefaultCdn": true,
-      "urls": [
-        "https://hf-mirror.com/datasets/ZacharyQin/keyboard-buddy-assets/resolve/main/rime-wanxiang-gram-zh-hans-v1.tar.zst",
-        "https://huggingface.co/datasets/ZacharyQin/keyboard-buddy-assets/resolve/main/rime-wanxiang-gram-zh-hans-v1.tar.zst",
-        "https://github.com/ZacharyQin/keyboard-buddy/releases/download/assets-v1/rime-wanxiang-gram-zh-hans-v1.tar.zst"
-      ],
+      "urls": [],
       "rawFallback": {
         "filename": "wanxiang-lts-zh-hans.gram",
         "sha256": "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b",
@@ -80,7 +76,8 @@
           "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram",
           "https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram"
         ]
-      }
+      },
+      "directRaw": true
     }
   },
   "r2FallbackBaseUrl": "https://update.192168233.xyz/keyboard-buddy/assets"

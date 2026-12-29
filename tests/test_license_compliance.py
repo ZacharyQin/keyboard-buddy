@@ -533,44 +533,78 @@ def verify_all_four_release_archives(
 
     tc.assertEqual(seen_outputs, voice_outputs)
 
-    # 5. rime-wanxiang-gram: Full SHA-256, byte count, unpackedSize, Octagram binary header, CC-BY-4.0 & PROVENANCE.json
-    gram_arc = cdn_dir / "rime-wanxiang-gram-zh-hans-v1.tar.zst"
-    sha, sz, unpacked, members, digests = inspect_zst_archive(
-        gram_arc,
-        hash_members={"wanxiang-lts-zh-hans.gram", "PROVENANCE.json"},
-    )
-    tc.assertEqual(sha, bundles["rime-wanxiang-gram"]["sha256"])
-    tc.assertEqual(sz, bundles["rime-wanxiang-gram"]["size"])
-    tc.assertEqual(unpacked, bundles["rime-wanxiang-gram"]["unpackedSize"])
-    tc.assertEqual(
-        digests["wanxiang-lts-zh-hans.gram"],
-        (383997996, "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b"),
-    )
-    gram_head = members["wanxiang-lts-zh-hans.gram#head"][:44]
-    tc.assertEqual(len(gram_head), 44)
-    tc.assertTrue(gram_head.startswith(b"Rime::Grammar/1.0\x00"), f"Unexpected .gram magic: {gram_head[:20]!r}")
-    _ck, da_size, da_rel_off = struct.unpack("<IIi", gram_head[32:44])
-    tc.assertGreaterEqual(da_size, 256)
-    tc.assertEqual(da_size % 256, 0)
-    tc.assertGreater(da_rel_off, 0)
-    tc.assertLessEqual(40 + da_rel_off + da_size * 4, 383997996)
-    assert_audited_license_texts("rime-wanxiang-gram", members)
+    # 5. rime-wanxiang-gram: directRaw materialized CC-BY-4.0 / NOTICE / PROVENANCE verification (or archive fallback)
+    if bundles["rime-wanxiang-gram"].get("directRaw"):
+        from keyboard_buddy.bundles import materialize_wanxiang_gram_licenses
 
-    gram_prov = json.loads(members["PROVENANCE.json"].decode("utf-8"))
-    tc.assertEqual(gram_prov["bundleId"], "rime-wanxiang-gram")
-    tc.assertEqual(gram_prov["version"], bundles["rime-wanxiang-gram"]["version"])
-    tc.assertEqual(gram_prov["license"], "CC-BY-4.0")
-    tc.assertEqual(gram_prov["input"]["size"], 383997996)
-    tc.assertEqual(
-        gram_prov["input"]["sha256"],
-        "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b",
-    )
-    tc.assertEqual(gram_prov["output"]["archivePath"], "wanxiang-lts-zh-hans.gram")
-    tc.assertEqual(gram_prov["output"]["size"], 383997996)
-    tc.assertEqual(
-        gram_prov["output"]["sha256"],
-        "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b",
-    )
+        gram_entry = bundles["rime-wanxiang-gram"]
+        tc.assertEqual(gram_entry["filename"], "wanxiang-lts-zh-hans.gram")
+        tc.assertEqual(gram_entry["size"], 383997996)
+        tc.assertEqual(
+            gram_entry["sha256"],
+            "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b",
+        )
+        tc.assertEqual(gram_entry["urls"], [])
+        tc.assertTrue(bool(gram_entry.get("skipDefaultCdn")))
+
+        with tempfile.TemporaryDirectory() as gram_lic_tmp:
+            lic_stage = Path(gram_lic_tmp)
+            materialize_wanxiang_gram_licenses(lic_stage, plugin_dir=REPO_ROOT)
+            members = {
+                "licenses/CC-BY-4.0.txt": (lic_stage / "licenses" / "CC-BY-4.0.txt").read_bytes(),
+                "licenses/Wanxiang-LTS-NOTICE.md": (lic_stage / "licenses" / "Wanxiang-LTS-NOTICE.md").read_bytes(),
+                "PROVENANCE.json": (lic_stage / "PROVENANCE.json").read_bytes(),
+            }
+        assert_audited_license_texts("rime-wanxiang-gram", members)
+
+        gram_prov = json.loads(members["PROVENANCE.json"].decode("utf-8"))
+        tc.assertEqual(gram_prov["bundleId"], "rime-wanxiang-gram")
+        tc.assertEqual(gram_prov["version"], gram_entry["version"])
+        tc.assertEqual(gram_prov["license"], gram_entry["license"])
+        tc.assertEqual(gram_prov["input"]["filename"], gram_entry["filename"])
+        tc.assertEqual(gram_prov["input"]["size"], gram_entry["size"])
+        tc.assertEqual(gram_prov["input"]["sha256"], gram_entry["sha256"])
+        tc.assertEqual(gram_prov["output"]["archivePath"], gram_entry["filename"])
+        tc.assertEqual(gram_prov["output"]["size"], gram_entry["size"])
+        tc.assertEqual(gram_prov["output"]["sha256"], gram_entry["sha256"])
+    else:
+        gram_arc = cdn_dir / "rime-wanxiang-gram-zh-hans-v1.tar.zst"
+        sha, sz, unpacked, members, digests = inspect_zst_archive(
+            gram_arc,
+            hash_members={"wanxiang-lts-zh-hans.gram", "PROVENANCE.json"},
+        )
+        tc.assertEqual(sha, bundles["rime-wanxiang-gram"]["sha256"])
+        tc.assertEqual(sz, bundles["rime-wanxiang-gram"]["size"])
+        tc.assertEqual(unpacked, bundles["rime-wanxiang-gram"]["unpackedSize"])
+        tc.assertEqual(
+            digests["wanxiang-lts-zh-hans.gram"],
+            (383997996, "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b"),
+        )
+        gram_head = members["wanxiang-lts-zh-hans.gram#head"][:44]
+        tc.assertEqual(len(gram_head), 44)
+        tc.assertTrue(gram_head.startswith(b"Rime::Grammar/1.0\x00"), f"Unexpected .gram magic: {gram_head[:20]!r}")
+        _ck, da_size, da_rel_off = struct.unpack("<IIi", gram_head[32:44])
+        tc.assertGreaterEqual(da_size, 256)
+        tc.assertEqual(da_size % 256, 0)
+        tc.assertGreater(da_rel_off, 0)
+        tc.assertLessEqual(40 + da_rel_off + da_size * 4, 383997996)
+        assert_audited_license_texts("rime-wanxiang-gram", members)
+
+        gram_prov = json.loads(members["PROVENANCE.json"].decode("utf-8"))
+        tc.assertEqual(gram_prov["bundleId"], "rime-wanxiang-gram")
+        tc.assertEqual(gram_prov["version"], bundles["rime-wanxiang-gram"]["version"])
+        tc.assertEqual(gram_prov["license"], "CC-BY-4.0")
+        tc.assertEqual(gram_prov["input"]["size"], 383997996)
+        tc.assertEqual(
+            gram_prov["input"]["sha256"],
+            "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b",
+        )
+        tc.assertEqual(gram_prov["output"]["archivePath"], "wanxiang-lts-zh-hans.gram")
+        tc.assertEqual(gram_prov["output"]["size"], 383997996)
+        tc.assertEqual(
+            gram_prov["output"]["sha256"],
+            "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b",
+        )
 
 
 class TestLicenseCompliance(unittest.TestCase):

@@ -1525,7 +1525,7 @@ def download_repo(
             cdn_archive = str(meta.get("cdnArchive") or "").strip()
             local_schema_file = (
                 (local_sim_cdn / Path(cdn_archive).name)
-                if (local_sim_cdn is not None and cdn_archive)
+                if (not prefer_upstream and local_sim_cdn is not None and cdn_archive)
                 else None
             )
             if local_archive and local_archive.is_file():
@@ -1541,10 +1541,9 @@ def download_repo(
                 version_ref = "local-sim-cdn"
             else:
                 downloaded = False
-                cand_urls: list[tuple[str, str]] = []
                 cdn_non_r2: list[tuple[str, str]] = []
                 cdn_r2_tail: list[tuple[str, str]] = []
-                if cdn_archive:
+                if not prefer_upstream and cdn_archive:
                     for src_name, u in build_asset_candidate_urls(
                         cdn_archive,
                         expected_size=estimated_size,
@@ -1556,19 +1555,30 @@ def download_repo(
                             cdn_r2_tail.append((f"cdn:{src_name}", u))
                         else:
                             cdn_non_r2.append((f"cdn:{src_name}", u))
+
+                default_branch = str(meta.get("defaultBranch") or "").strip()
+                cn_upstream_url = str(meta.get("cnUpstreamArchiveUrl") or "").strip()
+                if default_branch:
+                    branch_order = (default_branch, *(b for b in ("main", "master") if b != default_branch))
+                else:
+                    branch_order = ("wanxiang", "main", "master") if slug == "amzxyz/rime-wanxiang" else ("main", "master")
+
                 codeload_cands: list[tuple[str, str]] = []
-                for branch in (("wanxiang", "main", "master") if slug == "amzxyz/rime-wanxiang" else ("main", "master")):
+                for branch in branch_order:
                     raw_codeload = f"https://codeload.github.com/{slug}/tar.gz/refs/heads/{branch}"
                     for u in apply_github_mirror_prefix(raw_codeload, mirror_prefix, region=effective_region):
                         codeload_cands.append((branch, u))
 
-                if prefer_upstream:
-                    cand_urls.extend(codeload_cands)
-                    cand_urls.extend(cdn_non_r2)
+                cn_cands: list[tuple[str, str]] = [("cnb-upstream", cn_upstream_url)] if cn_upstream_url else []
+                if effective_region == "cn":
+                    upstream_cands = [*cn_cands, *codeload_cands]
                 else:
-                    cand_urls.extend(cdn_non_r2)
-                    cand_urls.extend(codeload_cands)
-                cand_urls.extend(cdn_r2_tail)
+                    upstream_cands = [*codeload_cands, *cn_cands]
+
+                if prefer_upstream:
+                    cand_urls = list(upstream_cands)
+                else:
+                    cand_urls = [*cdn_non_r2, *upstream_cands, *cdn_r2_tail]
 
                 local_io_roots = (stage_dir, paths.repos_dir, paths.data_dir)
                 last_exc: Exception | None = None
@@ -1631,7 +1641,7 @@ def download_repo(
             children = [p for p in extract_root.iterdir()]
             src_tree = children[0] if len(children) == 1 and children[0].is_dir() else extract_root
             for item in src_tree.iterdir():
-                if item.name.startswith(".git"):
+                if item.name.startswith((".git", ".cnb")):
                     continue
                 shutil.move(str(item), str(stage_dir / item.name))
             shutil.rmtree(extract_root, ignore_errors=True)

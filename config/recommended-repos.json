@@ -12,7 +12,8 @@
       "license": "GPL-3.0-only (multi-source dicts; see Credits.md)",
       "description": "长期维护的全拼/简拼现代词库与完整 Rime 配置方案（方案 GPL-3.0-only，内含多源开源词表归属详见 Credits.md）。",
       "estimatedSize": 13650115,
-      "cdnArchive": "rime-ice-snapshot.tar.zst"
+      "cdnArchive": "rime-ice-snapshot.tar.zst",
+      "defaultBranch": "main"
     },
     {
       "id": "rime-wanxiang",
@@ -25,7 +26,8 @@
       "license": "CC-BY-4.0",
       "description": "覆盖面广、带辅助码与丰富新词生态的 Rime 方案（CC-BY-4.0）。",
       "estimatedSize": 38000000,
-      "cdnArchive": "rime-wanxiang-snapshot.tar.zst"
+      "defaultBranch": "wanxiang",
+      "cnUpstreamArchiveUrl": "https://cnb.cool/amzxyz/rime-wanxiang/-/git/archive/wanxiang.tar.gz"
     },
     {
       "id": "rime-frost",
@@ -38,7 +40,7 @@
       "license": "GPL-3.0-only (multi-source dicts; see Credits & stroke LGPL-3.0)",
       "description": "基于雾凇派生并整合多源词表与五笔画码表（LGPL-3.0）的社区 Rime 方案（详见仓库声明与 Credits）。",
       "estimatedSize": 28000000,
-      "cdnArchive": "rime-frost-snapshot.tar.zst"
+      "defaultBranch": "master"
     },
     {
       "id": "sogou-popular-current",
