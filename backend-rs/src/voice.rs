@@ -3498,7 +3498,7 @@ struct SerialSlotState {
     busy: bool,
     next_owner_token: u64,
     owner_token: u64,
-    acquired_at: Option<Instant>,
+    owner_deadline: Option<Instant>,
     active_worker_gen: Option<u64>,
 }
 
@@ -3508,7 +3508,7 @@ impl SerialSlotState {
             busy: false,
             next_owner_token: 0,
             owner_token: 0,
-            acquired_at: None,
+            owner_deadline: None,
             active_worker_gen: None,
         }
     }
@@ -3545,7 +3545,7 @@ impl<'a> Drop for SerialOpGuard<'a> {
         if let Ok(mut st) = self.lock.0.lock() {
             if st.owner_token == self.owner_token {
                 st.busy = false;
-                st.acquired_at = None;
+                st.owner_deadline = None;
                 st.active_worker_gen = None;
             }
             self.lock.1.notify_all();
@@ -3590,7 +3590,7 @@ impl VoiceWorkerSupervisor {
         }
     }
 
-    fn try_acquire_serial_op(&self) -> Option<SerialOpGuard<'_>> {
+    fn try_acquire_serial_op(&self, owner_deadline: Option<Instant>) -> Option<SerialOpGuard<'_>> {
         let mut slot = self.serial_lock.0.lock().ok()?;
         if slot.busy {
             return None;
@@ -3599,7 +3599,7 @@ impl VoiceWorkerSupervisor {
         let tok = slot.next_owner_token;
         slot.busy = true;
         slot.owner_token = tok;
-        slot.acquired_at = Some(Instant::now());
+        slot.owner_deadline = owner_deadline;
         slot.active_worker_gen = None;
         Some(SerialOpGuard {
             lock: &self.serial_lock,
@@ -3610,7 +3610,8 @@ impl VoiceWorkerSupervisor {
     /// B01: Bounded deadline-aware wait for the serial worker lock.
     /// If an in-flight dictation/prewarm wedges `OrtRun` past our `hard_deadline`,
     /// atomically match the wedged serial owner's `worker_generation` while still holding
-    /// `serial_lock` before detaching from `conn_mu` — NEVER killing a successor generation!
+    /// `serial_lock` before detaching from `conn_mu` — NEVER killing a successor generation
+    /// that is still within its own `owner_deadline`!
     fn acquire_serial_op_until(
         &self,
         hard_deadline: Instant,
@@ -3636,17 +3637,10 @@ impl VoiceWorkerSupervisor {
             }
             let now = Instant::now();
             if now >= hard_deadline {
-                let min_op_timeout = Duration::from_millis(
-                    self.voice_test_timeout_ms
-                        .load(Ordering::Acquire)
-                        .min(self.dictation_timeout_ms.load(Ordering::Acquire)),
-                );
-                let owner_held_dur = slot
-                    .acquired_at
-                    .map(|t| now.saturating_duration_since(t))
-                    .unwrap_or_default();
+                let owner_past_its_own_deadline =
+                    slot.owner_deadline.is_some_and(|dl| now >= dl);
                 let current_owner_is_wedged = waiter_budget > Duration::ZERO
-                    && (initial_owner == Some(slot.owner_token) || owner_held_dur >= min_op_timeout);
+                    && (initial_owner == Some(slot.owner_token) || owner_past_its_own_deadline);
                 let wedged = if current_owner_is_wedged {
                     if let Some(wedged_gen) = slot.active_worker_gen {
                         let taken = self.conn_mu.lock().ok().and_then(|mut g| {
@@ -3666,6 +3660,7 @@ impl VoiceWorkerSupervisor {
                 } else {
                     None
                 };
+                let did_preempt = wedged.is_some();
                 drop(slot);
                 if let Some(conn) = wedged {
                     conn.force_sigkill_and_reap(if is_self_test {
@@ -3680,13 +3675,14 @@ impl VoiceWorkerSupervisor {
                 } else {
                     VOICE_WORKER_TIMEOUT_CODE
                 };
-                return Err((
-                    Some(code.to_string()),
+                let msg = if did_preempt {
                     format!(
                         "[{code}] 等待前序离线语音操作超时，已强制终止并回收卡死的 --voice-worker 子进程"
-                    ),
-                    open,
-                ));
+                    )
+                } else {
+                    format!("[{code}] 等待前序离线语音操作超时")
+                };
+                return Err((Some(code.to_string()), msg, open));
             }
             let slice = hard_deadline
                 .saturating_duration_since(now)
@@ -3700,7 +3696,7 @@ impl VoiceWorkerSupervisor {
         let tok = slot.next_owner_token;
         slot.busy = true;
         slot.owner_token = tok;
-        slot.acquired_at = Some(Instant::now());
+        slot.owner_deadline = Some(hard_deadline);
         slot.active_worker_gen = None;
         Ok(SerialOpGuard {
             lock: &self.serial_lock,
@@ -3830,7 +3826,9 @@ impl VoiceWorkerSupervisor {
         if cancel_flag.load(Ordering::Acquire) {
             return;
         }
-        let Some(serial) = self.try_acquire_serial_op() else {
+        let prewarm_dl = Instant::now()
+            + Duration::from_millis(self.dictation_timeout_ms.load(Ordering::Acquire));
+        let Some(serial) = self.try_acquire_serial_op(Some(prewarm_dl)) else {
             return;
         };
         if cancel_flag.load(Ordering::Acquire) {
@@ -4621,7 +4619,7 @@ impl VoiceEngine {
         {
             let guard = self
                 .supervisor
-                .try_acquire_serial_op()
+                .try_acquire_serial_op(Some(Instant::now() + Duration::from_secs(5)))
                 .ok_or_else(|| "failed to acquire serial_lock in Part A".to_string())?;
             let c1 = self
                 .supervisor
@@ -4666,59 +4664,181 @@ impl VoiceEngine {
             drop(guard);
         }
 
-        // Part B: Serial owner-token handoff guard — Waiter waits on Owner 1 (`token_1`) across 0..106ms;
-        //         at 106ms (inside Waiter's final 100..125ms slice), Owner 1 releases `serial_lock` and
-        //         Owner 2 (`token_2 != token_1`) immediately acquires `serial_lock` and binds G2!
-        //         When Waiter's 125ms deadline fires, G2 MUST NOT be killed!
+        // Part B (Astra counterexample): `voice_test_timeout = 150ms` < `dictation_timeout = 1_500ms`.
+        //   - At 0ms: Waiter W (`is_self_test = true`, budget 260ms) starts waiting on Owner A (`token_A`, worker `G1`).
+        //   - At ~5ms: Owner A finishes cleanly, retires `G1`, and hands off `serial_lock` to long-dictation
+        //     Owner B (`token_B != token_A`, `owner_deadline = now + 1_500ms`), which spawns fresh generation `G2 != G1`!
+        //   - At ~260ms: Waiter W's deadline expires AFTER Owner B has already held `serial_lock` for ~255ms > 150ms
+        //     (`voice_test_timeout_ms`), while Owner B is STILL well within its own 1_500ms `owner_deadline`!
+        //   - ASSERT: Waiter W returns `VOICE_TEST_TIMEOUT`, Owner B's `G2` worker is NOT killed, and
+        //     circuit-breaker `crash_times` count stays strictly 0!
         {
+            self.set_voice_test_timeout_ms_for_test(150);
+            self.set_dictation_timeout_ms_for_test(1_500);
+
             let sup_h = Arc::clone(&self.supervisor);
             let fp_h = fp.clone();
-            let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+            let (tx_g1_ready, rx_g1_ready) = std::sync::mpsc::channel();
+            let (tx_w_entered, rx_w_entered) = std::sync::mpsc::channel();
+            let (tx_g2_spawned, rx_g2_spawned) = std::sync::mpsc::channel();
             let (tx_done, rx_done) = std::sync::mpsc::channel();
 
             let holder = std::thread::spawn(move || {
-                let g_owner1 = sup_h.try_acquire_serial_op().expect("owner1 acquire");
-                let c_existing = sup_h.ensure_worker(&fp_h, Some(&g_owner1)).expect("ensure worker");
-                tx_ready.send(c_existing.pid).unwrap();
+                let g_owner_a = sup_h
+                    .try_acquire_serial_op(Some(Instant::now() + Duration::from_millis(1_500)))
+                    .expect("owner A acquire");
+                let c1 = sup_h.ensure_worker(&fp_h, Some(&g_owner_a)).expect("owner A worker G1");
+                let g1 = c1.generation;
+                tx_g1_ready.send(g1).unwrap();
 
-                std::thread::sleep(Duration::from_millis(80));
-                // Atomically simulate instantaneous owner-1 -> owner-2 handoff (`token_2 != token_1`)
-                // with `notify_all()` so zero OS scheduler race can interpose between unlock & re-lock!
-                let mut g_owner = g_owner1;
+                // Wait until Waiter W is sleeping inside `acquire_serial_op_until`, then hand off at ~5ms
+                // to successor Owner B (`owner_deadline = now + 1_500ms`) with brand-new worker `G2 != G1`!
+                rx_w_entered.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+                sup_h.detach_if_generation(g1);
+                c1.graceful_shutdown();
+
+                let mut g_owner_b = g_owner_a;
+                let owner_b_deadline = Instant::now() + Duration::from_millis(1_500);
                 if let Ok(mut st) = sup_h.serial_lock.0.lock() {
                     st.next_owner_token = st.next_owner_token.wrapping_add(1).max(1);
-                    let tok2 = st.next_owner_token;
-                    st.owner_token = tok2;
-                    st.acquired_at = Some(Instant::now());
-                    g_owner.owner_token = tok2;
-                    st.active_worker_gen = Some(c_existing.generation);
+                    let tok_b = st.next_owner_token;
+                    st.owner_token = tok_b;
+                    st.owner_deadline = Some(owner_b_deadline);
+                    st.active_worker_gen = None;
+                    g_owner_b.owner_token = tok_b;
                 }
+                let c2 = sup_h.ensure_worker(&fp_h, Some(&g_owner_b)).expect("owner B spawn G2");
+                assert_ne!(c2.generation, g1, "Owner B must bind a fresh worker generation G2 != G1");
                 sup_h.serial_lock.1.notify_all();
+                tx_g2_spawned.send((c2.generation, c2.pid)).unwrap();
 
                 rx_done.recv().unwrap();
-                let alive = c_existing.is_child_running();
-                let pid = c_existing.pid;
-                drop(g_owner);
+                let alive = c2.is_child_running();
+                let pid = c2.pid;
+                drop(g_owner_b);
                 (alive, pid)
             });
 
-            let expected_pid = rx_ready.recv().map_err(|e| e.to_string())?;
-            let waiter_res = self.supervisor.acquire_serial_op_until(
-                Instant::now() + Duration::from_millis(125),
-                true,
-                None,
-                &bdir,
-            );
-            assert!(waiter_res.is_err(), "Part B waiter must time out at 125ms");
+            let _g1 = rx_g1_ready.recv().map_err(|e| e.to_string())?;
+            let sup_w = Arc::clone(&self.supervisor);
+            let bdir_w = bdir.clone();
+            let waiter = std::thread::spawn(move || {
+                sup_w
+                    .acquire_serial_op_until(
+                        Instant::now() + Duration::from_millis(265),
+                        true,
+                        None,
+                        &bdir_w,
+                    )
+                    .err()
+            });
+            // Give Waiter W 10ms to record `initial_owner = Some(token_A)` and block on `wait_timeout`
+            std::thread::sleep(Duration::from_millis(10));
+            tx_w_entered.send(()).unwrap();
+
+            let (g2, expected_pid2) = rx_g2_spawned.recv().map_err(|e| e.to_string())?;
+            // Waiter W now waits another ~250ms (> 150ms = voice_test_timeout_ms!) while Owner B holds G2
+            let w_err = waiter.join().map_err(|_| "waiter W panicked".to_string())?;
+            let Some((w_code, _, w_open)) = w_err else {
+                tx_done.send(()).ok();
+                return Err("Expected Waiter W to time out at 265ms while Owner B ran long dictation".to_string());
+            };
+            if w_code.as_deref() != Some(VOICE_TEST_TIMEOUT_CODE) || w_open {
+                tx_done.send(()).ok();
+                return Err(format!("Unexpected Waiter W error tuple: code={w_code:?}, open={w_open}"));
+            }
+
+            let crash_cnt = self
+                .supervisor
+                .circuit_mu
+                .lock()
+                .map(|cb| cb.crash_times.len())
+                .unwrap_or(999);
+            let active_now = self.supervisor.active_pid();
             tx_done.send(()).unwrap();
-            let (alive, pid_after) = holder.join().map_err(|_| "holder panicked".to_string())?;
-            if !alive || pid_after != expected_pid || self.supervisor.active_pid() != Some(expected_pid) {
+            let (g2_alive, pid_after) = holder.join().map_err(|_| "holder panicked".to_string())?;
+            if !g2_alive || pid_after != expected_pid2 || active_now != Some(expected_pid2) {
                 return Err(format!(
-                    "Part B regression: successor Owner 2 worker (pid={expected_pid}) was killed on handoff!"
+                    "Astra counterexample regression: Owner B long-dictation G2 (gen={g2}, pid={expected_pid2}) was killed after holding > voice_test_timeout!"
+                ));
+            }
+            if crash_cnt != 0 {
+                return Err(format!(
+                    "Astra counterexample regression: circuit breaker recorded {crash_cnt} abnormal exits (expected 0)!"
                 ));
             }
         }
 
+        // Part C: If a handed-off Owner C (`token_C != token_A`) genuinely exceeds its OWN `owner_deadline`,
+        //         then a timing-out waiter IS allowed to preempt & reap Owner C's wedged worker!
+        {
+            let sup_c = Arc::clone(&self.supervisor);
+            let fp_c = fp.clone();
+            let (tx_ready_c, rx_ready_c) = std::sync::mpsc::channel();
+            let (tx_w_in_c, rx_w_in_c) = std::sync::mpsc::channel();
+            let (tx_done_c, rx_done_c) = std::sync::mpsc::channel();
+
+            let holder_c = std::thread::spawn(move || {
+                let mut g_c = sup_c
+                    .try_acquire_serial_op(Some(Instant::now() + Duration::from_secs(2)))
+                    .expect("initial acquire Part C");
+                let c_old = sup_c.ensure_worker(&fp_c, Some(&g_c)).expect("initial worker Part C");
+                tx_ready_c.send(()).unwrap();
+                rx_w_in_c.recv().unwrap();
+
+                // Hand off to Owner C whose OWN `owner_deadline` expires in 40ms (< Waiter's 130ms deadline!)
+                if let Ok(mut st) = sup_c.serial_lock.0.lock() {
+                    st.next_owner_token = st.next_owner_token.wrapping_add(1).max(1);
+                    let tok_c = st.next_owner_token;
+                    st.owner_token = tok_c;
+                    st.owner_deadline = Some(Instant::now() + Duration::from_millis(40));
+                    st.active_worker_gen = Some(c_old.generation);
+                    g_c.owner_token = tok_c;
+                }
+                sup_c.serial_lock.1.notify_all();
+                rx_done_c.recv().unwrap();
+                let still_alive = c_old.is_child_running();
+                drop(g_c);
+                still_alive
+            });
+
+            rx_ready_c.recv().map_err(|e| e.to_string())?;
+            let sup_wc = Arc::clone(&self.supervisor);
+            let bdir_wc = bdir.clone();
+            let waiter_c = std::thread::spawn(move || {
+                sup_wc
+                    .acquire_serial_op_until(
+                        Instant::now() + Duration::from_millis(130),
+                        true,
+                        None,
+                        &bdir_wc,
+                    )
+                    .err()
+            });
+            std::thread::sleep(Duration::from_millis(10));
+            tx_w_in_c.send(()).unwrap();
+
+            let wc_err = waiter_c.join().map_err(|_| "waiter_c panicked".to_string())?;
+            assert!(wc_err.is_some(), "waiter_c must time out");
+            tx_done_c.send(()).unwrap();
+            let wedged_still_alive = holder_c.join().map_err(|_| "holder_c panicked".to_string())?;
+            if wedged_still_alive {
+                return Err("Expected handed-off Owner C past its OWN owner_deadline to be reaped!".to_string());
+            }
+            let strikes = self
+                .supervisor
+                .circuit_mu
+                .lock()
+                .map(|cb| cb.crash_times.len())
+                .unwrap_or(0);
+            if strikes != 1 {
+                return Err(format!("Expected 1 timeout strike for wedged Owner C past own deadline, got {strikes}"));
+            }
+        }
+
+        self.set_voice_test_timeout_ms_for_test(VOICE_TEST_DEFAULT_TIMEOUT_MS);
+        self.set_dictation_timeout_ms_for_test(VOICE_DICTATION_DEFAULT_TIMEOUT_MS);
         self.supervisor.shutdown();
         Ok(())
     }
