@@ -1,19 +1,32 @@
 """Swipe input, Opt-in capability bundles, and Neptune trigger RPC handlers."""
 from __future__ import annotations
 
+import asyncio
+import copy
+import os
 from pathlib import Path
 import struct
+import time
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from typing import Any
+    from typing import Any, Awaitable, Callable
     from .paths import KBPaths
     from .rpc_host import HostContext
 
+from .bundles import _validate_bundle_id
 from .feature_gates import can_configure_swipe_ctc, can_enable_swipe_input, is_core_assets_configurable, resolve_effective_voice_mode
 from .ibus_ipc import async_probe_core_daemon, async_send_ibus_command, is_ibus_socket_file
-from .paths import load_state, save_state, update_state_atomic
+from .paths import (
+    invalidate_tree_bytes_cache,
+    load_state,
+    purge_entry_no_follow,
+    register_active_stage_path,
+    replace_state_fields_atomic,
+    save_state,
+    unregister_active_stage_path,
+    update_state_atomic,
+)
 from .rpc_host import assert_ibus_reconciled, check_reconcile_ibus, run_ephemeral_worker
-
 _MAX_TRACE_RECORDS = 5000
 _MAX_TRACE_BYTES = 20 * 1024 * 1024
 
@@ -101,7 +114,27 @@ async def build_swipe_state(paths: KBPaths, state: dict[str, Any], bundles: list
     }
 
 
+_GRAM_TX_STATE_KEYS = ("enabledBundles", "activeSchema", "rimeNeedsRedeploy", "reloadEpoch")
+
+
+def _capture_gram_state_snapshot(st: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    present = {k: copy.deepcopy(st[k]) for k in _GRAM_TX_STATE_KEYS if k in st}
+    absent = [k for k in _GRAM_TX_STATE_KEYS if k not in st]
+    return present, absent
+
+
+def _compose_tx_failure_message(exc: BaseException, rb_errors: list[str], rec_err: str) -> str:
+    base_msg = str(exc) or exc.__class__.__name__
+    parts: list[str] = []
+    if rb_errors:
+        parts.append(f"回滚异常: {'; '.join(rb_errors)}")
+    if rec_err:
+        parts.append(f"服务恢复异常: {rec_err}")
+    return f"{base_msg} ({'; '.join(parts)})" if parts else base_msg
+
+
 def enable_bundle_flag(paths: KBPaths, bundle_id: str) -> None:
+    bundle_id = _validate_bundle_id(bundle_id)
     state = load_state(paths)
     enabled_bundles = [str(item) for item in (state.get("enabledBundles") or []) if isinstance(item, str)]
     if bundle_id not in enabled_bundles:
@@ -118,12 +151,16 @@ async def _recover_ibus_safely(host: HostContext, paths: KBPaths) -> str:
 
 
 async def set_bundle_enabled(host: HostContext, bundle_id: str, enabled: bool = True) -> None:
-    from .bundles import WANXIANG_GRAM_BUNDLE_ID, _bundle_entry
+    bundle_id = _validate_bundle_id(bundle_id)
+    from .bundles import WANXIANG_GRAM_BUNDLE_ID, _bundle_entry, is_wanxiang_gram_bundle_ready
     from .repos import (
         assemble_rime_workspace,
+        ensure_managed_manifest_migrated,
         is_active_primary_repo_installed,
         purge_rime_build_dir_safely,
+        restore_rime_user_preserving_live_user_files,
         run_rime_deploy_subprocess,
+        snapshot_rime_user_tree,
     )
 
     if bundle_id == WANXIANG_GRAM_BUNDLE_ID:
@@ -131,9 +168,21 @@ async def set_bundle_enabled(host: HostContext, bundle_id: str, enabled: bool = 
             paths = host.paths()
             _bundle_entry(host.plugin_dir, bundle_id)
             want = bool(enabled)
-            st = load_state(paths)
-            if want and not is_core_assets_configurable(paths, st):
+            st_before = load_state(paths)
+            if want and not is_core_assets_configurable(paths, st_before):
                 raise ValueError("请先初始化核心词库引擎")
+            if want and not is_wanxiang_gram_bundle_ready(paths.bundles_dir / WANXIANG_GRAM_BUNDLE_ID):
+                raise ValueError("请先下载或导入万象 LTS 中文语法模型")
+
+            snap_present, snap_absent = _capture_gram_state_snapshot(st_before)
+            tx_token = f"{os.getpid()}-{time.time_ns()}"
+            backup_rime_user = paths.data_dir / f".rime-user-tx-{tx_token}"
+            primary_installed = is_active_primary_repo_installed(paths)
+
+            pause_attempted = False
+            snapshot_created = False
+            state_attempted = False
+            rime_user_touched = False
 
             def _mutate_gram_enabled(cur_st: dict[str, Any]) -> dict[str, Any]:
                 cur_b = [str(item) for item in (cur_st.get("enabledBundles") or []) if isinstance(item, str)]
@@ -144,9 +193,6 @@ async def set_bundle_enabled(host: HostContext, bundle_id: str, enabled: bool = 
                     cur_b = [item for item in cur_b if item != bundle_id]
                 return {"enabledBundles": cur_b}
 
-            update_state_atomic(paths, _mutate_gram_enabled)
-            primary_installed = is_active_primary_repo_installed(paths)
-            pause_attempted = False
             try:
                 if primary_installed:
                     host.set_task(
@@ -157,6 +203,16 @@ async def set_bundle_enabled(host: HostContext, bundle_id: str, enabled: bool = 
                     )
                     pause_attempted = True
                     await host.pause_core_before_rime_deploy(paths)
+                    if paths.rime_user_dir.is_dir() and not paths.rime_user_dir.is_symlink():
+                        await run_ephemeral_worker(ensure_managed_manifest_migrated, paths)
+                        await run_ephemeral_worker(snapshot_rime_user_tree, paths.rime_user_dir, backup_rime_user)
+                        snapshot_created = True
+
+                state_attempted = True
+                update_state_atomic(paths, _mutate_gram_enabled)
+
+                if primary_installed:
+                    rime_user_touched = True
                     await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
                     if paths.librime_so.is_file():
                         await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
@@ -170,17 +226,61 @@ async def set_bundle_enabled(host: HostContext, bundle_id: str, enabled: bool = 
                         )
                         await run_ephemeral_worker(purge_rime_build_dir_safely, paths)
                 await check_reconcile_ibus(host, paths, force_restart=primary_installed)
-                host.set_task(
-                    "idle",
-                    "done",
-                    "万象 LTS 中文语法模型已启用" if want else "万象 LTS 中文语法模型已停用",
-                    100,
-                )
             except BaseException as exc:
+                rb_errors: list[str] = []
                 if pause_attempted or getattr(host, "_deploy_suspended", False):
-                    await _recover_ibus_safely(host, paths)
-                host.set_task("error", "error", str(exc) or exc.__class__.__name__, 0)
+                    try:
+                        await host.pause_core_before_rime_deploy(paths)
+                    except BaseException as stop_e:
+                        rb_errors.append(f"re-pause daemon: {stop_e}")
+
+                ws_restored = not (rime_user_touched and snapshot_created)
+                if rime_user_touched and snapshot_created and backup_rime_user.is_dir():
+                    try:
+                        await run_ephemeral_worker(
+                            restore_rime_user_preserving_live_user_files,
+                            backup_rime_user,
+                            paths.rime_user_dir,
+                            tx_token,
+                            paths.user,
+                        )
+                        ws_restored = True
+                    except BaseException as rb_e:
+                        rb_errors.append(f"restore rime-user: {rb_e}")
+
+                if state_attempted:
+                    try:
+                        replace_state_fields_atomic(paths, snap_present, snap_absent, bump_reload_epoch=True)
+                    except BaseException as rb_e:
+                        rb_errors.append(f"restore state: {rb_e}")
+
+                if ws_restored and (backup_rime_user.exists() or backup_rime_user.is_symlink()):
+                    try:
+                        await run_ephemeral_worker(purge_entry_no_follow, backup_rime_user)
+                    except BaseException:
+                        pass
+
+                rec_err = ""
+                if pause_attempted or getattr(host, "_deploy_suspended", False):
+                    rec_err = await _recover_ibus_safely(host, paths)
+
+                msg = _compose_tx_failure_message(exc, rb_errors, rec_err)
+                host.set_task("error", "error", msg, 0)
+                if (rb_errors or rec_err) and not isinstance(exc, asyncio.CancelledError):
+                    raise RuntimeError(msg) from exc
                 raise
+
+            if snapshot_created and (backup_rime_user.exists() or backup_rime_user.is_symlink()):
+                try:
+                    await run_ephemeral_worker(purge_entry_no_follow, backup_rime_user)
+                except BaseException:
+                    pass
+            host.set_task(
+                "idle",
+                "done",
+                "万象 LTS 中文语法模型已启用" if want else "万象 LTS 中文语法模型已停用",
+                100,
+            )
         return
 
     paths = host.paths()
@@ -212,14 +312,156 @@ async def set_bundle_enabled(host: HostContext, bundle_id: str, enabled: bool = 
     await check_reconcile_ibus(host, paths, force_restart=False)
 
 
-async def install_bundle(host: HostContext, bundle_id: str, custom_url: str = "", custom_sha256: str = "") -> None:
-    from .bundles import WANXIANG_GRAM_BUNDLE_ID, download_and_install_bundle
+async def _run_gram_install_transaction(
+    host: HostContext,
+    paths: KBPaths,
+    bundle_id: str,
+    *,
+    done_message: str,
+    install_step: Callable[[], Awaitable[Any]],
+) -> None:
+    from .bundles import remove_bundle as _remove_bundle_on_disk
     from .repos import (
         assemble_rime_workspace,
+        ensure_managed_manifest_migrated,
         is_active_primary_repo_installed,
         purge_rime_build_dir_safely,
+        restore_rime_user_preserving_live_user_files,
         run_rime_deploy_subprocess,
+        snapshot_rime_user_tree,
     )
+
+    st_before = load_state(paths)
+    snap_present, snap_absent = _capture_gram_state_snapshot(st_before)
+    tx_token = f"{os.getpid()}-{time.time_ns()}"
+    target_bundle_dir = paths.bundles_dir / bundle_id
+    had_prior_bundle = target_bundle_dir.is_dir() and not target_bundle_dir.is_symlink()
+    backup_prev_bundle = paths.bundles_dir / f".backup-{bundle_id}-{tx_token}"
+    backup_rime_user = paths.data_dir / f".rime-user-tx-{tx_token}"
+
+    prev_bundle_snapshotted = False
+    bundle_installed_this_tx = False
+    pause_attempted = False
+    snapshot_created = False
+    state_attempted = False
+    rime_user_touched = False
+
+    try:
+        if had_prior_bundle:
+            register_active_stage_path(backup_prev_bundle)
+            await run_ephemeral_worker(snapshot_rime_user_tree, target_bundle_dir, backup_prev_bundle)
+            prev_bundle_snapshotted = True
+
+        await install_step()
+        bundle_installed_this_tx = True
+
+        primary_installed = is_active_primary_repo_installed(paths)
+        if primary_installed:
+            host.set_task("running", "deploying", "正在挂载万象语法模型并重编译 Rime 方案...", 92)
+            pause_attempted = True
+            await host.pause_core_before_rime_deploy(paths)
+            if paths.rime_user_dir.is_dir() and not paths.rime_user_dir.is_symlink():
+                await run_ephemeral_worker(ensure_managed_manifest_migrated, paths)
+                await run_ephemeral_worker(snapshot_rime_user_tree, paths.rime_user_dir, backup_rime_user)
+                snapshot_created = True
+
+        state_attempted = True
+        enable_bundle_flag(paths, bundle_id)
+
+        if primary_installed:
+            rime_user_touched = True
+            await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
+            if paths.librime_so.is_file():
+                await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
+            else:
+                update_state_atomic(
+                    paths,
+                    lambda cur: {
+                        "rimeNeedsRedeploy": True,
+                        "reloadEpoch": int(cur.get("reloadEpoch") or 0) + 1,
+                    },
+                )
+                await run_ephemeral_worker(purge_rime_build_dir_safely, paths)
+        await check_reconcile_ibus(host, paths, force_restart=True)
+    except BaseException as exc:
+        rb_errors: list[str] = []
+        if pause_attempted or getattr(host, "_deploy_suspended", False):
+            try:
+                await host.pause_core_before_rime_deploy(paths)
+            except BaseException as stop_e:
+                rb_errors.append(f"re-pause daemon: {stop_e}")
+
+        if bundle_installed_this_tx:
+            try:
+                await run_ephemeral_worker(_remove_bundle_on_disk, paths, bundle_id)
+                if prev_bundle_snapshotted and backup_prev_bundle.is_dir():
+                    backup_prev_bundle.rename(target_bundle_dir)
+                    invalidate_tree_bytes_cache(paths.bundles_dir)
+            except BaseException as rb_e:
+                rb_errors.append(f"rollback bundle {bundle_id}: {rb_e}")
+
+        if prev_bundle_snapshotted:
+            unregister_active_stage_path(backup_prev_bundle)
+            if backup_prev_bundle.exists() or backup_prev_bundle.is_symlink():
+                try:
+                    await run_ephemeral_worker(purge_entry_no_follow, backup_prev_bundle, paths.bundles_dir)
+                except BaseException:
+                    pass
+
+        ws_restored = not (rime_user_touched and snapshot_created)
+        if rime_user_touched and snapshot_created and backup_rime_user.is_dir():
+            try:
+                await run_ephemeral_worker(
+                    restore_rime_user_preserving_live_user_files,
+                    backup_rime_user,
+                    paths.rime_user_dir,
+                    tx_token,
+                    paths.user,
+                )
+                ws_restored = True
+            except BaseException as rb_e:
+                rb_errors.append(f"restore rime-user: {rb_e}")
+
+        if state_attempted:
+            try:
+                replace_state_fields_atomic(paths, snap_present, snap_absent, bump_reload_epoch=True)
+            except BaseException as rb_e:
+                rb_errors.append(f"restore state: {rb_e}")
+
+        if ws_restored and (backup_rime_user.exists() or backup_rime_user.is_symlink()):
+            try:
+                await run_ephemeral_worker(purge_entry_no_follow, backup_rime_user)
+            except BaseException:
+                pass
+
+        rec_err = ""
+        if pause_attempted or getattr(host, "_deploy_suspended", False):
+            rec_err = await _recover_ibus_safely(host, paths)
+
+        msg = _compose_tx_failure_message(exc, rb_errors, rec_err)
+        host.set_task("error", "error", msg, 0)
+        if (rb_errors or rec_err) and not isinstance(exc, asyncio.CancelledError):
+            raise RuntimeError(msg) from exc
+        raise
+
+    if prev_bundle_snapshotted:
+        unregister_active_stage_path(backup_prev_bundle)
+        if backup_prev_bundle.exists() or backup_prev_bundle.is_symlink():
+            try:
+                await run_ephemeral_worker(purge_entry_no_follow, backup_prev_bundle, paths.bundles_dir)
+            except BaseException:
+                pass
+    if snapshot_created and (backup_rime_user.exists() or backup_rime_user.is_symlink()):
+        try:
+            await run_ephemeral_worker(purge_entry_no_follow, backup_rime_user)
+        except BaseException:
+            pass
+    host.set_task("idle", "done", done_message, 100)
+
+
+async def install_bundle(host: HostContext, bundle_id: str, custom_url: str = "", custom_sha256: str = "") -> None:
+    bundle_id = _validate_bundle_id(bundle_id)
+    from .bundles import WANXIANG_GRAM_BUNDLE_ID, download_and_install_bundle
 
     async with host.lock():
         paths = host.paths()
@@ -249,7 +491,24 @@ async def install_bundle(host: HostContext, bundle_id: str, custom_url: str = ""
             else:
                 host.set_task("running", "downloading", f"正在下载{pkg_label} ({done // 1024} KiB)...", pct)
 
-        pause_attempted = False
+        if bundle_id == WANXIANG_GRAM_BUNDLE_ID:
+            await _run_gram_install_transaction(
+                host,
+                paths,
+                bundle_id,
+                done_message=f"{pkg_label}安装完成",
+                install_step=lambda: run_ephemeral_worker(
+                    download_and_install_bundle,
+                    host.plugin_dir,
+                    paths,
+                    bundle_id,
+                    custom_url.strip(),
+                    custom_sha256.strip(),
+                    _progress,
+                ),
+            )
+            return
+
         try:
             await run_ephemeral_worker(
                 download_and_install_bundle,
@@ -263,53 +522,47 @@ async def install_bundle(host: HostContext, bundle_id: str, custom_url: str = ""
             enable_bundle_flag(paths, bundle_id)
             if bundle_id == "swipe-en-lexicon" and not load_state(paths).get("swipeEnabled"):
                 save_state(paths, {"swipeEnabled": True})
-            if bundle_id == WANXIANG_GRAM_BUNDLE_ID:
-                if is_active_primary_repo_installed(paths):
-                    host.set_task("running", "deploying", "正在挂载万象语法模型并重编译 Rime 方案...", 92)
-                    pause_attempted = True
-                    await host.pause_core_before_rime_deploy(paths)
-                    await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
-                    if paths.librime_so.is_file():
-                        await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
-                    else:
-                        update_state_atomic(
-                            paths,
-                            lambda cur: {
-                                "rimeNeedsRedeploy": True,
-                                "reloadEpoch": int(cur.get("reloadEpoch") or 0) + 1,
-                            },
-                        )
-                        await run_ephemeral_worker(purge_rime_build_dir_safely, paths)
-                await check_reconcile_ibus(host, paths, force_restart=True)
-            else:
-                await check_reconcile_ibus(
-                    host,
-                    paths,
-                    force_restart=bundle_id in ("voice-zh-offline", "swipe-ctc-encoder"),
-                )
+            await check_reconcile_ibus(
+                host,
+                paths,
+                force_restart=bundle_id in ("voice-zh-offline", "swipe-ctc-encoder"),
+            )
             host.set_task("idle", "done", f"{pkg_label}安装完成", 100)
         except BaseException as exc:
-            if pause_attempted or getattr(host, "_deploy_suspended", False):
-                await _recover_ibus_safely(host, paths)
-            host.set_task("error", "error", str(exc) or exc.__class__.__name__, 0)
+            rec_err = await _recover_ibus_safely(host, paths) if getattr(host, "_deploy_suspended", False) else ""
+            msg = _compose_tx_failure_message(exc, [], rec_err)
+            host.set_task("error", "error", msg, 0)
+            if rec_err and not isinstance(exc, asyncio.CancelledError):
+                raise RuntimeError(msg) from exc
             raise
 
 
 async def import_local_bundle(host: HostContext, bundle_id: str, archive_path: str) -> None:
+    bundle_id = _validate_bundle_id(bundle_id)
     from .bundles import WANXIANG_GRAM_BUNDLE_ID, import_local_bundle as _import_bundle_on_disk
-    from .repos import (
-        assemble_rime_workspace,
-        is_active_primary_repo_installed,
-        purge_rime_build_dir_safely,
-        run_rime_deploy_subprocess,
-    )
 
     async with host.lock():
         paths = host.paths()
         if bundle_id == WANXIANG_GRAM_BUNDLE_ID and not is_core_assets_configurable(paths, load_state(paths)):
             raise ValueError("请先初始化核心词库引擎")
         host.set_task("running", "verifying", "正在校验并导入本地可选词库...", 40)
-        pause_attempted = False
+
+        if bundle_id == WANXIANG_GRAM_BUNDLE_ID:
+            await _run_gram_install_transaction(
+                host,
+                paths,
+                bundle_id,
+                done_message="本地可选词库导入完成",
+                install_step=lambda: run_ephemeral_worker(
+                    _import_bundle_on_disk,
+                    host.plugin_dir,
+                    paths,
+                    bundle_id,
+                    Path(archive_path.strip()),
+                ),
+            )
+            return
+
         try:
             await run_ephemeral_worker(
                 _import_bundle_on_disk,
@@ -319,31 +572,14 @@ async def import_local_bundle(host: HostContext, bundle_id: str, archive_path: s
                 Path(archive_path.strip()),
             )
             enable_bundle_flag(paths, bundle_id)
-            if bundle_id == WANXIANG_GRAM_BUNDLE_ID:
-                if is_active_primary_repo_installed(paths):
-                    host.set_task("running", "deploying", "正在挂载万象语法模型并重编译 Rime 方案...", 92)
-                    pause_attempted = True
-                    await host.pause_core_before_rime_deploy(paths)
-                    await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
-                    if paths.librime_so.is_file():
-                        await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
-                    else:
-                        update_state_atomic(
-                            paths,
-                            lambda cur: {
-                                "rimeNeedsRedeploy": True,
-                                "reloadEpoch": int(cur.get("reloadEpoch") or 0) + 1,
-                            },
-                        )
-                        await run_ephemeral_worker(purge_rime_build_dir_safely, paths)
-                await check_reconcile_ibus(host, paths, force_restart=True)
-            else:
-                await check_reconcile_ibus(host, paths, force_restart=False)
+            await check_reconcile_ibus(host, paths, force_restart=False)
             host.set_task("idle", "done", "本地可选词库导入完成", 100)
         except BaseException as exc:
-            if pause_attempted or getattr(host, "_deploy_suspended", False):
-                await _recover_ibus_safely(host, paths)
-            host.set_task("error", "error", str(exc) or exc.__class__.__name__, 0)
+            rec_err = await _recover_ibus_safely(host, paths) if getattr(host, "_deploy_suspended", False) else ""
+            msg = _compose_tx_failure_message(exc, [], rec_err)
+            host.set_task("error", "error", msg, 0)
+            if rec_err and not isinstance(exc, asyncio.CancelledError):
+                raise RuntimeError(msg) from exc
             raise
 
 
@@ -369,27 +605,54 @@ def _infer_pre_removal_voice_mode(paths: KBPaths, state: dict[str, Any], had_off
 
 
 async def remove_bundle(host: HostContext, bundle_id: str) -> None:
-    from .bundles import WANXIANG_GRAM_BUNDLE_ID, is_voice_offline_bundle_ready, remove_bundle as _remove_bundle_on_disk
+    bundle_id = _validate_bundle_id(bundle_id)
+    from .bundles import (
+        WANXIANG_GRAM_BUNDLE_ID,
+        commit_staged_bundle_removal,
+        is_voice_offline_bundle_ready,
+        remove_bundle as _remove_bundle_on_disk,
+        restore_staged_bundle_removal,
+        stage_bundle_for_removal,
+    )
     from .feature_gates import is_core_lexicon_active
     from .repos import (
         assemble_rime_workspace,
+        ensure_managed_manifest_migrated,
         is_active_primary_repo_installed,
         purge_rime_build_dir_safely,
+        restore_rime_user_preserving_live_user_files,
         run_rime_deploy_subprocess,
+        snapshot_rime_user_tree,
     )
 
     async with host.lock():
         paths = host.paths()
         if bundle_id == WANXIANG_GRAM_BUNDLE_ID:
+            st_before = load_state(paths)
+            snap_present, snap_absent = _capture_gram_state_snapshot(st_before)
+            tx_token = f"{os.getpid()}-{time.time_ns()}"
+            backup_rime_user = paths.data_dir / f".rime-user-tx-{tx_token}"
+
             host.set_task("running", "deploying", "正在卸载万象 LTS 中文语法模型并同步方案...", 35)
             pause_attempted = False
+            snapshot_created = False
+            staged_bundle: Path | None = None
+            state_attempted = False
+            rime_user_touched = False
+
             try:
                 # Step 1: Stop daemon first so librime-octagram releases MappedFile mmap on .gram
                 pause_attempted = True
                 await host.pause_core_before_rime_deploy(paths)
 
-                # Step 2: Acquire exclusive .lease lock and remove bundle (raises BundleInUseError before mutating state!)
-                await run_ephemeral_worker(_remove_bundle_on_disk, paths, bundle_id)
+                # Snapshot rime-user (with O(1) .gram hardlink) BEFORE staging bundle removal
+                if paths.rime_user_dir.is_dir() and not paths.rime_user_dir.is_symlink():
+                    await run_ephemeral_worker(ensure_managed_manifest_migrated, paths)
+                    await run_ephemeral_worker(snapshot_rime_user_tree, paths.rime_user_dir, backup_rime_user)
+                    snapshot_created = True
+
+                # Step 2: Acquire publish lock + exclusive .lease and rename bundle to `.removing-rime-wanxiang-gram-<tx>`
+                staged_bundle = await run_ephemeral_worker(stage_bundle_for_removal, paths, bundle_id, tx_token)
 
                 # Step 3: Atomically clean enabledBundles (and flag rimeNeedsRedeploy when librime.so is offline)
                 primary_installed = is_active_primary_repo_installed(paths)
@@ -407,9 +670,11 @@ async def remove_bundle(host: HostContext, bundle_id: str) -> None:
                         upd["reloadEpoch"] = int(cur_st.get("reloadEpoch") or 0) + 1
                     return upd
 
+                state_attempted = True
                 update_state_atomic(paths, _strip_gram_state)
 
                 # Step 4: Re-assemble & recompile Rime workspace (unlinks managed .gram hardlink & restores .custom.yaml)
+                rime_user_touched = True
                 if primary_installed:
                     await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
                     if librime_online:
@@ -419,14 +684,74 @@ async def remove_bundle(host: HostContext, bundle_id: str) -> None:
                 else:
                     await run_ephemeral_worker(purge_rime_build_dir_safely, paths)
 
-                # Step 5: Reconcile & bring up new core daemon
+                # Step 5: Reconcile & bring up new core daemon BEFORE permanently purging staged bundle!
                 await check_reconcile_ibus(host, paths, force_restart=True)
-                host.set_task("idle", "done", "万象 LTS 中文语法模型已卸载并同步更新方案", 100)
             except BaseException as exc:
+                rb_errors: list[str] = []
                 if pause_attempted or getattr(host, "_deploy_suspended", False):
-                    await _recover_ibus_safely(host, paths)
-                host.set_task("error", "error", str(exc) or exc.__class__.__name__, 0)
+                    try:
+                        await host.pause_core_before_rime_deploy(paths)
+                    except BaseException as stop_e:
+                        rb_errors.append(f"re-pause daemon: {stop_e}")
+
+                if staged_bundle is not None:
+                    try:
+                        restored_ok = await run_ephemeral_worker(
+                            restore_staged_bundle_removal,
+                            paths,
+                            bundle_id,
+                            staged_bundle,
+                        )
+                        if not restored_ok:
+                            rb_errors.append(f"restore bundle from {staged_bundle.name}")
+                    except BaseException as rb_e:
+                        rb_errors.append(f"restore bundle: {rb_e}")
+
+                ws_restored = not (rime_user_touched and snapshot_created)
+                if rime_user_touched and snapshot_created and backup_rime_user.is_dir():
+                    try:
+                        await run_ephemeral_worker(
+                            restore_rime_user_preserving_live_user_files,
+                            backup_rime_user,
+                            paths.rime_user_dir,
+                            tx_token,
+                            paths.user,
+                        )
+                        ws_restored = True
+                    except BaseException as rb_e:
+                        rb_errors.append(f"restore rime-user: {rb_e}")
+
+                if state_attempted:
+                    try:
+                        replace_state_fields_atomic(paths, snap_present, snap_absent, bump_reload_epoch=True)
+                    except BaseException as rb_e:
+                        rb_errors.append(f"restore state: {rb_e}")
+
+                if ws_restored and (backup_rime_user.exists() or backup_rime_user.is_symlink()):
+                    try:
+                        await run_ephemeral_worker(purge_entry_no_follow, backup_rime_user)
+                    except BaseException:
+                        pass
+
+                rec_err = ""
+                if pause_attempted or getattr(host, "_deploy_suspended", False):
+                    rec_err = await _recover_ibus_safely(host, paths)
+
+                msg = _compose_tx_failure_message(exc, rb_errors, rec_err)
+                host.set_task("error", "error", msg, 0)
+                if (rb_errors or rec_err) and not isinstance(exc, asyncio.CancelledError):
+                    raise RuntimeError(msg) from exc
                 raise
+
+            # Commit phase: permanently purge staged bundle & rime-user snapshot
+            cleanup_warn = ""
+            try:
+                await run_ephemeral_worker(commit_staged_bundle_removal, paths, bundle_id, staged_bundle)
+                if snapshot_created and (backup_rime_user.exists() or backup_rime_user.is_symlink()):
+                    await run_ephemeral_worker(purge_entry_no_follow, backup_rime_user)
+            except BaseException as cl_exc:
+                cleanup_warn = f"（清理警告：{cl_exc}）"
+            host.set_task("idle", "done", f"万象 LTS 中文语法模型已卸载并同步更新方案{cleanup_warn}", 100)
             return
 
         pre_state = load_state(paths)
@@ -469,7 +794,6 @@ async def remove_bundle(host: HostContext, bundle_id: str) -> None:
             paths,
             force_restart=should_force_restart,
         )
-
 
 async def set_swipe_config(
     host: HostContext,

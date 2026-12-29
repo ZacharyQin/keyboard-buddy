@@ -36,6 +36,7 @@ from .paths import (
     register_active_stage_path,
     save_state,
     unregister_active_stage_path,
+    update_state_atomic,
 )
 
 
@@ -1551,6 +1552,7 @@ def download_and_install_bundle(
                 reclaimable_bytes=old_target_reclaim,
             )
         raw_max_dl = max(0, avail_raw - INSTALL_DISK_MARGIN_BYTES)
+        eff_raw_max_dl = min(raw_max_dl, raw_size) if raw_size > 0 else raw_max_dl
         paths.data_dir.mkdir(parents=True, exist_ok=True)
 
         if raw_cached:
@@ -1568,7 +1570,7 @@ def download_and_install_bundle(
                     raw_dl_path,
                     expected_sha256=raw_sha,
                     grand_total=raw_size,
-                    max_download_bytes=raw_max_dl,
+                    max_download_bytes=eff_raw_max_dl,
                     on_progress=on_progress,
                 )
             else:
@@ -1587,7 +1589,7 @@ def download_and_install_bundle(
                         expected_size=raw_size,
                         connect_timeout_sec=10.0,
                         timeout_sec=60,
-                        max_download_bytes=raw_max_dl,
+                        max_download_bytes=eff_raw_max_dl,
                         on_progress=on_progress,
                     )
                 except Exception:
@@ -1682,6 +1684,77 @@ def remove_bundle(paths: KBPaths, bundle_id: str) -> None:
         save_state(paths, {"reloadEpoch": int(state.get("reloadEpoch") or 0) + 1})
 
 
+def stage_bundle_for_removal(paths: KBPaths, bundle_id: str, tx_token: str) -> Path | None:
+    """Phase 1 of two-phase bundle removal: acquire publish lock + exclusive .lease and atomically rename bundle to `.removing-<id>-<tx>`."""
+    safe_id = _validate_bundle_id(bundle_id)
+    if paths.bundles_dir.is_symlink():
+        raise ValueError("Unsafe bundles root: symbolic links are not allowed")
+    with _acquire_bundle_publish_lock(paths, safe_id):
+        target = _bundle_path(paths, safe_id)
+        root = paths.bundles_dir.resolve()
+        if target == root or target.parent != root:
+            raise ValueError(f"Unsafe bundle path: {bundle_id!r}")
+        with _acquire_existing_bundle_exclusive_lease(target, safe_id, user=paths.user):
+            try:
+                st_target = os.lstat(target)
+            except FileNotFoundError:
+                return None
+            if _stat.S_ISDIR(st_target.st_mode) and not _stat.S_ISLNK(st_target.st_mode):
+                _ensure_tree_removable_no_follow(target, paths.bundles_dir, safe_id)
+            retiring = paths.bundles_dir / f".removing-{safe_id}-{tx_token}"
+            register_active_stage_path(retiring)
+            try:
+                target.rename(retiring)
+            except BaseException:
+                unregister_active_stage_path(retiring)
+                raise
+    invalidate_tree_bytes_cache(paths.bundles_dir)
+    return retiring
+
+
+def restore_staged_bundle_removal(paths: KBPaths, bundle_id: str, staged_path: Path | None) -> bool:
+    """Rollback Phase 1 staged bundle removal by renaming `.removing-<id>-<tx>` back to `bundles/<id>`."""
+    safe_id = _validate_bundle_id(bundle_id)
+    if staged_path is None:
+        return True
+    if paths.bundles_dir.is_symlink():
+        raise ValueError("Unsafe bundles root: symbolic links are not allowed")
+    with _acquire_bundle_publish_lock(paths, safe_id):
+        target = _bundle_path(paths, safe_id)
+        if (staged_path.exists() or staged_path.is_symlink()) and not (target.exists() or target.is_symlink()):
+            staged_path.rename(target)
+            unregister_active_stage_path(staged_path)
+            invalidate_tree_bytes_cache(paths.bundles_dir)
+            return True
+    if not (staged_path.exists() or staged_path.is_symlink()):
+        unregister_active_stage_path(staged_path)
+        return True
+    return False
+
+
+def commit_staged_bundle_removal(paths: KBPaths, bundle_id: str, staged_path: Path | None) -> None:
+    """Phase 2 commit of two-phase bundle removal: permanently purge `.removing-<id>-<tx>` and orphan residues."""
+    safe_id = _validate_bundle_id(bundle_id)
+    if paths.bundles_dir.is_symlink():
+        raise ValueError("Unsafe bundles root: symbolic links are not allowed")
+    removed_any = False
+    try:
+        with _acquire_bundle_publish_lock(paths, safe_id):
+            if staged_path is not None and (staged_path.exists() or staged_path.is_symlink()):
+                removed_any = purge_entry_no_follow(staged_path, anchor_root=paths.bundles_dir) or True
+            if paths.bundles_dir.is_dir():
+                root = paths.bundles_dir.resolve()
+                for sp in _list_bundle_stage_residues(paths.bundles_dir, safe_id):
+                    if sp.parent.resolve() == root and is_orphan_stage_dir_safe_to_clean(sp):
+                        removed_any = purge_entry_no_follow(sp, anchor_root=paths.bundles_dir) or removed_any
+    finally:
+        if staged_path is not None:
+            unregister_active_stage_path(staged_path)
+        invalidate_tree_bytes_cache(paths.bundles_dir)
+    if removed_any:
+        update_state_atomic(paths, lambda cur: {"reloadEpoch": int(cur.get("reloadEpoch") or 0) + 1})
+
+
 def load_english_swipe_lexicon(paths: KBPaths) -> tuple[str, list[list[Any]]]:
     """Load the installed English lexicon without retaining malformed entries."""
     bundle_dir = _bundle_path(paths, "swipe-en-lexicon")
@@ -1715,7 +1788,7 @@ def list_installed_bundle_licenses(paths: KBPaths) -> list[dict[str, str]]:
         return []
     result: list[dict[str, str]] = []
     for bundle_dir in sorted(root.iterdir(), key=lambda path: path.name):
-        if not bundle_dir.is_dir() or bundle_dir.is_symlink():
+        if bundle_dir.name.startswith(".") or not bundle_dir.is_dir() or bundle_dir.is_symlink():
             continue
         top_notice = bundle_dir / "THIRD_PARTY_NOTICES.txt"
         if top_notice.is_file() and not top_notice.is_symlink():
@@ -1771,5 +1844,9 @@ __all__ = [
     "load_bundles_manifest",
     "load_bundle_manifest",
     "load_english_swipe_lexicon",
+    "commit_staged_bundle_removal",
     "remove_bundle",
+    "restore_staged_bundle_removal",
+    "stage_bundle_for_removal",
+    "_validate_bundle_id",
 ]

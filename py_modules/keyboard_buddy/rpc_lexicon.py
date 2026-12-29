@@ -228,7 +228,7 @@ def _build_rime_disable_cascade(
         catalog = {str(r.get("id") or ""): r for r in load_recommended_repos(plugin_dir)}
         base_default = str((catalog.get(active_repo) or {}).get("defaultSchema") or "rime_ice")
         updates["activeSchema"] = resolve_effective_rime_schema(base_default, {"shuangpin": sp_next})
-        if active_repo and "rime-wanxiang-gram" in cur_bundles:
+        if active_repo:
             updates["rimeNeedsRedeploy"] = True
     if not is_en_swipe_lexicon_active(paths, st) and st.get("swipeEnabled"):
         updates["swipeEnabled"] = False
@@ -660,25 +660,9 @@ async def update_repo(host: HostContext, repo_id: str) -> None:
 
 
 def _snapshot_tree(src: Path, dst: Path) -> None:
-    import os
-    import shutil
-    import stat as _stat
+    from .repos import snapshot_rime_user_tree
 
-    def _link_large_or_copy(s: str, d: str) -> None:
-        try:
-            st = os.lstat(s)
-            if not _stat.S_ISLNK(st.st_mode) and _stat.S_ISREG(st.st_mode):
-                if st.st_size >= 1024 * 1024 or s.endswith(".gram"):
-                    os.link(s, d)
-                    return
-        except OSError:
-            pass
-        shutil.copy2(s, d)
-
-    if dst.exists() or dst.is_symlink():
-        purge_entry_no_follow(dst)
-    if src.is_dir() and not src.is_symlink():
-        shutil.copytree(src, dst, symlinks=True, copy_function=_link_large_or_copy)
+    snapshot_rime_user_tree(src, dst)
 
 
 def _purge_path(target: Path) -> None:
@@ -691,95 +675,9 @@ def _restore_rime_user_preserving_live_user_files(
     tx_token: str,
     user: Any = None,
 ) -> None:
-    """Restore rime-user/ from transaction snapshot while preserving ALL live user-authored/modified files & custom_phrase.txt.
+    from .repos import restore_rime_user_preserving_live_user_files
 
-    Order guarantees (H05 + B3-2):
-    1. Moves current `rime_user_dir` to unique `.rime-user-failed-<tx_token>` (never clobbers any previous recovery dir!).
-    2. Moves `backup_dir` into `rime_user_dir` (if rename fails, restores `prev_old` and NEVER deletes `backup_dir`!).
-    3. Re-applies live `custom_phrase.txt` AND any newly added or modified unmanaged user files (YAML, Lua, dicts)
-       from `prev_old` into `rime_user_dir` using `atomic_copy_file_no_follow` BEFORE purging `prev_old`!
-    4. If copying any live user file fails, preserves `prev_old` on disk and raises so zero user bytes are ever lost!
-    """
-    import os
-    from .repos import MANAGED_RIME_MANIFEST_NAME, _is_safe_rel_path, _read_managed_rime_manifest, _validate_rime_user_rel_no_symlink
-
-    with _get_state_mutation_lock():
-        if not backup_dir.is_dir() or backup_dir.is_symlink():
-            return
-        if rime_user_dir.is_symlink():
-            raise ValueError("Refusing to restore onto symlinked rime-user root")
-
-        prev_old = rime_user_dir.parent / f".rime-user-failed-{tx_token}"
-        moved_current = False
-        if rime_user_dir.exists():
-            rime_user_dir.rename(prev_old)
-            moved_current = True
-        try:
-            backup_dir.rename(rime_user_dir)
-        except BaseException:
-            if moved_current and not rime_user_dir.exists():
-                try:
-                    prev_old.rename(rime_user_dir)
-                except OSError:
-                    pass
-            raise
-
-        if moved_current and prev_old.is_dir() and not prev_old.is_symlink():
-            # Identify which files in prev_old and restored rime_user_dir were plugin-managed so we carry forward
-            # live `custom_phrase.txt` plus ALL unmanaged/user-modified files created or edited after the snapshot!
-            old_managed = _read_managed_rime_manifest(prev_old) or {}
-            restored_managed = _read_managed_rime_manifest(rime_user_dir) or {}
-
-            live_cp = prev_old / "custom_phrase.txt"
-            if live_cp.is_file() and not live_cp.is_symlink():
-                atomic_copy_file_no_follow(
-                    live_cp,
-                    rime_user_dir / "custom_phrase.txt",
-                    user=user,
-                    anchor_root=rime_user_dir,
-                )
-
-            from .repos import _sha256_regular_file
-
-            for root_d, dirs, files in os.walk(prev_old, followlinks=False):
-                dirs[:] = [
-                    d
-                    for d in dirs
-                    if d != "build"
-                    and not d.endswith(".userdb")
-                    and not (Path(root_d) / d).is_symlink()
-                ]
-                rel_dir = Path(root_d).relative_to(prev_old)
-                for fn in files:
-                    rel_posix = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
-                    if rel_posix in ("custom_phrase.txt", MANAGED_RIME_MANIFEST_NAME):
-                        continue
-                    if not _is_safe_rel_path(rel_posix):
-                        continue
-                    src_fp = Path(root_d) / fn
-                    if src_fp.is_symlink() or not src_fp.is_file():
-                        continue
-                    src_sha = _sha256_regular_file(src_fp)
-                    if not src_sha:
-                        continue
-                    # Skip if src_fp in prev_old was an unmodified plugin-managed file from the failed assembly
-                    if old_managed.get(rel_posix) == src_sha:
-                        continue
-                    if restored_managed.get(rel_posix) == src_sha:
-                        continue
-                    dst_fp = _validate_rime_user_rel_no_symlink(rime_user_dir, rel_posix, create_parents=True)
-                    atomic_copy_file_no_follow(
-                        src_fp,
-                        dst_fp,
-                        user=user,
-                        anchor_root=rime_user_dir,
-                    )
-
-            # Only AFTER all live user data is durably persisted into rime_user_dir do we remove prev_old!
-            purge_entry_no_follow(prev_old)
-
-        invalidate_tree_bytes_cache(rime_user_dir)
-
+    restore_rime_user_preserving_live_user_files(backup_dir, rime_user_dir, tx_token, user=user)
 
 async def uninstall_repo(host: HostContext, repo_id: str) -> None:
     import os

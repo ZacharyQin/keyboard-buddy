@@ -117,13 +117,13 @@ def build_wanxiang_gram_bundle(
         stage_dir = tmp_root / "bundle"
         stage_dir.mkdir(parents=True, exist_ok=True)
 
-        # Link (same FS) or copy raw .gram into deterministic staging directory
+        # Link (same FS, preserving input inode permissions) or copy raw .gram into staging directory
         staged_gram = stage_dir / WANXIANG_GRAM_FILENAME
         try:
             os.link(gram_src, staged_gram)
         except OSError:
             shutil.copy2(gram_src, staged_gram)
-        os.chmod(staged_gram, 0o644)
+            os.chmod(staged_gram, 0o644)
 
         materialize_wanxiang_gram_licenses(stage_dir, plugin_dir=REPO_ROOT)
         if not is_wanxiang_gram_bundle_ready(stage_dir):

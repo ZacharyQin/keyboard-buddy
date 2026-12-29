@@ -1,6 +1,7 @@
 """Configurable Rime upstream repository catalog, assembly, and out-of-process deploy."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
 from .custom_phrase import HEADER as CUSTOM_PHRASE_HEADER
 from .paths import (
     KBPaths,
+    MIN_POST_INSTALL_FREE_BYTES,
     _get_state_mutation_lock,
     atomic_copy_file_no_follow,
     atomic_write_json,
@@ -416,12 +418,58 @@ def has_installed_gram_model(
     return False
 
 
+def _is_same_inode_as_gram_bundle_in_bundles_dir(bundles_dir: Path, cand_fp: Path) -> bool:
+    import stat as _stat
+
+    if bundles_dir.is_symlink() or not bundles_dir.is_dir():
+        return False
+    try:
+        st_cand = os.lstat(cand_fp)
+    except OSError:
+        return False
+    if _stat.S_ISLNK(st_cand.st_mode) or not _stat.S_ISREG(st_cand.st_mode) or st_cand.st_ino <= 0:
+        return False
+
+    cand_dirs: list[Path] = [bundles_dir / WANXIANG_GRAM_BUNDLE_ID]
+    retire_prefix = f".removing-{WANXIANG_GRAM_BUNDLE_ID}-"
+    backup_prefix = f".backup-{WANXIANG_GRAM_BUNDLE_ID}-"
+    try:
+        with os.scandir(bundles_dir) as it:
+            for ent in it:
+                if ent.name.startswith((retire_prefix, backup_prefix)) and not ent.is_symlink() and ent.is_dir(follow_symlinks=False):
+                    cand_dirs.append(Path(ent.path))
+    except OSError:
+        pass
+
+    for bdir in cand_dirs:
+        if bdir.is_symlink():
+            continue
+        b_gram = bdir / WANXIANG_GRAM_FILENAME
+        try:
+            st_b = os.lstat(b_gram)
+        except OSError:
+            continue
+        if not _stat.S_ISLNK(st_b.st_mode) and _stat.S_ISREG(st_b.st_mode):
+            if (st_cand.st_dev, st_cand.st_ino) == (st_b.st_dev, st_b.st_ino):
+                return True
+    return False
+
+
+def _is_same_inode_as_installed_gram_bundle(paths: KBPaths, cand_fp: Path) -> bool:
+    """Return True iff `cand_fp` is a non-symlink regular file sharing `(st_dev, st_ino)` with the installed (or actively retiring) Wanxiang grammar bundle."""
+    if paths.data_dir.is_symlink() or paths.bundles_dir.is_symlink():
+        return False
+    return _is_same_inode_as_gram_bundle_in_bundles_dir(paths.bundles_dir, cand_fp)
+
+
 def is_unmanaged_wanxiang_gram_present(paths: KBPaths) -> bool:
-    """Return True iff rime-user/wanxiang-lts-zh-hans.gram is a valid non-symlink Octagram file NOT in .kb-managed-files.json."""
+    """Return True iff rime-user/wanxiang-lts-zh-hans.gram is a valid non-symlink Octagram file NOT owned by the plugin."""
     if paths.data_dir.is_symlink() or paths.rime_user_dir.is_symlink():
         return False
     gram_fp = paths.rime_user_dir / WANXIANG_GRAM_FILENAME
     if not _is_valid_gram_model_file(gram_fp):
+        return False
+    if _is_same_inode_as_installed_gram_bundle(paths, gram_fp):
         return False
     recorded = _read_managed_rime_manifest(paths.rime_user_dir)
     if recorded is not None and WANXIANG_GRAM_FILENAME in recorded:
@@ -736,7 +784,7 @@ def _is_verified_plugin_owned_file(
 
 
 def is_managed_rime_user_file(paths: KBPaths, rel_posix: str) -> bool:
-    """Check whether `rime-user/<rel_posix>` is currently a SHA-256-verified plugin-managed file."""
+    """Check whether `rime-user/<rel_posix>` is currently a SHA-256-verified (or bundle-inode-identical) plugin-managed file."""
     with _get_state_mutation_lock():
         rdir = paths.rime_user_dir
         if not rdir.is_dir() or rdir.is_symlink() or not _is_safe_rel_path(rel_posix):
@@ -747,6 +795,8 @@ def is_managed_rime_user_file(paths: KBPaths, rel_posix: str) -> bool:
             return False
         if not target.exists():
             return False
+        if rel_posix == WANXIANG_GRAM_FILENAME and _is_same_inode_as_installed_gram_bundle(paths, target):
+            return True
         recorded = _read_managed_rime_manifest(rdir)
         legacy_prov = _compute_legacy_provenance_hashes(paths) if recorded is None else None
         return _is_verified_plugin_owned_file(rel_posix, target, recorded, legacy_prov)
@@ -790,6 +840,12 @@ def snapshot_verified_managed_files(paths: KBPaths) -> dict[str, str]:
                 cur_sha = _sha256_regular_file(target)
                 if cur_sha and cur_sha == exp_sha:
                     verified[rel] = cur_sha
+            if WANXIANG_GRAM_FILENAME not in verified:
+                gram_target = rdir / WANXIANG_GRAM_FILENAME
+                if _is_same_inode_as_installed_gram_bundle(paths, gram_target):
+                    gram_sha = _sha256_regular_file(gram_target)
+                    if gram_sha:
+                        verified[WANXIANG_GRAM_FILENAME] = gram_sha
             return verified
 
         legacy_prov = _compute_legacy_provenance_hashes(paths)
@@ -802,6 +858,12 @@ def snapshot_verified_managed_files(paths: KBPaths) -> dict[str, str]:
             cur_sha = _sha256_regular_file(target)
             if cur_sha and cur_sha in legacy_prov.get(rel, set()):
                 migrated[rel] = cur_sha
+        if WANXIANG_GRAM_FILENAME not in migrated:
+            gram_target = rdir / WANXIANG_GRAM_FILENAME
+            if _is_same_inode_as_installed_gram_bundle(paths, gram_target):
+                gram_sha = _sha256_regular_file(gram_target)
+                if gram_sha:
+                    migrated[WANXIANG_GRAM_FILENAME] = gram_sha
         return migrated
 
 
@@ -814,6 +876,15 @@ def ensure_managed_manifest_migrated(paths: KBPaths) -> dict[str, str]:
             return {}
         existing = _read_managed_rime_manifest(rdir)
         if existing is not None:
+            if WANXIANG_GRAM_FILENAME not in existing:
+                gram_target = rdir / WANXIANG_GRAM_FILENAME
+                if _is_same_inode_as_installed_gram_bundle(paths, gram_target):
+                    gram_sha = _sha256_regular_file(gram_target)
+                    if gram_sha:
+                        updated = dict(existing)
+                        updated[WANXIANG_GRAM_FILENAME] = gram_sha
+                        _write_managed_rime_manifest(paths, updated)
+                        return updated
             return existing
         verified = snapshot_verified_managed_files(paths)
         if verified:
@@ -821,8 +892,133 @@ def ensure_managed_manifest_migrated(paths: KBPaths) -> dict[str, str]:
         return verified
 
 
+def snapshot_rime_user_tree(src: Path, dst: Path) -> None:
+    """Create a transactional snapshot of `src` into `dst`, hardlinking `>= 1 MiB` and `.gram` regular files in O(1)."""
+    import shutil
+    import stat as _stat
+
+    def _link_large_or_copy(s: str, d: str) -> None:
+        try:
+            st = os.lstat(s)
+            if not _stat.S_ISLNK(st.st_mode) and _stat.S_ISREG(st.st_mode):
+                if st.st_size >= 1024 * 1024 or s.endswith(".gram"):
+                    os.link(s, d)
+                    return
+        except OSError:
+            pass
+        shutil.copy2(s, d)
+
+    if dst.exists() or dst.is_symlink():
+        purge_entry_no_follow(dst)
+    if src.is_dir() and not src.is_symlink():
+        shutil.copytree(src, dst, symlinks=True, copy_function=_link_large_or_copy)
+
+
+def restore_rime_user_preserving_live_user_files(
+    backup_dir: Path,
+    rime_user_dir: Path,
+    tx_token: str,
+    user: Any = None,
+) -> None:
+    """Restore `rime-user/` from transaction snapshot while preserving live `custom_phrase.txt` and unmanaged user files."""
+    import stat as _stat
+
+    with _get_state_mutation_lock():
+        if not backup_dir.is_dir() or backup_dir.is_symlink():
+            return
+        if rime_user_dir.is_symlink():
+            raise ValueError("Refusing to restore onto symlinked rime-user root")
+
+        prev_old = rime_user_dir.parent / f".rime-user-failed-{tx_token}"
+        moved_current = False
+        if rime_user_dir.exists():
+            rime_user_dir.rename(prev_old)
+            moved_current = True
+        try:
+            backup_dir.rename(rime_user_dir)
+        except BaseException:
+            if moved_current and not rime_user_dir.exists():
+                try:
+                    prev_old.rename(rime_user_dir)
+                except OSError:
+                    pass
+            raise
+
+        if moved_current and prev_old.is_dir() and not prev_old.is_symlink():
+            old_managed = _read_managed_rime_manifest(prev_old) or {}
+            restored_managed = _read_managed_rime_manifest(rime_user_dir) or {}
+            sibling_bundles_dir = rime_user_dir.parent / "bundles"
+
+            live_cp = prev_old / "custom_phrase.txt"
+            if live_cp.is_file() and not live_cp.is_symlink():
+                atomic_copy_file_no_follow(
+                    live_cp,
+                    rime_user_dir / "custom_phrase.txt",
+                    user=user,
+                    anchor_root=rime_user_dir,
+                )
+
+            for root_d, dirs, files in os.walk(prev_old, followlinks=False):
+                dirs[:] = [
+                    d
+                    for d in dirs
+                    if d != "build"
+                    and not d.endswith(".userdb")
+                    and not (Path(root_d) / d).is_symlink()
+                ]
+                rel_dir = Path(root_d).relative_to(prev_old)
+                for fn in files:
+                    rel_posix = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+                    if rel_posix in ("custom_phrase.txt", MANAGED_RIME_MANIFEST_NAME):
+                        continue
+                    if not _is_safe_rel_path(rel_posix):
+                        continue
+                    src_fp = Path(root_d) / fn
+                    try:
+                        st_src = os.lstat(src_fp)
+                    except OSError:
+                        continue
+                    if _stat.S_ISLNK(st_src.st_mode) or not _stat.S_ISREG(st_src.st_mode):
+                        continue
+
+                    restored_fp = rime_user_dir / rel_posix
+                    try:
+                        st_rest = os.lstat(restored_fp)
+                        if (
+                            not _stat.S_ISLNK(st_rest.st_mode)
+                            and _stat.S_ISREG(st_rest.st_mode)
+                            and st_src.st_ino > 0
+                            and (st_src.st_dev, st_src.st_ino) == (st_rest.st_dev, st_rest.st_ino)
+                        ):
+                            continue
+                    except OSError:
+                        pass
+
+                    if rel_posix == WANXIANG_GRAM_FILENAME and _is_same_inode_as_gram_bundle_in_bundles_dir(sibling_bundles_dir, src_fp):
+                        continue
+
+                    src_sha = _sha256_regular_file(src_fp)
+                    if not src_sha:
+                        continue
+                    if old_managed.get(rel_posix) == src_sha:
+                        continue
+                    if restored_managed.get(rel_posix) == src_sha:
+                        continue
+                    dst_fp = _validate_rime_user_rel_no_symlink(rime_user_dir, rel_posix, create_parents=True)
+                    atomic_copy_file_no_follow(
+                        src_fp,
+                        dst_fp,
+                        user=user,
+                        anchor_root=rime_user_dir,
+                    )
+
+            purge_entry_no_follow(prev_old)
+
+        invalidate_tree_bytes_cache(rime_user_dir)
+
+
 def clean_managed_rime_user_entries(paths: KBPaths, remove_manifest: bool = False) -> dict[str, str]:
-    """Remove ONLY build/ and SHA-256-verified plugin-managed files in rime-user/.
+    """Remove ONLY build/ and SHA-256-verified (or bundle-inode-identical) plugin-managed files in rime-user/.
 
     - Strictly preserves all user-authored or user-modified files.
     - B1-2: Only unlinks `.kb-managed-files.json` if `lstat` confirms `S_ISREG` (NEVER `rmtree` on a same-named directory!).
@@ -842,7 +1038,10 @@ def clean_managed_rime_user_entries(paths: KBPaths, remove_manifest: bool = Fals
 
         recorded = _read_managed_rime_manifest(rdir)
         legacy_prov = _compute_legacy_provenance_hashes(paths) if recorded is None else None
-        candidate_rels = sorted(recorded.keys()) if recorded is not None else sorted(legacy_prov.keys() if legacy_prov else [])
+        cand_set = set(recorded.keys()) if recorded is not None else set(legacy_prov.keys() if legacy_prov else [])
+        if _is_same_inode_as_installed_gram_bundle(paths, rdir / WANXIANG_GRAM_FILENAME):
+            cand_set.add(WANXIANG_GRAM_FILENAME)
+        candidate_rels = sorted(cand_set)
 
         touched_dirs: set[Path] = set()
         resolved_root = rdir.resolve()
@@ -856,7 +1055,10 @@ def clean_managed_rime_user_entries(paths: KBPaths, remove_manifest: bool = Fals
                 continue
             if not target.exists():
                 continue
-            if not _is_verified_plugin_owned_file(rel, target, recorded, legacy_prov):
+            is_owned = _is_verified_plugin_owned_file(rel, target, recorded, legacy_prov) or (
+                rel == WANXIANG_GRAM_FILENAME and _is_same_inode_as_installed_gram_bundle(paths, target)
+            )
+            if not is_owned:
                 continue
             target.unlink(missing_ok=True)
             cur_p = target.parent
@@ -1253,10 +1455,18 @@ def download_repo(
                 for ref_label, url in cand_urls:
                     try:
                         _download_file(url, tmp_tar, on_progress=on_progress, estimated_size=estimated_size)
-                        if tmp_tar.is_file() and tmp_tar.stat().st_size > 1024:
-                            version_ref = ref_label
-                            downloaded = True
-                            break
+                        if not tmp_tar.is_file() or tmp_tar.stat().st_size <= 1024:
+                            raise ValueError("Downloaded repository archive is missing or too small")
+                        if inspect_tar_unpacked_bytes(tmp_tar) <= 0:
+                            raise ValueError("Downloaded repository archive is empty or invalid")
+                        version_ref = ref_label
+                        downloaded = True
+                        break
+                    except OSError as exc:
+                        tmp_tar.unlink(missing_ok=True)
+                        if exc.errno == errno.ENOSPC:
+                            raise
+                        last_exc = exc
                     except Exception as exc:
                         last_exc = exc
                         tmp_tar.unlink(missing_ok=True)
@@ -1534,18 +1744,27 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
 
         clean_managed_rime_user_entries(paths, remove_manifest=False)
         managed_hashes: dict[str, str] = {}
+        newly_created_rels: set[str] = set()
 
         def _can_write_managed(rel_posix: str, dst_fp: Path) -> bool:
             if dst_fp.is_symlink():
                 raise ValueError(f"Unsafe symlink target in rime-user: {rel_posix!r}")
             if dst_fp.exists() and rel_posix not in managed_hashes:
+                if rel_posix == WANXIANG_GRAM_FILENAME and _is_same_inode_as_installed_gram_bundle(paths, dst_fp):
+                    return True
                 return False
             return True
+
+        def _track_newly_created(rel_posix: str, existed_before: bool) -> None:
+            if not existed_before:
+                newly_created_rels.add(rel_posix)
 
         def _write_managed_text(rel_posix: str, content: str) -> bool:
             dst_fp = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, rel_posix, create_parents=True)
             if not _can_write_managed(rel_posix, dst_fp):
                 return False
+            existed_before = dst_fp.exists()
+            _track_newly_created(rel_posix, existed_before)
             atomic_write_text_no_follow(
                 dst_fp,
                 content,
@@ -1562,6 +1781,8 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
             dst_fp = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, rel_posix, create_parents=True)
             if not _can_write_managed(rel_posix, dst_fp):
                 return False
+            existed_before = dst_fp.exists()
+            _track_newly_created(rel_posix, existed_before)
             atomic_copy_file_no_follow(
                 src_fp,
                 dst_fp,
@@ -1574,7 +1795,6 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
             return True
 
         def _link_or_copy_managed_file(src_fp: Path, rel_posix: str) -> bool:
-            import errno as _errno
             import stat as _stat
 
             st_src = os.lstat(src_fp)
@@ -1583,6 +1803,7 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
             dst_fp = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, rel_posix, create_parents=True)
             if not _can_write_managed(rel_posix, dst_fp):
                 return False
+            existed_before = dst_fp.exists()
 
             linked = False
             tmp_fp = dst_fp.parent / f".{dst_fp.name}.{os.getpid()}.{os.urandom(8).hex()}.lnk"
@@ -1594,11 +1815,12 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                         raise ValueError(f"Unsafe target detected before hardlink replace: {dst_fp}")
                 except FileNotFoundError:
                     pass
+                _track_newly_created(rel_posix, existed_before)
                 os.replace(tmp_fp, dst_fp)
                 linked = True
             except OSError as exc:
                 tmp_fp.unlink(missing_ok=True)
-                if exc.errno not in (_errno.EXDEV, _errno.EPERM, _errno.EMLINK, getattr(_errno, "EOPNOTSUPP", _errno.EXDEV)):
+                if exc.errno != errno.EXDEV:
                     raise
             finally:
                 if tmp_fp.exists():
@@ -1608,9 +1830,11 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                 ensure_disk_space(
                     paths.rime_user_dir,
                     int(st_src.st_size) + 32 * 1024 * 1024,
-                    label=f"copy {rel_posix}",
-                    min_post_install_free_bytes=0,
+                    label="Rime grammar cross-device copy",
+                    net_install_bytes=int(st_src.st_size),
+                    min_post_install_free_bytes=MIN_POST_INSTALL_FREE_BYTES,
                 )
+                _track_newly_created(rel_posix, existed_before)
                 atomic_copy_file_no_follow(
                     src_fp,
                     dst_fp,
@@ -1622,154 +1846,193 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                 managed_hashes[rel_posix] = digest
             return True
 
-        seeded_phrase_from_repo = False
-        for root_d, dirs, files in os.walk(repo_dir, followlinks=False):
-            dirs[:] = [d for d in dirs if not (Path(root_d) / d).is_symlink()]
-            rel_dir = Path(root_d).relative_to(repo_dir)
-            for fn in files:
-                rel_posix = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
-                if rel_posix == "custom_phrase.txt":
-                    # B3-2: Never touch or rewrite existing user `custom_phrase.txt`; only seed via O_NOFOLLOW when absent!
-                    if not had_user_custom_phrase and not paths.custom_phrase_file.exists():
-                        src_cp = Path(root_d) / fn
-                        if not src_cp.is_symlink() and src_cp.is_file():
-                            atomic_copy_file_no_follow(
-                                src_cp,
-                                paths.custom_phrase_file,
-                                user=paths.user,
-                                anchor_root=paths.rime_user_dir,
-                            )
-                            seeded_phrase_from_repo = True
-                    continue
-                if not _is_safe_rel_path(rel_posix):
-                    continue
-                src_fp = Path(root_d) / fn
-                if src_fp.is_symlink() or not src_fp.is_file():
-                    continue
-                if fn.endswith(".gram") and not _is_valid_gram_model_file(src_fp):
-                    continue
-                _copy_managed_file(src_fp, rel_posix)
+        manifest_committed = False
+        try:
+            seeded_phrase_from_repo = False
+            for root_d, dirs, files in os.walk(repo_dir, followlinks=False):
+                dirs[:] = [d for d in dirs if not (Path(root_d) / d).is_symlink()]
+                rel_dir = Path(root_d).relative_to(repo_dir)
+                for fn in files:
+                    rel_posix = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+                    if rel_posix == "custom_phrase.txt":
+                        # B3-2: Never touch or rewrite existing user `custom_phrase.txt`; only seed via O_NOFOLLOW when absent!
+                        if not had_user_custom_phrase and not paths.custom_phrase_file.exists():
+                            src_cp = Path(root_d) / fn
+                            if not src_cp.is_symlink() and src_cp.is_file():
+                                atomic_copy_file_no_follow(
+                                    src_cp,
+                                    paths.custom_phrase_file,
+                                    user=paths.user,
+                                    anchor_root=paths.rime_user_dir,
+                                )
+                                seeded_phrase_from_repo = True
+                        continue
+                    if not _is_safe_rel_path(rel_posix):
+                        continue
+                    src_fp = Path(root_d) / fn
+                    if src_fp.is_symlink() or not src_fp.is_file():
+                        continue
+                    if fn.endswith(".gram") and not _is_valid_gram_model_file(src_fp):
+                        continue
+                    _copy_managed_file(src_fp, rel_posix)
 
-        if not had_user_custom_phrase and not seeded_phrase_from_repo and not paths.custom_phrase_file.exists():
-            atomic_write_text_no_follow(
-                paths.custom_phrase_file,
-                CUSTOM_PHRASE_HEADER,
-                user=paths.user,
-                anchor_root=paths.rime_user_dir,
-            )
-
-        addon_dict_names: list[str] = []
-        for addon_id in state.get("enabledAddons") or []:
-            if not isinstance(addon_id, str) or not _REPO_ID_RE.fullmatch(addon_id):
-                continue
-            addon_dir = resolve_safe_repo_path(paths, addon_id)
-            if not addon_dir.is_dir() or addon_dir.is_symlink():
-                continue
-            for dict_file in sorted(addon_dir.glob("*.dict.yaml")):
-                if dict_file.is_symlink() or not dict_file.is_file():
-                    continue
-                _copy_managed_file(dict_file, dict_file.name)
-                dict_stem = dict_file.name[: -len(".dict.yaml")]
-                addon_dict_names.append(dict_stem)
-
-        base_schema_rel = f"{base_default_schema}.schema.yaml"
-        base_schema_file = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, base_schema_rel, create_parents=False)
-        base_schema_raw = (
-            base_schema_file.read_text(encoding="utf-8", errors="replace")
-            if base_schema_file.is_file()
-            else ""
-        )
-        for sp_key, sp_sid in SHUANGPIN_RIME_SCHEMA_IDS.items():
-            sp_rel = f"{sp_sid}.schema.yaml"
-            sp_schema_file = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, sp_rel, create_parents=False)
-            if not sp_schema_file.exists() and base_schema_raw:
-                _write_managed_text(
-                    sp_rel,
-                    synthesize_fallback_shuangpin_schema(
-                        base_schema_raw,
-                        base_default_schema,
-                        sp_sid,
-                        sp_key,
-                    ),
+            if not had_user_custom_phrase and not seeded_phrase_from_repo and not paths.custom_phrase_file.exists():
+                atomic_write_text_no_follow(
+                    paths.custom_phrase_file,
+                    CUSTOM_PHRASE_HEADER,
+                    user=paths.user,
+                    anchor_root=paths.rime_user_dir,
                 )
 
-        if sync_custom_phrase_double(
-            paths,
-            sp_state["scheme"],
-            allow_unmanaged_check=_can_write_managed,
-            update_manifest=False,
-        ):
-            cp_double_sha = _sha256_regular_file(paths.rime_user_dir / "custom_phrase_double.txt")
-            if cp_double_sha:
-                managed_hashes["custom_phrase_double.txt"] = cp_double_sha
+            addon_dict_names: list[str] = []
+            for addon_id in state.get("enabledAddons") or []:
+                if not isinstance(addon_id, str) or not _REPO_ID_RE.fullmatch(addon_id):
+                    continue
+                addon_dir = resolve_safe_repo_path(paths, addon_id)
+                if not addon_dir.is_dir() or addon_dir.is_symlink():
+                    continue
+                for dict_file in sorted(addon_dir.glob("*.dict.yaml")):
+                    if dict_file.is_symlink() or not dict_file.is_file():
+                        continue
+                    _copy_managed_file(dict_file, dict_file.name)
+                    dict_stem = dict_file.name[: -len(".dict.yaml")]
+                    addon_dict_names.append(dict_stem)
 
-        base_dict = detect_base_dictionary(base_schema_file, base_default_schema)
-        if addon_dict_names:
-            base_dict_rel = f"{base_dict}.dict.yaml"
-            if inject_addons_into_base_dictionary(
-                paths.rime_user_dir,
-                base_dict,
-                addon_dict_names,
-                allow_write_fn=_can_write_managed,
-                user=paths.user,
+            base_schema_rel = f"{base_default_schema}.schema.yaml"
+            base_schema_file = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, base_schema_rel, create_parents=False)
+            base_schema_raw = (
+                base_schema_file.read_text(encoding="utf-8", errors="replace")
+                if base_schema_file.is_file()
+                else ""
+            )
+            for sp_key, sp_sid in SHUANGPIN_RIME_SCHEMA_IDS.items():
+                sp_rel = f"{sp_sid}.schema.yaml"
+                sp_schema_file = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, sp_rel, create_parents=False)
+                if not sp_schema_file.exists() and base_schema_raw:
+                    _write_managed_text(
+                        sp_rel,
+                        synthesize_fallback_shuangpin_schema(
+                            base_schema_raw,
+                            base_default_schema,
+                            sp_sid,
+                            sp_key,
+                        ),
+                    )
+
+            cpd_existed_before = (paths.rime_user_dir / "custom_phrase_double.txt").exists()
+            if sync_custom_phrase_double(
+                paths,
+                sp_state["scheme"],
+                allow_unmanaged_check=_can_write_managed,
+                update_manifest=False,
             ):
-                bd_sha = _sha256_regular_file(paths.rime_user_dir / base_dict_rel)
-                if bd_sha:
-                    managed_hashes[base_dict_rel] = bd_sha
+                _track_newly_created("custom_phrase_double.txt", cpd_existed_before)
+                cp_double_sha = _sha256_regular_file(paths.rime_user_dir / "custom_phrase_double.txt")
+                if cp_double_sha:
+                    managed_hashes["custom_phrase_double.txt"] = cp_double_sha
 
-        from .bundles import is_wanxiang_gram_bundle_ready
+            base_dict = detect_base_dictionary(base_schema_file, base_default_schema)
+            if addon_dict_names:
+                base_dict_rel = f"{base_dict}.dict.yaml"
+                bd_existed_before = (paths.rime_user_dir / base_dict_rel).exists()
+                if inject_addons_into_base_dictionary(
+                    paths.rime_user_dir,
+                    base_dict,
+                    addon_dict_names,
+                    allow_write_fn=_can_write_managed,
+                    user=paths.user,
+                ):
+                    _track_newly_created(base_dict_rel, bd_existed_before)
+                    bd_sha = _sha256_regular_file(paths.rime_user_dir / base_dict_rel)
+                    if bd_sha:
+                        managed_hashes[base_dict_rel] = bd_sha
 
-        enabled_bundles = {str(x) for x in (state.get("enabledBundles") or []) if isinstance(x, str)}
-        gram_bundle_dir = paths.bundles_dir / WANXIANG_GRAM_BUNDLE_ID
-        gram_bundle_installed = is_wanxiang_gram_bundle_ready(gram_bundle_dir)
-        gram_bundle_enabled = (WANXIANG_GRAM_BUNDLE_ID in enabled_bundles) and gram_bundle_installed
+            from .bundles import is_wanxiang_gram_bundle_ready
 
-        if gram_bundle_enabled:
-            _link_or_copy_managed_file(gram_bundle_dir / WANXIANG_GRAM_FILENAME, WANXIANG_GRAM_FILENAME)
-            if has_installed_gram_model(paths, WANXIANG_GRAM_LANGUAGE, repo_dir=repo_dir):
-                enable_wanxiang_grammar = True
-                disable_grammar = False
-            else:
+            enabled_bundles = {str(x) for x in (state.get("enabledBundles") or []) if isinstance(x, str)}
+            gram_bundle_dir = paths.bundles_dir / WANXIANG_GRAM_BUNDLE_ID
+            gram_bundle_installed = is_wanxiang_gram_bundle_ready(gram_bundle_dir)
+            gram_bundle_enabled = (WANXIANG_GRAM_BUNDLE_ID in enabled_bundles) and gram_bundle_installed
+
+            if gram_bundle_enabled:
+                _link_or_copy_managed_file(gram_bundle_dir / WANXIANG_GRAM_FILENAME, WANXIANG_GRAM_FILENAME)
+                if has_installed_gram_model(paths, WANXIANG_GRAM_LANGUAGE, repo_dir=repo_dir):
+                    enable_wanxiang_grammar = True
+                    disable_grammar = False
+                else:
+                    enable_wanxiang_grammar = False
+                    disable_grammar = True
+            elif gram_bundle_installed:
                 enable_wanxiang_grammar = False
                 disable_grammar = True
-        elif gram_bundle_installed:
-            enable_wanxiang_grammar = False
-            disable_grammar = True
-        else:
-            enable_wanxiang_grammar = False
-            gram_lang = detect_schema_grammar_language(base_schema_raw, base_default_schema)
-            disable_grammar = bool(
-                gram_lang and not has_installed_gram_model(paths, gram_lang, repo_dir=repo_dir)
-            )
+            else:
+                enable_wanxiang_grammar = False
+                gram_lang = detect_schema_grammar_language(base_schema_raw, base_default_schema)
+                disable_grammar = bool(
+                    gram_lang and not has_installed_gram_model(paths, gram_lang, repo_dir=repo_dir)
+                )
 
-        _write_managed_text(
-            f"{base_default_schema}.custom.yaml",
-            render_base_custom_patch(
-                base_default_schema,
-                base_dict,
-                disable_grammar=disable_grammar,
-                enable_wanxiang_grammar=enable_wanxiang_grammar,
-            ),
-        )
-
-        for sp_key, sp_sid in SHUANGPIN_RIME_SCHEMA_IDS.items():
             _write_managed_text(
-                f"{sp_sid}.custom.yaml",
-                render_shuangpin_custom_patch(
-                    sp_key,
-                    sp_sid,
+                f"{base_default_schema}.custom.yaml",
+                render_base_custom_patch(
+                    base_default_schema,
                     base_dict,
                     disable_grammar=disable_grammar,
                     enable_wanxiang_grammar=enable_wanxiang_grammar,
-                    base_default_schema=base_default_schema,
                 ),
             )
 
-        _write_managed_text(
-            "default.custom.yaml",
-            render_default_custom_yaml(base_default_schema, schema_id),
-        )
-        _write_managed_rime_manifest(paths, managed_hashes)
+            for sp_key, sp_sid in SHUANGPIN_RIME_SCHEMA_IDS.items():
+                _write_managed_text(
+                    f"{sp_sid}.custom.yaml",
+                    render_shuangpin_custom_patch(
+                        sp_key,
+                        sp_sid,
+                        base_dict,
+                        disable_grammar=disable_grammar,
+                        enable_wanxiang_grammar=enable_wanxiang_grammar,
+                        base_default_schema=base_default_schema,
+                    ),
+                )
+
+            _write_managed_text(
+                "default.custom.yaml",
+                render_default_custom_yaml(base_default_schema, schema_id),
+            )
+            _write_managed_rime_manifest(paths, managed_hashes)
+            manifest_committed = True
+        except BaseException:
+            if not manifest_committed and newly_created_rels:
+                touched_cleanup_dirs: set[Path] = set()
+                resolved_rdir = paths.rime_user_dir.resolve()
+                for rel_clean in sorted(newly_created_rels):
+                    try:
+                        fp_clean = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, rel_clean, create_parents=False)
+                    except ValueError:
+                        continue
+                    try:
+                        if not fp_clean.is_symlink() and fp_clean.is_file():
+                            fp_clean.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    cur_d = fp_clean.parent
+                    while cur_d != paths.rime_user_dir:
+                        try:
+                            if cur_d.is_symlink() or resolved_rdir not in cur_d.resolve().parents:
+                                break
+                        except OSError:
+                            break
+                        touched_cleanup_dirs.add(cur_d)
+                        cur_d = cur_d.parent
+                for dpath in sorted(touched_cleanup_dirs, key=lambda p: len(p.parts), reverse=True):
+                    if dpath.is_dir() and not dpath.is_symlink():
+                        try:
+                            if not any(dpath.iterdir()):
+                                dpath.rmdir()
+                        except OSError:
+                            pass
+                invalidate_tree_bytes_cache(paths.rime_user_dir)
+            raise
         invalidate_tree_bytes_cache(paths.rime_user_dir)
         ensure_owned_by_target_user(paths.rime_user_dir, paths.user)
         return schema_id
