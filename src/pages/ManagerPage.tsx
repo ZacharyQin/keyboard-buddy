@@ -33,18 +33,18 @@ export const MANAGER_ROUTE = "/keyboard-buddy";
 
 const destinations: Array<{ id: ManagerPageId; label: Parameters<typeof t>[0]; icon: typeof FaMicrochip }> = [
   { id: "repos", label: "navRepos", icon: FaMicrochip },
-  { id: "shuangpin", label: "navShuangpin", icon: FaKeyboard },
   { id: "swipe", label: "navSwipe", icon: FaHandPointer },
   { id: "voice", label: "navVoice", icon: FaMicrophone },
+  { id: "shuangpin", label: "navShuangpin", icon: FaKeyboard },
   { id: "appearance", label: "navAppearance", icon: FaPalette },
   { id: "licenses", label: "navLicenses", icon: FaCog },
 ];
 
 const pageTitle: Record<ManagerPageId, Parameters<typeof t>[0]> = {
   repos: "pageReposTitle",
-  shuangpin: "pageShuangpinTitle",
   swipe: "pageSwipeTitle",
   voice: "pageVoiceTitle",
+  shuangpin: "pageShuangpinTitle",
   appearance: "pageAppearanceTitle",
   licenses: "pageLicensesTitle",
 };
@@ -89,9 +89,9 @@ function pageContent(
   runAction: ReturnType<typeof useManagerState>["runAction"],
 ) {
   if (page === "repos") return <RepositoriesPage state={state} loading={loading} refresh={refresh} runAction={runAction} />;
-  if (page === "shuangpin") return <ShuangpinPage state={state} runAction={runAction} />;
   if (page === "swipe") return <SwipePage state={state} runAction={runAction} />;
   if (page === "voice") return <VoicePage state={state} runAction={runAction} />;
+  if (page === "shuangpin") return <ShuangpinPage state={state} runAction={runAction} />;
   if (page === "appearance") return <AppearancePage state={state} runAction={runAction} />;
   return <LicensesPage state={state} actionBusy={busy} runAction={runAction} />;
 }
