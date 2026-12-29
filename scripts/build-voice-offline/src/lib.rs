@@ -430,11 +430,12 @@ mod tests {
                 }
             }
         }
-        for fixed in [
-            "/tmp/keyboard-buddy-cdn-artifacts/voice-zh-offline-linux-x86_64-v2.tar.zst",
-            "/tmp/kb-voice-offline-out/voice-zh-offline-linux-x86_64-v2.tar.zst",
+        let sibling = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../keyboard-buddy-cdn-artifacts/voice-zh-offline-linux-x86_64-v2.tar.zst");
+        for p in [
+            sibling,
+            PathBuf::from("/tmp/kb-voice-offline-out/voice-zh-offline-linux-x86_64-v2.tar.zst"),
         ] {
-            let p = PathBuf::from(fixed);
             if p.is_file() {
                 return Some(p);
             }

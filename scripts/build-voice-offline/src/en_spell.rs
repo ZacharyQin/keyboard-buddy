@@ -63,7 +63,7 @@ fn en_maps() -> &'static EnLexMaps {
             ("openai", "OpenAI"), ("opena", "OpenAI"), ("elevenlabs", "ElevenLabs"),
             ("whisper", "Whisper"), ("wisper", "Whisper"), ("gemini", "Gemini"),
             ("claude", "Claude"), ("codex", "Codex"), ("notion", "Notion"),
-            ("noshen", "Notion"), ("tailscale", "Tailscale"), ("gateway_compat", "OpenAI-Compat"),
+            ("noshen", "Notion"), ("tailscale", "Tailscale"),
             ("paraformer", "Paraformer"), ("qwen", "Qwen"), ("deepseek", "DeepSeek"),
             ("app", "App"), ("bug", "bug"), ("tab", "Tab"), ("key", "Key"),
             ("web", "Web"), ("pro", "Pro"), ("max", "Max"), ("mini", "Mini"),

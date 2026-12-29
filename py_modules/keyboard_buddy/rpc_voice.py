@@ -141,7 +141,7 @@ async def set_voice_config(host: HostContext, patch: dict[str, Any]) -> None:
     prev_provider = "elevenlabs" if prev_raw == "elevenlabs" else "openai_compat"
     if "provider" in p and p["provider"] is not None:
         req_p = str(p["provider"]).strip()
-        if req_p in ("openai_compat", "elevenlabs", "gateway_compat"):
+        if req_p in ("openai_compat", "elevenlabs"):
             next_provider = "elevenlabs" if req_p == "elevenlabs" else "openai_compat"
             merged["provider"] = next_provider
             if next_provider != prev_provider:

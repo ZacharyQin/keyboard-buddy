@@ -1,12 +1,18 @@
 import { existsSync, globSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
-const fallbackRustBin = "/opt/rust-1.89/bin";
 const env = { ...process.env };
-if (existsSync(join(fallbackRustBin, "cargo"))) {
-  env.PATH = `${fallbackRustBin}${delimiter}${env.PATH || ""}`;
+for (const candBin of [
+  env.KB_RUSTC ? dirname(env.KB_RUSTC) : "",
+  env.CARGO ? dirname(env.CARGO) : "",
+  process.env.HOME ? join(process.env.HOME, ".cargo", "bin") : "",
+].filter(Boolean)) {
+  if (existsSync(join(candBin, "cargo"))) {
+    env.PATH = `${candBin}${delimiter}${env.PATH || ""}`;
+    break;
+  }
 }
 
 const run = (command, args) => {

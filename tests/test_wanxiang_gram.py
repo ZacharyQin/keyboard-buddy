@@ -38,7 +38,7 @@ from keyboard_buddy.bundles import (  # noqa: E402
 from keyboard_buddy.paths import KBPaths, MIN_POST_INSTALL_FREE_BYTES, load_state, save_state  # noqa: E402
 from keyboard_buddy.plugin import Plugin  # noqa: E402
 
-DEFAULT_HOST_CDN_DIR = Path("/tmp/keyboard-buddy-cdn-artifacts")
+DEFAULT_HOST_CDN_DIR = REPO_ROOT.parent / "keyboard-buddy-cdn-artifacts"
 
 
 def resolve_release_archives_or_skip(tc: unittest.TestCase) -> tuple[Path, Path, Path]:

@@ -245,7 +245,7 @@ fn test_ibus_dbus_variant_marshaling_and_ipc_ping() {
 
 
 #[test]
-fn test_voice_spectrum_wav_and_gateway_compat_openai_multipart_pipeline() {
+fn test_voice_spectrum_wav_and_openai_compat_multipart_pipeline() {
     use crate::paths::{KBPaths, atomic_write_bytes};
     use crate::voice::{
         ResolvedVoiceConfig, VOICE_SAMPLE_RATE, VoiceEngine, compute_voice_spectrum,
@@ -267,7 +267,7 @@ fn test_voice_spectrum_wav_and_gateway_compat_openai_multipart_pipeline() {
         {"id": "gpt-4o-audio-preview", "object": "model", "owned_by": "openai"},
         {"id": "gpt-4o-mini-transcribe", "object": "model", "owned_by": "openai"},
         {"id": "whisper-1", "object": "model", "owned_by": "openai"},
-        {"id": "acme-speech/transcribe-clean", "object": "model", "owned_by": "aic"},
+        {"id": "acme-speech/transcribe-clean", "object": "model", "owned_by": "acme-speech"},
         {"id": "custom-sensevoice-small", "object": "model", "type": "audio_transcription"}
       ]
     }"#;
@@ -354,7 +354,7 @@ fn test_voice_spectrum_wav_and_gateway_compat_openai_multipart_pipeline() {
     assert_eq!(&wav[8..12], b"WAVE");
     assert_eq!(wav.len(), 44 + low_wave.len() * 2);
 
-    // 4. Local mock OpenAI-Compat / OpenAI-compatible HTTP server verifies Bearer auth, zero Origin header, and multipart WAV
+    // 4. Local mock OpenAI-compatible HTTP server verifies Bearer auth, zero Origin header, and multipart WAV
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ASR server");
     let port = listener.local_addr().unwrap().port();
     let server_handle = std::thread::spawn(move || {
@@ -378,7 +378,7 @@ fn test_voice_spectrum_wav_and_gateway_compat_openai_multipart_pipeline() {
         let req_str = String::from_utf8_lossy(&buf).to_string();
         assert!(req_str.starts_with("POST /v1/audio/transcriptions "), "req={req_str}");
         assert!(req_str.contains("Authorization: Bearer test-gateway-secret-key"));
-        assert!(!req_str.to_ascii_lowercase().contains("\norigin:"), "must never send Origin header to OpenAI-Compat");
+        assert!(!req_str.to_ascii_lowercase().contains("\norigin:"), "must never send Origin header to ASR gateway");
         assert!(req_str.contains("acme-speech/transcribe-clean"));
 
         let body = r#"{"text":"你好 Steam Deck 语音输入"}"#;
@@ -418,7 +418,7 @@ fn test_voice_spectrum_wav_and_gateway_compat_openai_multipart_pipeline() {
     .unwrap();
 
     let cfg = ResolvedVoiceConfig::load(&paths, None);
-    let text = transcribe_wav_http(&cfg, &tmp_dir, 42, &wav).expect("transcribe via mock OpenAI-Compat");
+    let text = transcribe_wav_http(&cfg, &tmp_dir, 42, &wav).expect("transcribe via mock OpenAI-compatible gateway");
     assert_eq!(text, "你好 Steam Deck 语音输入");
     server_handle.join().unwrap();
 
@@ -558,14 +558,14 @@ fn test_dev_voice_raw_wav_recording_and_prerelease_cleanup() {
 
 
 #[test]
-fn test_gateway_compat_transcription_models_discovery_payload() {
+fn test_openai_compat_transcription_models_discovery_payload() {
     use crate::voice::parse_speech_models_payload;
 
-    let gateway_compat_payload = r#"{"data":[
+    let gateway_payload = r#"{"data":[
         {"created":0,"display_name":"Acme Speech Clean (Qwen3 + BERT-2026)","id":"acme-speech/transcribe-clean","kind":"transcription","name":"Acme Speech Clean (Qwen3 + BERT-2026)","object":"model","owned_by":"acme-speech","type":"model"},
         {"created":0,"display_name":"Acme Speech Raw","id":"acme-speech/transcribe-raw","kind":"transcription","name":"Acme Speech Raw","object":"model","owned_by":"acme-speech","type":"model"}
     ]}"#;
-    let (models, total) = parse_speech_models_payload("openai_compat", gateway_compat_payload);
+    let (models, total) = parse_speech_models_payload("openai_compat", gateway_payload);
     assert_eq!(total, 2);
     assert_eq!(models.len(), 2);
     assert_eq!(models[0]["id"], "acme-speech/transcribe-clean");

@@ -1043,7 +1043,7 @@ pub fn transcribe_wav_http(
     };
 
     // Pass URL and secret auth header via curl --config - over stdin so API keys NEVER appear in ps/cmdline
-    // and NO Origin header is ever emitted (required by OpenAI-Compat / acme-speech CSRF guard).
+    // and NO Origin header is ever emitted (required by strict OpenAI-compatible gateway CSRF guards).
     let mut curl_cfg = format!("url = \"{}\"\n", sanitize_curl_config_val(&endpoint));
     if !cfg.api_key.is_empty() {
         if cfg.provider == "elevenlabs" {
@@ -1200,8 +1200,8 @@ pub fn test_voice_endpoint_http(cfg: &ResolvedVoiceConfig) -> Value {
         Ok(u) => u,
         Err(e) => return json!({"ok": false, "status": 0, "latencyMs": 0, "message": e}),
     };
-    // Probe `/models?kind=transcription` first on OpenAI-compatible gateways so gateways like OpenAI-Compat
-    // (where ASR providers such as `acme-speech/*` use `unlisted=true` to stay out of chat model lists)
+    // Probe `/models?kind=transcription` first on OpenAI-compatible gateways so gateways that hide
+    // unlisted ASR models from chat model lists
     // expose their transcription models directly; seamlessly fall back to `/models` if empty or unsupported.
     let primary_url = if cfg.provider == "elevenlabs" {
         format!("{base}/models")
@@ -1460,7 +1460,6 @@ pub fn parse_speech_models_payload(provider: &str, body_str: &str) -> (Vec<Value
         let id_or_owner_audio = [
             "transcribe",
             "whisper",
-            "acme-speech",
             "speech-to-text",
             "speech_to_text",
             "scribe",
@@ -1480,7 +1479,8 @@ pub fn parse_speech_models_payload(provider: &str, body_str: &str) -> (Vec<Value
             || has_delimited_token(&id_lc, "asr")
             || has_delimited_token(&id_lc, "stt")
             || has_delimited_token(&owner_lc, "asr")
-            || has_delimited_token(&owner_lc, "stt");
+            || has_delimited_token(&owner_lc, "stt")
+            || has_delimited_token(&owner_lc, "speech");
 
         let label = if !disp_name.is_empty() && !disp_name.eq_ignore_ascii_case(id_raw) {
             format!("{id_raw} ({disp_name})")

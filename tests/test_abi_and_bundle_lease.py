@@ -55,7 +55,7 @@ from keyboard_buddy.repos import (  # noqa: E402
 )
 import verify_abi  # noqa: E402
 
-DEFAULT_HOST_CDN_DIR = Path("/tmp/keyboard-buddy-cdn-artifacts")
+DEFAULT_HOST_CDN_DIR = REPO_ROOT.parent / "keyboard-buddy-cdn-artifacts"
 
 
 def _build_valid_octagram_bytes(num_units: int = 256, rel_offset: int = 4) -> bytes:

@@ -30,7 +30,7 @@ from keyboard_buddy.addon_dicts import normalize_addon_dict_yaml  # noqa: E402
 from keyboard_buddy.paths import KBPaths  # noqa: E402
 from keyboard_buddy.plugin import Plugin  # noqa: E402
 
-DEFAULT_HOST_CDN_DIR = Path("/tmp/keyboard-buddy-cdn-artifacts")
+DEFAULT_HOST_CDN_DIR = REPO_ROOT.parent / "keyboard-buddy-cdn-artifacts"
 DEFAULT_HOST_VOICE_DIR = Path("/tmp/kb-voice-offline-out")
 
 # Audited canonical SHA-256 digests and substantive clause signatures for release archive license texts
@@ -633,7 +633,7 @@ class TestLicenseCompliance(unittest.TestCase):
 
     def test_backend_build_offline_probe_and_rust_notices_completeness(self) -> None:
         bb_src = (REPO_ROOT / "scripts/backend_build.py").read_text(encoding="utf-8")
-        self.assertNotIn("/home/builder", bb_src)
+        self.assertNotIn("/home/", bb_src)
         self.assertNotIn("(2, 38)", bb_src)
 
         # M2-A02: Partial `~/.cargo/registry/cache` directory where `cargo metadata --offline` fails MUST NOT force `--offline`!

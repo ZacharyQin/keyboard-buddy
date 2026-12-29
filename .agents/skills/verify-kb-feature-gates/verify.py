@@ -23,8 +23,8 @@ def resolve_tla2tools() -> Path:
     if os.environ.get("TLA2TOOLS"):
         candidates.append(Path(os.environ["TLA2TOOLS"]))
     candidates.extend([
-        Path.home() / ".cache" / "tlaplus-toolchain" / "toolchain" / "tla2tools.jar",
-        Path.home() / ".cache" / "swiftkb-formal" / "tla2tools-1.7.4.jar",
+        Path.home() / ".cache" / "tlaplus" / "tla2tools-1.7.4.jar",
+        Path.home() / ".cache" / "tlaplus" / "tla2tools.jar",
     ])
     for cand in candidates:
         p = cand.expanduser().resolve()
@@ -41,9 +41,11 @@ def resolve_java() -> str:
     found = shutil.which("java")
     if found:
         return found
-    fallback = Path.home() / ".cache" / "tlaplus-toolchain" / "toolchain" / "jre" / "bin" / "java"
-    if fallback.is_file():
-        return str(fallback)
+    java_home = os.environ.get("JAVA_HOME", "").strip()
+    if java_home:
+        fallback = Path(java_home) / "bin" / "java"
+        if fallback.is_file():
+            return str(fallback)
     raise SystemExit("Set JAVA to a Java 11+ executable or put java on PATH")
 
 

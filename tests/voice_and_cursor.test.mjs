@@ -571,7 +571,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-test("Voice Studio page enforces WYSIWYG live stage, tabbed dockbar, focus-driven spotlights, and 2-protocol OpenAI/ElevenLabs ASR hierarchy without hardcoded OpenAI-Compat preset", () => {
+test("Voice Studio page enforces WYSIWYG live stage, tabbed dockbar, focus-driven spotlights, and 2-protocol OpenAI/ElevenLabs ASR hierarchy without hardcoded private gateway preset", () => {
   const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const voicePageSrc = fs.readFileSync(path.join(rootDir, "src/pages/VoicePage.tsx"), "utf8");
   const managerSrc = fs.readFileSync(path.join(rootDir, "src/pages/ManagerPage.tsx"), "utf8");
@@ -607,11 +607,13 @@ test("Voice Studio page enforces WYSIWYG live stage, tabbed dockbar, focus-drive
   const zhSrc = fs.readFileSync(path.join(rootDir, "src/locales/zh-cn.ts"), "utf8");
   assert.equal(zhSrc.includes("仿 iOS"), false, "zh-cn.ts must not contain '仿 iOS'");
 
-  // 4. Zero hardcoded OpenAI-Compat preset or private IP/model in frontend UI
+  // 4. Zero hardcoded private gateway preset or private CGNAT IP in frontend UI
   for (const [name, src] of [["VoicePage.tsx", voicePageSrc], ["QuickPanel.tsx", qamDetailSrc]]) {
-    assert.equal(/gateway_compat/i.test(src), false, `${name} must not hardcode OpenAI-Compat as a separate UI provider`);
-    assert.equal(src.includes("100.64.0.42"), false, `${name} must not hardcode private gateway IP`);
-    assert.equal(src.includes("acme-speech"), false, `${name} must not hardcode private model ID`);
+    assert.equal(
+      /\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b/.test(src),
+      false,
+      `${name} must not hardcode private CGNAT/Tailscale IP`,
+    );
   }
 });
 
