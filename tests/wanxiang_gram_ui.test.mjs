@@ -24,7 +24,7 @@ import {
   isWanxiangGramTaskMessage,
   WANXIANG_GRAM_BUNDLE_ID,
 } from "../src/oskState.ts";
-import { kbCoreStyles } from "../src/styles/index.ts";
+import { kbCoreStyles, kbLayoutUtilityStyles } from "../src/styles/index.ts";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -377,6 +377,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   const harnessEntry = `
     export { WanxiangGramIcon } from "./src/FeatureIcons.tsx";
     export { RepositoriesPage } from "./src/pages/RepositoriesPage.tsx";
+    export { SwipePage } from "./src/pages/SwipePage.tsx";
     export { StorageUsagePanel, dispatchStorageUninstall } from "./src/pages/MaintenancePanels.tsx";
     export { LicensesPage } from "./src/pages/LicensesPage.tsx";
     export { setLocale } from "./src/i18n.ts";
@@ -628,6 +629,168 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
     "When master switch is OFF, installed+enabled grammar card must render standby copy instead of claiming active",
   );
   assert.doesNotMatch(reposStandbyHtml, /已对当前全拼与双拼方案启用 3-gram 整句上下文增强/);
+
+  // [Addon Tile Bare Toggle Parity] CSS box-reset & focus routing in layout.ts + SSR parity across RepositoriesPage & SwipePage
+  assert.match(
+    kbLayoutUtilityStyles,
+    /\.kb-qam\s+\.kb-toggle-row\.kb-toggle-bare,\s*\.kb-fullpage\s+\.kb-toggle-row\.kb-toggle-bare,[\s\S]*?padding:\s*0;\s*margin:\s*0;\s*border:\s*0;\s*border-radius:\s*0;\s*background:\s*transparent;\s*box-shadow:\s*none;/,
+    "layout.ts must strip padding, margin, border, border-radius, background, and box-shadow on .kb-toggle-bare",
+  );
+  assert.match(
+    kbLayoutUtilityStyles,
+    /\.kb-fullpage\s+\.kb-toggle-row\.kb-toggle-bare:is\(:hover,\s*\.gpfocus,\s*\.gpfocuswithin,\s*:focus-visible\)\s+\.kb-mini-toggle[\s\S]*?border-color:\s*rgba\(123,\s*220,\s*197,\s*0\.92\)/,
+    "layout.ts must route hover/gamepad focus ring to .kb-mini-toggle on bare ToggleRow",
+  );
+  assert.match(
+    kbLayoutUtilityStyles,
+    /\.kb-fullpage\s+\.kb-toggle-row\.kb-toggle-bare:is\(:hover,\s*\.gpfocus,\s*\.gpfocuswithin,\s*:focus-visible\)\s+\.kb-list-title[\s\S]*?color:\s*#fff/,
+    "layout.ts must lift .kb-list-title on bare ToggleRow focus/hover",
+  );
+
+  const reposBothAddonsInstalledHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(ssrModule.exports.RepositoriesPage, {
+      state: makeBaseState({
+        enabledAddons: ["sogou-popular-current"],
+        repositories: makeBaseState().repositories.map((r) =>
+          r.id === "sogou-popular-current"
+            ? { ...r, installed: true, active: true, diskBytes: 2097152 }
+            : r,
+        ),
+        bundles: [
+          {
+            ...makeBaseState().bundles[0],
+            installed: true,
+            enabled: true,
+            diskBytes: 383997996,
+          },
+        ],
+      }),
+      runAction: async () => {},
+    }),
+  );
+  const bareMatchesRepos = reposBothAddonsInstalledHtml.match(/class="kb-toggle-row kb-toggle-bare"/g) || [];
+  assert.equal(
+    bareMatchesRepos.length,
+    2,
+    "Installed Wanxiang grammar model and installed dict-addon must both render bare ToggleRow (kb-toggle-bare)",
+  );
+  const nonBareMatchesRepos = reposBothAddonsInstalledHtml.match(/class="kb-toggle-row"/g) || [];
+  assert.equal(
+    nonBareMatchesRepos.length,
+    1,
+    "Top master engine ToggleRow outside .kb-bento-tile must keep standalone kb-toggle-row box style",
+  );
+  const enhSectionHtml = reposBothAddonsInstalledHtml.slice(
+    reposBothAddonsInstalledHtml.indexOf(zhCn.engineEnhancementsTitle),
+  );
+  assert.match(
+    enhSectionHtml,
+    /Sogou Daily Trending[\s\S]*?class="kb-preset-badge"[\s\S]*?2\.00 MB[\s\S]*?CC-BY-4\.0[\s\S]*?class="kb-list-desc" style="margin-top:3px"/,
+    "Installed dict-addon must preserve recommended, size, and license badges plus marginTop:3 kb-list-desc parity",
+  );
+
+  // When master Rime switch is OFF, installed+active addon & grammar tiles keep kb-mini-toggle on, while iconActive turns kb-tile-icon is-off
+  const reposMasterOffAddonsHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(ssrModule.exports.RepositoriesPage, {
+      state: makeBaseState({
+        enabled: false,
+        enabledAddons: ["sogou-popular-current"],
+        repositories: makeBaseState().repositories.map((r) =>
+          r.id === "sogou-popular-current"
+            ? { ...r, installed: true, active: true, diskBytes: 2097152 }
+            : r,
+        ),
+        bundles: [
+          {
+            ...makeBaseState().bundles[0],
+            installed: true,
+            enabled: true,
+            diskBytes: 383997996,
+          },
+        ],
+      }),
+      runAction: async () => {},
+    }),
+  );
+  const enhOffSectionHtml = reposMasterOffAddonsHtml.slice(
+    reposMasterOffAddonsHtml.indexOf(zhCn.engineEnhancementsTitle),
+  );
+  assert.equal(
+    (enhOffSectionHtml.match(/kb-tile-icon is-off/g) || []).length,
+    2,
+    "Both bare enhancement tiles must dim kb-tile-icon to is-off when master engine switch is off",
+  );
+
+  // SwipePage SSR: standalone switches stay boxed, while installed swipe-en-lexicon & swipe-ctc-encoder inside .kb-bento-tile use kb-toggle-bare + badges
+  const swipeInstalledHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(ssrModule.exports.SwipePage, {
+      state: makeBaseState({
+        swipe: {
+          enabled: true,
+          touchEnabled: true,
+          padsEnabled: true,
+          trailEnabled: true,
+          enLexiconInstalled: true,
+          enLexiconEnabled: true,
+          ctcEncoderInstalled: true,
+          ctcEncoderEnabled: true,
+        },
+        bundles: [
+          {
+            id: "swipe-en-lexicon",
+            kind: "swipe-lexicon-bundle",
+            name: "English Swipe Lexicon",
+            description: "",
+            license: "CC-BY-SA-4.0",
+            source: "",
+            installed: true,
+            diskBytes: 244736,
+            enabled: true,
+            version: "1",
+            installedSha256: "",
+            expectedVersion: "1",
+            expectedSha256: "",
+            expectedSize: 78401,
+            filename: "",
+            wordCount: 10003,
+            needsUpdate: false,
+          },
+          {
+            id: "swipe-ctc-encoder",
+            kind: "swipe-encoder-bundle",
+            name: "TCN-CTC Encoder",
+            description: "",
+            license: "BSD-3-Clause AND MIT",
+            source: "",
+            installed: true,
+            diskBytes: 4210688,
+            enabled: true,
+            version: "1",
+            installedSha256: "",
+            expectedVersion: "1",
+            expectedSha256: "",
+            expectedSize: 1735153,
+            filename: "",
+            wordCount: 0,
+            needsUpdate: false,
+          },
+        ],
+      }),
+      runAction: async () => {},
+    }),
+  );
+  assert.equal(
+    (swipeInstalledHtml.match(/class="kb-toggle-row kb-toggle-bare"/g) || []).length,
+    2,
+    "Installed swipe-en-lexicon and swipe-ctc-encoder bento tiles must render kb-toggle-bare",
+  );
+  assert.equal(
+    (swipeInstalledHtml.match(/class="kb-toggle-row"/g) || []).length,
+    4,
+    "SwipePage master + 3 sub-feature switches outside .kb-bento-tile must keep standalone kb-toggle-row box style",
+  );
+  assert.match(swipeInstalledHtml, /239 KB[\s\S]*?CC-BY-SA-4\.0/);
+  assert.match(swipeInstalledHtml, /4\.02 MB[\s\S]*?BSD-3-Clause AND MIT/);
 
   // 2B. Stateful interactive VM harness verifying RPC dispatch, modal 1:1 parity, storage category & refresh, and 3-way mirror switcher
   const rpcCalls = [];

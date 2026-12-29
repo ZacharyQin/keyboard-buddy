@@ -237,9 +237,11 @@ export function RepositoriesPage({
     const displaySize = formatCompactSize(gramPlan.displayBytes);
     return (
       <div className={`kb-bento-tile${gramBundle?.enabled ? " highlight" : ""}`} key={WANXIANG_GRAM_BUNDLE_ID}>
-        <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+        <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <ToggleRow
+              bare
+              iconActive={gramPlan.effectivelyActive}
               icon={<WanxiangGramIcon active={gramPlan.effectivelyActive} />}
               title={t("gramModelTitle")}
               badge={
@@ -329,13 +331,23 @@ export function RepositoriesPage({
       );
     }
 
+    const addonVisualOn = Boolean(repo.active && state.enabled);
     return (
       <div className={`kb-bento-tile${repo.active ? " highlight" : ""}`} key={repo.id}>
-        <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+        <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <ToggleRow
-              icon={<MoegirlAddonIcon repoId={repo.id} active={Boolean(repo.active)} />}
+              bare
+              iconActive={addonVisualOn}
+              icon={<MoegirlAddonIcon repoId={repo.id} active={addonVisualOn} />}
               title={repo.name}
+              badge={
+                <>
+                  {repo.recommended && <span className="kb-preset-badge">{t("repoRecommended")}</span>}
+                  {sizeText && <span className="kb-mono-tag">{sizeText}</span>}
+                  <span className="kb-mono-tag">{repo.license}</span>
+                </>
+              }
               description={repo.description}
               checked={Boolean(repo.active)}
               disabled={taskRunning}

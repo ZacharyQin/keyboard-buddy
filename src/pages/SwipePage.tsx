@@ -76,8 +76,12 @@ export function SwipePage({
       onConfirm: () => runBundle(CTC_BUNDLE_ID, () => removeBundle(CTC_BUNDLE_ID)),
     });
 
-  const enSizeLabel = formatCompactSize(enBundle?.expectedSize || 78401);
-  const ctcSizeLabel = formatCompactSize(ctcBundle?.expectedSize || 1735153);
+  const enSizeLabel = formatCompactSize(
+    (enInstalled && enBundle?.diskBytes && enBundle.diskBytes > 0 ? enBundle.diskBytes : enBundle?.expectedSize) || 78401,
+  );
+  const ctcSizeLabel = formatCompactSize(
+    (ctcInstalled && ctcBundle?.diskBytes && ctcBundle.diskBytes > 0 ? ctcBundle.diskBytes : ctcBundle?.expectedSize) || 1735153,
+  );
 
   const renderProgress = () => {
     if (!taskRunning) return null;
@@ -168,7 +172,7 @@ export function SwipePage({
       >
         {!enInstalled ? (
           <div className="kb-bento-tile">
-            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
               <div className="kb-u-minw0" style={{ flex: 1, display: "flex", alignItems: "center", gap: 10 }}>
                 <span className={`kb-tile-icon ${isEnBusy ? "is-on" : "is-off"}`}>
                   <EnglishLexiconIcon active={isEnBusy} />
@@ -177,7 +181,7 @@ export function SwipePage({
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     <span className="kb-list-title">{t("swipeEnglishTitle")}</span>
                     {enSizeLabel && <span className="kb-mono-tag">{enSizeLabel}</span>}
-                    <span className="kb-mono-tag">CC-BY-SA-4.0</span>
+                    <span className="kb-mono-tag">{enBundle?.license || "CC-BY-SA-4.0"}</span>
                   </div>
                   <div className="kb-list-desc" style={{ marginTop: 3 }}>
                     {t("swipeStandaloneDesc")}
@@ -196,11 +200,18 @@ export function SwipePage({
           </div>
         ) : (
           <div className={`kb-bento-tile${enEnabled ? " highlight" : ""}`}>
-            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <ToggleRow
+                  bare
                   icon={<EnglishLexiconIcon active={enEnabled} />}
                   title={t("swipeEnglishEnabled")}
+                  badge={
+                    <>
+                      {enSizeLabel && <span className="kb-mono-tag">{enSizeLabel}</span>}
+                      <span className="kb-mono-tag">{enBundle?.license || "CC-BY-SA-4.0"}</span>
+                    </>
+                  }
                   description={t("swipeStandaloneDesc")}
                   checked={enEnabled}
                   disabled={!state || taskRunning}
@@ -241,7 +252,7 @@ export function SwipePage({
       >
         {!ctcInstalled ? (
           <div className="kb-bento-tile">
-            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
               <div className="kb-u-minw0" style={{ flex: 1, display: "flex", alignItems: "center", gap: 10 }}>
                 <span className={`kb-tile-icon ${isCtcBusy ? "is-on" : "is-off"}`}>
                   <NeuralEncoderIcon active={isCtcBusy} />
@@ -269,11 +280,18 @@ export function SwipePage({
           </div>
         ) : (
           <div className={`kb-bento-tile${ctcEnabled ? " highlight" : ""}`}>
-            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+            <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <ToggleRow
+                  bare
                   icon={<NeuralEncoderIcon active={ctcEnabled} />}
                   title={t("swipeCtcEnabled")}
+                  badge={
+                    <>
+                      {ctcSizeLabel && <span className="kb-mono-tag">{ctcSizeLabel}</span>}
+                      <span className="kb-mono-tag">{ctcBundle?.license || "BSD-3-Clause AND MIT"}</span>
+                    </>
+                  }
                   description={t("swipeCtcDesc")}
                   checked={ctcEnabled}
                   disabled={!state || taskRunning}

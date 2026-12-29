@@ -317,8 +317,10 @@ export function ToggleRow({
   badge,
   description,
   icon,
+  iconActive,
   checked,
   disabled = false,
+  bare = false,
   onChange,
   onPreviewFocus,
 }: {
@@ -326,16 +328,40 @@ export function ToggleRow({
   badge?: ReactNode;
   description?: string;
   icon?: ReactNode;
+  iconActive?: boolean;
   checked: boolean;
   disabled?: boolean;
+  bare?: boolean;
   onChange: (next: boolean) => void;
   onPreviewFocus?: () => void;
 }) {
   const sectionLocked = useSectionLocked();
-  const inner = (
+  const isIconOn = iconActive ?? checked;
+  const rowCls = `kb-toggle-row${bare ? " kb-toggle-bare" : ""}`;
+  const inner = bare ? (
+    <>
+      <div style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 10 }}>
+        {icon && <span className={`kb-tile-icon${isIconOn ? " is-on" : " is-off"}`}>{icon}</span>}
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span className="kb-list-title">{title}</span>
+            {badge}
+          </div>
+          {description && (
+            <div className="kb-list-desc" style={{ marginTop: 3 }}>
+              {description}
+            </div>
+          )}
+        </div>
+      </div>
+      <span className={`kb-mini-toggle${checked ? " on" : ""}`} role="switch" aria-checked={checked}>
+        <i />
+      </span>
+    </>
+  ) : (
     <>
       <div style={{ minWidth: 0, display: "flex", alignItems: "center", gap: 9 }}>
-        {icon && <span className={`kb-tile-icon${checked ? " is-on" : " is-off"}`}>{icon}</span>}
+        {icon && <span className={`kb-tile-icon${isIconOn ? " is-on" : " is-off"}`}>{icon}</span>}
         <div style={{ minWidth: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <span className="kb-list-title">{title}</span>
@@ -351,7 +377,7 @@ export function ToggleRow({
   );
   if (disabled || sectionLocked) {
     return (
-      <div className={`kb-toggle-row${disabled && !sectionLocked ? " disabled" : ""}`} aria-label={title} aria-disabled="true">
+      <div className={`${rowCls}${disabled && !sectionLocked ? " disabled" : ""}`} aria-label={title} aria-disabled="true">
         {inner}
       </div>
     );
@@ -362,7 +388,7 @@ export function ToggleRow({
   return (
     <Focusable
       noFocusRing
-      className="kb-toggle-row"
+      className={rowCls}
       onFocus={onPreviewFocus ? () => onPreviewFocus() : undefined}
       onMouseEnter={onPreviewFocus ? () => onPreviewFocus() : undefined}
       onActivate={toggle}

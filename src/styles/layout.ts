@@ -1849,4 +1849,31 @@ export const kbLayoutUtilityStyles = `
   gap: 6px;
   margin-top: 6px;
 }
+
+/* Bare ToggleRow inside .kb-bento-tile: zero padding/margin/border/background, focus routed to switch & title */
+.kb-qam .kb-toggle-row.kb-toggle-bare,
+.kb-fullpage .kb-toggle-row.kb-toggle-bare,
+.kb-qam .kb-toggle-row.kb-toggle-bare:is(:hover, .gpfocus, .gpfocuswithin, :focus-visible),
+.kb-fullpage .kb-toggle-row.kb-toggle-bare:is(:hover, .gpfocus, .gpfocuswithin, :focus-visible) {
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+}
+.kb-qam .kb-toggle-row.kb-toggle-bare.disabled,
+.kb-fullpage .kb-toggle-row.kb-toggle-bare.disabled {
+  pointer-events: none;
+}
+.kb-qam .kb-toggle-row.kb-toggle-bare:is(:hover, .gpfocus, .gpfocuswithin, :focus-visible) .kb-mini-toggle,
+.kb-fullpage .kb-toggle-row.kb-toggle-bare:is(:hover, .gpfocus, .gpfocuswithin, :focus-visible) .kb-mini-toggle {
+  border-color: rgba(123, 220, 197, 0.92);
+  box-shadow: 0 0 0 1.5px rgba(123, 220, 197, 0.45);
+}
+.kb-qam .kb-toggle-row.kb-toggle-bare:is(:hover, .gpfocus, .gpfocuswithin, :focus-visible) .kb-list-title,
+.kb-fullpage .kb-toggle-row.kb-toggle-bare:is(:hover, .gpfocus, .gpfocuswithin, :focus-visible) .kb-list-title {
+  color: #fff;
+}
 `;
