@@ -511,7 +511,7 @@ export const en = {
   lockNeedWallpaperSelected: "Select Wallpaper First",
   navShuangpin: "Shuangpin",
   pageShuangpinTitle: "Shuangpin Input",
-  railTagShuangpin: "Shuangpin",
+  railTagShuangpin: " Shuangpin",
   lockNeedShuangpinOn: "Turn On Shuangpin First",
   spMasterCardTitle: "Shuangpin Mode",
   spMasterToggleTitle: "Enable Shuangpin Input",
