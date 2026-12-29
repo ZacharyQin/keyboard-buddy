@@ -292,6 +292,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          KB_CDN_ARTIFACTS_DIR: ${{ runner.temp }}/kb-release-cdn-artifacts
         run: |
           version="${RELEASE_TAG#v}"
           case "$version" in
@@ -323,13 +324,51 @@ jobs:
             work="$(mktemp -d)"
             cp "dist/latest.json" "dist/latest.json.sig" "dist/keyboard-buddy-${version}.zip" "$work/"
             if [ "$branch" = "gh-pages" ]; then
+              : > "$work/.nojekyll"
               printf '<!doctype html><meta charset="utf-8"><title>Keyboard Buddy Update Mirror</title><p>Keyboard Buddy v%s update mirror.</p>\n' "$version" > "$work/index.html"
+              python3 - "$work/assets" "$remote_url" <<'PY'
+          import hashlib, json, os, shutil, subprocess, sys, tempfile
+          from pathlib import Path
+
+          assets_out = Path(sys.argv[1])
+          remote_url = sys.argv[2]
+          assets_out.mkdir(parents=True, exist_ok=True)
+          cdn_stage = os.environ.get("KB_CDN_ARTIFACTS_DIR", "").strip()
+          rt_art = json.loads(Path("config/runtime-manifest.json").read_text(encoding="utf-8"))["artifacts"]["linux-x86_64"]
+          b_manifest = json.loads(Path("config/bundles-manifest.json").read_text(encoding="utf-8"))["bundles"]
+
+          required = [(rt_art["filename"], int(rt_art["size"]), rt_art["sha256"].lower())]
+          for b in b_manifest.values():
+              if b.get("directRaw") or b.get("skipDefaultCdn"):
+                  continue
+              required.append((b["filename"], int(b["size"]), b["sha256"].lower()))
+
+          cloned_assets = None
+          try:
+              for fn, sz, sha in required:
+                  cand = (Path(cdn_stage) / fn) if cdn_stage else None
+                  if cand is None or not cand.is_file():
+                      if cloned_assets is None:
+                          cloned_assets = Path(tempfile.mkdtemp())
+                          subprocess.run(["git", "clone", "--depth", "1", "--branch", "assets", remote_url, str(cloned_assets)], check=True)
+                      cand = cloned_assets / fn
+                  if not cand.is_file():
+                      raise SystemExit(f"Missing gh-pages asset {fn}")
+                  actual_sz = cand.stat().st_size
+                  actual_sha = hashlib.sha256(cand.read_bytes()).hexdigest().lower()
+                  if actual_sz != sz or actual_sha != sha:
+                      raise SystemExit(f"Digest mismatch for gh-pages asset {fn}: size={actual_sz}/{sz} sha={actual_sha}/{sha}")
+                  shutil.copy2(cand, assets_out / fn)
+          finally:
+              if cloned_assets is not None:
+                  shutil.rmtree(cloned_assets, ignore_errors=True)
+          PY
             fi
             git -C "$work" init -q
             git -C "$work" config user.name "github-actions[bot]"
             git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git -C "$work" checkout --orphan "$branch"
-            git -C "$work" add .
+            git -C "$work" add -A
             git -C "$work" commit -q -m "release: publish v${version} mirror assets"
             git -C "$work" remote add origin "$remote_url"
             git -C "$work" push --force origin "$branch"
