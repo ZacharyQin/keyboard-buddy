@@ -15,7 +15,7 @@
   <img src="../qam-en.jpg" alt="Keyboard Buddy Quick Access Menu" width="412">
 </p>
 <p align="center">
-  <img src="../shuangpin-en.jpg" alt="26-Key Shuangpin &amp; Dual-Tier Candidate Stage" width="49%">
+  <img src="../appearance-en.jpg" alt="Floating &amp; 10-Column Compact Appearance Studio" width="49%">
   <img src="../voice-en.jpg" alt="5-Stage Offline Voice &amp; Acoustic Waveform Studio" width="49%">
 </p>
 

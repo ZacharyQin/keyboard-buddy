@@ -15,7 +15,7 @@
   <img src="./docs/qam-zh-CN.jpg" alt="Keyboard Buddy 快捷菜单" width="412">
 </p>
 <p align="center">
-  <img src="./docs/shuangpin-zh-CN.jpg" alt="26 键双拼助记与双层候选舞台" width="49%">
+  <img src="./docs/appearance-zh-CN.jpg" alt="悬浮与十列精简键盘外观工作台" width="49%">
   <img src="./docs/voice-zh-CN.jpg" alt="五阶段本地离线语音与声波舞台" width="49%">
 </p>
 
