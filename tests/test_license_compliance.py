@@ -174,9 +174,10 @@ AUDITED_ARCHIVE_LICENSE_DIGESTS: dict[str, dict[str, tuple[int, str, tuple[str, 
             ),
         ),
         "licenses/Wanxiang-LTS-NOTICE.md": (
-            1503,
-            "2076843a4381adc05857b6336cf5136bf2915eb588be551bc4707846c9d2a3d3",
+            1681,
+            "78856f892c5f56880a623d7ba6453c0549f8b314c1c0f946e9d4b88c9ba0400a",
             (
+                "does not bundle or redistribute",
                 "amzxyz/rime-wanxiang-data",
                 "amzxyz/RIME-LMDG",
                 "CC-BY-4.0",
@@ -1327,6 +1328,7 @@ class TestLicenseCompliance(unittest.TestCase):
                 self.assertIn("Disclaimer of Warranties and Limitation of Liability", cc_doc["content"])
                 notice_doc = await plugin.get_license_document("bundle:rime-wanxiang-gram:licenses/Wanxiang-LTS-NOTICE.md", 0, 8192)
                 self.assertIn("amzxyz/rime-wanxiang-data", notice_doc["content"])
+                self.assertIn("does not bundle or redistribute", notice_doc["content"])
 
                 # 3) After remove_bundle: installed reverts to False and runtimeFiles entries disappear
                 remove_bundle(paths, "rime-wanxiang-gram")
@@ -1336,6 +1338,34 @@ class TestLicenseCompliance(unittest.TestCase):
                 self.assertFalse(any(f["assetId"] == "rime-wanxiang-gram" for f in cat2["runtimeFiles"]))
 
         asyncio.run(_run())
+
+
+    def test_rime_ice_trimmed_zip_materializes_multi_source_credits(self) -> None:
+        import zipfile
+        from keyboard_buddy.licenses_catalog import build_licenses_catalog
+        from keyboard_buddy.paths import KBPaths
+        from keyboard_buddy.repos import download_repo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            paths = KBPaths.resolve(troot / "kb-data")
+            zpath = troot / "full.zip"
+            with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("LICENSE", "GNU GENERAL PUBLIC LICENSE Version 3\n" + ("G" * 1200))
+                zf.writestr("rime_ice.schema.yaml", "schema:\n  schema_id: rime_ice\n")
+                zf.writestr("rime_ice.dict.yaml", "---\nname: rime_ice\nversion: '1'\n...\n你好\tni hao\t100\n")
+            res1 = download_repo(REPO_ROOT, paths, "rime-ice", local_archive=zpath)
+            self.assertFalse(res1.get("unchanged", False))
+            credits_fp = paths.repos_dir / "rime-ice" / "others" / "docs" / "Credits.md"
+            self.assertTrue(credits_fp.is_file())
+            self.assertIn("rime-essay-simp", credits_fp.read_text(encoding="utf-8"))
+            res2 = download_repo(REPO_ROOT, paths, "rime-ice", local_archive=zpath)
+            self.assertTrue(res2.get("unchanged", False))
+            cat = build_licenses_catalog(REPO_ROOT, paths)
+            rime_repo = next(r for r in cat["repositories"] if r["id"] == "rime-ice")
+            doc_ids = {d["docId"] for d in rime_repo["documents"]}
+            self.assertIn("repo:rime-ice:LICENSE", doc_ids)
+            self.assertIn("repo:rime-ice:others/docs/Credits.md", doc_ids)
 
 
 if __name__ == "__main__":

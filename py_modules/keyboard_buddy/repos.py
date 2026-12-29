@@ -1724,6 +1724,31 @@ def download_repo(
                     continue
                 shutil.move(str(item), str(stage_dir / item.name))
             shutil.rmtree(extract_root, ignore_errors=True)
+            if repo_id == "rime-ice" and not any(
+                (stage_dir / rel).exists()
+                for rel in ("others/docs/Credits.md", "docs/Credits.md", "others/Credits.md", "Credits.md")
+            ):
+                credits_dst = stage_dir / "others" / "docs" / "Credits.md"
+                credits_dst.parent.mkdir(parents=True, exist_ok=True)
+                credits_dst.write_text(
+                    """# Rime Ice (雾凇拼音) Upstream Multi-Source Credits
+
+Upstream full credits document (omitted from trimmed release `full.zip` archives):
+https://github.com/iDvel/rime-ice/blob/main/others/docs/Credits.md
+
+## Upstream Component & Lexicon Attributions (`iDvel/rime-ice`)
+
+- **Rime Ice Schema & Curated Dictionaries**: `iDvel/rime-ice` (`GPL-3.0-only`, https://github.com/iDvel/rime-ice)
+- **Unihan Character Database**: Unicode, Inc. (`Unicode-3.0`, https://www.unicode.org/license.txt)
+- **Simplified Rime Essay (`rime-essay-simp`)**: Rime Project (`LGPL-3.0`, https://github.com/rime/rime-essay-simp)
+- **THUOCL (Tsinghua Open Chinese Lexicon)**: THUNLP (`MIT`, https://github.com/thunlp/THUOCL)
+- **Tencent AI Lab Chinese Word Vectors**: Tencent AI Lab / @Huandeep (`https://github.com/iDvel/rime-ice/issues/24`)
+- **melt_eng & `lua/melt.lua`**: @tumuyan / `rime-melt` (`Apache-2.0`, https://github.com/tumuyan/rime-melt)
+- **Component Radical Pinyin (`radical_pinyin`)**: @mirtlecn / `rime-radical-pinyin` (`GPL-3.0`, https://github.com/mirtlecn/rime-radical-pinyin)
+- **Numeric / RMB Capitalizer (`lua/number.lua`)**: @98wubi (`LGPL-3.0`, https://github.com/yanhuacuo/98wubi)
+""",
+                    encoding="utf-8",
+                )
 
         staged_sha = _compute_repo_dir_sha256(stage_dir)
         existing_disk_sha = (

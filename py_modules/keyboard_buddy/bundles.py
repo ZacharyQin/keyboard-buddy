@@ -694,9 +694,9 @@ _WANXIANG_LTS_NOTICE_MD = """# Wanxiang LTS Chinese 3-Gram Language Model (`wanx
   - https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram
   - https://cnb.cool/amzxyz/rime-wanxiang/-/releases/download/model/wanxiang-lts-zh-hans.gram
 
-## License & Redistribution Statement
+## License & Direct Upstream Delivery Statement
 
-This optional Keyboard Buddy bundle redistributes the upstream `wanxiang-lts-zh-hans.gram` binary **unmodified and verbatim** under the terms of the **Creative Commons Attribution 4.0 International Public License (`CC-BY-4.0`)**.
+Keyboard Buddy does not bundle or redistribute `wanxiang-lts-zh-hans.gram`; when opted in by the user, the client downloads the upstream release binary **unmodified and verbatim** directly from the author's official releases under the **Creative Commons Attribution 4.0 International Public License (`CC-BY-4.0`)** and materializes this local attribution notice alongside `licenses/CC-BY-4.0.txt`.
 
 - **SPDX License Identifier**: `CC-BY-4.0`
 - **Bundled Full License Text**: `licenses/CC-BY-4.0.txt`

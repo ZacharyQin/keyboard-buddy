@@ -290,7 +290,7 @@ def _classify_url_region_bucket(url: str, r2_base: str = "") -> str:
     if host == "update.192168233.xyz":
         return "r2"
     if (
-        host in ("hf-mirror.com", "cnb.cool", "gcore.jsdelivr.net")
+        host in ("hf-mirror.com", "cnb.cool", "mirror.nju.edu.cn", "gcore.jsdelivr.net")
         or host.endswith(".hf-mirror.com")
         or host.endswith(".cnb.cool")
     ):
