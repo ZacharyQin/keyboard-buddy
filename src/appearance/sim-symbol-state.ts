@@ -469,3 +469,60 @@ export function stepSimulatorCompactSymbolKey(
     cursorStepDelta: 0,
   };
 }
+export const SCHEME_A_COLLAPSED_PAGE_SIZE = 5;
+export const SCHEME_A_EXPANDED_PAGE_SIZE = 30;
+export const SCHEME_A_MAX_CANDIDATE_POOL = 60;
+
+export interface SchemeACandidateWindow {
+  readonly pageSize: number;
+  readonly clampedOffset: number;
+  readonly visibleCandidates: string[];
+  readonly canPagePrev: boolean;
+  readonly canPageNext: boolean;
+  readonly leadingCandidate: string;
+}
+
+export function computeSchemeACandidateWindow(
+  candidates: readonly string[],
+  offset: number,
+  expanded: boolean,
+): SchemeACandidateWindow {
+  const pageSize = expanded ? SCHEME_A_EXPANDED_PAGE_SIZE : SCHEME_A_COLLAPSED_PAGE_SIZE;
+  const rawOffset = Number.isFinite(offset) ? Math.max(0, Math.trunc(offset)) : 0;
+  const clampedOffset =
+    candidates.length > 0 ? Math.min(rawOffset, Math.max(0, candidates.length - 1)) : 0;
+  const visibleCandidates = candidates.slice(clampedOffset, clampedOffset + pageSize);
+  const canPagePrev = clampedOffset > 0;
+  const canPageNext = clampedOffset + pageSize < candidates.length;
+  const leadingCandidate = visibleCandidates[0] || candidates[0] || "";
+  return {
+    pageSize,
+    clampedOffset,
+    visibleCandidates,
+    canPagePrev,
+    canPageNext,
+    leadingCandidate,
+  };
+}
+
+export function stepSchemeACandidatePage(
+  candidates: readonly string[],
+  offset: number,
+  expanded: boolean,
+  dir: -1 | 1,
+): { readonly moved: boolean; readonly nextOffset: number } {
+  if (candidates.length === 0) {
+    return { moved: false, nextOffset: 0 };
+  }
+  const { pageSize, clampedOffset } = computeSchemeACandidateWindow(candidates, offset, expanded);
+  if (dir === 1) {
+    if (clampedOffset + pageSize >= candidates.length) {
+      return { moved: false, nextOffset: clampedOffset };
+    }
+    return { moved: true, nextOffset: clampedOffset + pageSize };
+  }
+  if (clampedOffset <= 0) {
+    return { moved: false, nextOffset: 0 };
+  }
+  return { moved: true, nextOffset: Math.max(0, clampedOffset - pageSize) };
+}

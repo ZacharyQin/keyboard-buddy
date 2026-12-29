@@ -39,8 +39,15 @@ import {
   type ShuangpinKeyCell,
   type ShuangpinSchemeSpec,
 } from "../shuangpin";
+import {
+  computeSchemeACandidateWindow,
+  SCHEME_A_MAX_CANDIDATE_POOL,
+  stepSchemeACandidatePage,
+} from "../appearance/sim-symbol-state";
+import { isSteamVkmShowing } from "../osk-core/safety-contract";
 import type { PluginState, ShuangpinSchemeId } from "../types";
 import { updateView } from "../viewState";
+import { PAD_BTN_BUMPER_LEFT, PAD_BTN_BUMPER_RIGHT } from "../voice/context-detector";
 
 type ShuangpinStageMode = "drill" | "free";
 
@@ -74,6 +81,26 @@ function computePrefixMatchLen(committed: string, targetChars: readonly string[]
     }
   }
   return matched;
+}
+
+function isAnyRealVkmShowing(doc?: Document | null): boolean {
+  try {
+    const win = (doc?.defaultView || (typeof window !== "undefined" ? window : undefined)) as any;
+    const sharedWin = typeof window !== "undefined" ? (window as any) : undefined;
+    for (const w of [sharedWin, sharedWin?.opener, win?.opener, win].filter(Boolean)) {
+      const windows = w?.SteamUIStore?.m_WindowStore?.SteamUIWindows;
+      if (Array.isArray(windows)) {
+        for (const uiWin of windows) {
+          if (isSteamVkmShowing(uiWin?.VirtualKeyboardManager)) {
+            return true;
+          }
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return false;
 }
 
 function SchemeOptionTile({
@@ -140,6 +167,7 @@ function InteractiveKeycap({
   extraClass = "",
   guideStep,
   pressedKey,
+  suppressedFocus = false,
   onPressKey,
   onBackspace,
   onSpace,
@@ -148,6 +176,7 @@ function InteractiveKeycap({
   extraClass?: string;
   guideStep?: "init" | "final" | null;
   pressedKey: string;
+  suppressedFocus?: boolean;
   onPressKey: (ch: string) => void;
   onBackspace: () => void;
   onSpace: () => void;
@@ -193,9 +222,14 @@ function InteractiveKeycap({
     </>
   );
 
-  if (sectionLocked) {
+  if (sectionLocked || suppressedFocus) {
     return (
-      <div className={cls} data-sp-key={lowerKey} aria-disabled="true">
+      <div
+        className={cls}
+        data-sp-key={lowerKey}
+        aria-disabled={sectionLocked ? "true" : undefined}
+        aria-hidden={suppressedFocus ? "true" : undefined}
+      >
         {inner}
       </div>
     );
@@ -241,15 +275,90 @@ function ShuangpinInteractiveStage({
   const [committedText, setCommittedText] = useState<string>("");
   const [preedit, setPreedit] = useState<string>("");
   const [candidates, setCandidates] = useState<string[]>([]);
+  const [candOffset, setCandOffset] = useState<number>(0);
+  const [candExpanded, setCandExpanded] = useState<boolean>(false);
   const [fromSwipe, setFromSwipe] = useState<boolean>(false);
   const [pressedKey, setPressedKey] = useState<string>("");
   const [trailPoints, setTrailPoints] = useState<string>("");
 
   const reqSeqRef = useRef<number>(0);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stageRootRef = useRef<HTMLDivElement | null>(null);
   const rowsHostRef = useRef<HTMLDivElement | null>(null);
+  const expandedSheetRef = useRef<HTMLDivElement | null>(null);
+  const sheetDragRef = useRef<{
+    pointerId: number;
+    startY: number;
+    startScrollTop: number;
+    moved: boolean;
+  } | null>(null);
   const gestureRef = useRef<SwipeGestureRef | null>(null);
   const suppressNextClickRef = useRef<boolean>(false);
+  const candStateRef = useRef<{
+    candidates: string[];
+    candOffset: number;
+    candExpanded: boolean;
+  }>({
+    candidates: [],
+    candOffset: 0,
+    candExpanded: false,
+  });
+  candStateRef.current = { candidates, candOffset, candExpanded };
+  const liveStageRef = useRef({ sectionLocked, interactiveReady });
+  liveStageRef.current = { sectionLocked, interactiveReady };
+
+  const {
+    pageSize,
+    clampedOffset,
+    visibleCandidates,
+    canPagePrev,
+    canPageNext,
+    leadingCandidate,
+  } = computeSchemeACandidateWindow(candidates, candOffset, candExpanded);
+
+  const resetExpandedScroll = () => {
+    if (expandedSheetRef.current) {
+      expandedSheetRef.current.scrollTop = 0;
+    }
+  };
+
+  const resetCandidatePaging = (nextCands?: string[]) => {
+    const list = nextCands ?? candStateRef.current.candidates;
+    candStateRef.current = {
+      candidates: list,
+      candOffset: 0,
+      candExpanded: false,
+    };
+    setCandOffset(0);
+    setCandExpanded(false);
+    resetExpandedScroll();
+  };
+
+  const pageCandidates = (dir: -1 | 1): boolean => {
+    const cur = candStateRef.current;
+    if (cur.candidates.length === 0) return false;
+    const step = stepSchemeACandidatePage(cur.candidates, cur.candOffset, cur.candExpanded, dir);
+    if (!step.moved) return false;
+    candStateRef.current = { ...cur, candOffset: step.nextOffset };
+    setCandOffset(step.nextOffset);
+    resetExpandedScroll();
+    return true;
+  };
+
+  const toggleCandExpanded = () => {
+    const cur = candStateRef.current;
+    const anchored =
+      cur.candidates.length > 0 ? Math.min(cur.candOffset, Math.max(0, cur.candidates.length - 1)) : 0;
+    const nextExpanded = !cur.candExpanded;
+    candStateRef.current = {
+      ...cur,
+      candOffset: anchored,
+      candExpanded: nextExpanded,
+    };
+    setCandOffset(anchored);
+    setCandExpanded(nextExpanded);
+    resetExpandedScroll();
+  };
 
   const activeDrill = SHUANGPIN_DRILLS[drillIdx % SHUANGPIN_DRILLS.length];
 
@@ -263,6 +372,7 @@ function ShuangpinInteractiveStage({
     setRawCode("");
     setPreedit("");
     setCandidates([]);
+    resetCandidatePaging([]);
     setFromSwipe(false);
     if (stageMode === "drill") {
       setCommittedText("");
@@ -271,11 +381,13 @@ function ShuangpinInteractiveStage({
 
   useEffect(() => {
     if (fromSwipe) return;
+    resetCandidatePaging();
     const clean = rawCode.trim();
     if (!clean || !interactiveReady || sectionLocked) {
       if (!clean) {
         setPreedit("");
         setCandidates([]);
+        resetCandidatePaging([]);
       }
       return;
     }
@@ -283,15 +395,79 @@ function ShuangpinInteractiveStage({
     void previewCandidates(clean, false, spec.rimeSchemaId)
       .then((res) => {
         if (reqSeqRef.current !== seq) return;
+        const nextCands = Array.isArray(res.candidates)
+          ? res.candidates.slice(0, SCHEME_A_MAX_CANDIDATE_POOL)
+          : [];
         setPreedit(res.preedit || clean);
-        setCandidates(Array.isArray(res.candidates) ? res.candidates.slice(0, 6) : []);
+        resetCandidatePaging(nextCands);
+        setCandidates(nextCands);
       })
       .catch(() => {
         if (reqSeqRef.current !== seq) return;
         setPreedit(clean);
+        resetCandidatePaging([]);
         setCandidates([]);
       });
   }, [rawCode, fromSwipe, interactiveReady, sectionLocked, spec.rimeSchemaId]);
+
+  useEffect(() => {
+    const stageEl = stageRootRef.current;
+    if (!stageEl) return;
+    const doc = stageEl.ownerDocument || (typeof document !== "undefined" ? document : null);
+    const seenEvents = new WeakSet<Event>();
+
+    const onVgpButton = (ev: Event) => {
+      if (seenEvents.has(ev)) return;
+      const detail = (ev as CustomEvent).detail as Record<string, unknown> | undefined;
+      const rawSrc = typeof detail?.source === "number" ? detail.source : undefined;
+      if (rawSrc === 5 || rawSrc === 6) return;
+      const btn = Number(detail?.button ?? (ev as any).button);
+      if (btn !== PAD_BTN_BUMPER_LEFT && btn !== PAD_BTN_BUMPER_RIGHT) return;
+
+      const live = liveStageRef.current;
+      if (live.sectionLocked || !live.interactiveReady || candStateRef.current.candidates.length === 0) {
+        return;
+      }
+      if (isAnyRealVkmShowing(doc)) return;
+
+      const targetInStage = Boolean(
+        ev.target && typeof stageEl.contains === "function" && stageEl.contains(ev.target as Node),
+      );
+      const focusInStage = Boolean(
+        doc?.activeElement && typeof stageEl.contains === "function" && stageEl.contains(doc.activeElement),
+      );
+      const r = typeof stageEl.getBoundingClientRect === "function" ? stageEl.getBoundingClientRect() : null;
+      const vh = (doc?.defaultView as any)?.innerHeight || 534;
+      const stageVisible =
+        doc?.visibilityState !== "hidden" &&
+        (!r ||
+          (r.width === 0 && r.height === 0) ||
+          (r.width > 40 && r.height > 40 && r.bottom > 24 && r.top < vh - 16));
+      if (!targetInStage && !focusInStage && !stageVisible) return;
+
+      seenEvents.add(ev);
+      ev.preventDefault();
+      ev.stopPropagation();
+      (ev as any).stopImmediatePropagation?.();
+      if (ev.type === "vgp_onbuttondown") {
+        const isRepeat = Boolean(detail?.is_repeat ?? detail?.bRepeat ?? (ev as any).repeat);
+        if (!isRepeat) {
+          pageCandidates(btn === PAD_BTN_BUMPER_LEFT ? -1 : 1);
+        }
+      }
+    };
+
+    stageEl.addEventListener("vgp_onbuttondown", onVgpButton, true);
+    stageEl.addEventListener("vgp_onbuttonup", onVgpButton, true);
+    doc?.addEventListener("vgp_onbuttondown", onVgpButton, true);
+    doc?.addEventListener("vgp_onbuttonup", onVgpButton, true);
+    return () => {
+      stageEl.removeEventListener("vgp_onbuttondown", onVgpButton, true);
+      stageEl.removeEventListener("vgp_onbuttonup", onVgpButton, true);
+      doc?.removeEventListener("vgp_onbuttondown", onVgpButton, true);
+      doc?.removeEventListener("vgp_onbuttonup", onVgpButton, true);
+    };
+  }, []);
 
   const matchedLen = useMemo(() => {
     if (stageMode !== "drill") return 0;
@@ -337,6 +513,7 @@ function ShuangpinInteractiveStage({
     setCommittedText("");
     setPreedit("");
     setCandidates([]);
+    resetCandidatePaging([]);
     setFromSwipe(false);
   };
 
@@ -350,6 +527,7 @@ function ShuangpinInteractiveStage({
     if (drillComplete) {
       setCommittedText("");
     }
+    resetCandidatePaging();
     setFromSwipe(false);
     setRawCode((prev) => (prev.length < 32 ? prev + ch : prev));
   };
@@ -363,6 +541,7 @@ function ShuangpinInteractiveStage({
       setRawCode("");
       setPreedit("");
       setCandidates([]);
+      resetCandidatePaging([]);
       setFromSwipe(false);
       return;
     }
@@ -372,12 +551,14 @@ function ShuangpinInteractiveStage({
     const units = cjkN + asciiRuns;
     const consumeChars = units > 0 ? units * 2 : 2;
     if (consumeChars > 0 && consumeChars < cleanLetters.length) {
+      resetCandidatePaging();
       setRawCode(cleanLetters.slice(consumeChars));
     } else {
       reqSeqRef.current += 1;
       setRawCode("");
       setPreedit("");
       setCandidates([]);
+      resetCandidatePaging([]);
     }
   };
 
@@ -388,12 +569,13 @@ function ShuangpinInteractiveStage({
       return;
     }
     if (candidates.length > 0) {
-      commitCandidate(candidates[0]);
+      commitCandidate(visibleCandidates[0] || leadingCandidate || candidates[0]);
     } else if (rawCode) {
       setCommittedText((prev) => prev + rawCode);
       setRawCode("");
       setPreedit("");
       setCandidates([]);
+      resetCandidatePaging([]);
       setFromSwipe(false);
     } else if (stageMode === "free" && committedText) {
       setCommittedText((prev) => prev + " ");
@@ -408,8 +590,10 @@ function ShuangpinInteractiveStage({
         setRawCode("");
         setPreedit("");
         setCandidates([]);
+        resetCandidatePaging([]);
         setFromSwipe(false);
       } else {
+        resetCandidatePaging();
         setRawCode((prev) => prev.slice(0, -1));
       }
       return;
@@ -428,11 +612,12 @@ function ShuangpinInteractiveStage({
     setCommittedText("");
     setPreedit("");
     setCandidates([]);
+    resetCandidatePaging([]);
     setFromSwipe(false);
   };
 
   const handleRowsPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (sectionLocked || !interactiveReady) return;
+    if (sectionLocked || !interactiveReady || candExpanded) return;
     const host = rowsHostRef.current;
     const keyEl = (e.target as HTMLElement | null)?.closest?.("[data-sp-key]") as HTMLElement | null;
     if (!host || !keyEl) return;
@@ -514,11 +699,13 @@ function ShuangpinInteractiveStage({
       .then((res) => {
         if (reqSeqRef.current !== seq) return;
         if (res.ok && Array.isArray(res.candidates) && res.candidates.length > 0) {
+          const nextCands = res.candidates.slice(0, SCHEME_A_MAX_CANDIDATE_POOL);
           if (drillComplete) setCommittedText("");
           setFromSwipe(true);
           setRawCode(res.pinyin || "");
           setPreedit(res.pinyin || "");
-          setCandidates(res.candidates.slice(0, 6));
+          resetCandidatePaging(nextCands);
+          setCandidates(nextCands);
         }
       })
       .catch(() => undefined);
@@ -526,9 +713,84 @@ function ShuangpinInteractiveStage({
 
   const semiCell: ShuangpinKeyCell = { key: ";", finals: ["ing"] };
 
+  const renderPagerButtons = (keyPrefix: string) => (
+    <>
+      {canPagePrev && (
+        <Focusable
+          key={`${keyPrefix}-prev`}
+          noFocusRing
+          data-sp-cand-pager="prev"
+          className="kb-sp-cand-pager"
+          onActivate={() => {
+            pageCandidates(-1);
+          }}
+          onOKButton={() => {
+            pageCandidates(-1);
+          }}
+          onOKActionDescription={t("licensesPrevPage")}
+          onSecondaryButton={(evt: Event) => {
+            evt?.stopPropagation?.();
+            handleBackspace();
+          }}
+          onSecondaryActionDescription={t("spStageBackspace")}
+          onOptionsButton={(evt: Event) => {
+            evt?.stopPropagation?.();
+            handleSpace();
+          }}
+          onOptionsActionDescription={t("spStageSpaceCommit")}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            if (sheetDragRef.current?.moved) return;
+            pageCandidates(-1);
+          }}
+          role="button"
+          aria-label={t("licensesPrevPage")}
+        >
+          <span>‹</span>
+        </Focusable>
+      )}
+      {canPageNext && (
+        <Focusable
+          key={`${keyPrefix}-next`}
+          noFocusRing
+          data-sp-cand-pager="next"
+          className="kb-sp-cand-pager"
+          onActivate={() => {
+            pageCandidates(1);
+          }}
+          onOKButton={() => {
+            pageCandidates(1);
+          }}
+          onOKActionDescription={t("licensesNextPage")}
+          onSecondaryButton={(evt: Event) => {
+            evt?.stopPropagation?.();
+            handleBackspace();
+          }}
+          onSecondaryActionDescription={t("spStageBackspace")}
+          onOptionsButton={(evt: Event) => {
+            evt?.stopPropagation?.();
+            handleSpace();
+          }}
+          onOptionsActionDescription={t("spStageSpaceCommit")}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            if (sheetDragRef.current?.moved) return;
+            pageCandidates(1);
+          }}
+          role="button"
+          aria-label={t("licensesNextPage")}
+        >
+          <span>›</span>
+        </Focusable>
+      )}
+    </>
+  );
+
   return (
     <div
+      ref={stageRootRef}
       className="kb-sp-keymap-stage"
+      data-sp-page-size={pageSize}
       aria-label={t(spec.nameKey)}
       onKeyDown={(e) => {
         if (sectionLocked || !interactiveReady) return;
@@ -542,13 +804,21 @@ function ShuangpinInteractiveStage({
           e.preventDefault();
           e.stopPropagation();
           handlePressKey(";");
-        } else if (k >= "1" && k <= "6") {
+        } else if (k >= "1" && k <= "5") {
           const idx = Number(k) - 1;
-          if (candidates[idx]) {
+          if (visibleCandidates[idx]) {
             e.preventDefault();
             e.stopPropagation();
-            commitCandidate(candidates[idx]);
+            commitCandidate(visibleCandidates[idx]);
           }
+        } else if ((k === "PageDown" || k === "=") && candidates.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          pageCandidates(1);
+        } else if ((k === "PageUp" || k === "-") && candidates.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          pageCandidates(-1);
         } else if (k === " ") {
           e.preventDefault();
           e.stopPropagation();
@@ -617,7 +887,7 @@ function ShuangpinInteractiveStage({
         )}
       </div>
 
-      {/* Band 2: Single-Row Input Bar, Inline Candidates & Key Actions */}
+      {/* Band 2: Single-Row Input Bar, Inline 5-Word Paged Candidates + Expand Chevron & Key Actions */}
       <div className="kb-sp-live-console">
         <div className="kb-sp-console-main">
           <div className="kb-sp-live-buffer">
@@ -639,25 +909,74 @@ function ShuangpinInteractiveStage({
               flow-children="row"
               navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
             >
-              {candidates.map((cand, idx) => {
-                const isSpot = idx === 0 && guideSpotlight.readyToCommit;
-                return (
-                  <Focusable
-                    key={`${cand}-${idx}`}
-                    noFocusRing
-                    className={`kb-sp-cand-chip${idx === 0 ? " is-top" : ""}${isSpot ? " is-guide-next" : ""}`}
-                    onActivate={() => commitCandidate(cand)}
-                    onOKButton={() => commitCandidate(cand)}
-                    onOKActionDescription={cand}
-                    onClick={() => commitCandidate(cand)}
-                    role="button"
-                    aria-label={`${idx + 1}. ${cand}`}
+              {!candExpanded &&
+                visibleCandidates.map((cand, idx) => {
+                  const globalIdx = clampedOffset + idx;
+                  const isSpot = idx === 0 && guideSpotlight.readyToCommit;
+                  return (
+                    <Focusable
+                      key={`${globalIdx}-${cand}`}
+                      noFocusRing
+                      data-sp-cand-idx={globalIdx}
+                      className={`kb-sp-cand-chip${idx === 0 ? " is-top" : ""}${isSpot ? " is-guide-next" : ""}`}
+                      onActivate={() => commitCandidate(cand)}
+                      onOKButton={() => commitCandidate(cand)}
+                      onOKActionDescription={cand}
+                      onSecondaryButton={(evt: Event) => {
+                        evt?.stopPropagation?.();
+                        handleBackspace();
+                      }}
+                      onSecondaryActionDescription={t("spStageBackspace")}
+                      onOptionsButton={(evt: Event) => {
+                        evt?.stopPropagation?.();
+                        handleSpace();
+                      }}
+                      onOptionsActionDescription={t("spStageSpaceCommit")}
+                      onClick={() => commitCandidate(cand)}
+                      role="button"
+                      aria-label={`${idx + 1}. ${cand}`}
+                    >
+                      <span className="kb-sp-cand-idx">{idx + 1}</span>
+                      <span className="kb-sp-cand-txt">{cand}</span>
+                    </Focusable>
+                  );
+                })}
+              {!candExpanded && renderPagerButtons("sp-ribbon-pager")}
+              {(candidates.length > 5 || candExpanded) && (
+                <Focusable
+                  key="sp-cand-expand"
+                  noFocusRing
+                  data-sp-cand-expand="1"
+                  className={`kb-sp-cand-expand-btn${candExpanded ? " is-expanded" : ""}`}
+                  aria-expanded={candExpanded}
+                  aria-label={t(candExpanded ? "imeCollapseCandidates" : "imeExpandCandidates")}
+                  onOKActionDescription={t(candExpanded ? "imeCollapseCandidates" : "imeExpandCandidates")}
+                  onActivate={toggleCandExpanded}
+                  onOKButton={toggleCandExpanded}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    toggleCandExpanded();
+                  }}
+                  role="button"
+                >
+                  <svg
+                    className="kb-sp-cand-expand-icon"
+                    width={12}
+                    height={12}
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    aria-hidden="true"
                   >
-                    <span className="kb-sp-cand-idx">{idx + 1}</span>
-                    <span className="kb-sp-cand-txt">{cand}</span>
-                  </Focusable>
-                );
-              })}
+                    <path
+                      d="M4.2 6.2L8 10L11.8 6.2"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </Focusable>
+              )}
             </Focusable>
           )}
         </div>
@@ -694,7 +1013,7 @@ function ShuangpinInteractiveStage({
         </Focusable>
       </div>
 
-      {/* Band 3: Interactive 26-Key (+ `;` on MS/Sogou) Keyboard */}
+      {/* Band 3: Interactive 26-Key (+ `;` on MS/Sogou) Keyboard + Expandable 30-Word Multi-Row Overlay Sheet */}
       <div
         ref={rowsHostRef}
         className="kb-sp-keymap-rows"
@@ -719,6 +1038,7 @@ function ShuangpinInteractiveStage({
                   cell={cell}
                   guideStep={guideSpotlight.keys[cell.key] || null}
                   pressedKey={pressedKey}
+                  suppressedFocus={candExpanded}
                   onPressKey={handlePressKey}
                   onBackspace={handleBackspace}
                   onSpace={handleSpace}
@@ -731,6 +1051,7 @@ function ShuangpinInteractiveStage({
                   extraClass="kb-sp-semi-key"
                   guideStep={guideSpotlight.keys[";"] || null}
                   pressedKey={pressedKey}
+                  suppressedFocus={candExpanded}
                   onPressKey={handlePressKey}
                   onBackspace={handleBackspace}
                   onSpace={handleSpace}
@@ -739,7 +1060,7 @@ function ShuangpinInteractiveStage({
             </>
           );
 
-          if (sectionLocked) {
+          if (sectionLocked || candExpanded) {
             return (
               <div
                 className={`kb-sp-keymap-row row-${rIdx + 1}${showSemi ? " has-semi" : ""}`}
@@ -760,6 +1081,111 @@ function ShuangpinInteractiveStage({
             </Focusable>
           );
         })}
+
+        {candExpanded && candidates.length > 0 && (
+          <div
+            ref={expandedSheetRef}
+            className="kb-sp-cand-expanded-sheet"
+            onPointerDown={(ev) => {
+              ev.stopPropagation();
+              if (!expandedSheetRef.current) return;
+              sheetDragRef.current = {
+                pointerId: ev.pointerId,
+                startY: ev.clientY,
+                startScrollTop: expandedSheetRef.current.scrollTop,
+                moved: false,
+              };
+            }}
+            onPointerMove={(ev) => {
+              ev.stopPropagation();
+              const drag = sheetDragRef.current;
+              if (!drag || drag.pointerId !== ev.pointerId || !expandedSheetRef.current) return;
+              const dy = ev.clientY - drag.startY;
+              if (!drag.moved && Math.abs(dy) >= 5) {
+                drag.moved = true;
+                try {
+                  expandedSheetRef.current.setPointerCapture?.(ev.pointerId);
+                } catch {
+                  /* ignore synthetic pointerId */
+                }
+              }
+              if (drag.moved) {
+                expandedSheetRef.current.scrollTop = drag.startScrollTop - dy;
+              }
+            }}
+            onPointerUp={(ev) => {
+              ev.stopPropagation();
+              const drag = sheetDragRef.current;
+              if (drag && drag.pointerId === ev.pointerId) {
+                if (drag.moved) {
+                  ev.preventDefault();
+                }
+                setTimeout(() => {
+                  if (sheetDragRef.current?.pointerId === ev.pointerId) {
+                    sheetDragRef.current = null;
+                  }
+                }, 0);
+              }
+            }}
+            onPointerCancel={(ev) => {
+              ev.stopPropagation();
+              sheetDragRef.current = null;
+            }}
+            onClickCapture={(ev) => {
+              if (sheetDragRef.current?.moved) {
+                ev.preventDefault();
+                ev.stopPropagation();
+              }
+            }}
+          >
+            <Focusable
+              className="kb-sp-cand-expanded-grid"
+              flow-children="row"
+              navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
+              onCancelButton={() => {
+                setCandExpanded(false);
+              }}
+              onCancelActionDescription={t("imeCollapseCandidates")}
+            >
+              {visibleCandidates.map((cand, idx) => {
+                const globalIdx = clampedOffset + idx;
+                const isSpot = idx === 0 && guideSpotlight.readyToCommit;
+                return (
+                  <Focusable
+                    key={`${globalIdx}-${cand}`}
+                    noFocusRing
+                    data-sp-cand-idx={globalIdx}
+                    className={`kb-sp-cand-chip${idx === 0 ? " is-top" : ""}${isSpot ? " is-guide-next" : ""}`}
+                    onActivate={() => commitCandidate(cand)}
+                    onOKButton={() => commitCandidate(cand)}
+                    onOKActionDescription={cand}
+                    onSecondaryButton={(evt: Event) => {
+                      evt?.stopPropagation?.();
+                      handleBackspace();
+                    }}
+                    onSecondaryActionDescription={t("spStageBackspace")}
+                    onOptionsButton={(evt: Event) => {
+                      evt?.stopPropagation?.();
+                      handleSpace();
+                    }}
+                    onOptionsActionDescription={t("spStageSpaceCommit")}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      if (sheetDragRef.current?.moved) return;
+                      commitCandidate(cand);
+                    }}
+                    role="button"
+                    aria-label={idx < 5 ? `${idx + 1}. ${cand}` : cand}
+                  >
+                    {idx < 5 && <span className="kb-sp-cand-idx">{idx + 1}</span>}
+                    <span className="kb-sp-cand-txt">{cand}</span>
+                  </Focusable>
+                );
+              })}
+              {renderPagerButtons("sp-sheet-pager")}
+            </Focusable>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -1334,6 +1334,81 @@ export const kbLayoutUtilityStyles = `
   font-weight: 700;
   color: #eef5fc;
 }
+.kb-sp-cand-pager,
+.kb-sp-cand-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #dbe8f6;
+  font-size: 12px;
+  font-weight: 750;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.kb-sp-cand-pager.gpfocus,
+.kb-sp-cand-pager:hover,
+.kb-sp-cand-pager:focus-visible,
+.kb-sp-cand-expand-btn.gpfocus,
+.kb-sp-cand-expand-btn:hover,
+.kb-sp-cand-expand-btn:focus-visible {
+  border-color: #62d9f5;
+  background: rgba(98, 217, 245, 0.22);
+  color: #ffffff;
+  outline: none;
+}
+.kb-sp-cand-expand-btn.is-expanded {
+  border-color: rgba(98, 217, 245, 0.56);
+  background: rgba(98, 217, 245, 0.16);
+  color: #62d9f5;
+}
+.kb-sp-cand-expand-icon {
+  pointer-events: none;
+  transition: transform 0.14s ease;
+}
+.kb-sp-cand-expand-btn.is-expanded .kb-sp-cand-expand-icon {
+  transform: rotate(180deg);
+}
+.kb-sp-cand-expanded-sheet {
+  position: absolute;
+  inset: 0;
+  max-height: 100%;
+  padding: 7px 8px;
+  box-sizing: border-box;
+  border-radius: 8px;
+  background: rgba(8, 13, 22, 0.94);
+  border: 1px solid rgba(98, 217, 245, 0.34);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  touch-action: pan-y;
+  z-index: 8;
+}
+.kb-sp-cand-expanded-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: flex-start;
+  gap: 6px;
+}
+.kb-fullpage .kb-sim-ime-cell:is(:hover, .gpfocus, :focus-visible) > .kb-sim-ime-pill,
+.kb-fullpage .kb-sim-ime-expand-btn:is(.gpfocus, :focus-visible) {
+  border-color: var(--sim-accent, #62d9f5) !important;
+  box-shadow: 0 0 0 1.5px rgba(98, 217, 245, 0.42) !important;
+  outline: none;
+}
 .kb-sp-stage-actions {
   display: inline-flex;
   align-items: center;

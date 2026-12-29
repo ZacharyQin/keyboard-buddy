@@ -5,9 +5,12 @@ import { kbApp } from "../effect/live.ts";
 import { bindAppearanceRuntimeApp, unbindAppearanceRuntimeApp } from "./softTriggerBridge.ts";
 import {
   applySimCaretEdit,
+  computeSchemeACandidateWindow,
   readSimulatorClipboardText,
   resolveSimulatorPointerReleaseKey,
+  SCHEME_A_MAX_CANDIDATE_POOL,
   shouldAllowSimSpaceCursorScrub,
+  stepSchemeACandidatePage,
   stepSimulatorCompactSymbolKey,
 } from "./sim-symbol-state.ts";
 import { useSimulatorController } from "../effect/react.ts";
@@ -205,7 +208,26 @@ export function SimulatedOskPreview({
   const [stagedWord, setStagedWord] = useState("");
   const [simPreedit, setSimPreedit] = useState("");
   const [simCands, setSimCands] = useState<string[]>([]);
+  const [simCandOffset, setSimCandOffset] = useState(0);
   const [imeExpanded, setImeExpanded] = useState(false);
+  const simCandStateRef = useRef<{
+    simCands: string[];
+    simCandOffset: number;
+    imeExpanded: boolean;
+  }>({
+    simCands: [],
+    simCandOffset: 0,
+    imeExpanded: false,
+  });
+  simCandStateRef.current = { simCands, simCandOffset, imeExpanded };
+
+  const simPageSize = imeExpanded ? 30 : 5;
+  const clampedSimOffset =
+    simCands.length > 0 ? Math.min(simCandOffset, Math.max(0, simCands.length - 1)) : 0;
+  const visibleSimCands = simCands.slice(clampedSimOffset, clampedSimOffset + simPageSize);
+  const canSimPagePrev = clampedSimOffset > 0;
+  const canSimPageNext = clampedSimOffset + simPageSize < simCands.length;
+  const leadingSimCand = visibleSimCands[0] || simCands[0] || "";
   const isLiveVoiceReady = Boolean(voiceStudio?.enabled && voiceStudio?.ready);
   const [typedText, setTypedText] = useState(() =>
     voiceStudio && !isLiveVoiceReady ? t("voiceStageSampleText") : "",
@@ -228,7 +250,14 @@ export function SimulatedOskPreview({
   const simSpaceScrubberRef = useRef(new SpacebarCursorScrubber());
   const simSpaceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const simImeRowRef = useRef<HTMLDivElement | null>(null);
-  const imeScrollDragRef = useRef<{ pointerId: number; startX: number; startScroll: number; moved: boolean } | null>(null);
+  const imeScrollDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startScrollX: number;
+    startScrollY: number;
+    moved: boolean;
+  } | null>(null);
 
   const simAsync = useSimulatorController(kbApp);
   const simBridgeOwnerRef = useRef<object>({});
@@ -628,19 +657,68 @@ export function SimulatedOskPreview({
     simAsync.loadWallpaper(cfg.wallpaperId, cfg.enabled, setWpDataUrl);
   }, [simAsync, cfg.enabled, cfg.wallpaperId]);
 
+  const resetSimImeScroll = () => {
+    if (simImeRowRef.current) {
+      simImeRowRef.current.scrollLeft = 0;
+      simImeRowRef.current.scrollTop = 0;
+    }
+  };
+
+  const pageSimCandidates = (dir: -1 | 1): boolean => {
+    const cur = simCandStateRef.current;
+    if (cur.simCands.length === 0) return false;
+    const step = stepSchemeACandidatePage(cur.simCands, cur.simCandOffset, cur.imeExpanded, dir);
+    if (!step.moved) return false;
+    simCandStateRef.current = { ...cur, simCandOffset: step.nextOffset };
+    setSimCandOffset(step.nextOffset);
+    resetSimImeScroll();
+    return true;
+  };
+
+  const toggleImeExpanded = () => {
+    const cur = simCandStateRef.current;
+    const anchoredOffset =
+      cur.simCands.length > 0 ? Math.min(cur.simCandOffset, Math.max(0, cur.simCands.length - 1)) : 0;
+    const nextExpanded = !cur.imeExpanded;
+    simCandStateRef.current = {
+      ...cur,
+      simCandOffset: anchoredOffset,
+      imeExpanded: nextExpanded,
+    };
+    setSimCandOffset(anchoredOffset);
+    setImeExpanded(nextExpanded);
+    resetSimImeScroll();
+  };
+
+  const resolvePendingPrimaryCommit = (): string => {
+    if (simCands.length > 0 && (stagedWord || (simLang === "zh" && tapPinyin))) {
+      return leadingSimCand;
+    }
+    if (stagedWord) return stagedWord;
+    if (simLang === "zh" && tapPinyin) return tapPinyin;
+    return "";
+  };
+
   const clearActiveIme = () => {
+    simCandStateRef.current = { simCands: [], simCandOffset: 0, imeExpanded: false };
     setTapPinyin("");
     setStagedWord("");
     setSimPreedit("");
     setSimCands([]);
+    setSimCandOffset(0);
     setImeExpanded(false);
+    resetSimImeScroll();
   };
 
   const queryTapPinyin = (nextPy: string) => {
     setStagedWord("");
     setTapPinyin(nextPy);
+    setSimCandOffset(0);
+    setImeExpanded(false);
+    simCandStateRef.current = { ...simCandStateRef.current, simCandOffset: 0, imeExpanded: false };
     if (!nextPy) {
       simAsync.cancelTapPinyin();
+      simCandStateRef.current = { simCands: [], simCandOffset: 0, imeExpanded: false };
       setSimPreedit("");
       setSimCands([]);
       return;
@@ -648,17 +726,24 @@ export function SimulatedOskPreview({
     setSimPreedit(nextPy);
     simAsync.queryTapPinyin(nextPy, (res) => {
       if (res?.candidates?.length) {
+        const nextCands = res.candidates.slice(0, SCHEME_A_MAX_CANDIDATE_POOL);
+        simCandStateRef.current = { simCands: nextCands, simCandOffset: 0, imeExpanded: false };
         setSimPreedit(res.preedit || nextPy);
-        setSimCands(res.candidates.slice(0, 15));
+        setSimCands(nextCands);
+        setSimCandOffset(0);
+        setImeExpanded(false);
       } else {
+        simCandStateRef.current = { simCands: [], simCandOffset: 0, imeExpanded: false };
         setSimCands([]);
+        setSimCandOffset(0);
+        setImeExpanded(false);
       }
     });
   };
 
   const toggleLanguage = () => {
     simAsync.cancelTapPinyin();
-    const pending = stagedWord || (simLang === "zh" && tapPinyin ? simCands[0] || tapPinyin : "");
+    const pending = resolvePendingPrimaryCommit();
     if (pending) {
       setTypedText((prev) => appendCommittedWord(prev, pending));
     }
@@ -751,10 +836,8 @@ export function SimulatedOskPreview({
   // Conditional .Row_IME mounting: 5-row keyboard at rest, grows UPWARD only when preedit/candidates exist (0px key shift!)
   const hasActiveIme = Boolean(simPreedit || simCands.length > 0);
   useEffect(() => {
-    if (simImeRowRef.current) {
-      simImeRowRef.current.scrollLeft = 0;
-    }
-  }, [simPreedit, simCands]);
+    resetSimImeScroll();
+  }, [simPreedit, simCands, clampedSimOffset]);
 
 
   const stageTopHud = SIM_STAGE_TOP_HUD_PX;
@@ -808,7 +891,7 @@ export function SimulatedOskPreview({
   const simActualPanelH = simKeysBodyH + (hasActiveIme ? simImeTotalH : 0);
   useEffect(() => {
     (oskRef.current as any)?.__kbSimTrackpad?.reprojectActivePads?.();
-  }, [hasActiveIme, simPreeditLipH, imeExpanded]);
+  }, [hasActiveIme, simPreeditLipH, imeExpanded, clampedSimOffset]);
 
   const activeAnchor: OskAnchorPreset = effCfg.anchor;
   const activeCustomX = effCfg.customX;
@@ -1172,15 +1255,34 @@ export function SimulatedOskPreview({
     const panelEl = oskRef.current;
     if (!panelEl) return null;
     const doc = panelEl.ownerDocument || document;
+    const allSel = "[data-sim-ime-expand], [data-sim-ime-pager], [data-sim-cand-idx], [data-sim-key]";
+    const imeOnlySel = "[data-sim-ime-expand], [data-sim-ime-pager], [data-sim-cand-idx]";
+    const expandedNow = simCandStateRef.current.imeExpanded;
     if (typeof doc.elementsFromPoint === "function") {
       for (const el of doc.elementsFromPoint(clientX, clientY)) {
-        const targetNode = (el as HTMLElement)?.closest?.("[data-sim-ime-expand], [data-sim-cand-idx], [data-sim-key]") as HTMLElement | null;
+        const targetNode = (el as HTMLElement)?.closest?.(
+          expandedNow ? imeOnlySel : allSel,
+        ) as HTMLElement | null;
         if (targetNode && panelEl.contains(targetNode)) {
           return targetNode;
         }
+        if (expandedNow && (el as HTMLElement)?.closest?.(".kb-sim-ime-row.is-expanded")) {
+          return null;
+        }
       }
     }
-    for (const node of Array.from(panelEl.querySelectorAll<HTMLElement>("[data-sim-ime-expand], [data-sim-cand-idx], [data-sim-key]"))) {
+    const expRow = expandedNow ? simImeRowRef.current : null;
+    const expRect = expRow ? expRow.getBoundingClientRect() : null;
+    const inExpOverlay = Boolean(
+      expRect &&
+        expRect.width > 0 &&
+        expRect.height > 0 &&
+        clientX >= expRect.left &&
+        clientX <= expRect.right &&
+        clientY >= expRect.top &&
+        clientY <= expRect.bottom,
+    );
+    for (const node of Array.from(panelEl.querySelectorAll<HTMLElement>(inExpOverlay ? imeOnlySel : allSel))) {
       const r = node.getBoundingClientRect();
       if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
         return node;
@@ -1329,10 +1431,20 @@ export function SimulatedOskPreview({
         symStep.next.simPreedit !== simPreedit ||
         symStep.next.simCands.length !== simCands.length
       ) {
+        const nextSimCands = [...symStep.next.simCands];
+        const nextOffset = nextSimCands.length === 0 ? 0 : simCandOffset;
+        simCandStateRef.current = {
+          simCands: nextSimCands,
+          simCandOffset: nextOffset,
+          imeExpanded: symStep.next.imeExpanded,
+        };
         setTapPinyin(symStep.next.tapPinyin);
         setStagedWord(symStep.next.stagedWord);
         setSimPreedit(symStep.next.simPreedit);
-        setSimCands([...symStep.next.simCands]);
+        setSimCands(nextSimCands);
+        if (nextSimCands.length === 0) {
+          setSimCandOffset(0);
+        }
       }
       if (symStep.next.typedText !== typedText) {
         pendingCaretRef.current = symStep.next.selectionStart;
@@ -1368,11 +1480,20 @@ export function SimulatedOskPreview({
       }
       return;
     }
+    if (k === "PageUp") {
+      pageSimCandidates(-1);
+      return;
+    }
+    if (k === "PageDown") {
+      pageSimCandidates(1);
+      return;
+    }
     if (k === " ") {
-      if (stagedWord) {
-        commitCandidate(stagedWord);
-      } else if (simLang === "zh" && tapPinyin) {
-        commitCandidate(simCands[0] || tapPinyin);
+      const pendingPrimary = resolvePendingPrimaryCommit();
+      if (pendingPrimary) {
+        commitCandidate(pendingPrimary);
+      } else if (simCands.length > 0 && leadingSimCand) {
+        commitCandidate(leadingSimCand);
       } else {
         applySimDirectCaretDelta(0, " ");
       }
@@ -1380,7 +1501,7 @@ export function SimulatedOskPreview({
     }
     if (k === "Enter") {
       if (stagedWord) {
-        commitCandidate(stagedWord);
+        commitCandidate(leadingSimCand || stagedWord);
       } else if (simLang === "zh" && tapPinyin) {
         simAsync.cancelTapPinyin();
         setTypedText((prev) => appendCommittedWord(prev, tapPinyin));
@@ -1417,14 +1538,14 @@ export function SimulatedOskPreview({
     if (/^[a-z]$/.test(k)) {
       if (simLang === "zh" && !isUpper) {
         if (stagedWord) {
-          const toCommit = stagedWord;
+          const toCommit = leadingSimCand || stagedWord;
           setTypedText((prev) => appendCommittedWord(prev, toCommit));
           setStagedWord("");
         }
         queryTapPinyin(((stagedWord ? "" : tapPinyin) + k).slice(0, 24));
       } else {
         const ch = isUpper ? k.toUpperCase() : k;
-        const flushed = stagedWord;
+        const flushed = stagedWord ? leadingSimCand || stagedWord : "";
         clearActiveIme();
         setTypedText((prev) => (appendCommittedWord(prev, flushed) + ch).slice(-36));
         if (shifted) setShifted(false);
@@ -1433,12 +1554,19 @@ export function SimulatedOskPreview({
     }
 
     if (k.length === 1) {
-      if ((stagedWord || (simLang === "zh" && tapPinyin)) && !shifted && /^[1-5]$/.test(k)) {
+      const hasComposingCands = Boolean(
+        (stagedWord || (simLang === "zh" && tapPinyin) || simCands.length > 0) && !shifted,
+      );
+      if (hasComposingCands && /^[1-5]$/.test(k)) {
         const idx = Number(k) - 1;
-        if (simCands[idx]) {
-          commitCandidate(simCands[idx]);
+        if (visibleSimCands[idx]) {
+          commitCandidate(visibleSimCands[idx]);
           return;
         }
+      }
+      if (hasComposingCands && simCands.length > 0 && (k === "-" || k === "=")) {
+        pageSimCandidates(k === "-" ? -1 : 1);
+        return;
       }
       const keyDef = rows.flat().find((item) => item.id === k);
       const baseGlyph = keyDef?.label || k;
@@ -1447,7 +1575,7 @@ export function SimulatedOskPreview({
           ? (keyDef?.subLabel || SHIFT_SYMBOL_MAP[baseGlyph] || SHIFT_SYMBOL_MAP[k])
           : baseGlyph;
 
-      const pending = stagedWord || (simLang === "zh" && tapPinyin ? simCands[0] || tapPinyin : "");
+      const pending = resolvePendingPrimaryCommit();
       simAsync.cancelTapPinyin();
       clearActiveIme();
       setTypedText((prev) => (appendCommittedWord(prev, pending) + outChar).slice(-36));
@@ -1776,16 +1904,28 @@ export function SimulatedOskPreview({
           return;
         }
         if (res?.ok && res.candidates?.length) {
-          const topWord = res.candidates[0] || res.word || "";
-          const prevPending =
-            cur.stagedWord || (cur.simLang === "zh" && cur.tapPinyin ? cur.simCands[0] || cur.tapPinyin : "");
+          const nextCands = res.candidates.slice(0, SCHEME_A_MAX_CANDIDATE_POOL);
+          const topWord = nextCands[0] || res.word || "";
+          const curWin = computeSchemeACandidateWindow(
+            cur.simCands,
+            cur.simCandOffset,
+            cur.imeExpanded,
+          );
+          const prevPending = cur.stagedWord
+            ? curWin.leadingCandidate || cur.stagedWord
+            : cur.simLang === "zh" && cur.tapPinyin
+              ? curWin.leadingCandidate || cur.tapPinyin
+              : "";
           simAsync.cancelTapPinyin();
           if (prevPending) {
             setTypedText((prev) => appendCommittedWord(prev, prevPending));
           }
+          simCandStateRef.current = { simCands: nextCands, simCandOffset: 0, imeExpanded: false };
           setTapPinyin("");
           setStagedWord(topWord);
-          setSimCands(res.candidates.slice(0, 15));
+          setSimCands(nextCands);
+          setSimCandOffset(0);
+          setImeExpanded(false);
           setSimPreedit(decodeLang === "pinyin" ? (res.pinyin || "").replace(/'/g, " ") : "");
         }
       },
@@ -1806,6 +1946,8 @@ export function SimulatedOskPreview({
     stagedWord,
     tapPinyin,
     simCands,
+    simCandOffset,
+    imeExpanded,
     typedText,
     padSpanRatio,
     simCursorSize,
@@ -1822,7 +1964,8 @@ export function SimulatedOskPreview({
     startStageVoice,
     stopStageVoice,
     cancelStageVoice,
-    toggleImeExpanded: () => setImeExpanded((prev) => !prev),
+    toggleImeExpanded,
+    pageSimCandidates,
     handleSingleKeyTap,
     commitCandidate,
     hitSimTargetAtPoint,
@@ -1837,6 +1980,8 @@ export function SimulatedOskPreview({
     stagedWord,
     tapPinyin,
     simCands,
+    simCandOffset,
+    imeExpanded,
     typedText,
     padSpanRatio,
     simCursorSize,
@@ -1853,7 +1998,8 @@ export function SimulatedOskPreview({
     startStageVoice,
     stopStageVoice,
     cancelStageVoice,
-    toggleImeExpanded: () => setImeExpanded((prev) => !prev),
+    toggleImeExpanded,
+    pageSimCandidates,
     handleSingleKeyTap,
     commitCandidate,
     hitSimTargetAtPoint,
@@ -1874,7 +2020,8 @@ export function SimulatedOskPreview({
     setRealOskOpen,
   });
 
-  const activeComposingText = stagedWord || (tapPinyin ? simPreedit || tapPinyin : "");
+  const activeComposingText =
+    (stagedWord ? leadingSimCand || stagedWord : "") || (tapPinyin ? simPreedit || tapPinyin : "");
   const hasContent = Boolean(typedText || activeComposingText);
 
   const resolvePrimaryVkm = (): any => {
@@ -1915,7 +2062,7 @@ export function SimulatedOskPreview({
       return;
     }
 
-    const pending = stagedWord || (simLang === "zh" && tapPinyin ? simCands[0] || tapPinyin : "");
+    const pending = resolvePendingPrimaryCommit();
     if (pending) {
       setTypedText((prev) => appendCommittedWord(prev, pending));
     }
@@ -1988,6 +2135,32 @@ export function SimulatedOskPreview({
           transition: "height 160ms cubic-bezier(0.22, 1, 0.36, 1)",
         }}
         aria-label={t("appearancePreviewStage")}
+        onKeyDown={(ev) => {
+          if (realOskOpen || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+          if (simCands.length === 0) return;
+          const k = ev.key;
+          const composing = Boolean(stagedWord || (simLang === "zh" && tapPinyin));
+          if (k === "PageDown" || (composing && !ev.shiftKey && k === "=")) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            pageSimCandidates(1);
+          } else if (k === "PageUp" || (composing && !ev.shiftKey && k === "-")) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            pageSimCandidates(-1);
+          } else if (composing && !ev.shiftKey && /^[1-5]$/.test(k)) {
+            const pick = visibleSimCands[Number(k) - 1];
+            if (pick) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              commitCandidate(pick);
+            }
+          } else if (composing && k === " ") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            handleSingleKeyTap(" ");
+          }
+        }}
       >
         {/* Top Interactive HUD: Live Scale Ratio + Click-to-Summon Real 1:1 OSK Input + Direct 1:1 Toggle Button */}
         <Focusable
@@ -2004,7 +2177,7 @@ export function SimulatedOskPreview({
             className={`kb-sim-hud-output${hasContent ? " has-text" : ""}${realOskOpen ? " is-live-osk" : ""}`}
             onClick={() => {
               if (!realOskOpen) {
-                const pending = stagedWord || (simLang === "zh" && tapPinyin ? simCands[0] || tapPinyin : "");
+                const pending = resolvePendingPrimaryCommit();
                 if (pending) setTypedText((prev) => appendCommittedWord(prev, pending));
                 clearActiveIme();
               }
@@ -2265,10 +2438,12 @@ export function SimulatedOskPreview({
             </>
           )}
 
-          {/* Apple iOS-Style 2-Tier Pinyin Lip + Non-Truncating Scroll Ribbon + Expandable Candidate Sheet */}
+          {/* Apple iOS-Style 2-Tier Pinyin Lip + Scheme A 5/30 Paged Ribbon & Expandable Candidate Sheet */}
           {hasActiveIme && (() => {
             const expandBtnW = Math.max(18, Math.round(24 * unitScale));
+            const pagerBtnW = Math.max(17, Math.round(22 * unitScale));
             const rowH = simImeH + simGap;
+            const pillRadiusCss = `${pureStock ? 0 : Math.max(2, Number((simRadius * 0.82).toFixed(1)))}px`;
             return (
               <div
                 className="kb-sim-ime-shell"
@@ -2313,24 +2488,37 @@ export function SimulatedOskPreview({
                   className={`kb-sim-ime-row${imeExpanded ? " is-expanded" : ""}`}
                   onPointerDown={(ev) => {
                     ev.stopPropagation();
-                    if (imeExpanded || !simImeRowRef.current) return;
+                    if (!simImeRowRef.current) return;
                     imeScrollDragRef.current = {
                       pointerId: ev.pointerId,
                       startX: ev.clientX,
-                      startScroll: simImeRowRef.current.scrollLeft,
+                      startY: ev.clientY,
+                      startScrollX: simImeRowRef.current.scrollLeft,
+                      startScrollY: simImeRowRef.current.scrollTop,
                       moved: false,
                     };
                   }}
                   onPointerMove={(ev) => {
                     const drag = imeScrollDragRef.current;
                     if (!drag || drag.pointerId !== ev.pointerId || !simImeRowRef.current) return;
-                    const dx = ev.clientX - drag.startX;
-                    if (!drag.moved && Math.abs(dx) >= 5) {
-                      drag.moved = true;
-                      try { simImeRowRef.current.setPointerCapture?.(ev.pointerId); } catch { /* ignore synthetic/CEF pointerId */ }
-                    }
-                    if (drag.moved) {
-                      simImeRowRef.current.scrollLeft = drag.startScroll - dx;
+                    if (imeExpanded) {
+                      const dy = ev.clientY - drag.startY;
+                      if (!drag.moved && Math.abs(dy) >= 5) {
+                        drag.moved = true;
+                        try { simImeRowRef.current.setPointerCapture?.(ev.pointerId); } catch { /* ignore synthetic/CEF pointerId */ }
+                      }
+                      if (drag.moved) {
+                        simImeRowRef.current.scrollTop = drag.startScrollY - dy;
+                      }
+                    } else {
+                      const dx = ev.clientX - drag.startX;
+                      if (!drag.moved && Math.abs(dx) >= 5) {
+                        drag.moved = true;
+                        try { simImeRowRef.current.setPointerCapture?.(ev.pointerId); } catch { /* ignore synthetic/CEF pointerId */ }
+                      }
+                      if (drag.moved) {
+                        simImeRowRef.current.scrollLeft = drag.startScrollX - dx;
+                      }
                     }
                   }}
                   onPointerUp={(ev) => {
@@ -2350,64 +2538,163 @@ export function SimulatedOskPreview({
                   onPointerCancel={() => {
                     imeScrollDragRef.current = null;
                   }}
+                  onClickCapture={(ev) => {
+                    if (imeScrollDragRef.current?.moved) {
+                      ev.preventDefault();
+                      ev.stopPropagation();
+                    }
+                  }}
                 >
                   <Focusable
                     style={{ display: "contents" }}
                     flow-children="row"
                     navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
                   >
-                    {simCands.map((cand, idx) => (
+                    {visibleSimCands.map((cand, idx) => {
+                      const globalIdx = clampedSimOffset + idx;
+                      return (
+                        <Focusable
+                          key={`${globalIdx}-${cand}`}
+                          noFocusRing
+                          data-sim-cand-idx={globalIdx}
+                          className="kb-sim-ime-cell"
+                          style={{
+                            padding: `${simPad}px`,
+                            height: `${rowH}px`,
+                          }}
+                          onActivate={() => commitCandidate(cand)}
+                          onOKButton={() => commitCandidate(cand)}
+                          onOKActionDescription={cand}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            if (imeScrollDragRef.current?.moved) return;
+                            commitCandidate(cand);
+                          }}
+                          role="button"
+                          aria-label={cand}
+                        >
+                          <div
+                            className="kb-sim-ime-pill"
+                            style={{
+                              background: imePillFill,
+                              borderRadius: pillRadiusCss,
+                              borderColor: idx === 0 ? imePrimaryBorder : keyBorder,
+                              boxShadow: flatStockKeys ? "none" : "inset 0 1px 0 rgba(255, 255, 255, 0.09)",
+                              fontSize: `${simImeFontPx}px`,
+                              color: theme.keyTextHex,
+                            }}
+                          >
+                            <span>{cand}</span>
+                          </div>
+                        </Focusable>
+                      );
+                    })}
+                    {canSimPagePrev && (
                       <Focusable
-                        key={idx}
+                        key="sim-pager-prev"
                         noFocusRing
-                        data-sim-cand-idx={idx}
-                        className="kb-sim-ime-cell"
+                        data-sim-ime-pager="prev"
+                        className="kb-sim-ime-cell kb-sim-ime-pager-cell"
                         style={{
+                          flex: `0 0 ${pagerBtnW + Math.round(simPad * 2)}px`,
+                          width: `${pagerBtnW + Math.round(simPad * 2)}px`,
+                          minWidth: `${pagerBtnW}px`,
                           padding: `${simPad}px`,
                           height: `${rowH}px`,
                         }}
-                        onActivate={() => commitCandidate(cand)}
-                        onOKButton={() => commitCandidate(cand)}
-                        onOKActionDescription={cand}
-                        onPointerDown={(ev) => {
-                          ev.stopPropagation();
+                        onActivate={() => {
+                          pageSimCandidates(-1);
                         }}
+                        onOKButton={() => {
+                          pageSimCandidates(-1);
+                        }}
+                        onOKActionDescription={t("licensesPrevPage")}
                         onClick={(ev) => {
                           ev.stopPropagation();
                           if (imeScrollDragRef.current?.moved) return;
-                          commitCandidate(cand);
+                          pageSimCandidates(-1);
                         }}
                         role="button"
-                        aria-label={cand}
+                        aria-label={t("licensesPrevPage")}
                       >
                         <div
                           className="kb-sim-ime-pill"
                           style={{
-                            background: imePillFill,
-                            borderRadius: `${pureStock ? 0 : Math.max(2, Number((simRadius * 0.82).toFixed(1)))}px`,
-                            borderColor: idx === 0 ? imePrimaryBorder : keyBorder,
+                            padding: "0px",
+                            background: metaKeyFill,
+                            borderRadius: pillRadiusCss,
+                            borderColor: keyBorder,
                             boxShadow: flatStockKeys ? "none" : "inset 0 1px 0 rgba(255, 255, 255, 0.09)",
                             fontSize: `${simImeFontPx}px`,
                             color: theme.keyTextHex,
                           }}
                         >
-                          <span>{cand}</span>
+                          <span>‹</span>
                         </div>
                       </Focusable>
-                    ))}
+                    )}
+                    {canSimPageNext && (
+                      <Focusable
+                        key="sim-pager-next"
+                        noFocusRing
+                        data-sim-ime-pager="next"
+                        className="kb-sim-ime-cell kb-sim-ime-pager-cell"
+                        style={{
+                          flex: `0 0 ${pagerBtnW + Math.round(simPad * 2)}px`,
+                          width: `${pagerBtnW + Math.round(simPad * 2)}px`,
+                          minWidth: `${pagerBtnW}px`,
+                          padding: `${simPad}px`,
+                          height: `${rowH}px`,
+                        }}
+                        onActivate={() => {
+                          pageSimCandidates(1);
+                        }}
+                        onOKButton={() => {
+                          pageSimCandidates(1);
+                        }}
+                        onOKActionDescription={t("licensesNextPage")}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          if (imeScrollDragRef.current?.moved) return;
+                          pageSimCandidates(1);
+                        }}
+                        role="button"
+                        aria-label={t("licensesNextPage")}
+                      >
+                        <div
+                          className="kb-sim-ime-pill"
+                          style={{
+                            padding: "0px",
+                            background: metaKeyFill,
+                            borderRadius: pillRadiusCss,
+                            borderColor: keyBorder,
+                            boxShadow: flatStockKeys ? "none" : "inset 0 1px 0 rgba(255, 255, 255, 0.09)",
+                            fontSize: `${simImeFontPx}px`,
+                            color: theme.keyTextHex,
+                          }}
+                        >
+                          <span>›</span>
+                        </div>
+                      </Focusable>
+                    )}
                   </Focusable>
                 </div>
                 {simCands.length > 0 && (
-                  <div
+                  <Focusable
+                    noFocusRing
                     data-sim-ime-expand="1"
                     className="kb-sim-ime-expand-btn"
                     role="button"
+                    aria-expanded={imeExpanded}
                     aria-label={imeExpanded ? t("imeCollapseCandidates") : t("imeExpandCandidates")}
+                    onOKActionDescription={imeExpanded ? t("imeCollapseCandidates") : t("imeExpandCandidates")}
+                    onActivate={toggleImeExpanded}
+                    onOKButton={toggleImeExpanded}
                     style={{
                       top: `${simPreeditLipH + simPad}px`,
                       width: `${expandBtnW}px`,
                       height: `${Math.max(10, rowH - simPad * 2)}px`,
-                      borderRadius: `${pureStock ? 0 : Math.max(2, Number((simRadius * 0.82).toFixed(1)))}px`,
+                      borderRadius: pillRadiusCss,
                     }}
                     onPointerDown={(ev) => {
                       ev.preventDefault();
@@ -2416,7 +2703,7 @@ export function SimulatedOskPreview({
                     onClick={(ev) => {
                       ev.preventDefault();
                       ev.stopPropagation();
-                      setImeExpanded((prev) => !prev);
+                      toggleImeExpanded();
                     }}
                   >
                     <svg
@@ -2439,7 +2726,7 @@ export function SimulatedOskPreview({
                         strokeLinejoin="round"
                       />
                     </svg>
-                  </div>
+                  </Focusable>
                 )}
               </div>
             );

@@ -28,6 +28,8 @@ export interface SimTrackpadBridgeState {
   stagedWord: string;
   tapPinyin: string;
   simCands: string[];
+  simCandOffset: number;
+  imeExpanded: boolean;
   typedText: string;
   padSpanRatio: number;
   simCursorSize: number;
@@ -45,6 +47,7 @@ export interface SimTrackpadBridgeState {
   stopStageVoice?: () => void;
   cancelStageVoice?: () => void;
   toggleImeExpanded: () => void;
+  pageSimCandidates: (dir: -1 | 1) => boolean;
   handleSingleKeyTap: (keyId: string) => void;
   commitCandidate: (cand: string) => void;
   hitSimTargetAtPoint: (clientX: number, clientY: number) => any;
@@ -218,6 +221,9 @@ export function useSimulatedTrackpadBridge(params: {
       }
     };
     const chordTracker = new PhysicalVoiceChordTracker();
+    let l1Held = false;
+    let r1Held = false;
+    let singleBumperPageCandidate: typeof PAD_BTN_BUMPER_LEFT | typeof PAD_BTN_BUMPER_RIGHT | null = null;
 
     let padSwipeSess: {
       claimed: boolean;
@@ -260,7 +266,7 @@ export function useSimulatedTrackpadBridge(params: {
       }
       if (nextEl) {
         nextEl.setAttribute("data-sim-pad-hover", "1");
-        if (nextEl.hasAttribute("data-sim-cand-idx")) {
+        if (nextEl.hasAttribute("data-sim-cand-idx") || nextEl.hasAttribute("data-sim-ime-pager")) {
           nextEl.scrollIntoView?.({ block: "nearest", inline: "nearest" });
         }
       }
@@ -589,6 +595,8 @@ export function useSimulatedTrackpadBridge(params: {
         return;
       }
 
+      const heroActiveNow = isHeroOnScreen() && !isAnyRealVkmShowing();
+
       if (
         btn === PAD_BTN_BUMPER_LEFT ||
         btn === PAD_BTN_BUMPER_RIGHT ||
@@ -596,9 +604,76 @@ export function useSimulatedTrackpadBridge(params: {
       ) {
         const curBr = latestSimBridgeRef.current;
         const shortcutMode = curBr.isLiveVoiceReady ? (curBr.voiceShortcutMode ?? "off") : "off";
-        if (!isDown || (isHeroOnScreen() && !isAnyRealVkmShowing() && shortcutMode !== "off")) {
+        const chordAllowed = shortcutMode === "l1_r1" || shortcutMode === "both";
+
+        if (btn === PAD_BTN_BUMPER_LEFT || btn === PAD_BTN_BUMPER_RIGHT) {
+          if (!chordAllowed) {
+            l1Held = false;
+            r1Held = false;
+            singleBumperPageCandidate = null;
+            if (!isDown && chordTracker.isActive()) {
+              const act = chordTracker.onButton(btn, false, shortcutMode);
+              if (act === "stop") {
+                curBr.stopStageVoice?.();
+              }
+              return;
+            }
+            if (isDown && heroActiveNow && curBr.simCands.length > 0) {
+              curBr.pageSimCandidates(btn === PAD_BTN_BUMPER_LEFT ? -1 : 1);
+            }
+            return;
+          }
+
+          if (btn === PAD_BTN_BUMPER_LEFT) l1Held = isDown;
+          else r1Held = isDown;
+
+          const wasChordActive = chordTracker.isActive();
+          let act: "start" | "stop" | "ignore" = "ignore";
+          if (!isDown || heroActiveNow) {
+            act = chordTracker.onButton(btn, isDown, shortcutMode);
+          }
+
+          if (l1Held && r1Held) {
+            singleBumperPageCandidate = null;
+          }
+          if (wasChordActive || chordTracker.isActive() || act === "start" || act === "stop") {
+            singleBumperPageCandidate = null;
+          }
+
+          if (act === "start") {
+            curBr.startStageVoice?.("stage_chord");
+            return;
+          }
+          if (act === "stop") {
+            curBr.stopStageVoice?.();
+            return;
+          }
+
+          if (isDown) {
+            if (
+              heroActiveNow &&
+              curBr.simCands.length > 0 &&
+              ((btn === PAD_BTN_BUMPER_LEFT && !r1Held) || (btn === PAD_BTN_BUMPER_RIGHT && !l1Held))
+            ) {
+              singleBumperPageCandidate = btn;
+            }
+            return;
+          }
+
+          if (singleBumperPageCandidate === btn) {
+            singleBumperPageCandidate = null;
+            if (heroActiveNow && curBr.simCands.length > 0) {
+              curBr.pageSimCandidates(btn === PAD_BTN_BUMPER_LEFT ? -1 : 1);
+            }
+          }
+          return;
+        }
+
+        if (isDown) singleBumperPageCandidate = null;
+        if (!isDown || (heroActiveNow && shortcutMode !== "off")) {
           const act = chordTracker.onButton(btn, isDown, shortcutMode);
           if (act === "start") {
+            singleBumperPageCandidate = null;
             curBr.startStageVoice?.("stage_chord");
             return;
           }
@@ -609,7 +684,6 @@ export function useSimulatedTrackpadBridge(params: {
         }
       }
 
-      const heroActiveNow = isHeroOnScreen() && !isAnyRealVkmShowing();
       if (isDown && !heroActiveNow) return;
 
       if (btn === 3) {
@@ -622,7 +696,9 @@ export function useSimulatedTrackpadBridge(params: {
         const onSliderTile = Boolean(activeEl?.closest?.(".kb-slider-tile"));
         if (isDown) {
           const curBr = latestSimBridgeRef.current;
-          const hasHeroText = Boolean(curBr.typedText || curBr.stagedWord || curBr.tapPinyin);
+          const hasHeroText = Boolean(
+            curBr.typedText || curBr.stagedWord || curBr.tapPinyin || curBr.simCands.length > 0,
+          );
           if (!onSliderTile && (hasHeroText || padActive.left || padActive.right)) {
             curBr.handleSingleKeyTap("Backspace");
             clearXBtnTimers();
@@ -677,6 +753,14 @@ export function useSimulatedTrackpadBridge(params: {
           pressed[pHand] = { kind: "cand" };
           updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y, true);
           br.toggleImeExpanded();
+          return;
+        }
+        const pagerAttr = targetNode?.getAttribute("data-sim-ime-pager");
+        if (pagerAttr === "prev" || pagerAttr === "next") {
+          if (padSwipeSess?.claimed && handoffTimer !== undefined) commitPadSwipeNow();
+          pressed[pHand] = { kind: "cand" };
+          updateCursorAndHover(pHand, lastRaw[pHand].x, lastRaw[pHand].y, true);
+          br.pageSimCandidates(pagerAttr === "prev" ? -1 : 1);
           return;
         }
         const candIdxAttr = targetNode?.getAttribute("data-sim-cand-idx");
@@ -836,6 +920,9 @@ export function useSimulatedTrackpadBridge(params: {
     const releaseAllStagePresses = () => {
       clearXBtnTimers();
       clearHandoff();
+      l1Held = false;
+      r1Held = false;
+      singleBumperPageCandidate = null;
       let cancelVoice = chordTracker.forceReleaseIfActive() === "stop";
       for (const h of ["left", "right"] as const) {
         clearBackspaceTimers(h);
@@ -990,17 +1077,43 @@ export function useSimulatedTrackpadBridge(params: {
     scroller?.addEventListener("scroll", syncActionset, { passive: true });
     const onDocVgpCapture = (ev: Event) => {
       const curBr = latestSimBridgeRef.current;
-      if (!curBr.isLiveVoiceReady || !isHeroOnScreen() || isAnyRealVkmShowing()) return;
+      if (!isHeroOnScreen() || isAnyRealVkmShowing()) return;
+      const detail = (ev as CustomEvent).detail as Record<string, unknown> | undefined;
+      const rawSrc = typeof detail?.source === "number" ? detail.source : undefined;
+      if (rawSrc === 5 || rawSrc === 6) return;
+      const b = Number(detail?.button);
+      if ((b === PAD_BTN_BUMPER_LEFT || b === PAD_BTN_BUMPER_RIGHT) && curBr.simCands.length > 0) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        if (!tpInput) {
+          onPadButton(
+            ev.type === "vgp_onbuttondown",
+            b,
+            rawSrc,
+            0,
+            Boolean(detail?.is_repeat ?? detail?.bRepeat),
+          );
+        }
+        return;
+      }
+      if (!curBr.isLiveVoiceReady) return;
       const mode = curBr.voiceShortcutMode ?? "off";
       if (mode === "off") return;
-      const detail = (ev as CustomEvent).detail as Record<string, unknown> | undefined;
-      const b = Number(detail?.button);
       if (
         (b === PAD_BTN_RSTICK_CLICK && (mode === "both" || mode === "r3")) ||
         ((b === PAD_BTN_BUMPER_LEFT || b === PAD_BTN_BUMPER_RIGHT) && chordTracker.isActive())
       ) {
         ev.preventDefault();
         ev.stopImmediatePropagation();
+        if (!tpInput) {
+          onPadButton(
+            ev.type === "vgp_onbuttondown",
+            b,
+            rawSrc,
+            0,
+            Boolean(detail?.is_repeat ?? detail?.bRepeat),
+          );
+        }
       }
     };
     doc.addEventListener("vgp_onbuttondown", onDocVgpCapture, true);
