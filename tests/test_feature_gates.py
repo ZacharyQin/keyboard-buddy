@@ -524,28 +524,53 @@ class FeatureGateStateMachineTests(unittest.TestCase):
 
     def test_schema_pack_upstream_routing_rime_ice_update_trap_wanxiang_cnb_and_frost_master(self) -> None:
         import os
+        import stat
         import tarfile
+        import zipfile
         from unittest.mock import patch
-        from keyboard_buddy import repos
+        from keyboard_buddy import cdn_fetch, repos
 
         catalog = {r["id"]: r for r in repos.load_recommended_repos(REPO_ROOT)}
-        self.assertEqual(catalog["rime-ice"].get("cdnArchive"), "rime-ice-snapshot.tar.zst")
+        for rid in ("rime-ice", "rime-wanxiang", "rime-frost"):
+            self.assertIsNone(catalog[rid].get("cdnArchive"), f"{rid} must not have cdnArchive self-hosted snapshot")
+        for rid, rmeta in catalog.items():
+            self.assertIsNone(rmeta.get("cdnArchive"), f"{rid} must not declare cdnArchive")
+
         self.assertEqual(catalog["rime-ice"].get("defaultBranch"), "main")
-        self.assertNotIn("cdnArchive", catalog["rime-wanxiang"])
+        self.assertEqual(
+            catalog["rime-ice"].get("cnUpstreamArchiveUrl"),
+            "https://mirror.nju.edu.cn/github-release/iDvel/rime-ice/LatestRelease/full.zip",
+        )
+        self.assertIs(catalog["rime-ice"].get("cnUpstreamIsRelease"), True)
+        self.assertEqual(
+            catalog["rime-ice"].get("upstreamReleaseArchiveUrl"),
+            "https://github.com/iDvel/rime-ice/releases/latest/download/full.zip",
+        )
         self.assertEqual(catalog["rime-wanxiang"].get("defaultBranch"), "wanxiang")
         self.assertEqual(
             catalog["rime-wanxiang"].get("cnUpstreamArchiveUrl"),
             "https://cnb.cool/amzxyz/rime-wanxiang/-/git/archive/wanxiang.tar.gz",
         )
-        self.assertNotIn("cdnArchive", catalog["rime-frost"])
         self.assertEqual(catalog["rime-frost"].get("defaultBranch"), "master")
 
-        def _build_schema_tar_gz(tmp_root: Path, name: str, schema_id: str, *, include_cnb_meta: bool = False) -> bytes:
-            tree = tmp_root / f"src-{name}"
+        def _build_schema_tar_gz(
+            tmp_root: Path,
+            name: str,
+            schema_id: str,
+            *,
+            include_cnb_meta: bool = False,
+            marker: str = "1.0",
+        ) -> bytes:
+            tree = tmp_root / f"src-{name}-{marker}"
             tree.mkdir(parents=True, exist_ok=True)
-            (tree / f"{schema_id}.schema.yaml").write_text(f"schema:\n  schema_id: {schema_id}\n", encoding="utf-8")
+            (tree / f"{schema_id}.schema.yaml").write_text(
+                f"schema:\n  schema_id: {schema_id} # {marker}\n",
+                encoding="utf-8",
+            )
             (tree / f"{schema_id}.dict.yaml").write_text(
-                f'---\nname: {schema_id}\nversion: "1.0"\n...\n# ' + os.urandom(2048).hex() + "\n测试词条\tce shi ci tiao\t100\n",
+                f'---\nname: {schema_id}\nversion: "{marker}"\n...\n# '
+                + os.urandom(2048).hex()
+                + "\n测试词条\tce shi ci tiao\t100\n",
                 encoding="utf-8",
             )
             if include_cnb_meta:
@@ -554,64 +579,226 @@ class FeatureGateStateMachineTests(unittest.TestCase):
                 (tree / ".cnb" / "settings.yml").write_text("ci: true\n", encoding="utf-8")
                 (tree / ".github").mkdir(exist_ok=True)
                 (tree / ".github" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
-            out_tar = tmp_root / f"{name}.tar.gz"
+            out_tar = tmp_root / f"{name}-{marker}.tar.gz"
             with tarfile.open(out_tar, "w:gz") as tf:
                 tf.add(tree, arcname=f"{name}-branch")
             data = out_tar.read_bytes()
             self.assertGreater(len(data), 1024)
             return data
 
+        def _build_rime_ice_zip(tmp_root: Path, marker: str = "nju-release") -> bytes:
+            out_zip = tmp_root / f"rime-ice-{marker}.zip"
+            schema_body = f"schema:\n  schema_id: rime_ice # {marker}\n"
+            dict_body = (
+                f'---\nname: rime_ice\nversion: "{marker}"\n...\n# '
+                + os.urandom(2048).hex()
+                + "\n雾凇拼音\twu song pin yin\t200\n"
+            )
+            with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("cn_dicts/", b"")
+                zf.writestr("rime_ice.schema.yaml", schema_body.encode("utf-8"))
+                zf.writestr("rime_ice.dict.yaml", dict_body.encode("utf-8"))
+                zf.writestr("cn_dicts/base.dict.yaml", b"---\nname: base\n...\n\xe6\x8d\x8c\xe6\x9c\xba\tzhang ji\t120\n")
+            data = out_zip.read_bytes()
+            self.assertGreater(len(data), 1024)
+            return data
+
+        nju_url = "https://mirror.nju.edu.cn/github-release/iDvel/rime-ice/LatestRelease/full.zip"
+        gh_rel_url = "https://github.com/iDvel/rime-ice/releases/latest/download/full.zip"
+        codeload_main_url = "https://codeload.github.com/iDvel/rime-ice/tar.gz/refs/heads/main"
+        codeload_master_url = "https://codeload.github.com/iDvel/rime-ice/tar.gz/refs/heads/master"
+
         with tempfile.TemporaryDirectory() as td:
             troot = Path(td)
-            ice_bytes = _build_schema_tar_gz(troot, "rime-ice", "rime_ice")
+            ice_zip_bytes = _build_rime_ice_zip(troot, marker="nju-v1")
+            ice_zip_v2_bytes = _build_rime_ice_zip(troot, marker="nju-v2")
+            ice_codeload_bytes = _build_schema_tar_gz(troot, "rime-ice", "rime_ice", marker="codeload-main")
             wx_bytes = _build_schema_tar_gz(troot, "rime-wanxiang", "wanxiang", include_cnb_meta=True)
             frost_bytes = _build_schema_tar_gz(troot, "rime-frost", "rime_frost")
 
-            # 1) rime-ice: initial install (prefer_upstream=False) tries jsDelivr rime-ice-snapshot.tar.zst first;
-            #    update (prefer_upstream=True) tries ONLY upstream GitHub main/master codeload and NEVER falls back to snapshot!
-            paths_ice = KBPaths.resolve(troot / "data-ice")
-            save_state(paths_ice, {"downloadRegion": "global"})
-            install_urls: list[str] = []
+            # 0) Safe .zip inspection & extraction security gates (reject path traversal, symlinks, special files, forbidden roots)
+            for bad_name in ("../evil.yaml", "/etc/evil.yaml", "sub/../../evil.yaml", "..\\evil.yaml"):
+                bad_zip = troot / f"bad-path-{abs(hash(bad_name))}.zip"
+                with zipfile.ZipFile(bad_zip, "w") as zf:
+                    zf.writestr("rime_ice.schema.yaml", b"schema:\n  schema_id: rime_ice\n")
+                    zf.writestr(bad_name, b"pwned\n")
+                with self.assertRaisesRegex(ValueError, "Unsafe zip path traversal"):
+                    cdn_fetch.inspect_tar_archive_summary(bad_zip)
+                with self.assertRaisesRegex(ValueError, "Unsafe zip path traversal"):
+                    cdn_fetch.extract_tar_any(bad_zip, troot / f"ext-bad-{abs(hash(bad_name))}")
 
-            def _dl_ice_install(url: str, dest: Path, **_kw: object) -> None:
-                install_urls.append(url)
-                dest.write_bytes(ice_bytes)
+            for bad_mode, label in ((stat.S_IFLNK | 0o777, "symlink"), (stat.S_IFIFO | 0o644, "fifo")):
+                special_zip = troot / f"bad-{label}.zip"
+                with zipfile.ZipFile(special_zip, "w") as zf:
+                    zf.writestr("rime_ice.schema.yaml", b"schema:\n  schema_id: rime_ice\n")
+                    zi = zipfile.ZipInfo("evil_special")
+                    zi.external_attr = bad_mode << 16
+                    zf.writestr(zi, b"/etc/passwd")
+                with self.assertRaisesRegex(ValueError, "Unsupported special or symlink zip entry"):
+                    cdn_fetch.inspect_tar_archive_summary(special_zip)
+                with self.assertRaisesRegex(ValueError, "Unsupported special or symlink zip entry"):
+                    cdn_fetch.extract_tar_any(special_zip, troot / f"ext-{label}")
+
+            forbidden_zip = troot / "forbidden-root.zip"
+            with zipfile.ZipFile(forbidden_zip, "w") as zf:
+                zf.writestr(".bundle.json", b"{}")
+                zf.writestr("rime_ice.schema.yaml", b"schema:\n  schema_id: rime_ice\n")
+            with self.assertRaisesRegex(ValueError, "reserved installer metadata entry"):
+                cdn_fetch.inspect_tar_archive_summary(
+                    forbidden_zip,
+                    forbidden_root_entries=frozenset({".bundle.json"}),
+                )
+
+            import gc
+            import shutil as _shutil
+            import subprocess as _subp
+            import warnings
+
+            zstd_cli = _shutil.which("zstd")
+            if zstd_cli:
+                zst_plain_tar = troot / "pipe-check.tar"
+                with tarfile.open(zst_plain_tar, "w") as tf:
+                    src_f = troot / "pipe-member.yaml"
+                    src_f.write_text("schema:\n  schema_id: rime_ice\n", encoding="utf-8")
+                    tf.add(src_f, arcname="rime_ice.schema.yaml")
+                zst_arc = troot / "pipe-check.tar.zst"
+                _subp.run([zstd_cli, "-f", "-q", "-1", str(zst_plain_tar), "-o", str(zst_arc)], check=True)
+                with (
+                    warnings.catch_warnings(),
+                    patch.dict(sys.modules, {"compression": None, "compression.zstd": None}),
+                ):
+                    warnings.simplefilter("error", ResourceWarning)
+                    sz = cdn_fetch.inspect_tar_archive_summary(
+                        zst_arc,
+                        required_member_basenames=frozenset({"rime_ice.schema.yaml"}),
+                    )
+                    self.assertGreater(sz, 0)
+                    zst_dest = troot / "pipe-extracted"
+                    cdn_fetch.extract_tar_any(zst_arc, zst_dest)
+                    self.assertTrue((zst_dest / "rime_ice.schema.yaml").is_file())
+                    gc.collect()
+
+            # 1a) rime-ice initial install (prefer_upstream=False) in CN tries NJU LatestRelease/full.zip FIRST and extracts real .zip
+            paths_ice_cn = KBPaths.resolve(troot / "data-ice-cn")
+            save_state(paths_ice_cn, {"downloadRegion": "cn"})
+            cn_install_urls: list[str] = []
+
+            def _dl_ice_cn_install(url: str, dest: Path, **_kw: object) -> None:
+                cn_install_urls.append(url)
+                dest.write_bytes(ice_zip_bytes)
 
             with (
                 patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
-                patch("keyboard_buddy.repos._download_file", side_effect=_dl_ice_install),
+                patch("keyboard_buddy.repos._download_file", side_effect=_dl_ice_cn_install),
             ):
-                res_inst = repos.download_repo(REPO_ROOT, paths_ice, "rime-ice", prefer_upstream=False)
-            self.assertFalse(res_inst["unchanged"])
-            self.assertEqual(len(install_urls), 1)
-            self.assertIn("jsdelivr.net", install_urls[0])
-            self.assertTrue(install_urls[0].endswith("/rime-ice-snapshot.tar.zst"))
+                res_cn_inst = repos.download_repo(REPO_ROOT, paths_ice_cn, "rime-ice", prefer_upstream=False)
+            self.assertFalse(res_cn_inst["unchanged"])
+            self.assertEqual(cn_install_urls, [nju_url])
+            ice_cn_dir = paths_ice_cn.repos_dir / "rime-ice"
+            self.assertTrue((ice_cn_dir / "rime_ice.schema.yaml").is_file())
+            self.assertTrue((ice_cn_dir / "rime_ice.dict.yaml").is_file())
+            self.assertTrue((ice_cn_dir / "cn_dicts" / "base.dict.yaml").is_file())
+            self.assertEqual(stat.S_IMODE((ice_cn_dir / "rime_ice.schema.yaml").stat().st_mode), 0o644)
 
-            # Stage a stale local-sim-cdn snapshot AND fail all upstream codeload URLs during prefer_upstream=True:
-            # MUST ignore local-sim-cdn, attempt ONLY codeload.github.com (main then master), and raise RuntimeError!
+            # 1b) rime-ice initial install (prefer_upstream=False) in Global tries GitHub releases/latest/download/full.zip first
+            paths_ice_gl = KBPaths.resolve(troot / "data-ice-gl")
+            save_state(paths_ice_gl, {"downloadRegion": "global"})
+            gl_install_urls: list[str] = []
+
+            def _dl_ice_gl_install(url: str, dest: Path, **_kw: object) -> None:
+                gl_install_urls.append(url)
+                dest.write_bytes(ice_zip_bytes)
+
+            with (
+                patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
+                patch("keyboard_buddy.repos._download_file", side_effect=_dl_ice_gl_install),
+            ):
+                res_gl_inst = repos.download_repo(REPO_ROOT, paths_ice_gl, "rime-ice", prefer_upstream=False)
+            self.assertFalse(res_gl_inst["unchanged"])
+            self.assertEqual(gl_install_urls, [gh_rel_url])
+
+            # 1c) rime-ice update (prefer_upstream=True) in CN:
+            #     - ignores KB_LOCAL_CDN_DIR rime-ice-snapshot.tar.zst
+            #     - tries live GitHub main codeload first (with fast 5.0s connect timeout)
+            #     - falls back cleanly to NJU LatestRelease/full.zip when codeload fails!
             sim_cdn = troot / "sim-cdn"
             sim_cdn.mkdir()
-            (sim_cdn / "rime-ice-snapshot.tar.zst").write_bytes(ice_bytes)
+            (sim_cdn / "rime-ice-snapshot.tar.zst").write_bytes(ice_codeload_bytes)
+
+            cn_upd_calls: list[tuple[str, float]] = []
+
+            def _dl_ice_cn_update_fallback(url: str, dest: Path, **kw: object) -> None:
+                cn_upd_calls.append((url, float(kw.get("connect_timeout_sec", 10.0))))  # type: ignore[arg-type]
+                if "codeload.github.com" in url:
+                    raise OSError("codeload blocked in CN")
+                dest.write_bytes(ice_zip_v2_bytes)
+
+            with (
+                patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": str(sim_cdn)}, clear=False),
+                patch("keyboard_buddy.repos._download_file", side_effect=_dl_ice_cn_update_fallback),
+            ):
+                res_cn_upd = repos.download_repo(REPO_ROOT, paths_ice_cn, "rime-ice", prefer_upstream=True)
+            self.assertFalse(res_cn_upd["unchanged"])
+            self.assertEqual(
+                cn_upd_calls,
+                [
+                    (codeload_main_url, 5.0),
+                    (nju_url, 5.0),
+                ],
+            )
+            self.assertIn(
+                "nju-v2",
+                (ice_cn_dir / "rime_ice.schema.yaml").read_text(encoding="utf-8"),
+            )
+
+            # 1d) rime-ice update (prefer_upstream=True) in CN WITH mirrorPrefix:
+            #     mirror-wrapped main codeload -> NJU LatestRelease/full.zip -> raw codeload
+            paths_ice_cn_proxy = KBPaths.resolve(troot / "data-ice-cn-proxy")
+            save_state(paths_ice_cn_proxy, {"downloadRegion": "cn", "mirrorPrefix": "https://gh-proxy.com"})
+            cn_proxy_urls: list[str] = []
+
+            def _dl_ice_cn_proxy_fallback(url: str, dest: Path, **_kw: object) -> None:
+                cn_proxy_urls.append(url)
+                if url != nju_url:
+                    raise OSError("proxy down")
+                dest.write_bytes(ice_zip_v2_bytes)
+
+            with (
+                patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": str(sim_cdn)}, clear=False),
+                patch("keyboard_buddy.repos._download_file", side_effect=_dl_ice_cn_proxy_fallback),
+            ):
+                repos.download_repo(REPO_ROOT, paths_ice_cn_proxy, "rime-ice", prefer_upstream=True)
+            self.assertEqual(
+                cn_proxy_urls,
+                [
+                    f"https://gh-proxy.com/{codeload_main_url}",
+                    nju_url,
+                ],
+            )
+
+            # 1e) rime-ice update (prefer_upstream=True) in Global when ALL sources fail:
+            #     tries codeload (main, master) -> GitHub release full.zip -> NJU full.zip, NEVER local-sim-cdn!
             update_fail_urls: list[str] = []
 
             def _dl_ice_update_fail(url: str, _dest: Path, **_kw: object) -> None:
                 update_fail_urls.append(url)
-                raise OSError("upstream github unreachable")
+                raise OSError("upstream unreachable")
 
             with (
                 patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": str(sim_cdn)}, clear=False),
                 patch("keyboard_buddy.repos._download_file", side_effect=_dl_ice_update_fail),
             ):
                 with self.assertRaisesRegex(RuntimeError, "无法下载词库方案 iDvel/rime-ice"):
-                    repos.download_repo(REPO_ROOT, paths_ice, "rime-ice", prefer_upstream=True)
+                    repos.download_repo(REPO_ROOT, paths_ice_gl, "rime-ice", prefer_upstream=True)
 
             self.assertEqual(
                 update_fail_urls,
                 [
-                    "https://codeload.github.com/iDvel/rime-ice/tar.gz/refs/heads/main",
-                    "https://codeload.github.com/iDvel/rime-ice/tar.gz/refs/heads/master",
+                    codeload_main_url,
+                    codeload_master_url,
+                    gh_rel_url,
+                    nju_url,
                 ],
-                "prefer_upstream=True must ONLY try upstream codeload (main -> master) and NEVER touch rime-ice-snapshot.tar.zst!",
             )
 
             # 2) rime-wanxiang: CN region tries cnb.cool first for BOTH install & update and strips .cnb / .cnb.yml;

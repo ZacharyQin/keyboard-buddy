@@ -12,8 +12,10 @@
       "license": "GPL-3.0-only (multi-source dicts; see Credits.md)",
       "description": "长期维护的全拼/简拼现代词库与完整 Rime 配置方案（方案 GPL-3.0-only，内含多源开源词表归属详见 Credits.md）。",
       "estimatedSize": 13650115,
-      "cdnArchive": "rime-ice-snapshot.tar.zst",
-      "defaultBranch": "main"
+      "defaultBranch": "main",
+      "cnUpstreamArchiveUrl": "https://mirror.nju.edu.cn/github-release/iDvel/rime-ice/LatestRelease/full.zip",
+      "cnUpstreamIsRelease": true,
+      "upstreamReleaseArchiveUrl": "https://github.com/iDvel/rime-ice/releases/latest/download/full.zip"
     },
     {
       "id": "rime-wanxiang",

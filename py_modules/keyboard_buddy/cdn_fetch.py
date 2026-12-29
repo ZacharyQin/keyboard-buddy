@@ -519,10 +519,6 @@ def inspect_tar_archive_summary(
     required_member_basenames: frozenset[str] | set[str] | None = None,
 ) -> int:
     """Inspect actual uncompressed payload byte sum, reject forbidden root entries, and verify required member basenames."""
-    import shutil
-    import subprocess
-    import tarfile
-
     if not archive_path.is_file():
         return 0
     with archive_path.open("rb") as fh:
@@ -530,6 +526,46 @@ def inspect_tar_archive_summary(
 
     required_set = {str(x) for x in (required_member_basenames or ()) if str(x)}
     found_basenames: set[str] = set()
+
+    def _finalize(subtotal: int) -> int:
+        if required_set:
+            missing = sorted(required_set - found_basenames)
+            if missing:
+                raise ValueError(
+                    f"Archive {archive_path.name} missing required member file(s): {', '.join(missing)}"
+                )
+        return subtotal
+
+    if magic[:4] == b"PK\x03\x04":
+        import stat as _stat
+        import zipfile
+
+        subtotal = 0
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for zi in zf.infolist():
+                ftype = (zi.external_attr >> 16) & 0o170000
+                if ftype != 0 and ftype not in (_stat.S_IFREG, _stat.S_IFDIR):
+                    raise ValueError(f"Unsupported special or symlink zip entry: {zi.filename}")
+                raw_name = str(zi.filename or "").replace("\\", "/")
+                if raw_name.startswith("/") or ".." in [seg for seg in raw_name.split("/") if seg]:
+                    raise ValueError(f"Unsafe zip path traversal: {zi.filename}")
+                parts = [seg for seg in raw_name.split("/") if seg and seg != "."]
+                if forbidden_root_entries and parts and parts[0] in forbidden_root_entries:
+                    raise ValueError(
+                        f"Invalid bundle archive: reserved installer metadata entry {zi.filename!r} is forbidden"
+                    )
+                if not (zi.is_dir() or ftype == _stat.S_IFDIR):
+                    fsize = max(0, int(zi.file_size))
+                    subtotal += fsize
+                    if required_set and fsize > 0:
+                        bname = Path(raw_name).name
+                        if bname in required_set:
+                            found_basenames.add(bname)
+        return _finalize(subtotal)
+
+    import shutil
+    import subprocess
+    import tarfile
 
     def _accumulate(tf: Any) -> int:
         subtotal = 0
@@ -543,15 +579,6 @@ def inspect_tar_archive_summary(
                     bname = Path(str(m.name).replace("\\", "/")).name
                     if bname in required_set:
                         found_basenames.add(bname)
-        return subtotal
-
-    def _finalize(subtotal: int) -> int:
-        if required_set:
-            missing = sorted(required_set - found_basenames)
-            if missing:
-                raise ValueError(
-                    f"Archive {archive_path.name} missing required member file(s): {', '.join(missing)}"
-                )
         return subtotal
 
     if magic[:4] == bytes.fromhex("28b52ffd"):
@@ -595,19 +622,47 @@ def inspect_tar_archive_summary(
 
 
 def inspect_tar_unpacked_bytes(archive_path: Path) -> int:
-    """Inspect actual uncompressed payload byte sum from a .tar/.tar.gz/.tar.xz/.tar.bz2/.tar.zst archive."""
+    """Inspect actual uncompressed payload byte sum from a .zip/.tar/.tar.gz/.tar.xz/.tar.bz2/.tar.zst archive."""
     return inspect_tar_archive_summary(archive_path)
 
 
 def extract_tar_any(archive_path: Path, dest: Path) -> None:
-    """Extract .tar.zst, .tar.xz, .tar.bz2, .tar.gz, or .tar safely with minimal terminal CPU overhead."""
-    import shutil
-    import subprocess
-    import tarfile
-
+    """Extract .zip, .tar.zst, .tar.xz, .tar.bz2, .tar.gz, or .tar safely with minimal terminal CPU overhead."""
     dest.mkdir(parents=True, exist_ok=True)
     with archive_path.open("rb") as fh:
         magic = fh.read(6)
+
+    if magic[:4] == b"PK\x03\x04":
+        import shutil
+        import stat as _stat
+        import zipfile
+
+        base = dest.resolve()
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for zi in zf.infolist():
+                ftype = (zi.external_attr >> 16) & 0o170000
+                if ftype != 0 and ftype not in (_stat.S_IFREG, _stat.S_IFDIR):
+                    raise ValueError(f"Unsupported special or symlink zip entry: {zi.filename}")
+                raw_name = str(zi.filename or "").replace("\\", "/")
+                if raw_name.startswith("/") or ".." in [seg for seg in raw_name.split("/") if seg]:
+                    raise ValueError(f"Unsafe zip path traversal: {zi.filename}")
+                target = (base / raw_name).resolve()
+                if target != base and base not in target.parents:
+                    raise ValueError(f"Unsafe zip path traversal: {zi.filename}")
+                if zi.is_dir() or ftype == _stat.S_IFDIR:
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    if target == base:
+                        raise ValueError(f"Unsafe zip path traversal: {zi.filename}")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(zi, "r") as src_fh, target.open("wb") as dst_fh:
+                        shutil.copyfileobj(src_fh, dst_fh, length=262144)
+                    os.chmod(target, 0o644)
+        return
+
+    import shutil
+    import subprocess
+    import tarfile
 
     # Zstandard magic: 0xFD2FB528 (little-endian: 28 b5 2f fd)
     if magic[:4] == bytes.fromhex("28b52ffd"):
@@ -642,11 +697,14 @@ def extract_tar_any(archive_path: Path, dest: Path) -> None:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
         return
 
     with tarfile.open(archive_path, mode="r:*") as tf:
         _extract_stream_or_file_tar(tf, dest)
-
 
 def _set_response_read_timeout(resp: Any, read_timeout_sec: float) -> None:
     """Relax underlying socket read timeout after fast connect/TTFB handshake (safe for mock objects)."""

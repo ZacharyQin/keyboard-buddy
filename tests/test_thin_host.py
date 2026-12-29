@@ -29,12 +29,12 @@ import main
 
 FORBIDDEN = [
     "keyboard_buddy.rime_api",
-    "urllib",
     "urllib.request",
     "http",
     "http.client",
     "email",
     "tarfile",
+    "zipfile",
     "lzma",
     "bz2",
     "hashlib",

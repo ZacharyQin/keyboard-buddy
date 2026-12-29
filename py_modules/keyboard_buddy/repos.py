@@ -1523,11 +1523,22 @@ def download_repo(
             tmp_tar = stage_dir / "_archive.tar"
             archive_src: Path = tmp_tar
             cdn_archive = str(meta.get("cdnArchive") or "").strip()
-            local_schema_file = (
-                (local_sim_cdn / Path(cdn_archive).name)
-                if (not prefer_upstream and local_sim_cdn is not None and cdn_archive)
-                else None
-            )
+            local_schema_file: Path | None = None
+            if not prefer_upstream and local_sim_cdn is not None:
+                for sim_cand in dict.fromkeys(
+                    Path(x).name
+                    for x in (
+                        cdn_archive,
+                        f"{repo_id}-snapshot.tar.zst",
+                        f"{repo_id}.zip",
+                        f"{repo_id}.tar.zst",
+                    )
+                    if str(x or "").strip()
+                ):
+                    cand_fp = local_sim_cdn / sim_cand
+                    if cand_fp.is_file() and not cand_fp.is_symlink():
+                        local_schema_file = cand_fp
+                        break
             if local_archive and local_archive.is_file():
                 # H-06: Extract directly from local_archive without duplicating archive bytes via shutil.copy2!
                 archive_src = local_archive
@@ -1558,34 +1569,102 @@ def download_repo(
 
                 default_branch = str(meta.get("defaultBranch") or "").strip()
                 cn_upstream_url = str(meta.get("cnUpstreamArchiveUrl") or "").strip()
+                cn_is_release = bool(meta.get("cnUpstreamIsRelease", False))
+                rel_archive_url = str(meta.get("upstreamReleaseArchiveUrl") or "").strip()
                 if default_branch:
                     branch_order = (default_branch, *(b for b in ("main", "master") if b != default_branch))
                 else:
                     branch_order = ("wanxiang", "main", "master") if slug == "amzxyz/rime-wanxiang" else ("main", "master")
 
+                raw_codeload_cands: list[tuple[str, str]] = [
+                    (branch, f"https://codeload.github.com/{slug}/tar.gz/refs/heads/{branch}")
+                    for branch in branch_order
+                ]
                 codeload_cands: list[tuple[str, str]] = []
-                for branch in branch_order:
-                    raw_codeload = f"https://codeload.github.com/{slug}/tar.gz/refs/heads/{branch}"
+                for branch, raw_codeload in raw_codeload_cands:
                     for u in apply_github_mirror_prefix(raw_codeload, mirror_prefix, region=effective_region):
                         codeload_cands.append((branch, u))
 
-                cn_cands: list[tuple[str, str]] = [("cnb-upstream", cn_upstream_url)] if cn_upstream_url else []
-                if effective_region == "cn":
-                    upstream_cands = [*cn_cands, *codeload_cands]
+                rel_cands: list[tuple[str, str]] = (
+                    [
+                        ("release-latest", u)
+                        for u in apply_github_mirror_prefix(rel_archive_url, mirror_prefix, region=effective_region)
+                    ]
+                    if rel_archive_url
+                    else []
+                )
+                cn_label = "cn-release-latest" if cn_is_release else "cnb-upstream"
+                cn_cands: list[tuple[str, str]] = [(cn_label, cn_upstream_url)] if cn_upstream_url else []
+
+                if not prefer_upstream:
+                    if effective_region == "cn":
+                        raw_upstream_cands = [*cn_cands, *rel_cands, *codeload_cands]
+                    else:
+                        raw_upstream_cands = [*rel_cands, *codeload_cands, *cn_cands]
+                elif cn_is_release:
+                    if effective_region == "cn":
+                        if mirror_prefix:
+                            mirror_codeload_cands = [
+                                (branch, f"{mirror_prefix}/{raw_u}")
+                                for branch, raw_u in raw_codeload_cands
+                            ]
+                            primary_mirror = mirror_codeload_cands[:1] if default_branch else mirror_codeload_cands
+                            secondary_mirror = mirror_codeload_cands[1:] if default_branch else []
+                            raw_upstream_cands = [
+                                *primary_mirror,
+                                *cn_cands,
+                                *raw_codeload_cands,
+                                *secondary_mirror,
+                            ]
+                        else:
+                            primary_raw = raw_codeload_cands[:1] if default_branch else raw_codeload_cands
+                            secondary_raw = raw_codeload_cands[1:] if default_branch else []
+                            raw_upstream_cands = [
+                                *primary_raw,
+                                *cn_cands,
+                                *secondary_raw,
+                            ]
+                    else:
+                        raw_upstream_cands = [*codeload_cands, *rel_cands, *cn_cands]
                 else:
-                    upstream_cands = [*codeload_cands, *cn_cands]
+                    if effective_region == "cn":
+                        raw_upstream_cands = [*cn_cands, *codeload_cands]
+                    else:
+                        raw_upstream_cands = [*codeload_cands, *cn_cands]
+
+                upstream_cands: list[tuple[str, str]] = []
+                seen_upstream_urls: set[str] = set()
+                for lbl, u in raw_upstream_cands:
+                    u_clean = str(u or "").strip()
+                    if u_clean and u_clean not in seen_upstream_urls:
+                        seen_upstream_urls.add(u_clean)
+                        upstream_cands.append((lbl, u_clean))
 
                 if prefer_upstream:
                     cand_urls = list(upstream_cands)
                 else:
-                    cand_urls = [*cdn_non_r2, *upstream_cands, *cdn_r2_tail]
+                    cand_urls = []
+                    seen_all_urls: set[str] = set()
+                    for lbl, u in (*cdn_non_r2, *upstream_cands, *cdn_r2_tail):
+                        u_clean = str(u or "").strip()
+                        if u_clean and u_clean not in seen_all_urls:
+                            seen_all_urls.add(u_clean)
+                            cand_urls.append((lbl, u_clean))
 
                 local_io_roots = (stage_dir, paths.repos_dir, paths.data_dir)
                 last_exc: Exception | None = None
-                for ref_label, url in cand_urls:
+                total_cands = len(cand_urls)
+                for cand_idx, (ref_label, url) in enumerate(cand_urls):
                     dl_completed = False
+                    eff_connect_to = 5.0 if (prefer_upstream and cand_idx < total_cands - 1) else 10.0
                     try:
-                        _download_file(url, tmp_tar, on_progress=on_progress, estimated_size=estimated_size)
+                        _download_file(
+                            url,
+                            tmp_tar,
+                            on_progress=on_progress,
+                            estimated_size=estimated_size,
+                            connect_timeout_sec=eff_connect_to,
+                        )
                         dl_completed = True
                         if not tmp_tar.is_file() or tmp_tar.stat().st_size <= 1024:
                             raise ValueError("Downloaded repository archive is missing or too small")

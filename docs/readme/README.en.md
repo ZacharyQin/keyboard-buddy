@@ -37,8 +37,8 @@ The core plugin ZIP stays lightweight at **`~1.8 MB`** (`1.71 MiB`, zero bundled
 | Tier | Assets | Size | Delivery |
 | :--- | :--- | :--- | :--- |
 | Core Plugin ZIP | Frontend + thin Python host + `keyboard-buddy-core` (`GLIBC_2.29`) | `~1.8 MB` | GitHub Releases &amp; in-app Ed25519 multi-CDN OTA updater |
-| Runtime &amp; Swipe Bundles | `librime 1.19.0`, Rime Ice snapshot, `TCN-CTC` encoder, EN lexicon | `77 KiB – 14 MiB` | Global edge CDNs (`jsDelivr` / `gh-pages` / Releases / mirror prefix; Rime Ice updates via live GitHub) |
-| Upstream &amp; 6 Enhancement Dicts | Wanxiang &amp; Frost schemas, plus daily trending, Deck tech, local Steam VDF, web slang, Moegirl, Wiktionary | `9 KB – 38 MB` | Direct upstream `cnb.cool` / GitHub Releases &amp; Raw (mirror-prefix compatible) or local offline extraction |
+| Runtime &amp; Swipe Bundles | `librime 1.19.0`, `TCN-CTC` encoder, EN lexicon | `77 KiB – 4.5 MiB` | Global edge CDNs (`jsDelivr` / `gh-pages` / Releases / mirror prefix) |
+| Primary Schemas &amp; 6 Enhancement Dicts | Rime Ice, Wanxiang &amp; Frost schemas, plus daily trending, Deck tech, local Steam VDF, web slang, Moegirl, Wiktionary | `9 KB – 38 MB` | Direct upstream real-time sources (Rime Ice via NJU `mirror.nju.edu.cn` in CN, Wanxiang via Tencent `cnb.cool` in CN, GitHub Releases &amp; Raw with mirror-prefix support, or local offline extraction) |
 | Chinese 3-Gram Model | Wanxiang LTS Octagram Darts language model (`rime-wanxiang-gram`) | `366 MiB` | Direct upstream `cnb.cool` (CN) / GitHub LTS Release with in-app update check |
 | Offline Voice Bundle | 5-stage `.ort` + INT8 BERT workflow (`voice-zh-offline-v2`) | `384 MiB` (`466 MiB` unpacked) | HuggingFace (`hf-mirror.com` / `huggingface.co`) + GitHub Release |
 

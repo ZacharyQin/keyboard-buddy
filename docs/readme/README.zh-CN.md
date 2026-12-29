@@ -37,8 +37,8 @@
 | 层级 | 组件 | 体积 | 获取方式 |
 | :--- | :--- | :--- | :--- |
 | 插件主包 | 前端 + Python 薄宿主 + `keyboard-buddy-core` (`GLIBC_2.29`) | `~1.8 MB` | GitHub Release / 内置 Ed25519 多源 OTA 热更新 |
-| 核心运行时与滑行包 | `librime 1.19.0`、雾凇快照、`TCN-CTC` 编码器、英文滑行表 | `77 KiB – 14 MiB` | 多源边缘 CDN（`jsDelivr` / `gh-pages` / Release / 镜像救援；雾凇在线更新走上游 GitHub） |
-| 6 类增强与上游词库 | 万象 / 白霜主词库，以及流行热词、掌机硬核术语、本机 Steam 库、网络流行语、萌娘、维基词典 | `9 KB – 38 MB` | 直连上游 `cnb.cool` / GitHub 开源仓库实时源（兼容镜像前缀）或本机离线扫描提取 |
+| 核心运行时与滑行包 | `librime 1.19.0`、`TCN-CTC` 编码器、英文滑行表 | `77 KiB – 4.5 MiB` | 多源边缘 CDN（`jsDelivr` / `gh-pages` / Release / 镜像救援） |
+| 主词库与 6 类增强词库 | 雾凇 / 万象 / 白霜主词库，以及流行热词、掌机硬核术语、本机 Steam 库、网络流行语、萌娘、维基词典 | `9 KB – 38 MB` | 均直连上游开源实时源（雾凇国内走南大镜像 `mirror.nju.edu.cn`，万象国内走腾讯 `cnb.cool`，其余直连 GitHub 兼容镜像前缀或本机离线扫描提取） |
 | 中文 3-Gram 语法模型 | 万象 LTS 上下文整句语言模型（`rime-wanxiang-gram`） | `366 MiB` | 直连上游国内 `cnb.cool` / GitHub LTS Release 按需拉取与在线更新 |
 | 本地离线语音大包 | 五阶段 `.ort` + INT8 BERT 离线工作流（`voice-zh-offline-v2`） | 压缩 `384 MiB`（落盘 `466 MiB`） | HuggingFace（国内优先走 `hf-mirror.com`）+ GitHub Release 按需拉取 |
 
