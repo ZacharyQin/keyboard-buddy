@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const STEAM_OSK_PAGE_SIZE: usize = 5;
+pub const STEAM_OSK_STYLED_PAGE_SIZE: usize = 30;
 pub type RimeSessionId = usize;
 pub type RimeBool = c_int;
 
@@ -42,6 +43,13 @@ pub struct RimeCandidate {
     pub text: *const c_char,
     pub comment: *const c_char,
     pub reserved: *mut c_void,
+}
+
+#[repr(C)]
+pub struct RimeCandidateListIterator {
+    pub ptr: *mut c_void,
+    pub index: c_int,
+    pub candidate: RimeCandidate,
 }
 
 #[repr(C)]
@@ -273,6 +281,21 @@ impl RimeLibrary {
         })
     }
 
+    #[cfg(test)]
+    pub fn api_ptr_for_test(&self) -> *const RimeApi {
+        self.api
+    }
+
+    #[cfg(test)]
+    pub fn from_static_api_for_test(api: &'static RimeApi) -> Self {
+        Self {
+            _handle: std::ptr::null_mut(),
+            api: api as *const RimeApi,
+            keepalive: Vec::new(),
+            initialized: false,
+        }
+    }
+
     pub fn initialize(&mut self, shared_data_dir: &Path, user_data_dir: &Path, app_name: &str) {
         let _ = std::fs::create_dir_all(shared_data_dir);
         let _ = std::fs::create_dir_all(user_data_dir);
@@ -429,6 +452,74 @@ impl RimeLibrary {
                 .select_candidate_on_current_page
                 .map(|f| f(sid, index) != 0)
                 .unwrap_or(false)
+        }
+    }
+
+    pub fn select_candidate_global(&self, sid: RimeSessionId, global_index: usize) -> bool {
+        if sid == 0 {
+            return false;
+        }
+        unsafe {
+            (*self.api)
+                .select_candidate
+                .map(|f| f(sid, global_index) != 0)
+                .unwrap_or(false)
+        }
+    }
+
+    pub fn supports_candidate_list(&self) -> bool {
+        unsafe {
+            let api = &*self.api;
+            (api.candidate_list_from_index.is_some() || api.candidate_list_begin.is_some())
+                && api.candidate_list_next.is_some()
+        }
+    }
+
+    pub fn list_candidates_from(
+        &self,
+        sid: RimeSessionId,
+        start_index: usize,
+        max_count: usize,
+    ) -> Vec<CandidateItem> {
+        if sid == 0 || max_count == 0 {
+            return Vec::new();
+        }
+        unsafe {
+            let api = &*self.api;
+            let Some(next_fn) = api.candidate_list_next else {
+                return Vec::new();
+            };
+            let mut iter: RimeCandidateListIterator = zeroed();
+            let iter_ptr = (&mut iter as *mut RimeCandidateListIterator).cast::<c_void>();
+            let mut need_skip = 0usize;
+            let started = if let Some(from_fn) = api.candidate_list_from_index {
+                let idx_c = c_int::try_from(start_index).unwrap_or(c_int::MAX);
+                from_fn(sid, iter_ptr, idx_c) != 0
+            } else if let Some(begin_fn) = api.candidate_list_begin {
+                need_skip = start_index;
+                begin_fn(sid, iter_ptr) != 0
+            } else {
+                false
+            };
+            if !started {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(max_count.min(32));
+            let mut skipped = 0usize;
+            while out.len() < max_count && next_fn(iter_ptr) != 0 {
+                if skipped < need_skip {
+                    skipped += 1;
+                    continue;
+                }
+                out.push(CandidateItem {
+                    text: cstr_to_string(iter.candidate.text),
+                    comment: cstr_to_string(iter.candidate.comment),
+                });
+            }
+            if let Some(end_fn) = api.candidate_list_end {
+                end_fn(iter_ptr);
+            }
+            out
         }
     }
 
@@ -798,7 +889,7 @@ where
         }
     }
     override_p0.truncate(STEAM_OSK_PAGE_SIZE);
-    merged_all.truncate(15);
+    merged_all.truncate(STEAM_OSK_STYLED_PAGE_SIZE);
 
     Some(PinyinRerankResult {
         best_pinyin: best_cand.text.trim_matches('\'').to_string(),
@@ -841,7 +932,7 @@ pub fn merge_bilingual_pinyin_candidates(
         if en_norm_spatial > 1.45 {
             return None;
         }
-        let en_words: Vec<String> = eligible_en.iter().take(15).map(|c| c.text.clone()).collect();
+        let en_words: Vec<String> = eligible_en.iter().take(STEAM_OSK_STYLED_PAGE_SIZE).map(|c| c.text.clone()).collect();
         let word_skeletons = en_words.iter().map(|w| (w.clone(), w.to_ascii_lowercase())).collect();
         let override_page0 = en_words.iter().take(STEAM_OSK_PAGE_SIZE).cloned().collect();
         return Some(PinyinRerankResult {
@@ -965,7 +1056,7 @@ pub fn merge_bilingual_pinyin_candidates(
             merged_all.push(c.text.clone());
         }
     }
-    merged_all.truncate(15);
+    merged_all.truncate(STEAM_OSK_STYLED_PAGE_SIZE);
 
     let mut merged_skeletons = reranked.word_skeletons;
     for c in eligible_en.iter().take(5) {

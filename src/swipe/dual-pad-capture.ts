@@ -37,6 +37,17 @@ import {
   resolvePopupElementAt,
 } from "../osk-core/long-press-popup.ts";
 
+function isInsideOskImeRowOrChrome(el: HTMLElement | null | undefined): boolean {
+  if (!el || typeof el.closest !== "function") return false;
+  const hit = el.closest<HTMLElement>(".Row_IME, [data-kb-ime-row], .kb-osk-ime-chrome");
+  if (!hit) return false;
+  return Boolean(
+    hit.classList?.contains?.("Row_IME") ||
+      hit.classList?.contains?.("kb-osk-ime-chrome") ||
+      hit.getAttribute?.("data-kb-ime-row") === "1",
+  );
+}
+
 export interface PadCaptureOptions {
   feedback?: CaptureFeedback | (() => CaptureFeedback | undefined);
   handoffGraceMs?: number;
@@ -112,6 +123,19 @@ export class DualPadSwipeCapture {
   setGeometry(geometry: SwipeGeometry): void {
     this.geometry = geometry;
     this.cachedPanelMetrics = undefined;
+  }
+
+  private isImeSheetExpanded(): boolean {
+    const panel = this.binding.keyboard?.m_keyboardDiv;
+    if (panel?.getAttribute?.("data-kb-ime-expanded") === "1") return true;
+    if (this.binding.root?.getAttribute?.("data-kb-ime-expanded") === "1") return true;
+    if (typeof this.binding.root?.querySelector === "function") {
+      const found = this.binding.root.querySelector(
+        '[data-kb-osk-panel="1"][data-kb-ime-expanded="1"], [data-kb-ime-expanded="1"]',
+      );
+      if (found?.getAttribute?.("data-kb-ime-expanded") === "1") return true;
+    }
+    return false;
   }
 
   private getPanelMetrics(forceRefresh = false): {
@@ -412,6 +436,11 @@ export class DualPadSwipeCapture {
       this.finish("canceled", "symbol panel open");
       return;
     }
+    if (this.isImeSheetExpanded()) {
+      this.handPressed = {};
+      this.finish("canceled", "ime sheet expanded");
+      return;
+    }
     this.suppressVgpUpUntil[hand] = performance.now() + 120;
 
     try {
@@ -470,6 +499,16 @@ export class DualPadSwipeCapture {
       }
       return;
     }
+    if (this.isImeSheetExpanded()) {
+      if (this.swipeClaimed && this.handoffTimer !== undefined) {
+        this.clearHandoffTimer();
+        this.completeIfValid();
+      } else if (this.trace || this.handPressed.left || this.handPressed.right) {
+        this.handPressed = {};
+        this.finish("canceled", "ime sheet expanded");
+      }
+      return;
+    }
     if (this.options.isLayoutActive && !this.options.isLayoutActive()) return;
     const detail = asRecord((event as CustomEvent).detail);
     const source = detail?.source;
@@ -489,6 +528,13 @@ export class DualPadSwipeCapture {
     if (!hand) return;
 
     if (findExtendedPopupElement(rawTarget)) {
+      return;
+    }
+    if (isInsideOskImeRowOrChrome(rawTarget)) {
+      if (this.swipeClaimed && this.handoffTimer !== undefined) {
+        this.clearHandoffTimer();
+        this.completeIfValid();
+      }
       return;
     }
 
@@ -597,11 +643,28 @@ export class DualPadSwipeCapture {
           }
           return;
         }
+        if (this.isImeSheetExpanded()) {
+          if (this.swipeClaimed && this.handoffTimer !== undefined) {
+            this.clearHandoffTimer();
+            this.completeIfValid();
+          } else if (this.trace || this.handPressed.left || this.handPressed.right) {
+            this.handPressed = {};
+            this.finish("canceled", "ime sheet expanded");
+          }
+          return;
+        }
         if (this.options.isLayoutActive && !this.options.isLayoutActive()) return;
         if (!this.handPressed[pHand]) {
           const padState = pHand === "left" ? this.binding.keyboard.m_leftTrackpad : this.binding.keyboard.m_rightTrackpad;
           const lastEl = padState?.lastElement;
           if (lastEl && findExtendedPopupElement(lastEl)) {
+            return;
+          }
+          if (isInsideOskImeRowOrChrome(lastEl)) {
+            if (this.swipeClaimed && this.handoffTimer !== undefined) {
+              this.clearHandoffTimer();
+              this.completeIfValid();
+            }
             return;
           }
           const lastKeyEl =
@@ -727,6 +790,13 @@ export class DualPadSwipeCapture {
       if (this.trace || this.handPressed.left || this.handPressed.right) {
         this.handPressed = {};
         this.finish("canceled", "symbol panel open");
+      }
+      return;
+    }
+    if (this.isImeSheetExpanded()) {
+      if (this.trace || this.handPressed.left || this.handPressed.right) {
+        this.handPressed = {};
+        this.finish("canceled", "ime sheet expanded");
       }
       return;
     }

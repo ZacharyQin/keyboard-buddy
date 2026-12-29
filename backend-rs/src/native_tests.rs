@@ -4185,3 +4185,745 @@ fn test_astra_final_review_bert_scratch_513_live_mic_prewarm_gen_timeout_and_cra
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+
+#[test]
+fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
+    use crate::engine_state::{
+        KEY_0, KEY_6, KEY_9, KEY_KB_LUT_SELECT_BASE, MOD_MOD1_MASK, PinyinEngineInstance,
+        resolve_osk_lookup_page_size,
+    };
+    use crate::rime_ffi::{
+        RimeApi, RimeBool, RimeCandidate, RimeCandidateListIterator, RimeCommit, RimeContext,
+        RimeLibrary, RimeSessionId, RimeStatus, STEAM_OSK_PAGE_SIZE, STEAM_OSK_STYLED_PAGE_SIZE,
+    };
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Verify 1:1 style-aware page size mirroring isPureNativeStockConfig
+    assert_eq!(resolve_osk_lookup_page_size(json!({}).as_object().unwrap()), STEAM_OSK_PAGE_SIZE);
+    assert_eq!(
+        resolve_osk_lookup_page_size(json!({
+            "appearance": {
+                "enabled": true,
+                "floating": false,
+                "themeId": "native-compat",
+                "wallpaperId": "",
+                "keyRadiusPx": 0,
+                "keyGapPx": 3,
+                "backdropBlurPx": 0,
+                "bgOpacity": 1.0,
+                "keyOpacity": 1.0
+            }
+        }).as_object().unwrap()),
+        STEAM_OSK_PAGE_SIZE
+    );
+    assert_eq!(
+        resolve_osk_lookup_page_size(json!({
+            "appearance": { "enabled": false, "floating": true, "themeId": "kb-slate-glass" }
+        }).as_object().unwrap()),
+        STEAM_OSK_PAGE_SIZE
+    );
+    assert_eq!(
+        resolve_osk_lookup_page_size(json!({
+            "appearance": { "themeId": "kb-slate-glass" }
+        }).as_object().unwrap()),
+        STEAM_OSK_STYLED_PAGE_SIZE
+    );
+    assert_eq!(
+        resolve_osk_lookup_page_size(json!({
+            "appearance": { "floating": true }
+        }).as_object().unwrap()),
+        STEAM_OSK_STYLED_PAGE_SIZE
+    );
+    assert_eq!(
+        resolve_osk_lookup_page_size(json!({
+            "appearance": { "keyRadiusPx": 8 }
+        }).as_object().unwrap()),
+        STEAM_OSK_STYLED_PAGE_SIZE
+    );
+    assert_eq!(
+        resolve_osk_lookup_page_size(json!({
+            "appearance": { "bgOpacity": 0.85 }
+        }).as_object().unwrap()),
+        STEAM_OSK_STYLED_PAGE_SIZE
+    );
+
+    // 2. Mock librime C API with compiled 5-per-page RimeContext menu + 45 total candidates via iterator
+    struct MockRimeState {
+        composing: bool,
+        input: CString,
+        preedit: CString,
+        candidates: Vec<(CString, CString)>,
+        page_no: usize,
+        committed: Option<CString>,
+        partial_mode: bool,
+        last_selected_global: Option<usize>,
+    }
+
+    static MOCK_RIME: Mutex<Option<MockRimeState>> = Mutex::new(None);
+    static ITER_OPEN_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static ITER_END_COUNT: AtomicUsize = AtomicUsize::new(0);
+    struct SendCands(Vec<RimeCandidate>);
+    unsafe impl Send for SendCands {}
+    static LAST_CTX_CANDS: Mutex<SendCands> = Mutex::new(SendCands(Vec::new()));
+
+    fn reset_mock_rime(n_cands: usize, partial_mode: bool) {
+        let mut cands = Vec::with_capacity(n_cands);
+        for i in 0..n_cands {
+            cands.push((
+                CString::new(format!("词{i:02}")).unwrap(),
+                CString::new(format!("c{i}")).unwrap(),
+            ));
+        }
+        *MOCK_RIME.lock().unwrap() = Some(MockRimeState {
+            composing: false,
+            input: CString::new("").unwrap(),
+            preedit: CString::new("").unwrap(),
+            candidates: cands,
+            page_no: 0,
+            committed: None,
+            partial_mode,
+            last_selected_global: None,
+        });
+    }
+
+    unsafe extern "C" fn mock_create_session() -> RimeSessionId {
+        1
+    }
+    unsafe extern "C" fn mock_find_session(sid: RimeSessionId) -> RimeBool {
+        if sid == 1 { 1 } else { 0 }
+    }
+    unsafe extern "C" fn mock_select_schema(_sid: RimeSessionId, _sc: *const c_char) -> RimeBool {
+        1
+    }
+    unsafe extern "C" fn mock_set_input(_sid: RimeSessionId, code: *const c_char) -> RimeBool {
+        let s = unsafe { CStr::from_ptr(code) }.to_string_lossy().into_owned();
+        let mut g = MOCK_RIME.lock().unwrap();
+        if let Some(st) = g.as_mut() {
+            st.composing = !s.is_empty();
+            st.page_no = 0;
+            st.preedit = CString::new(s.clone()).unwrap();
+            st.input = CString::new(s).unwrap();
+            return 1;
+        }
+        0
+    }
+    unsafe extern "C" fn mock_get_input(_sid: RimeSessionId) -> *const c_char {
+        let g = MOCK_RIME.lock().unwrap();
+        g.as_ref().map(|st| st.input.as_ptr()).unwrap_or(std::ptr::null())
+    }
+    unsafe extern "C" fn mock_process_key(_sid: RimeSessionId, keyval: c_int, _mask: c_int) -> RimeBool {
+        if (b'a' as i32..=b'z' as i32).contains(&keyval) {
+            let mut g = MOCK_RIME.lock().unwrap();
+            if let Some(st) = g.as_mut() {
+                let mut cur = st.input.to_string_lossy().into_owned();
+                cur.push(char::from_u32(keyval as u32).unwrap());
+                st.composing = true;
+                st.page_no = 0;
+                st.preedit = CString::new(cur.clone()).unwrap();
+                st.input = CString::new(cur).unwrap();
+                return 1;
+            }
+        }
+        0
+    }
+    unsafe extern "C" fn mock_clear_composition(_sid: RimeSessionId) {
+        let mut g = MOCK_RIME.lock().unwrap();
+        if let Some(st) = g.as_mut() {
+            st.composing = false;
+            st.page_no = 0;
+            st.input = CString::new("").unwrap();
+            st.preedit = CString::new("").unwrap();
+        }
+    }
+    unsafe extern "C" fn mock_get_status(_sid: RimeSessionId, out: *mut RimeStatus) -> RimeBool {
+        let g = MOCK_RIME.lock().unwrap();
+        if let Some(st) = g.as_ref() {
+            unsafe {
+                (*out).is_composing = if st.composing { 1 } else { 0 };
+            }
+            return 1;
+        }
+        0
+    }
+    unsafe extern "C" fn mock_free_status(_out: *mut RimeStatus) -> RimeBool {
+        1
+    }
+    unsafe extern "C" fn mock_get_commit(_sid: RimeSessionId, out: *mut RimeCommit) -> RimeBool {
+        let g = MOCK_RIME.lock().unwrap();
+        if let Some(st) = g.as_ref()
+            && let Some(c) = st.committed.as_ref()
+        {
+            unsafe {
+                (*out).text = c.as_ptr();
+            }
+            return 1;
+        }
+        0
+    }
+    unsafe extern "C" fn mock_free_commit(_out: *mut RimeCommit) -> RimeBool {
+        let mut g = MOCK_RIME.lock().unwrap();
+        if let Some(st) = g.as_mut() {
+            st.committed = None;
+        }
+        1
+    }
+    unsafe extern "C" fn mock_get_context(_sid: RimeSessionId, out: *mut RimeContext) -> RimeBool {
+        let g = MOCK_RIME.lock().unwrap();
+        let Some(st) = g.as_ref() else { return 0 };
+        unsafe {
+            if !st.composing {
+                (*out).composition.length = 0;
+                (*out).menu.num_candidates = 0;
+                return 1;
+            }
+            (*out).composition.length = st.preedit.as_bytes().len() as c_int;
+            (*out).composition.preedit = st.preedit.as_ptr();
+            (*out).menu.page_size = 5; // Compiled default.yaml still has menu/page_size: 5!
+            (*out).menu.page_no = st.page_no as c_int;
+            let start = st.page_no * 5;
+            let end = (start + 5).min(st.candidates.len());
+            let mut slice_vec = LAST_CTX_CANDS.lock().unwrap();
+            slice_vec.0.clear();
+            for (t, c) in &st.candidates[start..end] {
+                slice_vec.0.push(RimeCandidate {
+                    text: t.as_ptr(),
+                    comment: c.as_ptr(),
+                    reserved: std::ptr::null_mut(),
+                });
+            }
+            (*out).menu.num_candidates = slice_vec.0.len() as c_int;
+            (*out).menu.candidates = slice_vec.0.as_ptr();
+            (*out).menu.is_last_page = if end >= st.candidates.len() { 1 } else { 0 };
+            (*out).menu.highlighted_candidate_index = 0;
+        }
+        1
+    }
+    unsafe extern "C" fn mock_free_context(_out: *mut RimeContext) -> RimeBool {
+        1
+    }
+    unsafe extern "C" fn mock_change_page(_sid: RimeSessionId, backward: RimeBool) -> RimeBool {
+        let mut g = MOCK_RIME.lock().unwrap();
+        let Some(st) = g.as_mut() else { return 0 };
+        if backward != 0 {
+            if st.page_no == 0 {
+                return 0;
+            }
+            st.page_no -= 1;
+        } else {
+            if (st.page_no + 1) * 5 >= st.candidates.len() {
+                return 0;
+            }
+            st.page_no += 1;
+        }
+        1
+    }
+    unsafe extern "C" fn mock_select_candidate(_sid: RimeSessionId, idx: usize) -> RimeBool {
+        let mut g = MOCK_RIME.lock().unwrap();
+        let Some(st) = g.as_mut() else { return 0 };
+        if !st.composing || idx >= st.candidates.len() {
+            return 0;
+        }
+        st.last_selected_global = Some(idx);
+        if st.partial_mode {
+            // Simulate partial multi-syllable selection (input stays "nihaoshijie", preedit updates!)
+            st.partial_mode = false;
+            let chosen = st.candidates[idx].0.to_string_lossy().into_owned();
+            st.preedit = CString::new(format!("{chosen}shi jie")).unwrap();
+            return 1;
+        }
+        st.committed = Some(st.candidates[idx].0.clone());
+        st.composing = false;
+        st.input = CString::new("").unwrap();
+        st.preedit = CString::new("").unwrap();
+        1
+    }
+    unsafe extern "C" fn mock_cand_begin(_sid: RimeSessionId, it_raw: *mut c_void) -> RimeBool {
+        unsafe { mock_cand_from_index(_sid, it_raw, 0) }
+    }
+    unsafe extern "C" fn mock_cand_from_index(
+        _sid: RimeSessionId,
+        it_raw: *mut c_void,
+        index: c_int,
+    ) -> RimeBool {
+        let g = MOCK_RIME.lock().unwrap();
+        let Some(st) = g.as_ref() else { return 0 };
+        if !st.composing || index < 0 {
+            return 0;
+        }
+        ITER_OPEN_COUNT.fetch_add(1, Ordering::SeqCst);
+        let next_pos = Box::new(index as usize);
+        let it = unsafe { &mut *it_raw.cast::<RimeCandidateListIterator>() };
+        it.ptr = Box::into_raw(next_pos).cast::<c_void>();
+        it.index = index - 1;
+        1
+    }
+    unsafe extern "C" fn mock_cand_next(it_raw: *mut c_void) -> RimeBool {
+        let it = unsafe { &mut *it_raw.cast::<RimeCandidateListIterator>() };
+        if it.ptr.is_null() {
+            return 0;
+        }
+        let pos_ref = unsafe { &mut *it.ptr.cast::<usize>() };
+        let g = MOCK_RIME.lock().unwrap();
+        let Some(st) = g.as_ref() else { return 0 };
+        if *pos_ref >= st.candidates.len() {
+            return 0;
+        }
+        let cur = *pos_ref;
+        *pos_ref += 1;
+        it.index = cur as c_int;
+        it.candidate = RimeCandidate {
+            text: st.candidates[cur].0.as_ptr(),
+            comment: st.candidates[cur].1.as_ptr(),
+            reserved: std::ptr::null_mut(),
+        };
+        1
+    }
+    unsafe extern "C" fn mock_cand_end(it_raw: *mut c_void) {
+        let it = unsafe { &mut *it_raw.cast::<RimeCandidateListIterator>() };
+        if !it.ptr.is_null() {
+            let _ = unsafe { Box::from_raw(it.ptr.cast::<usize>()) };
+            it.ptr = std::ptr::null_mut();
+            ITER_END_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    static API_WITH_FROM_INDEX: RimeApi = RimeApi {
+        data_size: 0,
+        setup: None,
+        set_notification_handler: None,
+        initialize: None,
+        finalize: None,
+        start_maintenance: None,
+        is_maintenance_mode: None,
+        join_maintenance_thread: None,
+        deployer_initialize: None,
+        prebuild: None,
+        deploy: None,
+        deploy_schema: None,
+        deploy_config_file: None,
+        sync_user_data: None,
+        create_session: Some(mock_create_session),
+        find_session: Some(mock_find_session),
+        destroy_session: None,
+        cleanup_stale_sessions: None,
+        cleanup_all_sessions: None,
+        process_key: Some(mock_process_key),
+        commit_composition: None,
+        clear_composition: Some(mock_clear_composition),
+        get_commit: Some(mock_get_commit),
+        free_commit: Some(mock_free_commit),
+        get_context: Some(mock_get_context),
+        free_context: Some(mock_free_context),
+        get_status: Some(mock_get_status),
+        free_status: Some(mock_free_status),
+        set_option: None,
+        get_option: None,
+        set_property: None,
+        get_property: None,
+        get_schema_list: None,
+        free_schema_list: None,
+        get_current_schema: None,
+        select_schema: Some(mock_select_schema),
+        schema_open: None,
+        config_open: None,
+        config_close: None,
+        config_get_bool: None,
+        config_get_int: None,
+        config_get_double: None,
+        config_get_string: None,
+        config_get_cstring: None,
+        config_update_signature: None,
+        config_begin_map: None,
+        config_next: None,
+        config_end: None,
+        simulate_key_sequence: None,
+        register_module: None,
+        find_module: None,
+        run_task: None,
+        get_shared_data_dir: None,
+        get_user_data_dir: None,
+        get_sync_dir: None,
+        get_user_id: None,
+        get_user_data_sync_dir: None,
+        config_init: None,
+        config_load_string: None,
+        config_set_bool: None,
+        config_set_int: None,
+        config_set_double: None,
+        config_set_string: None,
+        config_get_item: None,
+        config_set_item: None,
+        config_clear: None,
+        config_create_list: None,
+        config_create_map: None,
+        config_list_size: None,
+        config_begin_list: None,
+        get_input: Some(mock_get_input),
+        get_caret_pos: None,
+        select_candidate: Some(mock_select_candidate),
+        get_version: None,
+        set_caret_pos: None,
+        select_candidate_on_current_page: None,
+        candidate_list_begin: Some(mock_cand_begin),
+        candidate_list_next: Some(mock_cand_next),
+        candidate_list_end: Some(mock_cand_end),
+        user_config_open: None,
+        candidate_list_from_index: Some(mock_cand_from_index),
+        get_prebuilt_data_dir: None,
+        get_staging_dir: None,
+        commit_proto: None,
+        context_proto: None,
+        status_proto: None,
+        get_state_label: None,
+        delete_candidate: None,
+        delete_candidate_on_current_page: None,
+        get_state_label_abbreviated: None,
+        set_input: Some(mock_set_input),
+        get_shared_data_dir_s: None,
+        get_user_data_dir_s: None,
+        get_prebuilt_data_dir_s: None,
+        get_staging_dir_s: None,
+        get_sync_dir_s: None,
+        highlight_candidate: None,
+        highlight_candidate_on_current_page: None,
+        change_page: Some(mock_change_page),
+    };
+
+    static API_BEGIN_FALLBACK: RimeApi = RimeApi {
+        candidate_list_from_index: None,
+        ..API_WITH_FROM_INDEX
+    };
+
+    ITER_OPEN_COUNT.store(0, Ordering::SeqCst);
+    ITER_END_COUNT.store(0, Ordering::SeqCst);
+    reset_mock_rime(45, false);
+
+    // Verify fallback candidate_list_begin + skip also frees iterator via candidate_list_end
+    {
+        let fallback_lib = RimeLibrary::from_static_api_for_test(&API_BEGIN_FALLBACK);
+        let _ = fallback_lib.set_input(1, "shi");
+        let sub = fallback_lib.list_candidates_from(1, 12, 5);
+        assert_eq!(sub.len(), 5);
+        assert_eq!(sub[0].text, "词12");
+        assert_eq!(sub[4].text, "词16");
+        assert_eq!(
+            ITER_OPEN_COUNT.load(Ordering::SeqCst),
+            ITER_END_COUNT.load(Ordering::SeqCst)
+        );
+    }
+
+    let td = make_temp_dir("osk-30-cands");
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, td.join("_home"), td.clone());
+    let _ = fs::create_dir_all(&paths.data_dir);
+    let rec = AsyncTraceRecorder::new();
+
+    // Start in styled appearance (floating=true, themeId="kb-slate-glass") -> 30 candidates/page
+    atomic_write_bytes(
+        &paths.state_file(),
+        serde_json::to_string(&json!({
+            "enabled": true,
+            "activeSchema": "rime_ice",
+            "appearance": {
+                "enabled": true,
+                "floating": true,
+                "themeId": "kb-slate-glass",
+                "keyRadiusPx": 10
+            }
+        }))
+        .unwrap()
+        .as_bytes(),
+        0o600,
+    )
+    .unwrap();
+
+    reset_mock_rime(45, false);
+    let mut rime_opt = Some(RimeLibrary::from_static_api_for_test(&API_WITH_FROM_INDEX));
+    let mut probe_sid: RimeSessionId = 1;
+    let mut py_eng = PinyinEngineInstance::new(1, "/org/freedesktop/IBus/Engine/1".into(), "rime_ice", 0);
+    let mut acts = Vec::new();
+
+    // Tap 's' -> composing with 45 total candidates -> page 0 emits 30 candidates!
+    assert!(py_eng.on_process_key_event(
+        &paths,
+        &rec,
+        &mut rime_opt,
+        &mut probe_sid,
+        b's' as u32,
+        31,
+        0,
+        &mut acts
+    ));
+    assert_eq!(py_eng.osk_page_size, 30);
+    let lut0 = acts
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            UiAction::UpdateLookupTable { page_size, cursor_pos, entries, visible } => {
+                Some((*page_size, *cursor_pos, entries.clone(), *visible))
+            }
+            _ => None,
+        })
+        .expect("UpdateLookupTable on page 0");
+    assert_eq!(lut0.0, 30);
+    assert_eq!(lut0.1, 0);
+    assert_eq!(lut0.2.len(), 30);
+    assert_eq!(lut0.2[0], "词00");
+    assert_eq!(lut0.2[29], "词29");
+    assert!(lut0.3);
+
+    // Page down -> page 1 emits remaining 15 candidates at indices 30..45 (cursor_pos = 30)
+    acts.clear();
+    py_eng.on_page_down(&paths, &rec, rime_opt.as_ref(), &mut probe_sid, &mut acts);
+    assert_eq!(py_eng.osk_page_no, 1);
+    let lut1 = acts
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            UiAction::UpdateLookupTable { page_size, cursor_pos, entries, .. } => {
+                Some((*page_size, *cursor_pos, entries.clone()))
+            }
+            _ => None,
+        })
+        .expect("UpdateLookupTable on page 1");
+    assert_eq!(lut1.0, 30);
+    assert_eq!(lut1.1, 30);
+    assert_eq!(lut1.2.len(), 45);
+    assert_eq!(lut1.2[30], "词30");
+    assert_eq!(lut1.2[44], "词44");
+
+    // Select slot 12 on page 1 via private PUA keysym (even with MOD_MOD1_MASK!) -> commits global index 42 ("词42")!
+    acts.clear();
+    assert!(py_eng.on_process_key_event(
+        &paths,
+        &rec,
+        &mut rime_opt,
+        &mut probe_sid,
+        KEY_KB_LUT_SELECT_BASE + 12,
+        0,
+        MOD_MOD1_MASK,
+        &mut acts
+    ));
+    assert!(acts.contains(&UiAction::CommitText("词42".into())));
+    assert_eq!(py_eng.osk_page_no, 0);
+
+    // Verify SteamUI M() native keycode 7..11 ('6'..'9' -> slots 5..8, '0' -> slot 9) vs physical '6' (keycode 15)
+    reset_mock_rime(45, false);
+    acts.clear();
+    let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, b's' as u32, 31, 0, &mut acts);
+    acts.clear();
+    // Physical '6' (X11 keycode 15) must NOT trigger slot 5 selection
+    let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, KEY_6, 15, 0, &mut acts);
+    assert!(!acts.contains(&UiAction::CommitText("词05".into())));
+    // OSK M() slot 9 ('0' with keycode 11) MUST select slot 9 ("词09")
+    acts.clear();
+    assert!(py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, KEY_0, 11, 0, &mut acts));
+    assert!(acts.contains(&UiAction::CommitText("词09".into())));
+    // OSK M() slot 8 ('9' with keycode 10) MUST select slot 8 ("词08")
+    reset_mock_rime(45, false);
+    acts.clear();
+    let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, b's' as u32, 31, 0, &mut acts);
+    acts.clear();
+    assert!(py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, KEY_9, 10, 0, &mut acts));
+    assert!(acts.contains(&UiAction::CommitText("词08".into())));
+
+    // Verify partial multi-syllable selection on page 1 resets osk_page_no to 0!
+    reset_mock_rime(45, true);
+    acts.clear();
+    let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, b'n' as u32, 49, 0, &mut acts);
+    py_eng.on_page_down(&paths, &rec, rime_opt.as_ref(), &mut probe_sid, &mut acts);
+    assert_eq!(py_eng.osk_page_no, 1);
+    acts.clear();
+    assert!(py_eng.on_process_key_event(
+        &paths,
+        &rec,
+        &mut rime_opt,
+        &mut probe_sid,
+        KEY_KB_LUT_SELECT_BASE + 2,
+        0,
+        0,
+        &mut acts
+    ));
+    assert_eq!(py_eng.osk_page_no, 0);
+    assert!(!acts.iter().any(|a| matches!(a, UiAction::CommitText(_))));
+
+    // Verify swipe override_page0 + 30 deduplicated candidates & exact global index mapping for slot >= ov.len()
+    reset_mock_rime(45, false);
+    acts.clear();
+    let reranked = PinyinRerankResult {
+        best_pinyin: "wo'men".into(),
+        override_page0: vec!["词03".into(), "women".into(), "外词".into()],
+        candidates: vec!["词03".into(), "women".into(), "外词".into()],
+        word_skeletons: HashMap::new(),
+    };
+    let shown = py_eng.apply_pinyin_swipe(
+        &paths,
+        &rec,
+        rime_opt.as_ref().unwrap(),
+        &mut probe_sid,
+        &reranked,
+        &mut acts,
+    );
+    assert_eq!(shown.len(), 30);
+    assert_eq!(shown[0], "词03");
+    assert_eq!(shown[1], "women");
+    assert_eq!(shown[2], "外词");
+    assert_eq!(shown[3], "词00");
+    assert_eq!(shown[4], "词01");
+    assert_eq!(shown[5], "词02");
+    assert_eq!(shown[6], "词04"); // "词03" was deduplicated!
+    assert_eq!(shown[29], "词27");
+
+    // Selecting slot 6 ("词04") must select Rime global index 4 (not 6!)
+    acts.clear();
+    assert!(py_eng.on_process_key_event(
+        &paths,
+        &rec,
+        &mut rime_opt,
+        &mut probe_sid,
+        KEY_KB_LUT_SELECT_BASE + 6,
+        0,
+        0,
+        &mut acts
+    ));
+    assert!(acts.contains(&UiAction::CommitText("词04".into())));
+    assert_eq!(
+        MOCK_RIME.lock().unwrap().as_ref().unwrap().last_selected_global,
+        Some(4)
+    );
+
+    // Hot-switching state.json back to pure native stock revertslookup window to 5!
+    atomic_write_bytes(
+        &paths.state_file(),
+        serde_json::to_string(&json!({
+            "enabled": true,
+            "activeSchema": "rime_ice",
+            "appearance": {
+                "enabled": true,
+                "floating": false,
+                "themeId": "native-compat"
+            }
+        }))
+        .unwrap()
+        .as_bytes(),
+        0o600,
+    )
+    .unwrap();
+    reset_mock_rime(45, false);
+    acts.clear();
+    let _ = py_eng.on_process_key_event(&paths, &rec, &mut rime_opt, &mut probe_sid, b's' as u32, 31, 0, &mut acts);
+    assert_eq!(py_eng.osk_page_size, 5);
+    let lut_stock = acts
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            UiAction::UpdateLookupTable { page_size, entries, .. } => Some((*page_size, entries.len())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(lut_stock, (5, 5));
+
+    // 3. EnglishEngineInstance styled 30-candidate sync + slot >= 10 PUA keysym selection
+    atomic_write_bytes(
+        &paths.state_file(),
+        serde_json::to_string(&json!({
+            "enabled": true,
+            "appearance": { "enabled": true, "themeId": "kb-slate-glass", "floating": true }
+        }))
+        .unwrap()
+        .as_bytes(),
+        0o600,
+    )
+    .unwrap();
+    let mut en_eng = EnglishEngineInstance::new(2, "/org/freedesktop/IBus/Engine/2".into());
+    let en_words: Vec<String> = (0..24).map(|i| format!("word{i:02}")).collect();
+    acts.clear();
+    let _ = en_eng.apply_english_swipe(&paths, &rec, &en_words, &mut acts);
+    assert_eq!(en_eng.session.page_size, 30);
+    let en_lut = acts
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            UiAction::UpdateLookupTable { page_size, entries, .. } => Some((*page_size, entries.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(en_lut.0, 30);
+    assert_eq!(en_lut.1.len(), 24);
+    acts.clear();
+    assert!(en_eng.on_process_key_event(
+        &paths,
+        &rec,
+        KEY_KB_LUT_SELECT_BASE + 17,
+        0,
+        0,
+        &mut acts
+    ));
+    assert!(acts.contains(&UiAction::CommitText("word17".into())));
+
+    // 4. Real librime.so ABI & 30-candidate live verification with self-contained 40-word schema (menu/page_size: 5)
+    let sys_so = std::path::Path::new("/usr/lib/librime.so");
+    if sys_so.is_file() {
+        let rime_shared = td.join("real_rime_shared");
+        let rime_user = td.join("real_rime_user");
+        let _ = fs::create_dir_all(&rime_shared);
+        let _ = fs::create_dir_all(&rime_user);
+        fs::write(
+            rime_shared.join("default.yaml"),
+            "config_version: '1.0'\nschema_list:\n  - schema: kb_test\nmenu:\n  page_size: 5\n",
+        )
+        .unwrap();
+        fs::write(
+            rime_shared.join("kb_test.schema.yaml"),
+            concat!(
+                "schema:\n  schema_id: kb_test\n  name: KBTest\n  version: '1.0'\n",
+                "engine:\n  processors:\n    - speller\n    - selector\n    - navigator\n    - express_editor\n",
+                "  segmentors:\n    - abc_segmentor\n  translators:\n    - script_translator\n",
+                "speller:\n  alphabet: zyxwvutsrqponmlkjihgfedcba\n  delimiter: \" '\"\n",
+                "translator:\n  dictionary: kb_test\n"
+            ),
+        )
+        .unwrap();
+        let mut dict_body = String::from("---\nname: kb_test\nversion: '1.0'\nsort: by_weight\n...\n");
+        for i in 0..40 {
+            dict_body.push_str(&format!("实测词{i:02}\tshi\t{}\n", 1000 - i));
+        }
+        fs::write(rime_shared.join("kb_test.dict.yaml"), dict_body).unwrap();
+
+        let mut real_lib = RimeLibrary::open(sys_so).expect("dlopen real /usr/lib/librime.so");
+        real_lib.initialize(&rime_shared, &rime_user, "rime.kb-dropdown-test");
+        unsafe {
+            if let Some(maint) = (*real_lib.api_ptr_for_test()).start_maintenance {
+                let _ = maint(1);
+            }
+            if let Some(join_m) = (*real_lib.api_ptr_for_test()).join_maintenance_thread {
+                join_m();
+            }
+        }
+        let sid = real_lib.create_session(Some("kb_test"));
+        assert_ne!(sid, 0);
+        assert!(real_lib.set_input(sid, "shi"));
+        let snap5 = real_lib.get_context_snapshot(sid);
+        assert!(snap5.is_composing);
+        assert_eq!(snap5.candidates.len(), 5, "compiled menu/page_size is 5");
+        let win31 = real_lib.list_candidates_from(sid, 0, 31);
+        assert_eq!(win31.len(), 31, "read-only candidate_list_from_index yields 31+ real candidates despite menu/page_size: 5");
+        assert_eq!(win31[0].text, "实测词00");
+        assert_eq!(win31[18].text, "实测词18");
+        assert_eq!(win31[30].text, "实测词30");
+        assert!(real_lib.select_candidate_global(sid, 18));
+        assert_eq!(real_lib.poll_commit(sid).as_deref(), Some("实测词18"));
+        real_lib.destroy_session(sid);
+    }
+
+    // Verify ZERO leaked RimeCandidateListIterator instances across the entire test!
+    assert_eq!(
+        ITER_OPEN_COUNT.load(Ordering::SeqCst),
+        ITER_END_COUNT.load(Ordering::SeqCst),
+        "Every opened RimeCandidateListIterator must be closed via candidate_list_end"
+    );
+
+    let _ = fs::remove_dir_all(&td);
+}

@@ -75,7 +75,8 @@ body[data-kb-floating-osk-open="1"] #MouseHoverBlockerHack {
 [data-kb-styled="1"] [data-kb-pad-layer="1"],
 [data-kb-styled="1"] [data-kb-std-layout="1"] > .Panel:not(.Row_0):not(.Row_1):not(.Row_2):not(.Row_3):not(.Row_4):not(.Row_IME) {
   width: var(--kb-pad-span-pct, 55%) !important;
-  z-index: 7 !important;
+  z-index: 9 !important;
+  pointer-events: none !important;
 }
 
 /* Suppress white key focus ring at rest in Passive Touch-First mode, while keeping active trackpad hover crisp */

@@ -103,14 +103,47 @@ export function mountOskImeChrome(doc: Document, panel: HTMLElement, imeCleanups
     btn.addEventListener("touchend", toggleExpand, { capture: true, passive: false });
     btn.addEventListener("vgp_onbuttonup", toggleExpand as EventListener);
 
-    // Touch horizontal scroll on 1-row .Row_IME + auto-collapse expanded sheet on word candidate tap/click
-    let touchScroll: { startX: number; startScroll: number; moved: boolean } | undefined;
+    // Touch horizontal scroll on collapsed 1-row .Row_IME, vertical scroll on expanded multi-row .Row_IME,
+    // and auto-collapse expanded sheet on word candidate tap/click while keeping pagers open.
+    let touchScroll:
+      | {
+          startX: number;
+          startY: number;
+          startScrollLeft: number;
+          startScrollTop: number;
+          moved: boolean;
+        }
+      | undefined;
+    let suppressNextClickUntil = 0;
+
+    const handleExpandedTargetActivation = (target: HTMLElement | null) => {
+      if (panel.getAttribute("data-kb-ime-expanded") !== "1" || !target) return;
+      const pager = target.closest?.(
+        '[data-kb-ime-pager="1"], [data-key="IME_LUT_Up"], [data-key="IME_LUT_Down"]',
+      ) as HTMLElement | null;
+      if (pager && panel.contains(pager)) {
+        const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
+        if (imeRow) imeRow.scrollTop = 0;
+        return;
+      }
+      const cell = target.closest?.('[data-kb-ime-cell="1"]') as HTMLElement | null;
+      if (cell && panel.contains(cell)) {
+        queueMicrotask(() => {
+          collapseOskImeExpanded(panel);
+        });
+      }
+    };
+
     const onPanelTouchStart = (ev: TouchEvent) => {
-      if (panel.getAttribute("data-kb-ime-expanded") === "1" || ev.touches.length !== 1) {
+      if (ev.touches.length !== 1) {
         touchScroll = undefined;
         return;
       }
       const target = ev.target as HTMLElement | null;
+      if (target?.closest?.(".kb-osk-ime-chrome")) {
+        touchScroll = undefined;
+        return;
+      }
       const imeRow = target?.closest?.(".Row_IME") as HTMLElement | null;
       if (!imeRow || !panel.contains(imeRow)) {
         touchScroll = undefined;
@@ -118,7 +151,9 @@ export function mountOskImeChrome(doc: Document, panel: HTMLElement, imeCleanups
       }
       touchScroll = {
         startX: ev.touches[0].clientX,
-        startScroll: imeRow.scrollLeft,
+        startY: ev.touches[0].clientY,
+        startScrollLeft: imeRow.scrollLeft,
+        startScrollTop: imeRow.scrollTop,
         moved: false,
       };
     };
@@ -126,47 +161,66 @@ export function mountOskImeChrome(doc: Document, panel: HTMLElement, imeCleanups
       if (!touchScroll || ev.touches.length !== 1) return;
       const imeRow = panel.querySelector<HTMLElement>(".Row_IME");
       if (!imeRow) return;
-      const dx = ev.touches[0].clientX - touchScroll.startX;
-      if (!touchScroll.moved && Math.abs(dx) >= 6) {
-        touchScroll.moved = true;
-      }
-      if (touchScroll.moved) {
-        imeRow.scrollLeft = touchScroll.startScroll - dx;
-        ev.stopPropagation();
+      const expanded = panel.getAttribute("data-kb-ime-expanded") === "1";
+      if (expanded) {
+        const dy = ev.touches[0].clientY - touchScroll.startY;
+        if (!touchScroll.moved && Math.abs(dy) >= 6) {
+          touchScroll.moved = true;
+        }
+        if (touchScroll.moved) {
+          imeRow.scrollTop = Math.max(0, touchScroll.startScrollTop - dy);
+          ev.preventDefault?.();
+          ev.stopPropagation?.();
+        }
+      } else {
+        const dx = ev.touches[0].clientX - touchScroll.startX;
+        if (!touchScroll.moved && Math.abs(dx) >= 6) {
+          touchScroll.moved = true;
+        }
+        if (touchScroll.moved) {
+          imeRow.scrollLeft = Math.max(0, touchScroll.startScrollLeft - dx);
+          ev.preventDefault?.();
+          ev.stopPropagation?.();
+        }
       }
     };
-    const onPanelClickCapture = (ev: Event) => {
-      if (touchScroll?.moved) {
-        touchScroll = undefined;
+    const onPanelTouchEnd = (ev: TouchEvent) => {
+      if (!touchScroll) return;
+      const wasMoved = touchScroll.moved;
+      touchScroll = undefined;
+      if (wasMoved) {
+        suppressNextClickUntil = nowMs() + 140;
         ev.preventDefault?.();
         ev.stopPropagation?.();
+        ev.stopImmediatePropagation?.();
         return;
       }
+      handleExpandedTargetActivation(ev.target as HTMLElement | null);
+    };
+    const onPanelTouchCancel = () => {
       touchScroll = undefined;
-      if (panel.getAttribute("data-kb-ime-expanded") === "1") {
-        const target = ev.target as HTMLElement | null;
-        const cell = target?.closest?.('[data-kb-ime-cell="1"]');
-        if (cell && panel.contains(cell)) {
-          queueMicrotask(() => {
-            collapseOskImeExpanded(panel);
-          });
-        }
+      suppressNextClickUntil = 0;
+    };
+    const onPanelClickCapture = (ev: Event) => {
+      const moved = Boolean(touchScroll?.moved) || nowMs() < suppressNextClickUntil;
+      touchScroll = undefined;
+      suppressNextClickUntil = 0;
+      if (moved) {
+        ev.preventDefault?.();
+        ev.stopPropagation?.();
+        ev.stopImmediatePropagation?.();
+        return;
       }
+      handleExpandedTargetActivation(ev.target as HTMLElement | null);
     };
     const onPanelVgpUp = (ev: Event) => {
-      if (panel.getAttribute("data-kb-ime-expanded") === "1") {
-        const target = ev.target as HTMLElement | null;
-        const cell = target?.closest?.('[data-kb-ime-cell="1"]');
-        if (cell && panel.contains(cell)) {
-          queueMicrotask(() => {
-            collapseOskImeExpanded(panel);
-          });
-        }
-      }
+      handleExpandedTargetActivation(ev.target as HTMLElement | null);
     };
 
     panel.addEventListener("touchstart", onPanelTouchStart, { capture: true, passive: true });
-    panel.addEventListener("touchmove", onPanelTouchMove, { capture: true, passive: true });
+    panel.addEventListener("touchmove", onPanelTouchMove, { capture: true, passive: false });
+    panel.addEventListener("touchend", onPanelTouchEnd, { capture: true, passive: false });
+    panel.addEventListener("touchcancel", onPanelTouchCancel, { capture: true, passive: true });
     panel.addEventListener("click", onPanelClickCapture, true);
     panel.addEventListener("vgp_onbuttonup", onPanelVgpUp, false);
 
@@ -180,6 +234,8 @@ export function mountOskImeChrome(doc: Document, panel: HTMLElement, imeCleanups
       btn.removeEventListener("vgp_onbuttonup", toggleExpand as EventListener);
       panel.removeEventListener("touchstart", onPanelTouchStart, true);
       panel.removeEventListener("touchmove", onPanelTouchMove, true);
+      panel.removeEventListener("touchend", onPanelTouchEnd, true);
+      panel.removeEventListener("touchcancel", onPanelTouchCancel, true);
       panel.removeEventListener("click", onPanelClickCapture, true);
       panel.removeEventListener("vgp_onbuttonup", onPanelVgpUp, false);
     });

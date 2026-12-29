@@ -1,11 +1,12 @@
 use crate::paths::{KBPaths, load_state};
 use crate::rime_ffi::{
     CandidateItem, PinyinRerankResult, RimeLibrary, RimeSessionId, STEAM_OSK_PAGE_SIZE,
-    compute_steam_lookup_window, is_ascii_word, is_ibus_content_sensitive, resolve_accepted_skeleton,
+    STEAM_OSK_STYLED_PAGE_SIZE, compute_steam_lookup_window, is_ascii_word,
+    is_ibus_content_sensitive, resolve_accepted_skeleton,
 };
 use crate::trace_recorder::AsyncTraceRecorder;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 
@@ -21,8 +22,13 @@ pub const KEY_SHIFT_L: u32 = 0xffe1;
 pub const KEY_SHIFT_R: u32 = 0xffe2;
 pub const KEY_CAPS_LOCK: u32 = 0xffe5;
 pub const KEY_SPACE: u32 = 0x0020;
+pub const KEY_0: u32 = 0x0030;
 pub const KEY_1: u32 = 0x0031;
 pub const KEY_5: u32 = 0x0035;
+pub const KEY_6: u32 = 0x0036;
+pub const KEY_9: u32 = 0x0039;
+pub const KEY_KB_LUT_SELECT_BASE: u32 = 0x0100_F800;
+pub const KEY_KB_LUT_SELECT_MAX: u32 = 0x0100_F8FF;
 
 pub const MOD_SHIFT_MASK: u32 = 1 << 0;
 pub const MOD_CONTROL_MASK: u32 = 1 << 2;
@@ -36,6 +42,125 @@ pub const IBUS_PURPOSE_PIN: u32 = 9;
 #[inline]
 pub fn is_password_or_pin_purpose(purpose: u32) -> bool {
     purpose == IBUS_PURPOSE_PASSWORD || purpose == IBUS_PURPOSE_PIN
+}
+
+pub fn resolve_osk_lookup_page_size(cfg: &serde_json::Map<String, Value>) -> usize {
+    let app = cfg.get("appearance").and_then(Value::as_object);
+    let enabled = app
+        .and_then(|a| a.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let floating = app
+        .and_then(|a| a.get("floating"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let theme_id = app
+        .and_then(|a| a.get("themeId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("native-compat");
+    let wallpaper_id = app
+        .and_then(|a| a.get("wallpaperId"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let key_radius_px = app
+        .and_then(|a| a.get("keyRadiusPx"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let key_gap_px = app
+        .and_then(|a| a.get("keyGapPx"))
+        .and_then(Value::as_f64)
+        .unwrap_or(3.0);
+    let backdrop_blur_px = app
+        .and_then(|a| a.get("backdropBlurPx"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let bg_opacity = app
+        .and_then(|a| a.get("bgOpacity"))
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0);
+    let key_opacity = app
+        .and_then(|a| a.get("keyOpacity"))
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0);
+
+    let is_pure_stock = !enabled
+        || (!floating
+            && theme_id == "native-compat"
+            && wallpaper_id.is_empty()
+            && key_radius_px == 0.0
+            && (key_gap_px - 3.0).abs() <= 0.5
+            && backdrop_blur_px == 0.0
+            && bg_opacity >= 0.98
+            && key_opacity >= 0.98);
+
+    if is_pure_stock {
+        STEAM_OSK_PAGE_SIZE
+    } else {
+        STEAM_OSK_STYLED_PAGE_SIZE
+    }
+}
+
+fn state_file_fingerprint(paths: &KBPaths) -> Option<i64> {
+    let meta = fs::metadata(paths.state_file()).ok()?;
+    Some(meta.mtime_nsec() ^ ((meta.mtime() as i64) << 20) ^ ((meta.len() as i64) << 40))
+}
+
+fn resolve_digit_lut_slot(
+    keyval: u32,
+    keycode: u32,
+    state: u32,
+    page_size: usize,
+    require_osk_keycode_for_1_5: bool,
+) -> Option<usize> {
+    let mod_mask = state & (MOD_CONTROL_MASK | MOD_MOD1_MASK | MOD_SUPER_MASK);
+    let is_osk_mod1 = mod_mask == MOD_MOD1_MASK && matches!(keycode, 2..=11);
+    if mod_mask != 0 && !is_osk_mod1 {
+        return None;
+    }
+    if (KEY_1..=KEY_5).contains(&keyval) {
+        if require_osk_keycode_for_1_5 && !matches!(keycode, 0 | 2..=6) {
+            return None;
+        }
+        if is_osk_mod1 && keycode != (keyval - KEY_1 + 2) {
+            return None;
+        }
+        let slot = (keyval - KEY_1) as usize;
+        return (slot < page_size).then_some(slot);
+    }
+    if page_size > STEAM_OSK_PAGE_SIZE {
+        if (KEY_6..=KEY_9).contains(&keyval) && keycode == (keyval - KEY_6 + 7) {
+            let slot = (keyval - KEY_1) as usize;
+            return (slot < page_size).then_some(slot);
+        }
+        if keyval == KEY_0 && keycode == 11 {
+            return (9 < page_size).then_some(9);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+enum ResolvedRimeCandidate {
+    OverrideOnly {
+        text: String,
+    },
+    RimeGlobal {
+        item: CandidateItem,
+        global_index: usize,
+    },
+}
+
+impl ResolvedRimeCandidate {
+    fn to_candidate_item(&self) -> CandidateItem {
+        match self {
+            Self::OverrideOnly { text } => CandidateItem {
+                text: text.clone(),
+                comment: String::new(),
+            },
+            Self::RimeGlobal { item, .. } => item.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,10 +231,18 @@ pub struct EnglishSwipeSession {
 impl EnglishSwipeSession {
     pub fn new(page_size: usize) -> Self {
         Self {
-            page_size,
+            page_size: page_size.max(1),
             candidates: Vec::new(),
             page_no: 0,
             after_committed_word: false,
+        }
+    }
+
+    pub fn set_page_size(&mut self, next_ps: usize) {
+        let clamped = next_ps.max(1);
+        if self.page_size != clamped {
+            self.page_size = clamped;
+            self.page_no = 0;
         }
     }
 
@@ -169,7 +302,7 @@ impl EnglishSwipeSession {
             };
             self.after_committed_word = true;
         }
-        deduped.truncate(15);
+        deduped.truncate(self.page_size.max(15));
         self.candidates = deduped;
         self.page_no = 0;
         let (entries, cursor_pos) = self.lookup_window();
@@ -270,7 +403,11 @@ pub struct PinyinEngineInstance {
     pub enabled_flag: bool,
     pub simplified: bool,
     state_mtime_ns: i64,
+    page_size_mtime_ns: i64,
     reload_epoch: i64,
+    pub osk_page_size: usize,
+    pub osk_page_no: usize,
+    last_rime_input: String,
     pub schema_id: String,
     pub session_id: RimeSessionId,
     pub last_input_was_swipe: bool,
@@ -297,7 +434,11 @@ impl PinyinEngineInstance {
             enabled_flag: true,
             simplified: true,
             state_mtime_ns: -1,
+            page_size_mtime_ns: -1,
             reload_epoch: initial_epoch,
+            osk_page_size: STEAM_OSK_PAGE_SIZE,
+            osk_page_no: 0,
+            last_rime_input: String::new(),
             schema_id: initial_schema.to_string(),
             session_id: 0,
             last_input_was_swipe: false,
@@ -315,6 +456,31 @@ impl PinyinEngineInstance {
             active_swipe_token: None,
             composition_seq: 1,
         }
+    }
+
+    pub fn apply_resolved_page_size(&mut self, page_size: usize) {
+        let clamped = page_size.max(1);
+        if self.osk_page_size != clamped {
+            self.osk_page_size = clamped;
+            self.osk_page_no = 0;
+            self.standalone_page_no = 0;
+        }
+    }
+
+    pub fn sync_page_size_if_changed(&mut self, paths: &KBPaths) {
+        let Some(fp) = state_file_fingerprint(paths) else {
+            if self.page_size_mtime_ns != -2 {
+                self.page_size_mtime_ns = -2;
+                self.apply_resolved_page_size(STEAM_OSK_PAGE_SIZE);
+            }
+            return;
+        };
+        if fp == self.page_size_mtime_ns {
+            return;
+        }
+        self.page_size_mtime_ns = fp;
+        let cfg = load_state(paths);
+        self.apply_resolved_page_size(resolve_osk_lookup_page_size(&cfg));
     }
 
     pub fn bump_composition_seq(&mut self) -> u64 {
@@ -342,6 +508,8 @@ impl PinyinEngineInstance {
         self.swipe_override_page0 = None;
         self.standalone_candidates.clear();
         self.standalone_page_no = 0;
+        self.osk_page_no = 0;
+        self.last_rime_input.clear();
     }
 
     pub fn clear_trace_tracking(&mut self) {
@@ -497,16 +665,17 @@ impl PinyinEngineInstance {
         probe_sid: &mut RimeSessionId,
         actions: &mut Vec<UiAction>,
     ) {
-        let Ok(meta) = fs::metadata(paths.state_file()) else {
+        let Some(mtime) = state_file_fingerprint(paths) else {
             self.enabled_flag = false;
             return;
         };
-        let mtime = meta.mtime_nsec() ^ ((meta.mtime() as i64) << 20);
         if mtime == self.state_mtime_ns {
             return;
         }
         self.state_mtime_ns = mtime;
+        self.page_size_mtime_ns = mtime;
         let cfg = load_state(paths);
+        self.apply_resolved_page_size(resolve_osk_lookup_page_size(&cfg));
         self.enabled_flag = cfg.get("enabled").and_then(Value::as_bool).unwrap_or(false);
         let new_schema = cfg
             .get("activeSchema")
@@ -568,9 +737,10 @@ impl PinyinEngineInstance {
             hide_all_actions(actions);
             return;
         }
+        let ps = self.osk_page_size.max(1);
         actions.push(UiAction::HidePreedit);
-        let start = self.standalone_page_no * STEAM_OSK_PAGE_SIZE;
-        let end = (start + STEAM_OSK_PAGE_SIZE).min(self.standalone_candidates.len());
+        let start = self.standalone_page_no * ps;
+        let end = (start + ps).min(self.standalone_candidates.len());
         let page_slice: Vec<CandidateItem> = self.standalone_candidates[start..end]
             .iter()
             .map(|w| CandidateItem {
@@ -578,20 +748,91 @@ impl PinyinEngineInstance {
                 comment: String::new(),
             })
             .collect();
-        let is_last = (start + STEAM_OSK_PAGE_SIZE) >= self.standalone_candidates.len();
+        let is_last = (start + ps) >= self.standalone_candidates.len();
         let (entries, cursor_pos) =
-            compute_steam_lookup_window(&page_slice, self.standalone_page_no, is_last, 0, STEAM_OSK_PAGE_SIZE);
+            compute_steam_lookup_window(&page_slice, self.standalone_page_no, is_last, 0, ps);
         if entries.is_empty() {
             hide_all_actions(actions);
             return;
         }
         actions.push(UiAction::HideAuxiliary);
         actions.push(UiAction::UpdateLookupTable {
-            page_size: STEAM_OSK_PAGE_SIZE as u32,
+            page_size: ps as u32,
             cursor_pos,
             entries,
             visible: true,
         });
+    }
+
+    fn resolve_rime_window(
+        &self,
+        rime: &RimeLibrary,
+        sid: RimeSessionId,
+        page_no: usize,
+        ps: usize,
+    ) -> Option<(Vec<ResolvedRimeCandidate>, bool)> {
+        if !rime.supports_candidate_list() {
+            return None;
+        }
+        let ps = ps.max(1);
+        if let Some(ov) = &self.swipe_override_page0
+            && !ov.is_empty()
+        {
+            let needed = (page_no + 1) * ps + 1;
+            let raw = rime.list_candidates_from(sid, 0, needed + ov.len() + 8);
+            let mut stream: Vec<ResolvedRimeCandidate> = Vec::with_capacity(needed);
+            let mut seen: HashSet<String> = HashSet::with_capacity(needed + ov.len());
+            for w in ov {
+                if w.is_empty() || !seen.insert(w.clone()) {
+                    continue;
+                }
+                if !is_ascii_word(w)
+                    && let Some((g_idx, item)) = raw.iter().enumerate().find(|(_, it)| it.text == *w)
+                {
+                    stream.push(ResolvedRimeCandidate::RimeGlobal {
+                        item: CandidateItem {
+                            text: w.clone(),
+                            comment: item.comment.clone(),
+                        },
+                        global_index: g_idx,
+                    });
+                } else {
+                    stream.push(ResolvedRimeCandidate::OverrideOnly { text: w.clone() });
+                }
+            }
+            for (g_idx, item) in raw.into_iter().enumerate() {
+                if stream.len() >= needed {
+                    break;
+                }
+                if !item.text.is_empty() && seen.insert(item.text.clone()) {
+                    stream.push(ResolvedRimeCandidate::RimeGlobal {
+                        item,
+                        global_index: g_idx,
+                    });
+                }
+            }
+            let start = page_no * ps;
+            if start >= stream.len() {
+                return Some((Vec::new(), true));
+            }
+            let is_last = stream.len() <= start + ps;
+            let page_items = stream.into_iter().skip(start).take(ps).collect();
+            return Some((page_items, is_last));
+        }
+
+        let start = page_no * ps;
+        let raw = rime.list_candidates_from(sid, start, ps + 1);
+        let is_last = raw.len() <= ps;
+        let page_items = raw
+            .into_iter()
+            .take(ps)
+            .enumerate()
+            .map(|(k, item)| ResolvedRimeCandidate::RimeGlobal {
+                item,
+                global_index: start + k,
+            })
+            .collect();
+        Some((page_items, is_last))
     }
 
     pub fn flush_commit_and_ui(
@@ -621,6 +862,12 @@ impl PinyinEngineInstance {
             return;
         }
 
+        let cur_input_sig = format!("{}{}", rime.get_input(sid), snap.preedit);
+        if cur_input_sig != self.last_rime_input {
+            self.osk_page_no = 0;
+            self.last_rime_input = cur_input_sig;
+        }
+
         actions.push(UiAction::HidePreedit);
         if !snap.preedit.is_empty() {
             actions.push(UiAction::UpdateAuxiliary(snap.preedit.clone(), true));
@@ -628,33 +875,53 @@ impl PinyinEngineInstance {
             actions.push(UiAction::HideAuxiliary);
         }
 
-        let cands_for_page: Vec<CandidateItem> = if snap.page_no == 0
-            && let Some(ov) = &self.swipe_override_page0
-        {
-            ov.iter()
-                .map(|w| CandidateItem {
-                    text: w.clone(),
-                    comment: String::new(),
-                })
-                .collect()
-        } else {
-            self.swipe_override_page0 = None;
-            snap.candidates
-        };
+        let ps = self.osk_page_size.max(1);
+        let (cands_for_page, page_no, is_last, highlighted) =
+            if let Some((mut page_items, mut last_flag)) =
+                self.resolve_rime_window(rime, sid, self.osk_page_no, ps)
+            {
+                if page_items.is_empty() && self.osk_page_no > 0 {
+                    self.osk_page_no = 0;
+                    if let Some((p0_items, p0_last)) = self.resolve_rime_window(rime, sid, 0, ps) {
+                        page_items = p0_items;
+                        last_flag = p0_last;
+                    }
+                }
+                let cands: Vec<CandidateItem> = page_items
+                    .iter()
+                    .map(ResolvedRimeCandidate::to_candidate_item)
+                    .collect();
+                let hi = if self.osk_page_no == 0 && self.swipe_override_page0.is_none() {
+                    snap.highlighted_index.min(cands.len().saturating_sub(1))
+                } else {
+                    0
+                };
+                (cands, self.osk_page_no, last_flag, hi)
+            } else {
+                let cands: Vec<CandidateItem> = if snap.page_no == 0
+                    && let Some(ov) = &self.swipe_override_page0
+                {
+                    ov.iter()
+                        .map(|w| CandidateItem {
+                            text: w.clone(),
+                            comment: String::new(),
+                        })
+                        .collect()
+                } else {
+                    self.swipe_override_page0 = None;
+                    snap.candidates
+                };
+                (cands, snap.page_no, snap.is_last_page, snap.highlighted_index)
+            };
 
-        let (entries, cursor_pos) = compute_steam_lookup_window(
-            &cands_for_page,
-            snap.page_no,
-            snap.is_last_page,
-            snap.highlighted_index,
-            STEAM_OSK_PAGE_SIZE,
-        );
+        let (entries, cursor_pos) =
+            compute_steam_lookup_window(&cands_for_page, page_no, is_last, highlighted, ps);
         if entries.is_empty() {
             actions.push(UiAction::HideLookupTable);
             return;
         }
         actions.push(UiAction::UpdateLookupTable {
-            page_size: STEAM_OSK_PAGE_SIZE as u32,
+            page_size: ps as u32,
             cursor_pos,
             entries,
             visible: true,
@@ -671,8 +938,12 @@ impl PinyinEngineInstance {
         via: &str,
         actions: &mut Vec<UiAction>,
     ) -> bool {
+        let ps = self.osk_page_size.max(1);
+        if slot >= ps {
+            return false;
+        }
         if !self.standalone_candidates.is_empty() {
-            let idx = self.standalone_page_no * STEAM_OSK_PAGE_SIZE + slot;
+            let idx = self.standalone_page_no * ps + slot;
             if idx < self.standalone_candidates.len() {
                 let chosen = self.standalone_candidates[idx].clone();
                 self.accept_pending_trace(paths, recorder, &chosen, Some(idx as i64), via);
@@ -686,6 +957,39 @@ impl PinyinEngineInstance {
         if sid == 0 {
             return false;
         }
+        let cur_page = self.osk_page_no;
+        if let Some((page_items, _)) = self.resolve_rime_window(rime, sid, cur_page, ps) {
+            let Some(target) = page_items.get(slot) else {
+                return false;
+            };
+            let ui_idx = (cur_page * ps + slot) as i64;
+            match target {
+                ResolvedRimeCandidate::OverrideOnly { text } => {
+                    let chosen = text.clone();
+                    self.clear_swipe_flags();
+                    self.accept_pending_trace(paths, recorder, &chosen, Some(ui_idx), via);
+                    rime.clear_composition(sid);
+                    hide_all_actions(actions);
+                    self.commit_swipe_token(&chosen, actions);
+                    return true;
+                }
+                ResolvedRimeCandidate::RimeGlobal { global_index, .. } => {
+                    let g_idx = *global_index;
+                    self.pending_accept_meta = (Some(ui_idx), via.to_string());
+                    self.clear_swipe_flags();
+                    let handled = if rime.select_candidate_global(sid, g_idx) {
+                        true
+                    } else if cur_page == 0 && g_idx < STEAM_OSK_PAGE_SIZE {
+                        rime.select_candidate_on_page(sid, g_idx)
+                    } else {
+                        false
+                    };
+                    self.flush_commit_and_ui(paths, recorder, rime, sid, actions);
+                    return handled;
+                }
+            }
+        }
+
         let snap = rime.get_context_snapshot(sid);
         if snap.page_no == 0
             && let Some(ov) = &self.swipe_override_page0
@@ -694,7 +998,7 @@ impl PinyinEngineInstance {
             let chosen = ov[slot].clone();
             self.clear_swipe_flags();
             if !is_ascii_word(&chosen) {
-                for (idx, item) in snap.candidates.iter().take(STEAM_OSK_PAGE_SIZE).enumerate() {
+                for (idx, item) in snap.candidates.iter().take(ps).enumerate() {
                     if item.text == chosen {
                         self.pending_accept_meta = (Some(slot as i64), via.to_string());
                         let handled = rime.select_candidate_on_page(sid, idx);
@@ -710,7 +1014,7 @@ impl PinyinEngineInstance {
             return true;
         }
 
-        self.pending_accept_meta = (Some((snap.page_no * STEAM_OSK_PAGE_SIZE + slot) as i64), via.to_string());
+        self.pending_accept_meta = (Some((snap.page_no * ps + slot) as i64), via.to_string());
         self.clear_swipe_flags();
         let handled = rime.select_candidate_on_page(sid, slot);
         self.flush_commit_and_ui(paths, recorder, rime, sid, actions);
@@ -725,8 +1029,9 @@ impl PinyinEngineInstance {
         sid: RimeSessionId,
         actions: &mut Vec<UiAction>,
     ) {
+        let ps = self.osk_page_size.max(1);
         if !self.standalone_candidates.is_empty() {
-            let idx = (self.standalone_page_no * STEAM_OSK_PAGE_SIZE).min(self.standalone_candidates.len() - 1);
+            let idx = (self.standalone_page_no * ps).min(self.standalone_candidates.len() - 1);
             let chosen = self.standalone_candidates[idx].clone();
             self.accept_pending_trace(paths, recorder, &chosen, Some(idx as i64), "next_swipe");
             self.clear_swipe_flags();
@@ -734,8 +1039,21 @@ impl PinyinEngineInstance {
             return;
         }
         if sid != 0 && rime.is_composing(sid) {
+            if self.osk_page_no > 0
+                && let Some((page_items, _)) = self.resolve_rime_window(rime, sid, self.osk_page_no, ps)
+                && let Some(first) = page_items.first()
+            {
+                let chosen = first.to_candidate_item().text;
+                let idx = (self.osk_page_no * ps) as i64;
+                self.accept_pending_trace(paths, recorder, &chosen, Some(idx), "next_swipe");
+                rime.clear_composition(sid);
+                self.clear_swipe_flags();
+                self.commit_swipe_token(&chosen, actions);
+                return;
+            }
             let snap = rime.get_context_snapshot(sid);
-            if snap.page_no == 0
+            if self.osk_page_no == 0
+                && snap.page_no == 0
                 && let Some(ov) = &self.swipe_override_page0
                 && !ov.is_empty()
             {
@@ -795,6 +1113,8 @@ impl PinyinEngineInstance {
         flush_prior: bool,
         actions: &mut Vec<UiAction>,
     ) -> Vec<String> {
+        self.sync_page_size_if_changed(paths);
+        let ps = self.osk_page_size.max(1);
         let sid = self.ensure_session(rime, probe_sid);
         if sid == 0 {
             return Vec::new();
@@ -811,12 +1131,15 @@ impl PinyinEngineInstance {
             } else {
                 reranked.override_page0.clone()
             };
+            self.standalone_candidates
+                .truncate(ps.max(STEAM_OSK_STYLED_PAGE_SIZE));
             self.standalone_page_no = 0;
+            self.osk_page_no = 0;
             self.render_standalone_ui(actions);
             return self
                 .standalone_candidates
                 .iter()
-                .take(STEAM_OSK_PAGE_SIZE)
+                .take(ps)
                 .cloned()
                 .collect();
         }
@@ -824,8 +1147,19 @@ impl PinyinEngineInstance {
         let rime_input = crate::shuangpin::encode_skeleton_for_rime_schema(&reranked.best_pinyin, &self.schema_id);
         rime.set_input(sid, &rime_input);
         self.last_input_was_swipe = true;
+        self.osk_page_no = 0;
         self.swipe_override_page0 = Some(reranked.override_page0.clone());
         self.flush_commit_and_ui(paths, recorder, rime, sid, actions);
+        if let Some(UiAction::UpdateLookupTable { entries, .. }) = actions
+            .iter()
+            .rev()
+            .find(|a| matches!(a, UiAction::UpdateLookupTable { .. }))
+        {
+            let non_empty: Vec<String> = entries.iter().filter(|s| !s.is_empty()).cloned().collect();
+            if !non_empty.is_empty() {
+                return non_empty;
+            }
+        }
         if !reranked.override_page0.is_empty() {
             reranked.override_page0.clone()
         } else {
@@ -945,11 +1279,13 @@ impl PinyinEngineInstance {
         index: u32,
         actions: &mut Vec<UiAction>,
     ) {
+        self.sync_page_size_if_changed(paths);
         let Some(lib) = rime else { return };
         if !self.enabled_flag {
             return;
         }
         self.active_swipe_token = None;
+        let ps = self.osk_page_size.max(1);
         let sid = self.ensure_session(lib, probe_sid);
         if !self.standalone_candidates.is_empty() || lib.is_composing(sid) {
             let _ = self.select_slot_with_override(
@@ -957,7 +1293,7 @@ impl PinyinEngineInstance {
                 recorder,
                 lib,
                 sid,
-                (index as usize) % STEAM_OSK_PAGE_SIZE,
+                (index as usize) % ps,
                 "slot",
                 actions,
             );
@@ -972,6 +1308,7 @@ impl PinyinEngineInstance {
         probe_sid: &mut RimeSessionId,
         actions: &mut Vec<UiAction>,
     ) {
+        self.sync_page_size_if_changed(paths);
         let Some(lib) = rime else { return };
         if !self.enabled_flag {
             return;
@@ -983,11 +1320,22 @@ impl PinyinEngineInstance {
             }
             return;
         }
+        let ps = self.osk_page_size.max(1);
         let sid = self.ensure_session(lib, probe_sid);
         if lib.is_composing(sid) {
-            self.swipe_override_page0 = None;
-            lib.change_page(sid, true);
-            self.flush_commit_and_ui(paths, recorder, lib, sid, actions);
+            if lib.supports_candidate_list() {
+                if self.osk_page_no > 0 {
+                    self.osk_page_no -= 1;
+                    if ps == STEAM_OSK_PAGE_SIZE && self.swipe_override_page0.is_none() {
+                        lib.change_page(sid, true);
+                    }
+                    self.flush_commit_and_ui(paths, recorder, lib, sid, actions);
+                }
+            } else {
+                self.swipe_override_page0 = None;
+                lib.change_page(sid, true);
+                self.flush_commit_and_ui(paths, recorder, lib, sid, actions);
+            }
         }
     }
 
@@ -999,12 +1347,14 @@ impl PinyinEngineInstance {
         probe_sid: &mut RimeSessionId,
         actions: &mut Vec<UiAction>,
     ) {
+        self.sync_page_size_if_changed(paths);
         let Some(lib) = rime else { return };
         if !self.enabled_flag {
             return;
         }
+        let ps = self.osk_page_size.max(1);
         if !self.standalone_candidates.is_empty() {
-            let max_p = (self.standalone_candidates.len() - 1) / STEAM_OSK_PAGE_SIZE;
+            let max_p = (self.standalone_candidates.len() - 1) / ps;
             if self.standalone_page_no < max_p {
                 self.standalone_page_no += 1;
                 self.render_standalone_ui(actions);
@@ -1013,9 +1363,22 @@ impl PinyinEngineInstance {
         }
         let sid = self.ensure_session(lib, probe_sid);
         if lib.is_composing(sid) {
-            self.swipe_override_page0 = None;
-            lib.change_page(sid, false);
-            self.flush_commit_and_ui(paths, recorder, lib, sid, actions);
+            if lib.supports_candidate_list() {
+                let next_page = self.osk_page_no + 1;
+                if let Some((next_items, _)) = self.resolve_rime_window(lib, sid, next_page, ps)
+                    && !next_items.is_empty()
+                {
+                    self.osk_page_no = next_page;
+                    if ps == STEAM_OSK_PAGE_SIZE && self.swipe_override_page0.is_none() {
+                        lib.change_page(sid, false);
+                    }
+                    self.flush_commit_and_ui(paths, recorder, lib, sid, actions);
+                }
+            } else {
+                self.swipe_override_page0 = None;
+                lib.change_page(sid, false);
+                self.flush_commit_and_ui(paths, recorder, lib, sid, actions);
+            }
         }
     }
 
@@ -1027,7 +1390,7 @@ impl PinyinEngineInstance {
         rime: &mut Option<RimeLibrary>,
         probe_sid: &mut RimeSessionId,
         keyval: u32,
-        _keycode: u32,
+        keycode: u32,
         state: u32,
         actions: &mut Vec<UiAction>,
     ) -> bool {
@@ -1037,6 +1400,7 @@ impl PinyinEngineInstance {
         self.active_swipe_token = None;
         self.bump_composition_seq();
         self.sync_state_if_changed(paths, rime, probe_sid, actions);
+        self.sync_page_size_if_changed(paths);
         let Some(lib) = rime.as_ref() else {
             return false;
         };
@@ -1048,6 +1412,23 @@ impl PinyinEngineInstance {
         let sid = self.ensure_session(lib, probe_sid);
         let has_standalone = !self.standalone_candidates.is_empty();
         let mut composing = lib.is_composing(sid);
+        let ps = self.osk_page_size.max(1);
+
+        if (has_standalone || composing)
+            && (KEY_KB_LUT_SELECT_BASE..=KEY_KB_LUT_SELECT_MAX).contains(&keyval)
+        {
+            let slot = (keyval - KEY_KB_LUT_SELECT_BASE) as usize;
+            if slot < ps {
+                return self.select_slot_with_override(paths, recorder, lib, sid, slot, "slot", actions);
+            }
+            return false;
+        }
+
+        if (has_standalone || composing)
+            && let Some(slot) = resolve_digit_lut_slot(keyval, keycode, state, ps, false)
+        {
+            return self.select_slot_with_override(paths, recorder, lib, sid, slot, "slot", actions);
+        }
 
         if (has_standalone || composing) && !has_mod {
             if keyval == KEY_BACKSPACE && (self.last_input_was_swipe || has_standalone) {
@@ -1067,11 +1448,9 @@ impl PinyinEngineInstance {
                 self.on_page_up(paths, recorder, Some(lib), probe_sid, actions);
                 return true;
             }
-            if (KEY_1..=KEY_5).contains(&keyval) {
-                let slot = (keyval - KEY_1) as usize;
-                return self.select_slot_with_override(paths, recorder, lib, sid, slot, "slot", actions);
-            }
-            if keyval == KEY_SPACE && (has_standalone || self.swipe_override_page0.is_some()) {
+            if keyval == KEY_SPACE
+                && (has_standalone || self.swipe_override_page0.is_some() || self.osk_page_no > 0)
+            {
                 return self.select_slot_with_override(paths, recorder, lib, sid, 0, "space", actions);
             }
             if keyval == KEY_ESCAPE {
@@ -1141,6 +1520,7 @@ impl PinyinEngineInstance {
 pub struct EnglishEngineInstance {
     pub id: u32,
     pub path: String,
+    page_size_mtime_ns: i64,
     pub session: EnglishSwipeSession,
     pub sensitive_context: bool,
     pub content_purpose: u32,
@@ -1155,6 +1535,7 @@ impl EnglishEngineInstance {
         Self {
             id,
             path,
+            page_size_mtime_ns: -1,
             session: EnglishSwipeSession::new(STEAM_OSK_PAGE_SIZE),
             sensitive_context: false,
             content_purpose: 0,
@@ -1163,6 +1544,26 @@ impl EnglishEngineInstance {
             active_swipe_token: None,
             composition_seq: 1,
         }
+    }
+
+    pub fn apply_resolved_page_size(&mut self, page_size: usize) {
+        self.session.set_page_size(page_size);
+    }
+
+    pub fn sync_page_size_if_changed(&mut self, paths: &KBPaths) {
+        let Some(fp) = state_file_fingerprint(paths) else {
+            if self.page_size_mtime_ns != -2 {
+                self.page_size_mtime_ns = -2;
+                self.session.set_page_size(STEAM_OSK_PAGE_SIZE);
+            }
+            return;
+        };
+        if fp == self.page_size_mtime_ns {
+            return;
+        }
+        self.page_size_mtime_ns = fp;
+        let cfg = load_state(paths);
+        self.session.set_page_size(resolve_osk_lookup_page_size(&cfg));
     }
 
     pub fn bump_composition_seq(&mut self) -> u64 {
@@ -1258,7 +1659,7 @@ impl EnglishEngineInstance {
             return;
         }
         actions.push(UiAction::UpdateLookupTable {
-            page_size: STEAM_OSK_PAGE_SIZE as u32,
+            page_size: self.session.page_size as u32,
             cursor_pos,
             entries,
             visible: true,
@@ -1272,6 +1673,7 @@ impl EnglishEngineInstance {
         candidates: &[String],
         actions: &mut Vec<UiAction>,
     ) -> String {
+        self.sync_page_size_if_changed(paths);
         self.bump_composition_seq();
         let (auto_commit, entries, _cursor) = self.session.begin_swipe(candidates);
         if !auto_commit.is_empty() {
@@ -1311,7 +1713,7 @@ impl EnglishEngineInstance {
         via: &str,
         actions: &mut Vec<UiAction>,
     ) -> bool {
-        let actual_idx = (self.session.page_no * STEAM_OSK_PAGE_SIZE + slot) as i64;
+        let actual_idx = (self.session.page_no * self.session.page_size + slot) as i64;
         let Some(commit_str) = self.session.select_slot_on_page(slot) else {
             return false;
         };
@@ -1372,13 +1774,15 @@ impl EnglishEngineInstance {
         index: u32,
         actions: &mut Vec<UiAction>,
     ) {
+        self.sync_page_size_if_changed(paths);
         self.active_swipe_token = None;
         self.bump_composition_seq();
+        let ps = self.session.page_size.max(1);
         if self.session.has_menu() {
             let _ = self.select_slot(
                 paths,
                 recorder,
-                (index as usize) % STEAM_OSK_PAGE_SIZE,
+                (index as usize) % ps,
                 "slot",
                 actions,
             );
@@ -1409,6 +1813,7 @@ impl EnglishEngineInstance {
         if (state & MOD_RELEASE_MASK) != 0 {
             return false;
         }
+        self.sync_page_size_if_changed(paths);
         self.active_swipe_token = None;
         self.bump_composition_seq();
         if !self.session.has_menu()
@@ -1417,6 +1822,20 @@ impl EnglishEngineInstance {
         {
             return false;
         }
+        let ps = self.session.page_size.max(1);
+        if self.session.has_menu() && (KEY_KB_LUT_SELECT_BASE..=KEY_KB_LUT_SELECT_MAX).contains(&keyval) {
+            let slot = (keyval - KEY_KB_LUT_SELECT_BASE) as usize;
+            if slot < ps {
+                return self.select_slot(paths, recorder, slot, "slot", actions);
+            }
+            return false;
+        }
+        if self.session.has_menu()
+            && let Some(slot) = resolve_digit_lut_slot(keyval, keycode, state, ps, true)
+        {
+            return self.select_slot(paths, recorder, slot, "slot", actions);
+        }
+
         let has_mod = (state & (MOD_CONTROL_MASK | MOD_MOD1_MASK | MOD_SUPER_MASK)) != 0;
 
         if self.session.has_menu() && !has_mod {
@@ -1432,12 +1851,8 @@ impl EnglishEngineInstance {
                 }
                 return true;
             }
-            if (KEY_1..=KEY_5).contains(&keyval) && matches!(keycode, 0 | 2..=6) {
-                let slot = (keyval - KEY_1) as usize;
-                return self.select_slot(paths, recorder, slot, "slot", actions);
-            }
             if keyval == KEY_SPACE {
-                let slot_idx = (self.session.page_no * STEAM_OSK_PAGE_SIZE) as i64;
+                let slot_idx = (self.session.page_no * ps) as i64;
                 let commit_str = self.session.commit_on_space();
                 hide_all_actions(actions);
                 if let Some(c) = commit_str
