@@ -54,6 +54,22 @@ _REPO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 MANAGED_RIME_MANIFEST_NAME = ".kb-managed-files.json"
 _PROTECTED_RIME_TOP = frozenset({"custom_phrase.txt", "installation.yaml", "user.yaml"})
 
+WANXIANG_GRAM_BUNDLE_ID = "rime-wanxiang-gram"
+WANXIANG_GRAM_FILENAME = "wanxiang-lts-zh-hans.gram"
+WANXIANG_GRAM_LANGUAGE = "wanxiang-lts-zh-hans"
+
+
+def is_active_primary_repo_installed(paths: KBPaths, state: dict[str, Any] | None = None) -> bool:
+    """Return True when state.activeRepoId refers to a real non-symlink installed directory under paths.repos_dir."""
+    st = state if isinstance(state, dict) else load_state(paths)
+    active_id = str(st.get("activeRepoId") or "").strip()
+    if not active_id or not _REPO_ID_RE.fullmatch(active_id):
+        return False
+    if paths.data_dir.is_symlink() or paths.repos_dir.is_symlink():
+        return False
+    rdir = paths.repos_dir / active_id
+    return bool(rdir.is_dir() and not rdir.is_symlink())
+
 
 def validate_repo_id(plugin_dir: Path, repo_id: str) -> dict[str, Any]:
     if not isinstance(repo_id, str) or not _REPO_ID_RE.fullmatch(repo_id) or repo_id in {".", ".."}:
@@ -400,11 +416,64 @@ def has_installed_gram_model(
     return False
 
 
+def is_unmanaged_wanxiang_gram_present(paths: KBPaths) -> bool:
+    """Return True iff rime-user/wanxiang-lts-zh-hans.gram is a valid non-symlink Octagram file NOT in .kb-managed-files.json."""
+    if paths.data_dir.is_symlink() or paths.rime_user_dir.is_symlink():
+        return False
+    gram_fp = paths.rime_user_dir / WANXIANG_GRAM_FILENAME
+    if not _is_valid_gram_model_file(gram_fp):
+        return False
+    recorded = _read_managed_rime_manifest(paths.rime_user_dir)
+    if recorded is not None and WANXIANG_GRAM_FILENAME in recorded:
+        return False
+    return True
+
+
+def _wanxiang_grammar_patch_lines(base_default_schema: str, *, for_shuangpin: bool) -> list[str]:
+    if base_default_schema == "wanxiang":
+        if not for_shuangpin:
+            return [f"  grammar/language: {WANXIANG_GRAM_LANGUAGE}"]
+        return [
+            f"  grammar/language: {WANXIANG_GRAM_LANGUAGE}",
+            "  grammar/collocation_max_length: 6",
+            "  grammar/collocation_min_length: 2",
+            "  grammar/collocation_penalty: -14",
+            "  grammar/non_collocation_penalty: -6",
+            "  grammar/weak_collocation_penalty: -100",
+            "  grammar/rear_penalty: -18",
+            "  translator/max_homophones: 8",
+        ]
+    if base_default_schema == "rime_frost":
+        return [
+            f"  grammar/language: {WANXIANG_GRAM_LANGUAGE}",
+            "  grammar/collocation_max_length: 5",
+            "  grammar/collocation_min_length: 2",
+            "  grammar/collocation_penalty: -14",
+            "  grammar/non_collocation_penalty: -4",
+            "  translator/contextual_suggestions: true",
+            "  translator/max_homophones: 7",
+            "  translator/max_homographs: 7",
+        ]
+    return [
+        f"  grammar/language: {WANXIANG_GRAM_LANGUAGE}",
+        "  grammar/collocation_max_length: 5",
+        "  grammar/collocation_min_length: 2",
+        "  grammar/collocation_penalty: -12",
+        "  grammar/non_collocation_penalty: -12",
+        "  grammar/weak_collocation_penalty: -24",
+        "  grammar/rear_penalty: -18",
+        "  translator/contextual_suggestions: true",
+        "  translator/max_homophones: 7",
+        "  translator/max_homographs: 7",
+    ]
+
+
 def render_base_custom_patch(
     base_default_schema: str,
     base_dict: str,
     *,
     disable_grammar: bool = False,
+    enable_wanxiang_grammar: bool = False,
 ) -> str:
     lines = [
         "patch:",
@@ -419,6 +488,8 @@ def render_base_custom_patch(
             "  translator/max_homophones: 1",
             "  translator/max_homographs: 1",
         ])
+    elif enable_wanxiang_grammar:
+        lines.extend(_wanxiang_grammar_patch_lines(base_default_schema, for_shuangpin=False))
     return "\n".join(lines) + "\n"
 
 
@@ -428,6 +499,8 @@ def render_shuangpin_custom_patch(
     base_dict: str,
     *,
     disable_grammar: bool = False,
+    enable_wanxiang_grammar: bool = False,
+    base_default_schema: str = "rime_ice",
 ) -> str:
     from .shuangpin import RIME_ALGEBRA_LINES
 
@@ -454,6 +527,8 @@ def render_shuangpin_custom_patch(
             "  translator/max_homophones: 1",
             "  translator/max_homographs: 1",
         ])
+    elif enable_wanxiang_grammar:
+        sp_patch.extend(_wanxiang_grammar_patch_lines(base_default_schema, for_shuangpin=True))
     return "\n".join(sp_patch) + "\n"
 
 
@@ -579,20 +654,36 @@ def _compute_legacy_provenance_hashes(paths: KBPaths) -> dict[str, set[str]]:
                         break
         base_dicts_by_schema[base_schema] = bdict
 
-        for dis_gram in (False, True):
+        for dis_gram, en_gram in ((False, False), (True, False), (False, True)):
             _allow(
                 f"{base_schema}.custom.yaml",
-                _sha256_text(render_base_custom_patch(base_schema, bdict, disable_grammar=dis_gram)),
+                _sha256_text(
+                    render_base_custom_patch(
+                        base_schema,
+                        bdict,
+                        disable_grammar=dis_gram,
+                        enable_wanxiang_grammar=en_gram,
+                    )
+                ),
             )
 
         for sp_key, sp_sid in SHUANGPIN_RIME_SCHEMA_IDS.items():
             if raw_yaml:
                 synth_schema = synthesize_fallback_shuangpin_schema(raw_yaml, base_schema, sp_sid, sp_key)
                 _allow(f"{sp_sid}.schema.yaml", _sha256_text(synth_schema))
-            for dis_gram in (False, True):
+            for dis_gram, en_gram in ((False, False), (True, False), (False, True)):
                 _allow(
                     f"{sp_sid}.custom.yaml",
-                    _sha256_text(render_shuangpin_custom_patch(sp_key, sp_sid, bdict, disable_grammar=dis_gram)),
+                    _sha256_text(
+                        render_shuangpin_custom_patch(
+                            sp_key,
+                            sp_sid,
+                            bdict,
+                            disable_grammar=dis_gram,
+                            enable_wanxiang_grammar=en_gram,
+                            base_default_schema=base_schema,
+                        )
+                    ),
                 )
 
         cand_actives = {base_schema, *SHUANGPIN_RIME_SCHEMA_IDS.values()}
@@ -856,11 +947,15 @@ def _download_file(
     dest: Path,
     on_progress: Callable[[int, int], None] | None = None,
     estimated_size: int = 0,
+    connect_timeout_sec: float = 10.0,
+    read_timeout_sec: int = 60,
 ) -> None:
     import urllib.request
+    from .cdn_fetch import _set_response_read_timeout
 
     req = urllib.request.Request(url, headers={"User-Agent": "KeyboardBuddy/0.1"})
-    with urllib.request.urlopen(req, timeout=90, context=create_ssl_context()) as resp, dest.open("wb") as out:
+    with urllib.request.urlopen(req, timeout=connect_timeout_sec, context=create_ssl_context()) as resp, dest.open("wb") as out:
+        _set_response_read_timeout(resp, float(read_timeout_sec))
         cl_raw = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
         content_len = int(cl_raw) if (cl_raw and str(cl_raw).isdigit()) else 0
         total = content_len if content_len > 0 else max(0, int(estimated_size or 0))
@@ -909,8 +1004,10 @@ def download_repo(
     from .cdn_fetch import (
         DEFAULT_CDN_SOURCES,
         apply_github_mirror_prefix,
+        build_asset_candidate_urls,
         extract_tar_any,
         inspect_tar_unpacked_bytes,
+        resolve_effective_download_region,
         resolve_local_sim_cdn_dir,
         stream_from_local_sim_cdn,
         validate_mirror_prefix,
@@ -927,6 +1024,7 @@ def download_repo(
         mirror_prefix = validate_mirror_prefix(str(state.get("mirrorPrefix") or ""))
     except ValueError:
         mirror_prefix = ""
+    effective_region = resolve_effective_download_region(state)
 
     local_arch_ready = bool(local_archive and local_archive.is_file())
     repo_margin = (16 * 1024 * 1024) if meta["kind"] == "dict-addon" else (32 * 1024 * 1024)
@@ -1020,7 +1118,7 @@ def download_repo(
                 # Third-party license compliance: NEVER fetch dict-addon from our own public CDN/R2.
                 # Prefer direct upstream raw/releases URL (with optional user GitHub mirror prefix).
                 if not downloaded_addon and direct_asset_url:
-                    for cand_url in apply_github_mirror_prefix(direct_asset_url, mirror_prefix):
+                    for cand_url in apply_github_mirror_prefix(direct_asset_url, mirror_prefix, region=effective_region):
                         try:
                             _download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size)
                             version_ref = "latest"
@@ -1049,7 +1147,7 @@ def download_repo(
                         if not dict_asset:
                             raise RuntimeError(f"No matching .dict.yaml asset ({asset_prefix or '*'}) in {slug} latest release")
                         dl_url = str(dict_asset["browser_download_url"]).strip()
-                        for cand_url in apply_github_mirror_prefix(dl_url, mirror_prefix):
+                        for cand_url in apply_github_mirror_prefix(dl_url, mirror_prefix, region=effective_region):
                             try:
                                 _download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size)
                                 version_ref = api_tag
@@ -1064,7 +1162,7 @@ def download_repo(
                         api_err = exc
 
                     if not downloaded_addon and fallback_asset_url:
-                        for cand_url in apply_github_mirror_prefix(fallback_asset_url, mirror_prefix):
+                        for cand_url in apply_github_mirror_prefix(fallback_asset_url, mirror_prefix, region=effective_region):
                             try:
                                 _download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size)
                                 version_ref = "0.3.1"
@@ -1123,27 +1221,33 @@ def download_repo(
             else:
                 downloaded = False
                 cand_urls: list[tuple[str, str]] = []
-                if prefer_upstream:
-                    for branch in (("wanxiang", "main", "master") if slug == "amzxyz/rime-wanxiang" else ("main", "master")):
-                        raw_codeload = f"https://codeload.github.com/{slug}/tar.gz/refs/heads/{branch}"
-                        for u in apply_github_mirror_prefix(raw_codeload, mirror_prefix):
-                            cand_urls.append((branch, u))
-                # High-compression verbatim .tar.zst snapshot from free edge CDNs (jsDelivr / GitHub Pages)
+                cdn_non_r2: list[tuple[str, str]] = []
+                cdn_r2_tail: list[tuple[str, str]] = []
                 if cdn_archive:
-                    for src_name, base in DEFAULT_CDN_SOURCES:
+                    for src_name, u in build_asset_candidate_urls(
+                        cdn_archive,
+                        expected_size=estimated_size,
+                        user_cdn_base=str(state.get("cdnBaseUrl") or "").strip(),
+                        mirror_prefix=mirror_prefix,
+                        region=effective_region,
+                    ):
                         if src_name == "cloudflare-r2":
-                            continue
-                        cand_urls.append((f"cdn:{src_name}", f"{base.rstrip('/')}/{cdn_archive}"))
-                # Upstream GitHub codeload (when not already placed first)
-                if not prefer_upstream:
-                    for branch in (("wanxiang", "main", "master") if slug == "amzxyz/rime-wanxiang" else ("main", "master")):
-                        raw_codeload = f"https://codeload.github.com/{slug}/tar.gz/refs/heads/{branch}"
-                        for u in apply_github_mirror_prefix(raw_codeload, mirror_prefix):
-                            cand_urls.append((branch, u))
-                # Cloudflare R2 verbatim snapshot strictly last as emergency fallback
-                if cdn_archive:
-                    r2_name, r2_base = DEFAULT_CDN_SOURCES[-1]
-                    cand_urls.append((f"cdn:{r2_name}", f"{r2_base.rstrip('/')}/{cdn_archive}"))
+                            cdn_r2_tail.append((f"cdn:{src_name}", u))
+                        else:
+                            cdn_non_r2.append((f"cdn:{src_name}", u))
+                codeload_cands: list[tuple[str, str]] = []
+                for branch in (("wanxiang", "main", "master") if slug == "amzxyz/rime-wanxiang" else ("main", "master")):
+                    raw_codeload = f"https://codeload.github.com/{slug}/tar.gz/refs/heads/{branch}"
+                    for u in apply_github_mirror_prefix(raw_codeload, mirror_prefix, region=effective_region):
+                        codeload_cands.append((branch, u))
+
+                if prefer_upstream:
+                    cand_urls.extend(codeload_cands)
+                    cand_urls.extend(cdn_non_r2)
+                else:
+                    cand_urls.extend(cdn_non_r2)
+                    cand_urls.extend(codeload_cands)
+                cand_urls.extend(cdn_r2_tail)
 
                 last_exc: Exception | None = None
                 for ref_label, url in cand_urls:
@@ -1469,6 +1573,55 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                 managed_hashes[rel_posix] = digest
             return True
 
+        def _link_or_copy_managed_file(src_fp: Path, rel_posix: str) -> bool:
+            import errno as _errno
+            import stat as _stat
+
+            st_src = os.lstat(src_fp)
+            if _stat.S_ISLNK(st_src.st_mode) or not _stat.S_ISREG(st_src.st_mode):
+                raise ValueError(f"Refusing to mount non-regular or symlinked file into rime-user: {src_fp}")
+            dst_fp = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, rel_posix, create_parents=True)
+            if not _can_write_managed(rel_posix, dst_fp):
+                return False
+
+            linked = False
+            tmp_fp = dst_fp.parent / f".{dst_fp.name}.{os.getpid()}.{os.urandom(8).hex()}.lnk"
+            try:
+                os.link(src_fp, tmp_fp)
+                try:
+                    st_pre = os.lstat(dst_fp)
+                    if _stat.S_ISLNK(st_pre.st_mode) or _stat.S_ISDIR(st_pre.st_mode):
+                        raise ValueError(f"Unsafe target detected before hardlink replace: {dst_fp}")
+                except FileNotFoundError:
+                    pass
+                os.replace(tmp_fp, dst_fp)
+                linked = True
+            except OSError as exc:
+                tmp_fp.unlink(missing_ok=True)
+                if exc.errno not in (_errno.EXDEV, _errno.EPERM, _errno.EMLINK, getattr(_errno, "EOPNOTSUPP", _errno.EXDEV)):
+                    raise
+            finally:
+                if tmp_fp.exists():
+                    tmp_fp.unlink(missing_ok=True)
+
+            if not linked:
+                ensure_disk_space(
+                    paths.rime_user_dir,
+                    int(st_src.st_size) + 32 * 1024 * 1024,
+                    label=f"copy {rel_posix}",
+                    min_post_install_free_bytes=0,
+                )
+                atomic_copy_file_no_follow(
+                    src_fp,
+                    dst_fp,
+                    user=paths.user,
+                    anchor_root=paths.rime_user_dir,
+                )
+            digest = _sha256_regular_file(dst_fp)
+            if digest:
+                managed_hashes[rel_posix] = digest
+            return True
+
         seeded_phrase_from_repo = False
         for root_d, dirs, files in os.walk(repo_dir, followlinks=False):
             dirs[:] = [d for d in dirs if not (Path(root_d) / d).is_symlink()]
@@ -1564,20 +1717,52 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                 if bd_sha:
                     managed_hashes[base_dict_rel] = bd_sha
 
-        gram_lang = detect_schema_grammar_language(base_schema_raw, base_default_schema)
-        disable_grammar = bool(
-            gram_lang and not has_installed_gram_model(paths, gram_lang, repo_dir=repo_dir)
-        )
+        from .bundles import is_wanxiang_gram_bundle_ready
+
+        enabled_bundles = {str(x) for x in (state.get("enabledBundles") or []) if isinstance(x, str)}
+        gram_bundle_dir = paths.bundles_dir / WANXIANG_GRAM_BUNDLE_ID
+        gram_bundle_installed = is_wanxiang_gram_bundle_ready(gram_bundle_dir)
+        gram_bundle_enabled = (WANXIANG_GRAM_BUNDLE_ID in enabled_bundles) and gram_bundle_installed
+
+        if gram_bundle_enabled:
+            _link_or_copy_managed_file(gram_bundle_dir / WANXIANG_GRAM_FILENAME, WANXIANG_GRAM_FILENAME)
+            if has_installed_gram_model(paths, WANXIANG_GRAM_LANGUAGE, repo_dir=repo_dir):
+                enable_wanxiang_grammar = True
+                disable_grammar = False
+            else:
+                enable_wanxiang_grammar = False
+                disable_grammar = True
+        elif gram_bundle_installed:
+            enable_wanxiang_grammar = False
+            disable_grammar = True
+        else:
+            enable_wanxiang_grammar = False
+            gram_lang = detect_schema_grammar_language(base_schema_raw, base_default_schema)
+            disable_grammar = bool(
+                gram_lang and not has_installed_gram_model(paths, gram_lang, repo_dir=repo_dir)
+            )
 
         _write_managed_text(
             f"{base_default_schema}.custom.yaml",
-            render_base_custom_patch(base_default_schema, base_dict, disable_grammar=disable_grammar),
+            render_base_custom_patch(
+                base_default_schema,
+                base_dict,
+                disable_grammar=disable_grammar,
+                enable_wanxiang_grammar=enable_wanxiang_grammar,
+            ),
         )
 
         for sp_key, sp_sid in SHUANGPIN_RIME_SCHEMA_IDS.items():
             _write_managed_text(
                 f"{sp_sid}.custom.yaml",
-                render_shuangpin_custom_patch(sp_key, sp_sid, base_dict, disable_grammar=disable_grammar),
+                render_shuangpin_custom_patch(
+                    sp_key,
+                    sp_sid,
+                    base_dict,
+                    disable_grammar=disable_grammar,
+                    enable_wanxiang_grammar=enable_wanxiang_grammar,
+                    base_default_schema=base_default_schema,
+                ),
             )
 
         _write_managed_text(

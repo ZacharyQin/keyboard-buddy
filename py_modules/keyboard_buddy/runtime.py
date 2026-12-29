@@ -14,6 +14,7 @@ from .cdn_fetch import (
     DEFAULT_PRIMARY_CDN_BASE,
     extract_tar_any,
     fetch_verified_asset,
+    resolve_effective_download_region,
     is_verified_cache_reusable,
     sha256_file,
 )
@@ -246,6 +247,7 @@ def download_and_install_runtime(
         direct_url=str(artifact.get("downloadUrl") or "").strip(),
         mirror_prefix=str(state.get("mirrorPrefix") or "").strip(),
         r2_fallback_base=str(manifest.get("r2FallbackBaseUrl") or "").strip(),
+        region=resolve_effective_download_region(state),
         on_progress=on_progress,
     )
     is_cached = paths.cache_dir in dl_path.parents

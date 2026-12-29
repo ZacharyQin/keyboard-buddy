@@ -185,11 +185,129 @@ def validate_mirror_prefix(raw: str) -> str:
     return cleaned
 
 
-def apply_github_mirror_prefix(url: str, mirror_prefix: str) -> list[str]:
-    """Return candidate URLs prepending optional user GitHub proxy prefix before direct GitHub URL."""
+VALID_DOWNLOAD_REGIONS: tuple[str, ...] = ("auto", "cn", "global")
+
+_CN_MAINLAND_TIMEZONES: frozenset[str] = frozenset(
+    {
+        "Asia/Shanghai",
+        "Asia/Chongqing",
+        "Asia/Chungking",
+        "Asia/Harbin",
+        "Asia/Urumqi",
+        "Asia/Kashgar",
+        "PRC",
+    }
+)
+
+
+def validate_download_region(raw: str) -> str:
+    """Validate user downloadRegion setting ('auto' | 'cn' | 'global', case-insensitive)."""
+    if not isinstance(raw, str):
+        raise ValueError(f"Invalid download region: {raw!r} (expected one of {VALID_DOWNLOAD_REGIONS})")
+    cleaned = raw.strip().lower()
+    if cleaned not in VALID_DOWNLOAD_REGIONS:
+        raise ValueError(f"Invalid download region: {raw!r} (expected one of {VALID_DOWNLOAD_REGIONS})")
+    return cleaned
+
+
+def _classify_tz_token(raw_tz: str) -> str | None:
+    cleaned = raw_tz.strip().lstrip(":")
+    if not cleaned:
+        return None
+    normalized = cleaned.replace("\\", "/")
+    if "zoneinfo/" in normalized:
+        zone = normalized.split("zoneinfo/", 1)[1].lstrip("/")
+    else:
+        zone = normalized.lstrip("/")
+    for prefix in ("posix/", "right/"):
+        if zone.startswith(prefix):
+            zone = zone[len(prefix) :]
+    if not zone:
+        return None
+    return "cn" if zone in _CN_MAINLAND_TIMEZONES else "global"
+
+
+def detect_host_download_region() -> str:
+    """Zero-network-I/O host region heuristic based on timezone environment/files."""
+    override = os.environ.get("KB_HOST_TIMEZONE_OVERRIDE")
+    if override is not None and override.strip():
+        return _classify_tz_token(override) or "global"
+
+    tz_env = os.environ.get("TZ")
+    if tz_env is not None and tz_env.strip():
+        return _classify_tz_token(tz_env) or "global"
+
+    localtime_path = Path("/etc/localtime")
+    try:
+        if localtime_path.is_symlink():
+            link_target = os.readlink(localtime_path)
+            hit = _classify_tz_token(link_target)
+            if hit is not None:
+                return hit
+    except OSError:
+        pass
+
+    timezone_path = Path("/etc/timezone")
+    try:
+        if timezone_path.is_file() and not timezone_path.is_symlink():
+            for ln in timezone_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                hit = _classify_tz_token(ln)
+                if hit is not None:
+                    return hit
+    except OSError:
+        pass
+
+    return "global"
+
+
+def resolve_effective_download_region(state: dict[str, Any] | None = None) -> str:
+    """Resolve effective download region ('cn' | 'global') with zero network overhead."""
+    st = state if isinstance(state, dict) else {}
+    raw_reg = str(st.get("downloadRegion") or "auto").strip().lower()
+    if raw_reg in ("cn", "global"):
+        return raw_reg
+    if str(st.get("mirrorPrefix") or "").strip():
+        return "cn"
+    return detect_host_download_region()
+
+
+def _extract_url_hostname(url: str) -> str:
+    s = str(url or "").strip()
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    authority = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    return authority.split(":", 1)[0].strip().lower()
+
+
+def _classify_url_region_bucket(url: str, r2_base: str = "") -> str:
+    """Classify a non-mirror-wrapped URL into 'cn', 'neutral', 'global', or 'r2'."""
+    u = url.strip()
+    if r2_base and u.startswith(r2_base.rstrip("/")):
+        return "r2"
+    host = _extract_url_hostname(u)
+    if host == "update.192168233.xyz":
+        return "r2"
+    if (
+        host in ("hf-mirror.com", "cnb.cool", "gcore.jsdelivr.net")
+        or host.endswith(".hf-mirror.com")
+        or host.endswith(".cnb.cool")
+    ):
+        return "cn"
+    if host == "fastly.jsdelivr.net":
+        return "neutral"
+    return "global"
+
+
+def apply_github_mirror_prefix(url: str, mirror_prefix: str, region: str = "cn") -> list[str]:
+    """Return candidate URLs ordering optional user GitHub proxy prefix by region ('cn' vs 'global')."""
     prefix = validate_mirror_prefix(mirror_prefix)
     if prefix and url.startswith(("https://github.com/", "https://codeload.github.com/", "https://raw.githubusercontent.com/")):
-        return [f"{prefix}/{url}", url]
+        wrapped = f"{prefix}/{url}"
+        if str(region or "cn").strip().lower() == "global":
+            return [url, wrapped]
+        return [wrapped, url]
     return [url]
 
 
@@ -205,8 +323,9 @@ def build_asset_candidate_urls(
     skip_default_cdn: bool = False,
     mirror_prefix: str = "",
     r2_fallback_base: str = "",
+    region: str = "global",
 ) -> list[tuple[str, str]]:
-    """Construct ordered (source_name, url) candidates for one file or chunk."""
+    """Construct region-aware ordered (source_name, url) candidates for one file or chunk."""
     explicit = str(custom_url or "").strip()
     if explicit:
         return [("custom-url", explicit)]
@@ -215,6 +334,9 @@ def build_asset_candidate_urls(
     url_list = [str(u).strip() for u in (direct_urls or []) if str(u or "").strip()]
     if not fname and not direct_url and not url_list:
         raise ValueError("Asset filename is empty")
+
+    eff_region = "cn" if str(region or "").strip().lower() == "cn" else "global"
+    r2_base = (str(r2_fallback_base or "").strip() or DEFAULT_R2_FALLBACK_BASE).rstrip("/")
 
     candidates: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -225,44 +347,113 @@ def build_asset_candidate_urls(
             seen.add(u)
             candidates.append((source, u))
 
-    # 1. Explicit user-configured CDN base override
+    # 1. Explicit user-configured CDN base override always comes first
     u_cdn = str(user_cdn_base or "").strip().rstrip("/")
     default_bases = {base.rstrip("/") for _, base in DEFAULT_CDN_SOURCES}
     if u_cdn and u_cdn not in default_bases and fname:
         _add("user-cdn", f"{u_cdn}/{fname}")
 
-    # 2. Optional user-configured GitHub proxy prefix
     prefix = validate_mirror_prefix(mirror_prefix)
-    if prefix and fname and not skip_default_cdn:
-        _add("mirror-github-releases", f"{prefix}/https://github.com/{GITHUB_REPO_SLUG}/releases/download/{GITHUB_ASSETS_RELEASE_TAG}/{fname}")
-        _add("mirror-github-raw", f"{prefix}/https://raw.githubusercontent.com/{GITHUB_REPO_SLUG}/{GITHUB_ASSETS_BRANCH}/{fname}")
 
-    # 3. Direct asset URL(s) if specified in manifest (e.g. HuggingFace / hf-mirror + GitHub Release)
+    # Collect direct URLs split into regional buckets
     combined_direct = ([str(direct_url).strip()] if str(direct_url or "").strip() else []) + url_list
+    direct_mirror_cands: list[tuple[str, str]] = []
+    direct_cn_cands: list[tuple[str, str]] = []
+    direct_neutral_cands: list[tuple[str, str]] = []
+    direct_global_cands: list[tuple[str, str]] = []
+    direct_r2_cands: list[tuple[str, str]] = []
+
     for d_idx, raw_u in enumerate(combined_direct):
-        for m_idx, u in enumerate(apply_github_mirror_prefix(raw_u, prefix)):
-            tag = f"direct-{d_idx}-mirror" if (m_idx == 0 and prefix and u != raw_u) else f"direct-{d_idx}"
-            _add(tag if len(combined_direct) > 1 else ("direct-mirror" if m_idx == 0 and prefix and u != raw_u else "direct-url"), u)
+        base_tag = f"direct-{d_idx}" if len(combined_direct) > 1 else "direct-url"
+        mirror_tag = f"direct-{d_idx}-mirror" if len(combined_direct) > 1 else "direct-mirror"
+        if prefix and raw_u.startswith(("https://github.com/", "https://codeload.github.com/", "https://raw.githubusercontent.com/")):
+            direct_mirror_cands.append((mirror_tag, f"{prefix}/{raw_u}"))
+        bucket = _classify_url_region_bucket(raw_u, r2_base=r2_base)
+        if bucket == "cn":
+            direct_cn_cands.append((base_tag, raw_u))
+        elif bucket == "neutral":
+            direct_neutral_cands.append((base_tag, raw_u))
+        elif bucket == "r2":
+            direct_r2_cands.append((base_tag, raw_u))
+        else:
+            direct_global_cands.append((base_tag, raw_u))
 
-    # 4. Manifest custom CDN base (if customized away from standard default list)
-    m_cdn = str(manifest_cdn_base or "").strip().rstrip("/")
-    if m_cdn and m_cdn not in default_bases and fname and not skip_default_cdn:
-        _add("manifest-cdn", f"{m_cdn}/{fname}")
+    # Collect built-in CDN sources when skip_default_cdn is False
+    mirror_default_cands: list[tuple[str, str]] = []
+    manifest_cdn_cands: list[tuple[str, str]] = []
+    cdn_cn_cands: list[tuple[str, str]] = []
+    cdn_neutral_cands: list[tuple[str, str]] = []
+    cdn_global_cands: list[tuple[str, str]] = []
+    cdn_r2_cands: list[tuple[str, str]] = []
 
-    # 5. Built-in multi-CDN chain: skip when skip_default_cdn is set (e.g. external HuggingFace/Release bundles),
-    # and skip jsDelivr for unchunked files > 20 MB while putting Cloudflare R2 strictly last!
-    oversized_for_jsdelivr = expected_size > 20 * 1024 * 1024
     if fname and not skip_default_cdn:
+        if prefix:
+            mirror_default_cands.append(
+                (
+                    "mirror-github-releases",
+                    f"{prefix}/https://github.com/{GITHUB_REPO_SLUG}/releases/download/{GITHUB_ASSETS_RELEASE_TAG}/{fname}",
+                )
+            )
+            mirror_default_cands.append(
+                (
+                    "mirror-github-raw",
+                    f"{prefix}/https://raw.githubusercontent.com/{GITHUB_REPO_SLUG}/{GITHUB_ASSETS_BRANCH}/{fname}",
+                )
+            )
+        m_cdn = str(manifest_cdn_base or "").strip().rstrip("/")
+        if m_cdn and m_cdn not in default_bases:
+            manifest_cdn_cands.append(("manifest-cdn", f"{m_cdn}/{fname}"))
+
+        oversized_for_jsdelivr = expected_size > 20 * 1024 * 1024
         for src_name, base in DEFAULT_CDN_SOURCES:
             if src_name == "cloudflare-r2":
                 continue
             if oversized_for_jsdelivr and src_name.startswith("jsdelivr-"):
                 continue
-            _add(src_name, f"{base.rstrip('/')}/{fname}")
+            full_u = f"{base.rstrip('/')}/{fname}"
+            bucket = _classify_url_region_bucket(full_u, r2_base=r2_base)
+            if bucket == "cn":
+                cdn_cn_cands.append((src_name, full_u))
+            elif bucket == "neutral":
+                cdn_neutral_cands.append((src_name, full_u))
+            else:
+                cdn_global_cands.append((src_name, full_u))
 
-        r2_base = (str(r2_fallback_base or "").strip() or DEFAULT_R2_FALLBACK_BASE).rstrip("/")
         if r2_base:
-            _add("cloudflare-r2", f"{r2_base}/{fname}")
+            cdn_r2_cands.append(("cloudflare-r2", f"{r2_base}/{fname}"))
+
+    if eff_region == "cn":
+        ordered_groups = (
+            direct_mirror_cands,
+            mirror_default_cands,
+            direct_cn_cands,
+            direct_neutral_cands,
+            manifest_cdn_cands,
+            cdn_cn_cands,
+            cdn_neutral_cands,
+            direct_global_cands,
+            cdn_global_cands,
+            direct_r2_cands,
+            cdn_r2_cands,
+        )
+    else:
+        ordered_groups = (
+            direct_global_cands,
+            direct_neutral_cands,
+            manifest_cdn_cands,
+            cdn_neutral_cands,
+            cdn_global_cands,
+            direct_mirror_cands,
+            mirror_default_cands,
+            direct_cn_cands,
+            cdn_cn_cands,
+            direct_r2_cands,
+            cdn_r2_cands,
+        )
+
+    for grp in ordered_groups:
+        for src_name, url in grp:
+            _add(src_name, url)
 
     return candidates
 
@@ -439,13 +630,32 @@ def extract_tar_any(archive_path: Path, dest: Path) -> None:
         _extract_stream_or_file_tar(tf, dest)
 
 
+def _set_response_read_timeout(resp: Any, read_timeout_sec: float) -> None:
+    """Relax underlying socket read timeout after fast connect/TTFB handshake (safe for mock objects)."""
+    for chain in (
+        ("fp", "raw", "_sock"),
+        ("fp", "_sock"),
+        ("_sock",),
+    ):
+        obj = resp
+        try:
+            for attr in chain:
+                obj = getattr(obj, attr)
+            if obj is not None and hasattr(obj, "settimeout"):
+                obj.settimeout(float(read_timeout_sec))
+                return
+        except (AttributeError, OSError, ValueError, TypeError):
+            continue
+
+
 def _download_single_with_fallback(
     candidates: list[tuple[str, str]],
     dest_file: Path,
     *,
     expected_sha256: str = "",
     expected_size: int = 0,
-    timeout_sec: int = 90,
+    connect_timeout_sec: float = 10.0,
+    timeout_sec: int = 60,
     progress_offset: int = 0,
     grand_total: int = 0,
     max_download_bytes: int | None = None,
@@ -479,7 +689,9 @@ def _download_single_with_fallback(
 
             req = urllib.request.Request(url, headers=headers)
             ctx_kw: dict[str, Any] = {"context": ssl_ctx} if parsed_scheme == "https" else {}
-            with urllib.request.urlopen(req, timeout=timeout_sec, **ctx_kw) as resp:
+            eff_connect_to = float(connect_timeout_sec) if connect_timeout_sec > 0 else float(timeout_sec)
+            with urllib.request.urlopen(req, timeout=eff_connect_to, **ctx_kw) as resp:
+                _set_response_read_timeout(resp, float(timeout_sec))
                 status = getattr(resp, "status", None) or resp.getcode() or 200
                 resuming = existing > 0 and status == 206
                 if not resuming:
@@ -529,8 +741,13 @@ def _download_single_with_fallback(
             if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
                 part_file.unlink(missing_ok=True)
                 raise
-            if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500:
-                part_file.unlink(missing_ok=True)
+            if isinstance(exc, urllib.error.HTTPError):
+                if 400 <= exc.code < 500:
+                    part_file.unlink(missing_ok=True)
+                try:
+                    exc.close()
+                except Exception:
+                    pass
             errors.append(f"{src_name}: {exc}")
 
     part_file.unlink(missing_ok=True)
@@ -580,6 +797,8 @@ def fetch_verified_asset(
     skip_default_cdn: bool = False,
     mirror_prefix: str = "",
     r2_fallback_base: str = "",
+    region: str = "global",
+    connect_timeout_sec: float = 10.0,
     max_download_bytes: int | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> Path:
@@ -673,13 +892,15 @@ def fetch_verified_asset(
                         manifest_cdn_base=manifest_cdn_base,
                         mirror_prefix=mirror_prefix,
                         r2_fallback_base=r2_fallback_base,
+                        region=region,
                     )
                     _download_single_with_fallback(
                         cands,
                         cpath,
                         expected_sha256=csha,
                         expected_size=csize,
-                        timeout_sec=90,
+                        connect_timeout_sec=connect_timeout_sec,
+                        timeout_sec=60,
                         progress_offset=completed_bytes,
                         grand_total=grand_total,
                         max_download_bytes=rem_budget,
@@ -736,15 +957,16 @@ def fetch_verified_asset(
         skip_default_cdn=skip_default_cdn,
         mirror_prefix=mirror_prefix,
         r2_fallback_base=r2_fallback_base,
+        region=region,
     )
-    timeout_sec = 300 if expected_size > 50 * 1024 * 1024 else 90
     try:
         _download_single_with_fallback(
             cands,
             dest_archive,
             expected_sha256=expected,
             expected_size=expected_size,
-            timeout_sec=timeout_sec,
+            connect_timeout_sec=connect_timeout_sec,
+            timeout_sec=60,
             max_download_bytes=eff_max_dl,
             on_progress=on_progress,
         )

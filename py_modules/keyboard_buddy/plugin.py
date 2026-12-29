@@ -43,8 +43,9 @@ class Plugin:
     async def get_state(self) -> dict[str, Any]:
         from .appearance import get_appearance_state
         from .bundles import get_bundle_statuses
+        from .cdn_fetch import resolve_effective_download_region
         from .custom_phrase import list_phrases
-        from .repos import list_catalog_with_status
+        from .repos import is_unmanaged_wanxiang_gram_present, list_catalog_with_status
         from .runtime import get_runtime_status
         from .shuangpin import normalize_shuangpin_state
 
@@ -75,6 +76,9 @@ class Plugin:
             "enabledAddons": st.get("enabledAddons") or [],
             "cdnBaseUrl": rt["cdnBaseUrl"],
             "mirrorPrefix": str(st.get("mirrorPrefix") or "").strip(),
+            "downloadRegion": dl_reg if (dl_reg := str(st.get("downloadRegion") or "auto").strip().lower()) in ("auto", "cn", "global") else "auto",
+            "effectiveDownloadRegion": resolve_effective_download_region(st),
+            "unmanagedWanxiangGram": is_unmanaged_wanxiang_gram_present(paths),
             "reloadEpoch": int(st.get("reloadEpoch") or 0),
             "deployed": deployed,
             "runtime": rt,
@@ -96,6 +100,9 @@ class Plugin:
         return await self.get_state()
     async def set_mirror_prefix(self, mirror_prefix: str = "") -> dict[str, Any]:
         await rpc_lexicon.set_mirror_prefix(self._host, mirror_prefix)
+        return await self.get_state()
+    async def set_download_region(self, region: str = "auto") -> dict[str, Any]:
+        await rpc_lexicon.set_download_region(self._host, region)
         return await self.get_state()
     async def set_enabled(self, enabled: bool) -> dict[str, Any]:
         await rpc_lexicon.set_enabled(self._host, enabled)

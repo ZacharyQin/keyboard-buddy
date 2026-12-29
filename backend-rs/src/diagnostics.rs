@@ -1277,6 +1277,12 @@ fn inspect_bundle_status(paths: &KBPaths, bundle_id: &str) -> Value {
         "swipe-en-lexicon" => {
             is_real_dir_non_symlink(&dir) && is_regular_non_symlink(&dir.join("en.json"))
         }
+        "rime-wanxiang-gram" => {
+            is_real_dir_non_symlink(&dir)
+                && is_regular_non_symlink(&dir.join("wanxiang-lts-zh-hans.gram"))
+                && is_real_dir_non_symlink(&dir.join("licenses"))
+                && is_regular_non_symlink(&dir.join("licenses/CC-BY-4.0.txt"))
+        }
         _ => false,
     };
 
@@ -1945,6 +1951,7 @@ pub fn build_whitelisted_diagnostic_report_with(
             "swipeEnLexicon": inspect_bundle_status(paths, "swipe-en-lexicon"),
             "swipeCtcEncoder": inspect_bundle_status(paths, "swipe-ctc-encoder"),
             "voiceZhOffline": inspect_bundle_status(paths, "voice-zh-offline"),
+            "rimeWanxiangGram": inspect_bundle_status(paths, "rime-wanxiang-gram"),
             "ptrieCacheReady": is_regular_non_symlink(&paths.ptrie_cache_file()),
         },
         "storage": {
@@ -4561,6 +4568,56 @@ mod tests {
 
         let _ = ipc_call(json!({"action": "shutdown"}), 300);
         daemon_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn diagnostics_reports_rime_wanxiang_gram_asset_status_and_rejects_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("kb-diag-gram-test-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&tmp);
+        let plugin_dir = tmp.join("plugin");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        let paths = KBPaths::isolated_for_test(
+            unsafe { libc::getuid() },
+            tmp.join("home"),
+            tmp.join("data"),
+        );
+        fs::create_dir_all(&paths.data_dir).unwrap();
+
+        let (rep0, _) = build_whitelisted_diagnostic_report(&paths, &plugin_dir, &[]);
+        assert_eq!(rep0["assets"]["rimeWanxiangGram"]["installed"].as_bool(), Some(false));
+
+        let gdir = paths.bundles_dir().join("rime-wanxiang-gram");
+        fs::create_dir_all(gdir.join("licenses")).unwrap();
+        fs::write(gdir.join("wanxiang-lts-zh-hans.gram"), b"Rime::Grammar/1.0 stub").unwrap();
+        fs::write(gdir.join("licenses/CC-BY-4.0.txt"), b"Attribution 4.0 International").unwrap();
+        fs::write(
+            gdir.join(".installed.json"),
+            br#"{"version":"wanxiang-lts-20251207-r1","sha256":"f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b"}"#,
+        )
+        .unwrap();
+
+        let (rep1, _) = build_whitelisted_diagnostic_report(&paths, &plugin_dir, &[]);
+        assert_eq!(rep1["assets"]["rimeWanxiangGram"]["installed"].as_bool(), Some(true));
+        assert_eq!(rep1["assets"]["rimeWanxiangGram"]["hasReceipt"].as_bool(), Some(true));
+        assert_eq!(
+            rep1["assets"]["rimeWanxiangGram"]["version"].as_str(),
+            Some("wanxiang-lts-20251207-r1")
+        );
+        assert_eq!(
+            rep1["assets"]["rimeWanxiangGram"]["sha256Prefix"].as_str(),
+            Some("f524299e3427")
+        );
+
+        // Symlinked license file MUST fail installed readiness!
+        fs::remove_file(gdir.join("licenses/CC-BY-4.0.txt")).unwrap();
+        let ext_lic = tmp.join("ext-cc.txt");
+        fs::write(&ext_lic, b"outside").unwrap();
+        std::os::unix::fs::symlink(&ext_lic, gdir.join("licenses/CC-BY-4.0.txt")).unwrap();
+        let (rep2, _) = build_whitelisted_diagnostic_report(&paths, &plugin_dir, &[]);
+        assert_eq!(rep2["assets"]["rimeWanxiangGram"]["installed"].as_bool(), Some(false));
+        assert_eq!(rep2["assets"]["rimeWanxiangGram"]["staleReceipt"].as_bool(), Some(true));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

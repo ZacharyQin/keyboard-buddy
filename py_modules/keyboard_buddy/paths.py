@@ -25,6 +25,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "swipeTrailEnabled": True,
     "swipeTraceRecordingEnabled": False,
     "enabledBundles": ["swipe-en-lexicon"],
+    "downloadRegion": "auto",
 }
 
 
@@ -420,15 +421,96 @@ def atomic_copy_file_no_follow(
     user: UserIdentity | None = None,
     anchor_root: Path | None = None,
 ) -> None:
-    """Copy a regular non-symlink source file to dst via exclusive O_CREAT|O_EXCL|O_NOFOLLOW temp file."""
+    """Stream-copy a regular non-symlink source file to dst via exclusive O_CREAT|O_EXCL|O_NOFOLLOW temp file."""
+    import shutil
     import stat as _stat
 
-    st_src = os.lstat(src)
-    if _stat.S_ISLNK(st_src.st_mode) or not _stat.S_ISREG(st_src.st_mode):
-        raise ValueError(f"Refusing to copy non-regular or symlinked source file: {src}")
-    mode = _stat.S_IMODE(st_src.st_mode) or 0o644
-    data = src.read_bytes()
-    atomic_write_bytes_no_follow(dst, data, user=user, mode=mode, anchor_root=anchor_root)
+    src_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        src_fd = os.open(os.fspath(src), src_flags)
+    except OSError as exc:
+        raise ValueError(f"Refusing to copy unreadable or symlinked source file: {src}") from exc
+    try:
+        st_src = os.fstat(src_fd)
+        if not _stat.S_ISREG(st_src.st_mode):
+            raise ValueError(f"Refusing to copy non-regular source file: {src}")
+        mode = _stat.S_IMODE(st_src.st_mode) or 0o644
+
+        parent = dst.parent
+        root_chk = anchor_root if anchor_root is not None else parent
+        ensure_real_directory_chain(root_chk, parent, create=True)
+        if user is not None and os.geteuid() == 0 and user.uid > 0:
+            try:
+                os.chown(parent, user.uid, user.gid)
+            except OSError:
+                pass
+
+        try:
+            st_dst = os.lstat(dst)
+            if _stat.S_ISLNK(st_dst.st_mode):
+                raise ValueError(f"Refusing to overwrite symlinked file: {dst}")
+            if _stat.S_ISDIR(st_dst.st_mode):
+                raise ValueError(f"Refusing to overwrite directory with file: {dst}")
+        except FileNotFoundError:
+            pass
+
+        dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        created_tmp: str | None = None
+        dst_fd = -1
+        for _ in range(16):
+            rnd = os.urandom(8).hex()
+            cand = str(parent / f".{dst.name}.{os.getpid()}.{rnd}.tmp")
+            try:
+                dst_fd = os.open(cand, dst_flags, mode)
+                created_tmp = cand
+                break
+            except FileExistsError:
+                continue
+        if created_tmp is None or dst_fd < 0:
+            raise RuntimeError(f"Failed to allocate exclusive temporary file for {dst}")
+
+        replaced = False
+        try:
+            try:
+                os.fchmod(dst_fd, mode)
+            except (AttributeError, OSError):
+                os.chmod(created_tmp, mode)
+            _chown_fd_or_path_before_replace(dst_fd, created_tmp, user)
+            with os.fdopen(src_fd, "rb") as in_fh:
+                src_fd = -1
+                with os.fdopen(dst_fd, "wb") as out_fh:
+                    dst_fd = -1
+                    shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
+                    out_fh.flush()
+                    os.fsync(out_fh.fileno())
+            try:
+                st_pre = os.lstat(dst)
+                if _stat.S_ISLNK(st_pre.st_mode) or _stat.S_ISDIR(st_pre.st_mode):
+                    raise ValueError(f"Unsafe target detected before atomic replace: {dst}")
+            except FileNotFoundError:
+                pass
+            os.replace(created_tmp, dst)
+            replaced = True
+            invalidate_tree_bytes_cache(parent)
+        finally:
+            if dst_fd >= 0:
+                try:
+                    os.close(dst_fd)
+                except OSError:
+                    pass
+            if not replaced and created_tmp is not None:
+                try:
+                    st_tmp = os.lstat(created_tmp)
+                    if _stat.S_ISREG(st_tmp.st_mode):
+                        os.unlink(created_tmp)
+                except OSError:
+                    pass
+    finally:
+        if src_fd >= 0:
+            try:
+                os.close(src_fd)
+            except OSError:
+                pass
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any] | list[Any], user: UserIdentity | None = None, mode: int = 0o644) -> None:

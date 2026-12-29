@@ -93,19 +93,33 @@ class TestReleaseAndMaintenance(unittest.TestCase):
         self.assertIn("huggingface.co", urls[1])
         self.assertIn("github.com/ZacharyQin/keyboard-buddy/releases/download/assets-v1/", urls[2])
 
-        cands = build_asset_candidate_urls(
+        cands_global = build_asset_candidate_urls(
             voice["filename"],
             expected_size=voice["size"],
             direct_urls=urls,
             skip_default_cdn=True,
             mirror_prefix="https://gh-proxy.com",
+            region="global",
         )
-        cand_urls = [u for _, u in cands]
-        self.assertEqual(cand_urls[0], urls[0])
-        self.assertEqual(cand_urls[1], urls[1])
-        self.assertEqual(cand_urls[2], f"https://gh-proxy.com/{urls[2]}")
-        self.assertEqual(cand_urls[3], urls[2])
-        for u in cand_urls:
+        cand_urls_global = [u for _, u in cands_global]
+        self.assertEqual(cand_urls_global[0], urls[1])
+        self.assertEqual(cand_urls_global[1], urls[2])
+        self.assertEqual(cand_urls_global[2], f"https://gh-proxy.com/{urls[2]}")
+        self.assertEqual(cand_urls_global[3], urls[0])
+
+        cands_cn = build_asset_candidate_urls(
+            voice["filename"],
+            expected_size=voice["size"],
+            direct_urls=urls,
+            skip_default_cdn=True,
+            mirror_prefix="",
+            region="cn",
+        )
+        cand_urls_cn = [u for _, u in cands_cn]
+        self.assertEqual(cand_urls_cn[0], urls[0])
+        self.assertEqual(cand_urls_cn[1], urls[1])
+        self.assertEqual(cand_urls_cn[2], urls[2])
+        for u in cand_urls_global + cand_urls_cn:
             self.assertNotIn("jsdelivr.net", u)
             self.assertNotIn("update.192168233.xyz", u)
             self.assertNotIn("raw.githubusercontent.com", u)

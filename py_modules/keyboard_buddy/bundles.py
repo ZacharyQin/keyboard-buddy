@@ -20,6 +20,8 @@ from .paths import (
     KBPaths,
     MIN_POST_INSTALL_FREE_BYTES,
     _statvfs_available_bytes_strict,
+    atomic_copy_file_no_follow,
+    atomic_write_bytes_no_follow,
     atomic_write_json,
     compute_install_space_needed,
     cached_tree_bytes,
@@ -671,6 +673,138 @@ def is_voice_offline_bundle_ready(bundle_dir: Path) -> bool:
     return bool(model_ok and tokens_ok)
 
 
+WANXIANG_GRAM_BUNDLE_ID = "rime-wanxiang-gram"
+WANXIANG_GRAM_FILENAME = "wanxiang-lts-zh-hans.gram"
+WANXIANG_GRAM_VERSION = "wanxiang-lts-20251207-r1"
+WANXIANG_GRAM_RAW_SHA256 = "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b"
+WANXIANG_GRAM_RAW_SIZE = 383_997_996
+
+_WANXIANG_LTS_NOTICE_MD = """# Wanxiang LTS Chinese 3-Gram Language Model (`wanxiang-lts-zh-hans.gram`)
+
+## Upstream Attribution & Provenance
+
+- **Model Artifact**: `wanxiang-lts-zh-hans.gram` (`Rime::Grammar/1.0` Octagram Darts 3-gram language model, trained on a 48 GB Chinese corpus)
+- **Author / Licensor**: `amzxyz` (Wanxiang Pinyin / RIME-LMDG project)
+- **Upstream Release Pages**:
+  - https://github.com/amzxyz/rime-wanxiang-data/releases/tag/LTS
+  - https://github.com/amzxyz/RIME-LMDG
+- **Upstream Release Binary Mirrors**:
+  - https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram
+  - https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram
+  - https://cnb.cool/amzxyz/rime-wanxiang/-/releases/download/model/wanxiang-lts-zh-hans.gram
+
+## License & Redistribution Statement
+
+This optional Keyboard Buddy bundle redistributes the upstream `wanxiang-lts-zh-hans.gram` binary **unmodified and verbatim** under the terms of the **Creative Commons Attribution 4.0 International Public License (`CC-BY-4.0`)**.
+
+- **SPDX License Identifier**: `CC-BY-4.0`
+- **Bundled Full License Text**: `licenses/CC-BY-4.0.txt`
+- **Installed Bundle Path**: `bundles/rime-wanxiang-gram/wanxiang-lts-zh-hans.gram`
+- **Modification Status**: Unmodified binary distribution (exact byte-for-byte upstream `LTS` release artifact)
+- **Original Byte Size**: `383,997,996` bytes (`383997996`)
+- **Original SHA-256**: `f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b`
+"""
+
+_WANXIANG_PROVENANCE_OBJ: dict[str, Any] = {
+    "schemaVersion": 1,
+    "bundleId": WANXIANG_GRAM_BUNDLE_ID,
+    "version": WANXIANG_GRAM_VERSION,
+    "license": "CC-BY-4.0",
+    "licenseFiles": [
+        "licenses/CC-BY-4.0.txt",
+        "licenses/Wanxiang-LTS-NOTICE.md",
+    ],
+    "unmodifiedBinaryDistribution": True,
+    "upstreamSources": [
+        "https://github.com/amzxyz/rime-wanxiang-data/releases/tag/LTS",
+        "https://github.com/amzxyz/RIME-LMDG",
+    ],
+    "upstreamUrls": [
+        "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram",
+        "https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram",
+        "https://cnb.cool/amzxyz/rime-wanxiang/-/releases/download/model/wanxiang-lts-zh-hans.gram",
+    ],
+    "input": {
+        "filename": WANXIANG_GRAM_FILENAME,
+        "size": WANXIANG_GRAM_RAW_SIZE,
+        "sha256": WANXIANG_GRAM_RAW_SHA256,
+    },
+    "output": {
+        "archivePath": WANXIANG_GRAM_FILENAME,
+        "size": WANXIANG_GRAM_RAW_SIZE,
+        "sha256": WANXIANG_GRAM_RAW_SHA256,
+    },
+}
+
+
+def is_wanxiang_gram_bundle_ready(bundle_dir: Path) -> bool:
+    """Return True when rime-wanxiang-gram has a valid non-symlink Octagram .gram binary and CC-BY-4.0 license."""
+    if not bundle_dir.is_dir() or bundle_dir.is_symlink():
+        return False
+    lic_dir = bundle_dir / "licenses"
+    lic_fp = lic_dir / "CC-BY-4.0.txt"
+    if not lic_dir.is_dir() or lic_dir.is_symlink() or not lic_fp.is_file() or lic_fp.is_symlink():
+        return False
+    try:
+        if lic_fp.stat().st_size <= 0:
+            return False
+    except OSError:
+        return False
+    from .repos import _is_valid_gram_model_file
+
+    return _is_valid_gram_model_file(bundle_dir / WANXIANG_GRAM_FILENAME)
+
+
+def _load_canonical_cc_by_40_bytes(plugin_dir: Path | None = None) -> bytes:
+    candidates: list[Path] = []
+    if plugin_dir is not None:
+        candidates.append(Path(plugin_dir) / "licenses" / "CC-BY-4.0.txt")
+    candidates.append(Path(__file__).resolve().parents[2] / "licenses" / "CC-BY-4.0.txt")
+    for cand in candidates:
+        try:
+            st = os.lstat(cand)
+            if not _stat.S_ISLNK(st.st_mode) and _stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                return cand.read_bytes()
+        except OSError:
+            continue
+    raise FileNotFoundError("Canonical licenses/CC-BY-4.0.txt not found in plugin directory")
+
+
+def materialize_wanxiang_gram_licenses(
+    target_dir: Path,
+    *,
+    plugin_dir: Path | None = None,
+    user: Any = None,
+) -> None:
+    """Write byte-for-byte canonical CC-BY-4.0.txt, Wanxiang-LTS-NOTICE.md, and PROVENANCE.json into target_dir."""
+    ensure_real_directory_chain(target_dir, target_dir / "licenses", create=True)
+    cc_by_bytes = _load_canonical_cc_by_40_bytes(plugin_dir)
+    notice_bytes = _WANXIANG_LTS_NOTICE_MD.encode("utf-8")
+    provenance_bytes = (json.dumps(_WANXIANG_PROVENANCE_OBJ, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+    atomic_write_bytes_no_follow(
+        target_dir / "licenses" / "CC-BY-4.0.txt",
+        cc_by_bytes,
+        user=user,
+        mode=0o644,
+        anchor_root=target_dir,
+    )
+    atomic_write_bytes_no_follow(
+        target_dir / "licenses" / "Wanxiang-LTS-NOTICE.md",
+        notice_bytes,
+        user=user,
+        mode=0o644,
+        anchor_root=target_dir,
+    )
+    atomic_write_bytes_no_follow(
+        target_dir / "PROVENANCE.json",
+        provenance_bytes,
+        user=user,
+        mode=0o644,
+        anchor_root=target_dir,
+    )
+
+
 def _read_receipt(bundle_dir: Path) -> dict[str, Any]:
     receipt_path = bundle_dir / ".installed.json"
     if not receipt_path.is_file():
@@ -712,6 +846,8 @@ def get_bundle_statuses(plugin_dir: Path, paths: KBPaths) -> list[dict[str, Any]
         receipt = _read_receipt(bundle_dir) if (bundle_dir.is_dir() and not bundle_dir.is_symlink()) else {}
         if bundle_id == "voice-zh-offline":
             installed = is_voice_offline_bundle_ready(bundle_dir)
+        elif bundle_id == WANXIANG_GRAM_BUNDLE_ID:
+            installed = is_wanxiang_gram_bundle_ready(bundle_dir)
         else:
             payload_name = "libkb_swipe_ctc.so" if bundle_id == "swipe-ctc-encoder" else "en.json"
             payload_path = bundle_dir / payload_name
@@ -727,6 +863,9 @@ def get_bundle_statuses(plugin_dir: Path, paths: KBPaths) -> list[dict[str, Any]
         has_residue = bool((dir_present and not installed) or bool(stage_residues))
         installed_sha = str(receipt.get("sha256") or "").strip().lower() if installed else ""
         expected_sha = str(entry.get("sha256") or "").strip().lower()
+        raw_fb_meta = entry.get("rawFallback") if isinstance(entry.get("rawFallback"), dict) else {}
+        raw_fb_sha = str(raw_fb_meta.get("sha256") or "").strip().lower()
+        valid_current_shas = {s for s in (expected_sha, raw_fb_sha) if s}
         statuses.append(
             {
                 "id": bundle_id,
@@ -747,7 +886,7 @@ def get_bundle_statuses(plugin_dir: Path, paths: KBPaths) -> list[dict[str, Any]
                 "expectedSize": int(entry.get("size") or 0),
                 "filename": str(entry.get("filename") or ""),
                 "wordCount": int(entry.get("wordCount") or 0),
-                "needsUpdate": bool(installed and installed_sha and expected_sha and installed_sha != expected_sha),
+                "needsUpdate": bool(installed and installed_sha and valid_current_shas and installed_sha not in valid_current_shas),
             }
         )
     return statuses
@@ -780,6 +919,12 @@ def _validate_archive_contents(staging: Path, bundle_id: str) -> tuple[int, dict
             if len(head) < 16 or not head.startswith(b"\x7fELF\x02"):
                 raise ValueError(f"Invalid voice-zh-offline bundle: {so_name} is not an ELF64 shared object")
         return 295392, {}
+    if safe_id == WANXIANG_GRAM_BUNDLE_ID:
+        if not is_wanxiang_gram_bundle_ready(staging):
+            raise ValueError(
+                "Invalid rime-wanxiang-gram bundle: missing valid wanxiang-lts-zh-hans.gram or licenses/CC-BY-4.0.txt"
+            )
+        return 0, {}
     if safe_id != "swipe-en-lexicon":
         raise ValueError(f"Unsupported bundle kind: {safe_id}")
     payload_path = staging / "en.json"
@@ -796,6 +941,7 @@ def _validate_archive_contents(staging: Path, bundle_id: str) -> tuple[int, dict
 
 _KNOWN_BUNDLE_UNPACKED_SIZES: dict[str, int] = {
     "voice-zh-offline": 488_626_535,
+    "rime-wanxiang-gram": 384_019_205,
 }
 
 
@@ -980,20 +1126,263 @@ def install_bundle_archive(
     return {"sha256": actual, "version": version or "custom", "wordCount": word_count}
 
 
+def _install_raw_wanxiang_gram_file(
+    gram_path: Path | str,
+    paths: KBPaths,
+    *,
+    plugin_dir: Path | None = None,
+    bundle_id: str = WANXIANG_GRAM_BUNDLE_ID,
+    expected_sha256: str = WANXIANG_GRAM_RAW_SHA256,
+    version: str = "",
+    unpacked_size: int | None = None,
+    reclaimable_bytes: int = 0,
+    min_post_install_free_bytes: int = MIN_POST_INSTALL_FREE_BYTES,
+) -> dict[str, Any]:
+    """Verify, stage, materialize CC-BY-4.0 licenses, and atomically publish a raw .gram file under publish lock + .lease."""
+    import shutil
+    import tempfile
+    from .cdn_fetch import sha256_file
+    from .repos import _is_valid_gram_model_file
+
+    raw_fp = Path(gram_path)
+    try:
+        st_raw = os.lstat(raw_fp)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Raw grammar model file not found: {raw_fp}") from exc
+    if _stat.S_ISLNK(st_raw.st_mode):
+        raise ValueError(f"Refusing to install symlinked grammar model file: {raw_fp}")
+    if not _stat.S_ISREG(st_raw.st_mode):
+        raise ValueError(f"Grammar model path is not a regular file: {raw_fp}")
+    if not _is_valid_gram_model_file(raw_fp):
+        raise ValueError(
+            f"Invalid Octagram grammar model file ({raw_fp.name}): failed Rime::Grammar/1.0 header or Darts alignment check"
+        )
+
+    safe_id = _validate_bundle_id(bundle_id)
+    expected = _validate_sha256(expected_sha256, "Raw grammar model SHA-256", required=bool(expected_sha256))
+    actual = sha256_file(raw_fp).lower()
+    if expected and actual != expected:
+        raise ValueError(f"Raw grammar model SHA-256 mismatch: expected {expected}, got {actual}")
+
+    raw_size = int(st_raw.st_size)
+    manifest_unpacked = _estimate_bundle_unpacked_bytes(safe_id, raw_size, unpacked_size)
+    effective_unpacked = max(manifest_unpacked, raw_size + 32768) + _BUNDLE_FS_METADATA_OVERHEAD_BYTES
+
+    with _acquire_bundle_publish_lock(paths, safe_id):
+        bundle_root = paths.bundles_dir
+        target_dev = _resolve_target_dev(bundle_root)
+        target = _bundle_path(paths, safe_id)
+        with _acquire_existing_bundle_exclusive_lease(target, safe_id, user=paths.user):
+            old_target_reclaim = _measure_reclaimable_tree_bytes(target, target_dev=target_dev)
+            verified_src_reclaim = min(
+                max(0, int(reclaimable_bytes)),
+                _measure_reclaimable_file_bytes(raw_fp, target_dev),
+            )
+            reclaim_after_publish = verified_src_reclaim + old_target_reclaim
+
+            unpacked_peak = compute_install_space_needed(
+                raw_size,
+                effective_unpacked,
+                archive_already_on_disk=True,
+                reclaimable_bytes=reclaim_after_publish,
+                min_post_install_free_bytes=min_post_install_free_bytes,
+            )
+            avail_before_stage = ensure_disk_space(
+                bundle_root,
+                unpacked_peak,
+                label=f"bundle {safe_id}",
+                net_install_bytes=effective_unpacked,
+                reclaimable_bytes=reclaim_after_publish,
+                min_post_install_free_bytes=min_post_install_free_bytes,
+            )
+
+            ensure_real_directory_chain(paths.data_dir, bundle_root, create=True)
+            staging = Path(tempfile.mkdtemp(prefix=f".{safe_id}.stage-.pid{os.getpid()}.", dir=str(bundle_root)))
+            register_active_stage_path(staging)
+            backup: Path | None = None
+            try:
+                staged_gram = staging / WANXIANG_GRAM_FILENAME
+                atomic_copy_file_no_follow(
+                    raw_fp,
+                    staged_gram,
+                    user=paths.user,
+                    anchor_root=staging,
+                )
+                materialize_wanxiang_gram_licenses(staging, plugin_dir=plugin_dir, user=paths.user)
+                if not is_wanxiang_gram_bundle_ready(staging):
+                    raise ValueError(f"Staged raw grammar bundle {safe_id} failed post-copy verification")
+
+                staged_sha = sha256_file(staged_gram).lower()
+                if staged_sha != actual:
+                    raise ValueError(f"Staged raw grammar model SHA-256 changed during copy: expected {actual}, got {staged_sha}")
+
+                atomic_write_json(
+                    staging / ".installed.json",
+                    {
+                        "version": version or "custom",
+                        "sha256": actual,
+                        "rawGramSha256": actual,
+                        "installFormat": "raw-gram",
+                        "installedAt": int(time.time()),
+                        "wordCount": 0,
+                    },
+                    paths.user,
+                )
+                st_receipt = os.lstat(staging / ".installed.json")
+                if not _stat.S_ISREG(st_receipt.st_mode) or int(getattr(st_receipt, "st_nlink", 1)) != 1:
+                    raise ValueError(f"Unsafe non-exclusive .installed.json receipt in staged bundle {safe_id}")
+
+                with _prepare_and_lock_stage_lease(staging, safe_id, user=paths.user):
+                    actual_stage_bytes = _measure_stage_allocated_bytes(staging)
+                    avail_now = ensure_disk_space(
+                        bundle_root,
+                        INSTALL_DISK_MARGIN_BYTES,
+                        label=f"bundle {safe_id}",
+                        net_install_bytes=0,
+                        reclaimable_bytes=reclaim_after_publish,
+                        min_post_install_free_bytes=min_post_install_free_bytes,
+                    )
+                    ensure_disk_space(
+                        bundle_root,
+                        actual_stage_bytes + INSTALL_DISK_MARGIN_BYTES,
+                        label=f"bundle {safe_id}",
+                        available_override=avail_before_stage,
+                        net_install_bytes=actual_stage_bytes,
+                        reclaimable_bytes=reclaim_after_publish,
+                        min_post_install_free_bytes=min_post_install_free_bytes,
+                    )
+
+                    eff_floor = max(0, int(min_post_install_free_bytes))
+                    if (target.exists() or target.is_symlink()) and avail_now < eff_floor:
+                        _ensure_tree_removable_no_follow(target, bundle_root, safe_id)
+
+                    if target.exists() or target.is_symlink():
+                        backup = bundle_root / f".{safe_id}.old-{time.time_ns()}"
+                        target.rename(backup)
+                    staging.rename(target)
+                    ensure_owned_by_target_user(target, paths.user)
+                    if backup and backup.exists():
+                        backup_cleanup_err: OSError | None = None
+                        try:
+                            shutil.rmtree(backup)
+                            backup = None
+                        except OSError as exc:
+                            backup_cleanup_err = exc
+                        if backup_cleanup_err is not None:
+                            avail_after = _statvfs_available_bytes_strict(
+                                bundle_root,
+                                label=f"post-install bundle {safe_id}",
+                            )
+                            if avail_after < eff_floor:
+                                raise OSError(
+                                    errno.ENOSPC,
+                                    f"Failed to reclaim previous bundle backup ({backup}: {backup_cleanup_err}), "
+                                    f"leaving post-install free space below floor",
+                                ) from backup_cleanup_err
+                invalidate_tree_bytes_cache(bundle_root)
+            except Exception:
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+                if backup and backup.exists() and not target.exists():
+                    backup.rename(target)
+                raise
+            finally:
+                unregister_active_stage_path(staging)
+                if backup and backup.exists():
+                    shutil.rmtree(backup, ignore_errors=True)
+
+    state = load_state(paths)
+    save_state(paths, {"reloadEpoch": int(state.get("reloadEpoch") or 0) + 1})
+    return {"sha256": actual, "version": version or "custom", "wordCount": 0}
+
+
+def _build_raw_fallback_candidates(
+    raw_fb: dict[str, Any],
+    *,
+    effective_region: str,
+    mirror_prefix: str,
+) -> list[tuple[str, str]]:
+    from .cdn_fetch import validate_mirror_prefix
+
+    prefix = validate_mirror_prefix(mirror_prefix)
+    cn_urls = [str(u).strip() for u in (raw_fb.get("cnUrls") or []) if str(u or "").strip()]
+    global_urls = [str(u).strip() for u in (raw_fb.get("globalUrls") or []) if str(u or "").strip()]
+    wrapped_global = [
+        f"{prefix}/{u}"
+        for u in global_urls
+        if prefix and u.startswith(("https://github.com/", "https://codeload.github.com/", "https://raw.githubusercontent.com/"))
+    ]
+
+    if effective_region == "cn":
+        ordered = [
+            *(("raw-cn", u) for u in cn_urls),
+            *(("raw-global-mirror", u) for u in wrapped_global),
+            *(("raw-global", u) for u in global_urls),
+        ]
+    else:
+        ordered = [
+            *(("raw-global", u) for u in global_urls),
+            *(("raw-global-mirror", u) for u in wrapped_global),
+            *(("raw-cn", u) for u in cn_urls),
+        ]
+
+    deduped: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for idx, (tag, u) in enumerate(ordered):
+        if u and u not in seen:
+            seen.add(u)
+            deduped.append((f"{tag}-{idx}", u))
+    return deduped
+
+
 def import_local_bundle(
     plugin_dir: Path,
     paths: KBPaths,
     bundle_id: str,
     archive_path: Path | str,
 ) -> dict[str, Any]:
-    """Import a local archive after checking against the shipped manifest."""
-    entry = _bundle_entry(Path(plugin_dir), bundle_id)
-    expected = _validate_sha256(str(entry.get("sha256") or ""), "Bundle manifest SHA-256")
+    """Import a local .tar.zst/.tar.gz archive (or raw .gram file for rime-wanxiang-gram) verified against manifest."""
+    safe_id = _validate_bundle_id(bundle_id)
+    entry = _bundle_entry(Path(plugin_dir), safe_id)
+    src = Path(archive_path)
+    try:
+        st_src = os.lstat(src)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Bundle archive not found: {src}") from exc
+    if _stat.S_ISLNK(st_src.st_mode):
+        raise ValueError(f"Refusing to import symlinked bundle path: {src}")
+    if not _stat.S_ISREG(st_src.st_mode):
+        raise FileNotFoundError(f"Bundle archive is not a regular file: {src}")
+
     raw_unpacked = int(entry.get("unpackedSize") or 0) or None
+    if safe_id == WANXIANG_GRAM_BUNDLE_ID:
+        from .repos import _is_valid_gram_model_file
+
+        if _is_valid_gram_model_file(src):
+            raw_fb = entry.get("rawFallback") if isinstance(entry.get("rawFallback"), dict) else {}
+            expected_raw_sha = _validate_sha256(
+                str(raw_fb.get("sha256") or WANXIANG_GRAM_RAW_SHA256),
+                "Raw grammar model SHA-256",
+            )
+            return _install_raw_wanxiang_gram_file(
+                src,
+                paths,
+                plugin_dir=Path(plugin_dir),
+                bundle_id=safe_id,
+                expected_sha256=expected_raw_sha,
+                version=str(entry.get("version") or "local"),
+                unpacked_size=raw_unpacked,
+            )
+        if src.name.lower().endswith(".gram"):
+            raise ValueError(
+                f"Invalid Octagram grammar model file ({src.name}): failed Rime::Grammar/1.0 header or Darts alignment check"
+            )
+
+    expected = _validate_sha256(str(entry.get("sha256") or ""), "Bundle manifest SHA-256")
     return install_bundle_archive(
-        archive_path,
+        src,
         paths,
-        bundle_id,
+        safe_id,
         expected_sha256=expected,
         version=str(entry.get("version") or "local"),
         unpacked_size=raw_unpacked,
@@ -1008,8 +1397,15 @@ def download_and_install_bundle(
     custom_sha256: str = "",
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
-    """Download a manifest bundle across the built-in multi-CDN chain (supporting <=19 MiB chunks & .tar.zst) and install it."""
-    from .cdn_fetch import fetch_verified_asset, is_verified_cache_reusable
+    """Download a manifest bundle across the region-aware multi-CDN chain (with rawFallback for rime-wanxiang-gram) and install it."""
+    from .cdn_fetch import (
+        _download_single_with_fallback,
+        fetch_verified_asset,
+        is_verified_cache_reusable,
+        resolve_effective_download_region,
+        resolve_local_sim_cdn_dir,
+        stream_from_local_sim_cdn,
+    )
 
     entry = _bundle_entry(Path(plugin_dir), bundle_id)
     requested_custom_url = bool(str(custom_url or "").strip())
@@ -1022,6 +1418,8 @@ def download_and_install_bundle(
         expected = _validate_sha256(str(entry.get("sha256") or ""), "Bundle manifest SHA-256")
 
     state = load_state(paths)
+    effective_region = resolve_effective_download_region(state)
+    mirror_prefix = str(state.get("mirrorPrefix") or "").strip()
     manifest = load_bundles_manifest(Path(plugin_dir))
     filename = str(entry.get("filename") or "")
     expected_size = int(entry.get("size") or 0)
@@ -1079,25 +1477,145 @@ def download_and_install_bundle(
             reclaimable_bytes=old_target_reclaim,
         )
     max_download_bytes = max(0, avail_before_download - INSTALL_DISK_MARGIN_BYTES)
-    dl_path = fetch_verified_asset(
-        asset_id=f"bundle-{bundle_id}",
-        filename=filename,
-        expected_sha256=expected,
-        expected_size=expected_size,
-        work_dir=paths.data_dir,
-        cache_dir=paths.cache_dir,
-        chunks=chunks,
-        custom_url=str(custom_url or "").strip(),
-        user_cdn_base=str(state.get("cdnBaseUrl") or "").strip(),
-        manifest_cdn_base=str(manifest.get("cdnBaseUrl") or "").strip(),
-        direct_url=str(entry.get("downloadUrl") or "").strip(),
-        direct_urls=entry.get("urls") if isinstance(entry.get("urls"), list) else None,
-        skip_default_cdn=bool(entry.get("skipDefaultCdn", False)),
-        mirror_prefix=str(state.get("mirrorPrefix") or "").strip(),
-        r2_fallback_base=str(manifest.get("r2FallbackBaseUrl") or "").strip(),
-        max_download_bytes=max_download_bytes,
-        on_progress=on_progress,
+
+    raw_fb = (
+        entry.get("rawFallback")
+        if (not requested_custom_url and isinstance(entry.get("rawFallback"), dict))
+        else None
     )
+
+    try:
+        dl_path = fetch_verified_asset(
+            asset_id=f"bundle-{bundle_id}",
+            filename=filename,
+            expected_sha256=expected,
+            expected_size=expected_size,
+            work_dir=paths.data_dir,
+            cache_dir=paths.cache_dir,
+            chunks=chunks,
+            custom_url=str(custom_url or "").strip(),
+            user_cdn_base=str(state.get("cdnBaseUrl") or "").strip(),
+            manifest_cdn_base=str(manifest.get("cdnBaseUrl") or "").strip(),
+            direct_url=str(entry.get("downloadUrl") or "").strip(),
+            direct_urls=entry.get("urls") if isinstance(entry.get("urls"), list) else None,
+            skip_default_cdn=bool(entry.get("skipDefaultCdn", False)),
+            mirror_prefix=mirror_prefix,
+            r2_fallback_base=str(manifest.get("r2FallbackBaseUrl") or "").strip(),
+            region=effective_region,
+            max_download_bytes=max_download_bytes,
+            on_progress=on_progress,
+        )
+    except Exception as archive_exc:
+        if (isinstance(archive_exc, OSError) and archive_exc.errno == errno.ENOSPC) or raw_fb is None:
+            raise
+
+        # Seamless regional rawFallback (.gram direct upstream mirrors locked by SHA-256)
+        raw_fname = str(raw_fb.get("filename") or WANXIANG_GRAM_FILENAME).strip()
+        raw_sha = _validate_sha256(str(raw_fb.get("sha256") or WANXIANG_GRAM_RAW_SHA256), "rawFallback SHA-256")
+        raw_size = int(raw_fb.get("size") or WANXIANG_GRAM_RAW_SIZE)
+        raw_cached = is_verified_cache_reusable(paths.cache_dir, raw_fname, raw_sha, "")
+        if data_dev == target_dev:
+            raw_peak = compute_install_space_needed(
+                raw_size,
+                pre_dl_unpacked_est,
+                archive_already_on_disk=raw_cached,
+                reclaimable_bytes=old_target_reclaim,
+            )
+            avail_raw = ensure_disk_space(
+                paths.data_dir,
+                raw_peak,
+                label=f"bundle {bundle_id} (rawFallback)",
+                net_install_bytes=pre_dl_unpacked_est,
+                reclaimable_bytes=old_target_reclaim,
+            )
+        else:
+            raw_dl_peak = (0 if raw_cached else max(0, raw_size)) + INSTALL_DISK_MARGIN_BYTES
+            avail_raw = ensure_disk_space(
+                paths.data_dir,
+                raw_dl_peak,
+                label=f"download bundle {bundle_id} (rawFallback)",
+                net_install_bytes=0,
+                reclaimable_bytes=0,
+                min_post_install_free_bytes=0,
+            )
+            ensure_disk_space(
+                paths.bundles_dir,
+                compute_install_space_needed(
+                    0,
+                    pre_dl_unpacked_est,
+                    archive_already_on_disk=True,
+                    reclaimable_bytes=old_target_reclaim,
+                ),
+                label=f"bundle {bundle_id} (rawFallback)",
+                net_install_bytes=pre_dl_unpacked_est,
+                reclaimable_bytes=old_target_reclaim,
+            )
+        raw_max_dl = max(0, avail_raw - INSTALL_DISK_MARGIN_BYTES)
+        paths.data_dir.mkdir(parents=True, exist_ok=True)
+
+        if raw_cached:
+            raw_dl_path = paths.cache_dir / raw_fname
+            if on_progress:
+                sz_c = raw_dl_path.stat().st_size
+                on_progress(sz_c, sz_c)
+        else:
+            raw_dl_path = paths.data_dir / f".dl-raw-{bundle_id}-{os.getpid()}-{raw_fname}"
+            local_sim = resolve_local_sim_cdn_dir(paths.data_dir)
+            local_raw = (local_sim / Path(raw_fname).name) if local_sim is not None else None
+            if local_raw is not None and local_raw.is_file() and not local_raw.is_symlink():
+                stream_from_local_sim_cdn(
+                    local_raw,
+                    raw_dl_path,
+                    expected_sha256=raw_sha,
+                    grand_total=raw_size,
+                    max_download_bytes=raw_max_dl,
+                    on_progress=on_progress,
+                )
+            else:
+                raw_cands = _build_raw_fallback_candidates(
+                    raw_fb,
+                    effective_region=effective_region,
+                    mirror_prefix=mirror_prefix,
+                )
+                if not raw_cands:
+                    raise archive_exc
+                try:
+                    _download_single_with_fallback(
+                        raw_cands,
+                        raw_dl_path,
+                        expected_sha256=raw_sha,
+                        expected_size=raw_size,
+                        connect_timeout_sec=10.0,
+                        timeout_sec=60,
+                        max_download_bytes=raw_max_dl,
+                        on_progress=on_progress,
+                    )
+                except Exception:
+                    raw_dl_path.unlink(missing_ok=True)
+                    raw_dl_path.with_name(f"{raw_dl_path.name}.part").unlink(missing_ok=True)
+                    raise
+
+        raw_is_cached = paths.cache_dir in raw_dl_path.parents
+        reclaim_raw_bytes = (
+            0
+            if raw_is_cached
+            else _measure_reclaimable_file_bytes(raw_dl_path, _resolve_target_dev(paths.bundles_dir))
+        )
+        try:
+            return _install_raw_wanxiang_gram_file(
+                raw_dl_path,
+                paths,
+                plugin_dir=Path(plugin_dir),
+                bundle_id=bundle_id,
+                expected_sha256=raw_sha,
+                version=str(entry.get("version") or "custom"),
+                unpacked_size=manifest_unpacked,
+                reclaimable_bytes=reclaim_raw_bytes,
+            )
+        finally:
+            if not raw_is_cached and raw_dl_path.exists():
+                raw_dl_path.unlink(missing_ok=True)
+
     is_cached = paths.cache_dir in dl_path.parents
     reclaim_dl_bytes = (
         0
@@ -1240,7 +1758,14 @@ __all__ = [
     "import_local_bundle",
     "install_bundle",
     "install_bundle_archive",
+    "WANXIANG_GRAM_BUNDLE_ID",
+    "WANXIANG_GRAM_FILENAME",
+    "WANXIANG_GRAM_RAW_SHA256",
+    "WANXIANG_GRAM_RAW_SIZE",
+    "WANXIANG_GRAM_VERSION",
     "is_voice_offline_bundle_ready",
+    "is_wanxiang_gram_bundle_ready",
+    "materialize_wanxiang_gram_licenses",
     "list_bundle_statuses",
     "list_installed_bundle_licenses",
     "load_bundles_manifest",

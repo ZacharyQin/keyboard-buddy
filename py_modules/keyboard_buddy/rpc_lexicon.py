@@ -36,6 +36,13 @@ async def set_mirror_prefix(host: HostContext, mirror_prefix: str = "") -> None:
     save_state(host.paths(), {"mirrorPrefix": cleaned})
 
 
+async def set_download_region(host: HostContext, region: str = "auto") -> None:
+    from .cdn_fetch import validate_download_region
+
+    cleaned = validate_download_region(region)
+    save_state(host.paths(), {"downloadRegion": cleaned})
+
+
 _LEXICON_ROLLBACK_KEYS: tuple[str, ...] = (
     "enabledAddons",
     "activeRepoId",
@@ -208,8 +215,9 @@ def _build_rime_disable_cascade(
         "shuangpin": sp_next,
         "reloadEpoch": int(st.get("reloadEpoch") or 0) + 1,
     }
-    if "swipe-ctc-encoder" in cur_bundles:
-        updates["enabledBundles"] = [x for x in cur_bundles if x != "swipe-ctc-encoder"]
+    rime_dependent_bundles = {"swipe-ctc-encoder", "rime-wanxiang-gram"}
+    if any(b in cur_bundles for b in rime_dependent_bundles):
+        updates["enabledBundles"] = [x for x in cur_bundles if x not in rime_dependent_bundles]
     if clear_repos:
         updates["activeRepoId"] = None
         updates["activeSchema"] = "rime_ice"
@@ -220,6 +228,8 @@ def _build_rime_disable_cascade(
         catalog = {str(r.get("id") or ""): r for r in load_recommended_repos(plugin_dir)}
         base_default = str((catalog.get(active_repo) or {}).get("defaultSchema") or "rime_ice")
         updates["activeSchema"] = resolve_effective_rime_schema(base_default, {"shuangpin": sp_next})
+        if active_repo and "rime-wanxiang-gram" in cur_bundles:
+            updates["rimeNeedsRedeploy"] = True
     if not is_en_swipe_lexicon_active(paths, st) and st.get("swipeEnabled"):
         updates["swipeEnabled"] = False
     return updates
@@ -650,12 +660,25 @@ async def update_repo(host: HostContext, repo_id: str) -> None:
 
 
 def _snapshot_tree(src: Path, dst: Path) -> None:
+    import os
     import shutil
+    import stat as _stat
+
+    def _link_large_or_copy(s: str, d: str) -> None:
+        try:
+            st = os.lstat(s)
+            if not _stat.S_ISLNK(st.st_mode) and _stat.S_ISREG(st.st_mode):
+                if st.st_size >= 1024 * 1024 or s.endswith(".gram"):
+                    os.link(s, d)
+                    return
+        except OSError:
+            pass
+        shutil.copy2(s, d)
 
     if dst.exists() or dst.is_symlink():
         purge_entry_no_follow(dst)
     if src.is_dir() and not src.is_symlink():
-        shutil.copytree(src, dst, symlinks=True)
+        shutil.copytree(src, dst, symlinks=True, copy_function=_link_large_or_copy)
 
 
 def _purge_path(target: Path) -> None:

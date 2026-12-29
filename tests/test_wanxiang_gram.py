@@ -1,0 +1,595 @@
+"""Comprehensive tests for Wanxiang LTS 3-gram bundle:
+- Region-aware mirror routing ('auto' | 'cn' | 'global'), timezone heuristic, fast connect timeout, and rawFallback
+- Deterministic archive & license materialization parity
+- Cross-schema zero-copy hardlink mounting & 3-state .custom.yaml patching (rime_ice / wanxiang / rime_frost + 4 Shuangpin)
+- Real librime.so + librime-octagram FFI deploy, preview_candidates, toggle OFF/ON, .lease-guarded removal, unmanaged file protection, and cascade uninstalls
+"""
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "py_modules") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "py_modules"))
+
+from keyboard_buddy import bundles, cdn_fetch, repos, rpc_lexicon  # noqa: E402
+from keyboard_buddy.bundles import (  # noqa: E402
+    BundleInUseError,
+    WANXIANG_GRAM_BUNDLE_ID,
+    WANXIANG_GRAM_FILENAME,
+    is_wanxiang_gram_bundle_ready,
+    load_bundles_manifest,
+    materialize_wanxiang_gram_licenses,
+)
+from keyboard_buddy.paths import KBPaths, load_state, save_state  # noqa: E402
+from keyboard_buddy.plugin import Plugin  # noqa: E402
+
+HOST_CDN_DIR = Path("/tmp/keyboard-buddy-cdn-artifacts")
+
+
+def make_synthetic_valid_gram_bytes(extra_payload: bytes = b"") -> bytes:
+    """Construct a minimal valid Rime::Grammar/1.0 binary passing 44-byte header & 256-unit Darts alignment."""
+    magic = b"Rime::Grammar/1.0\x00"
+    fmt_field = magic + b"\x00" * (32 - len(magic))
+    header = fmt_field + struct.pack("<IIi", 0x12345678, 256, 4)
+    assert len(header) == 44
+    darts_array = b"\x00" * (256 * 4)
+    return header + darts_array + extra_payload
+
+
+class TestWanxiangGramBackend(unittest.TestCase):
+    def test_download_region_detection_override_and_candidate_url_sorting(self) -> None:
+        """Verify zero-I/O timezone region detection, mirrorPrefix auto-CN inference, explicit overrides, and URL ordering."""
+        for cn_tz in (
+            "Asia/Shanghai",
+            "Asia/Chongqing",
+            "Asia/Chungking",
+            "Asia/Harbin",
+            "Asia/Urumqi",
+            "Asia/Kashgar",
+            "PRC",
+            "/usr/share/zoneinfo/posix/Asia/Shanghai",
+        ):
+            with mock.patch.dict(os.environ, {"KB_HOST_TIMEZONE_OVERRIDE": cn_tz}, clear=False):
+                self.assertEqual(cdn_fetch.detect_host_download_region(), "cn", cn_tz)
+                self.assertEqual(cdn_fetch.resolve_effective_download_region({"downloadRegion": "auto"}), "cn", cn_tz)
+
+        for global_tz in (
+            "America/Los_Angeles",
+            "Europe/London",
+            "Asia/Hong_Kong",
+            "Asia/Taipei",
+            "Asia/Tokyo",
+            "Asia/Singapore",
+            "UTC",
+        ):
+            with mock.patch.dict(os.environ, {"KB_HOST_TIMEZONE_OVERRIDE": global_tz}, clear=False):
+                self.assertEqual(cdn_fetch.detect_host_download_region(), "global", global_tz)
+                self.assertEqual(
+                    cdn_fetch.resolve_effective_download_region({"downloadRegion": "auto", "mirrorPrefix": ""}),
+                    "global",
+                    global_tz,
+                )
+                # Under 'auto', non-empty mirrorPrefix switches effective region to 'cn'
+                self.assertEqual(
+                    cdn_fetch.resolve_effective_download_region(
+                        {"downloadRegion": "auto", "mirrorPrefix": "https://gh-proxy.com"}
+                    ),
+                    "cn",
+                )
+                # Explicit 'global' or 'cn' overrides both timezone and mirrorPrefix
+                self.assertEqual(
+                    cdn_fetch.resolve_effective_download_region(
+                        {"downloadRegion": "global", "mirrorPrefix": "https://gh-proxy.com"}
+                    ),
+                    "global",
+                )
+                self.assertEqual(
+                    cdn_fetch.resolve_effective_download_region({"downloadRegion": "cn"}),
+                    "cn",
+                )
+
+        # RPC validation & persistence via Plugin.set_download_region
+        async def _check_rpc() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=Path(tmp) / "data")
+                with mock.patch.dict(os.environ, {"KB_HOST_TIMEZONE_OVERRIDE": "America/Los_Angeles"}, clear=False):
+                    st0 = await plugin.get_state()
+                    self.assertEqual(st0["downloadRegion"], "auto")
+                    self.assertEqual(st0["effectiveDownloadRegion"], "global")
+                    self.assertFalse(st0["unmanagedWanxiangGram"])
+
+                    st_cn = await plugin.set_download_region("  CN ")
+                    self.assertEqual(st_cn["downloadRegion"], "cn")
+                    self.assertEqual(st_cn["effectiveDownloadRegion"], "cn")
+
+                    st_gl = await plugin.set_download_region("GLOBAL")
+                    self.assertEqual(st_gl["downloadRegion"], "global")
+                    self.assertEqual(st_gl["effectiveDownloadRegion"], "global")
+
+                    st_auto = await plugin.set_download_region(" auto ")
+                    self.assertEqual(st_auto["downloadRegion"], "auto")
+                    self.assertEqual(st_auto["effectiveDownloadRegion"], "global")
+
+                    for bad in ("", "   ", "eu", "hk", "us"):
+                        with self.assertRaises(ValueError):
+                            await plugin.set_download_region(bad)
+
+        asyncio.run(_check_rpc())
+
+        # Verify voice-zh-offline & rime-wanxiang-gram URL ordering in 'cn' vs 'global'
+        manifest = load_bundles_manifest(REPO_ROOT)["bundles"]
+        for bid in ("voice-zh-offline", "rime-wanxiang-gram"):
+            entry = manifest[bid]
+            cands_cn = cdn_fetch.build_asset_candidate_urls(
+                entry["filename"],
+                expected_size=entry["size"],
+                direct_urls=entry["urls"],
+                skip_default_cdn=bool(entry.get("skipDefaultCdn")),
+                region="cn",
+            )
+            cands_gl = cdn_fetch.build_asset_candidate_urls(
+                entry["filename"],
+                expected_size=entry["size"],
+                direct_urls=entry["urls"],
+                skip_default_cdn=bool(entry.get("skipDefaultCdn")),
+                region="global",
+            )
+            urls_cn = [u for _, u in cands_cn]
+            urls_gl = [u for _, u in cands_gl]
+            self.assertIn("hf-mirror.com", urls_cn[0], f"{bid} CN first hop must be hf-mirror.com")
+            self.assertIn("huggingface.co", urls_gl[0], f"{bid} Global first hop must be huggingface.co")
+            self.assertIn("github.com", urls_gl[1], f"{bid} Global second hop must be github.com")
+            self.assertEqual(set(urls_cn), set(urls_gl), "Cross-region fallback must never drop candidate URLs")
+
+        # Verify rawFallback candidate ordering for rime-wanxiang-gram in 'cn' vs 'global'
+        raw_fb = manifest["rime-wanxiang-gram"]["rawFallback"]
+        raw_cn = bundles._build_raw_fallback_candidates(
+            raw_fb,
+            effective_region="cn",
+            mirror_prefix="https://gh-proxy.com",
+        )
+        raw_gl = bundles._build_raw_fallback_candidates(
+            raw_fb,
+            effective_region="global",
+            mirror_prefix="https://gh-proxy.com",
+        )
+        self.assertIn("cnb.cool", raw_cn[0][1], "CN rawFallback first hop must be cnb.cool")
+        self.assertTrue(raw_cn[1][1].startswith("https://gh-proxy.com/https://github.com/"))
+        self.assertTrue(raw_gl[0][1].startswith("https://github.com/"), "Global rawFallback first hop must be github.com")
+        self.assertIn("cnb.cool", raw_gl[-1][1], "Global rawFallback last hop must keep cnb.cool as fallback")
+
+        # Verify DEFAULT_CDN_SOURCES keeps cloudflare-r2 strictly last in both 'cn' and 'global'
+        for reg, expected_first in (("cn", "jsdelivr-gcore"), ("global", "jsdelivr-fastly")):
+            def_cands = cdn_fetch.build_asset_candidate_urls(
+                "swipe-en-lexicon-v1.tar.zst",
+                expected_size=78492,
+                region=reg,
+            )
+            self.assertEqual(def_cands[0][0], expected_first)
+            self.assertEqual(def_cands[-1][0], "cloudflare-r2")
+
+    def test_fast_connect_timeout_and_raw_fallback_and_local_raw_gram_import(self) -> None:
+        """Verify connect_timeout_sec vs socket read timeout separation, rawFallback download install, and raw .gram import."""
+        gram_bytes = make_synthetic_valid_gram_bytes(b"SYNTHETIC-GRAM-PAYLOAD")
+        gram_sha = hashlib.sha256(gram_bytes).hexdigest()
+
+        # 1) Verify _download_single_with_fallback passes connect_timeout_sec to urlopen and relaxes socket read timeout to 60s
+        observed_timeouts: dict[str, float] = {}
+
+        class FakeSock:
+            def settimeout(self, val: float) -> None:
+                observed_timeouts["read_timeout"] = val
+
+        class FakeRaw:
+            def __init__(self) -> None:
+                self._sock = FakeSock()
+
+        class FakeFP:
+            def __init__(self) -> None:
+                self.raw = FakeRaw()
+
+        class FakeResp:
+            def __init__(self, payload: bytes) -> None:
+                self._bio = io.BytesIO(payload)
+                self.fp = FakeFP()
+                self.status = 200
+                self.headers = {"Content-Length": str(len(payload))}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._bio.read(n)
+
+            def __enter__(self) -> "FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+        def fake_urlopen(req: object, timeout: float = 0, **_kw: object) -> FakeResp:
+            observed_timeouts["connect_timeout"] = timeout
+            return FakeResp(gram_bytes)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "out.gram"
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                cdn_fetch._download_single_with_fallback(
+                    [("test-src", "https://example.com/out.gram")],
+                    dest,
+                    expected_sha256=gram_sha,
+                    expected_size=len(gram_bytes),
+                    connect_timeout_sec=10.0,
+                    timeout_sec=60,
+                )
+            self.assertEqual(observed_timeouts["connect_timeout"], 10.0)
+            self.assertEqual(observed_timeouts["read_timeout"], 60.0)
+
+        # 2) Verify rawFallback when .tar.zst 404s in both CN and Global modes + raw .gram import_local_bundle
+        for reg, expected_first_host in (("cn", "cnb.cool"), ("global", "github.com")):
+            with tempfile.TemporaryDirectory() as tmp:
+                troot = Path(tmp)
+                pdir = troot / "plugin"
+                (pdir / "config").mkdir(parents=True)
+                (pdir / "licenses").mkdir(parents=True)
+                (pdir / "licenses" / "CC-BY-4.0.txt").write_bytes((REPO_ROOT / "licenses" / "CC-BY-4.0.txt").read_bytes())
+                mf = load_bundles_manifest(REPO_ROOT)
+                mf["bundles"]["rime-wanxiang-gram"]["rawFallback"]["sha256"] = gram_sha
+                mf["bundles"]["rime-wanxiang-gram"]["rawFallback"]["size"] = len(gram_bytes)
+                mf["bundles"]["rime-wanxiang-gram"]["unpackedSize"] = len(gram_bytes) + 21209
+                (pdir / "config" / "bundles-manifest.json").write_text(json.dumps(mf), encoding="utf-8")
+
+                paths = KBPaths.resolve(troot / "data")
+                save_state(paths, {"downloadRegion": reg})
+                attempted_urls: list[str] = []
+
+                def fake_urlopen_fallback(req: object, timeout: float = 0, **_kw: object) -> FakeResp:
+                    import urllib.error
+
+                    url = getattr(req, "full_url", str(req))
+                    attempted_urls.append(url)
+                    if url.endswith(".tar.zst"):
+                        raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))  # type: ignore[arg-type]
+                    return FakeResp(gram_bytes)
+
+                with (
+                    mock.patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
+                    mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_fallback),
+                ):
+                    res = bundles.download_and_install_bundle(pdir, paths, "rime-wanxiang-gram")
+
+                self.assertEqual(res["sha256"], gram_sha)
+                raw_attempts = [u for u in attempted_urls if u.endswith(".gram")]
+                self.assertGreaterEqual(len(raw_attempts), 1)
+                self.assertIn(expected_first_host, raw_attempts[0])
+
+                bdir = paths.bundles_dir / "rime-wanxiang-gram"
+                self.assertTrue(is_wanxiang_gram_bundle_ready(bdir))
+                self.assertTrue((bdir / "PROVENANCE.json").is_file())
+                self.assertTrue((bdir / "licenses" / "Wanxiang-LTS-NOTICE.md").is_file())
+                st_map = {b["id"]: b for b in bundles.get_bundle_statuses(pdir, paths)}
+                self.assertTrue(st_map["rime-wanxiang-gram"]["installed"])
+                self.assertFalse(st_map["rime-wanxiang-gram"]["needsUpdate"])
+
+                # Also verify direct local raw .gram import_local_bundle
+                bundles.remove_bundle(paths, "rime-wanxiang-gram")
+                local_raw = troot / "wanxiang-lts-zh-hans.gram"
+                local_raw.write_bytes(gram_bytes)
+                imp_res = bundles.import_local_bundle(pdir, paths, "rime-wanxiang-gram", local_raw)
+                self.assertEqual(imp_res["sha256"], gram_sha)
+                self.assertTrue(is_wanxiang_gram_bundle_ready(bdir))
+
+    def test_cross_schema_three_state_custom_yaml_patches(self) -> None:
+        """Verify 3-state grammar patch generation across rime_ice, wanxiang, rime_frost and all 4 Shuangpin schemas."""
+        # State 1: enabled
+        ice_base = repos.render_base_custom_patch("rime_ice", "rime_ice", enable_wanxiang_grammar=True)
+        self.assertIn("grammar/language: wanxiang-lts-zh-hans", ice_base)
+        self.assertIn("grammar/collocation_penalty: -12", ice_base)
+        self.assertIn("grammar/weak_collocation_penalty: -24", ice_base)
+        self.assertIn("translator/contextual_suggestions: true", ice_base)
+        self.assertIn("translator/max_homophones: 7", ice_base)
+
+        frost_base = repos.render_base_custom_patch("rime_frost", "rime_frost", enable_wanxiang_grammar=True)
+        self.assertIn("grammar/language: wanxiang-lts-zh-hans", frost_base)
+        self.assertIn("grammar/collocation_penalty: -14", frost_base)
+        self.assertIn("grammar/non_collocation_penalty: -4", frost_base)
+        self.assertIn("translator/contextual_suggestions: true", frost_base)
+
+        wx_base = repos.render_base_custom_patch("wanxiang", "wanxiang", enable_wanxiang_grammar=True)
+        self.assertIn("grammar/language: wanxiang-lts-zh-hans", wx_base)
+        self.assertNotIn("contextual_suggestions: true", wx_base)
+
+        wx_sp = repos.render_shuangpin_custom_patch(
+            "flypy",
+            "double_pinyin_flypy",
+            "wanxiang",
+            enable_wanxiang_grammar=True,
+            base_default_schema="wanxiang",
+        )
+        self.assertIn("grammar/language: wanxiang-lts-zh-hans", wx_sp)
+        self.assertIn("grammar/collocation_max_length: 6", wx_sp)
+        self.assertIn("grammar/weak_collocation_penalty: -100", wx_sp)
+        self.assertIn("translator/max_homophones: 8", wx_sp)
+
+        # State 2: installed but disabled -> explicit disable_grammar=True overrides native wanxiang/frost grammar!
+        for base_s in ("rime_ice", "wanxiang", "rime_frost"):
+            dis_b = repos.render_base_custom_patch(base_s, base_s, disable_grammar=True, enable_wanxiang_grammar=False)
+            self.assertIn('grammar/language: ""', dis_b)
+            self.assertIn("translator/contextual_suggestions: false", dis_b)
+            self.assertIn("translator/max_homophones: 1", dis_b)
+
+    def test_end_to_end_real_librime_octagram_hardlink_toggle_remove_unmanaged_and_cascades(self) -> None:
+        """Full E2E verification with real librime.so + octagram + rime-ice + rime-wanxiang-gram-zh-hans-v1.tar.zst."""
+        rt_arc = HOST_CDN_DIR / "librime-runtime-linux-x86_64.tar.zst"
+        ice_arc = HOST_CDN_DIR / "rime-ice-snapshot.tar.zst"
+        gram_arc = HOST_CDN_DIR / "rime-wanxiang-gram-zh-hans-v1.tar.zst"
+        for req in (rt_arc, ice_arc, gram_arc):
+            self.assertTrue(req.is_file(), f"Missing host release archive required for E2E test: {req}")
+
+        async def _scenario() -> None:
+            with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+                troot = Path(tmp)
+                sim_cdn = troot / "sim-cdn"
+                sim_cdn.mkdir()
+                for arc in (rt_arc, ice_arc, gram_arc):
+                    os.symlink(arc, sim_cdn / arc.name)
+                # Note: resolve_local_sim_cdn_dir checks `not cand.is_symlink()` on dir and `not src_file.is_symlink()` on file!
+                # Hardlink or link inside /var/tmp if same device, else symlink check: let's hardlink!
+                for p in list(sim_cdn.iterdir()):
+                    target = Path(os.readlink(p))
+                    p.unlink()
+                    try:
+                        os.link(target, p)
+                    except OSError:
+                        import shutil
+                        shutil.copy2(target, p)
+
+                data_dir = troot / "kb-data"
+                plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+                paths = plugin._host.paths()
+
+                try:
+                  with mock.patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": str(sim_cdn)}, clear=False):
+                    # Pre-init gate: before core engine is initialized, all 3 grammar bundle entry points MUST reject!
+                    with self.assertRaisesRegex(ValueError, "请先初始化核心词库引擎"):
+                        await plugin.install_bundle(WANXIANG_GRAM_BUNDLE_ID)
+                    with self.assertRaisesRegex(ValueError, "请先初始化核心词库引擎"):
+                        await plugin.import_local_bundle(WANXIANG_GRAM_BUNDLE_ID, str(gram_arc))
+                    with self.assertRaisesRegex(ValueError, "请先初始化核心词库引擎"):
+                        await plugin.set_bundle_enabled(WANXIANG_GRAM_BUNDLE_ID, True)
+
+                    # Bootstrap real librime runtime + rime-ice
+                    st_boot = await plugin.bootstrap_core_engine("rime-ice")
+                    self.assertTrue(st_boot["enabled"])
+                    self.assertTrue(st_boot["deployed"])
+
+                    # (1) Install & enable rime-wanxiang-gram -> verify zero-copy hardlink, 5 .custom.yaml patches, build, & FFI preview
+                    st_on = await plugin.install_bundle(WANXIANG_GRAM_BUNDLE_ID)
+                    gram_b_status = next(b for b in st_on["bundles"] if b["id"] == WANXIANG_GRAM_BUNDLE_ID)
+                    self.assertTrue(gram_b_status["installed"])
+                    self.assertTrue(gram_b_status["enabled"])
+                    self.assertFalse(gram_b_status["needsUpdate"])
+                    self.assertFalse(st_on["unmanagedWanxiangGram"])
+
+                    bundle_gram = paths.bundles_dir / WANXIANG_GRAM_BUNDLE_ID / WANXIANG_GRAM_FILENAME
+                    mounted_gram = paths.rime_user_dir / WANXIANG_GRAM_FILENAME
+                    self.assertTrue(bundle_gram.is_file())
+                    self.assertTrue(mounted_gram.is_file())
+                    st_b = os.lstat(bundle_gram)
+                    st_m = os.lstat(mounted_gram)
+                    self.assertEqual(st_b.st_ino, st_m.st_ino, "Mounted rime-user .gram MUST be a zero-copy hardlink!")
+                    self.assertGreaterEqual(st_m.st_nlink, 2)
+
+                    for custom_name in (
+                        "rime_ice.custom.yaml",
+                        "double_pinyin_flypy.custom.yaml",
+                        "double_pinyin.custom.yaml",
+                        "double_pinyin_mspy.custom.yaml",
+                        "double_pinyin_sogou.custom.yaml",
+                    ):
+                        ctxt = (paths.rime_user_dir / custom_name).read_text(encoding="utf-8")
+                        self.assertIn("grammar/language: wanxiang-lts-zh-hans", ctxt, custom_name)
+
+                    built_ice = (paths.rime_user_dir / "build" / "rime_ice.schema.yaml").read_text(encoding="utf-8")
+                    self.assertIn("wanxiang-lts-zh-hans", built_ice)
+
+                    prev_full = await plugin.preview_candidates("nihaoshijie")
+                    self.assertTrue(prev_full["candidates"], f"Expected real librime+octagram candidates, got {prev_full}")
+
+                    # If built keyboard-buddy-core binary is present, verify live RPC get_storage_usage() rimeGrammar & inode dedup!
+                    if plugin._host.core_binary_path().is_file():
+                        usage_on = await plugin.get_storage_usage()
+                        self.assertTrue(usage_on.get("ok"), usage_on)
+                        cats_on = usage_on["categories"]
+                        cat_ids = [c["id"] for c in cats_on]
+                        self.assertEqual(cat_ids[:4], ["offlineVoice", "rimeGrammar", "rimeData", "swipeAssets"])
+                        by_cat = {c["id"]: c for c in cats_on}
+                        self.assertGreaterEqual(by_cat["rimeGrammar"]["bytes"], 383_997_996)
+                        self.assertLess(by_cat["rimeData"]["bytes"], 200_000_000, "rimeData must NOT double-count 384 MB hardlinked .gram")
+                        self.assertEqual(
+                            by_cat["swipeAssets"]["bytes"],
+                            usage_on["compiledSwipeCacheBytes"],
+                            "swipeAssets must contain 0 bundle bytes from rime-wanxiang-gram",
+                        )
+
+                    # Verify derived Shuangpin also works with Octagram active
+                    await plugin.set_shuangpin_config({"enabled": True, "scheme": "flypy"})
+                    prev_sp = await plugin.preview_candidates("nihk")
+                    self.assertTrue(prev_sp["candidates"], f"Expected Shuangpin candidates with Octagram, got {prev_sp}")
+                    await plugin.set_shuangpin_config({"enabled": False})
+
+                    # (2) Toggle OFF set_bundle_enabled("rime-wanxiang-gram", False) -> unlinks managed hardlink & writes disable_grammar
+                    st_off = await plugin.set_bundle_enabled(WANXIANG_GRAM_BUNDLE_ID, False)
+                    gram_b_off = next(b for b in st_off["bundles"] if b["id"] == WANXIANG_GRAM_BUNDLE_ID)
+                    self.assertTrue(gram_b_off["installed"])
+                    self.assertFalse(gram_b_off["enabled"])
+                    self.assertFalse(mounted_gram.exists(), "Managed hardlink in rime-user must be unlinked when disabled")
+                    self.assertTrue(bundle_gram.is_file(), "Bundle payload itself must stay installed when toggled off")
+                    self.assertIn(
+                        'grammar/language: ""',
+                        (paths.rime_user_dir / "rime_ice.custom.yaml").read_text(encoding="utf-8"),
+                    )
+                    built_off = (paths.rime_user_dir / "build" / "rime_ice.schema.yaml").read_text(encoding="utf-8")
+                    self.assertNotIn("wanxiang-lts-zh-hans", built_off)
+
+                    # Toggle back ON -> remounts zero-copy hardlink and recompiles with grammar enabled
+                    st_reon = await plugin.set_bundle_enabled(WANXIANG_GRAM_BUNDLE_ID, True)
+                    self.assertTrue(next(b for b in st_reon["bundles"] if b["id"] == WANXIANG_GRAM_BUNDLE_ID)["enabled"])
+                    self.assertTrue(mounted_gram.is_file())
+                    self.assertEqual(os.lstat(bundle_gram).st_ino, os.lstat(mounted_gram).st_ino)
+                    self.assertIn(
+                        "wanxiang-lts-zh-hans",
+                        (paths.rime_user_dir / "build" / "rime_ice.schema.yaml").read_text(encoding="utf-8"),
+                    )
+
+                    # (3) remove_bundle("rime-wanxiang-gram"): holding .lease LOCK_SH rejects without corrupting state!
+                    lease_fp = paths.bundles_dir / WANXIANG_GRAM_BUNDLE_ID / ".lease"
+                    lease_fd = os.open(str(lease_fp), os.O_RDONLY)
+                    try:
+                        fcntl.flock(lease_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        with self.assertRaises(BundleInUseError):
+                            await plugin.remove_bundle(WANXIANG_GRAM_BUNDLE_ID)
+                        self.assertIn(WANXIANG_GRAM_BUNDLE_ID, load_state(paths)["enabledBundles"])
+                        self.assertTrue(bundle_gram.is_file())
+                        self.assertTrue(mounted_gram.is_file())
+                    finally:
+                        fcntl.flock(lease_fd, fcntl.LOCK_UN)
+                        os.close(lease_fd)
+
+                    # Release .lease -> remove_bundle succeeds cleanly end-to-end
+                    st_rm = await plugin.remove_bundle(WANXIANG_GRAM_BUNDLE_ID)
+                    gram_b_rm = next(b for b in st_rm["bundles"] if b["id"] == WANXIANG_GRAM_BUNDLE_ID)
+                    self.assertFalse(gram_b_rm["installed"])
+                    self.assertFalse(gram_b_rm["enabled"])
+                    self.assertFalse((paths.bundles_dir / WANXIANG_GRAM_BUNDLE_ID).exists())
+                    self.assertFalse(mounted_gram.exists())
+                    self.assertNotIn(WANXIANG_GRAM_BUNDLE_ID, load_state(paths)["enabledBundles"])
+                    built_rm = (paths.rime_user_dir / "build" / "rime_ice.schema.yaml").read_text(encoding="utf-8")
+                    self.assertNotIn("wanxiang-lts-zh-hans", built_rm)
+                    prev_after_rm = await plugin.preview_candidates("nihao")
+                    self.assertTrue(prev_after_rm["candidates"])
+
+                    if plugin._host.core_binary_path().is_file():
+                        usage_rm = await plugin.get_storage_usage()
+                        self.assertTrue(usage_rm.get("ok"), usage_rm)
+                        by_cat_rm = {c["id"]: c for c in usage_rm["categories"]}
+                        self.assertEqual(by_cat_rm["rimeGrammar"]["bytes"], 0)
+                        self.assertEqual(by_cat_rm["rimeGrammar"]["files"], 0)
+
+                    lic_after_rm = await plugin.get_licenses()
+                    opt_rm = next(a for a in lic_after_rm["optionalAssets"] if a["id"] == WANXIANG_GRAM_BUNDLE_ID)
+                    self.assertFalse(opt_rm["installed"])
+                    self.assertFalse(any(f["assetId"] == WANXIANG_GRAM_BUNDLE_ID for f in lic_after_rm["runtimeFiles"]))
+
+                    # Prepare a slimmed rime-ice dictionary & compact valid .gram archive on a cloned plugin_dir
+                    # so steps (4) & (5) still execute REAL librime.so FFI deploys in <3s instead of unpacking 334 MiB 3x!
+                    fast_gram_bytes = make_synthetic_valid_gram_bytes(b"FAST-REAL-LIBRIME-CASCADE")
+                    fast_gram_sha = hashlib.sha256(fast_gram_bytes).hexdigest()
+                    fast_raw_fp = troot / WANXIANG_GRAM_FILENAME
+                    fast_raw_fp.write_bytes(fast_gram_bytes)
+
+                    fast_pdir = troot / "fast-plugin"
+                    fast_pdir.mkdir()
+                    for sub in ("config", "licenses", "py_modules", "ibus"):
+                        os.symlink(REPO_ROOT / sub, fast_pdir / sub)
+                    os.unlink(fast_pdir / "config")
+                    (fast_pdir / "config").mkdir()
+                    for cf in (REPO_ROOT / "config").iterdir():
+                        if cf.name == "bundles-manifest.json":
+                            mf_fast = load_bundles_manifest(REPO_ROOT)
+                            mf_fast["bundles"][WANXIANG_GRAM_BUNDLE_ID]["rawFallback"]["sha256"] = fast_gram_sha
+                            mf_fast["bundles"][WANXIANG_GRAM_BUNDLE_ID]["rawFallback"]["size"] = len(fast_gram_bytes)
+                            mf_fast["bundles"][WANXIANG_GRAM_BUNDLE_ID]["unpackedSize"] = len(fast_gram_bytes) + 21209
+                            (fast_pdir / "config" / "bundles-manifest.json").write_text(
+                                json.dumps(mf_fast), encoding="utf-8"
+                            )
+                        else:
+                            os.symlink(cf, fast_pdir / "config" / cf.name)
+
+                    # Slim rime_ice.dict.yaml inside repos/rime-ice so real librime.so compiles all 5 schemas in ~0.3s
+                    (paths.repos_dir / "rime-ice" / "rime_ice.dict.yaml").write_text(
+                        '---\nname: rime_ice\nversion: "1.0"\nsort: by_weight\n...\n你好\tni hao\t100\n世界\tshi jie\t100\n',
+                        encoding="utf-8",
+                    )
+                    plugin._host.plugin_dir = fast_pdir
+
+                    # (4) Unmanaged manual rime-user/wanxiang-lts-zh-hans.gram protection
+                    manual_payload = make_synthetic_valid_gram_bytes(b"USER-MANUAL-SENTINEL-KEEP")
+                    mounted_gram.write_bytes(manual_payload)
+                    manual_ino = os.lstat(mounted_gram).st_ino
+                    st_unm = await plugin.get_state()
+                    self.assertTrue(st_unm["unmanagedWanxiangGram"])
+
+                    # Install & uninstall bundle while unmanaged .gram is present -> NEVER overwrites or deletes user file!
+                    await plugin.import_local_bundle(WANXIANG_GRAM_BUNDLE_ID, str(fast_raw_fp))
+                    self.assertEqual(os.lstat(mounted_gram).st_ino, manual_ino)
+                    self.assertEqual(mounted_gram.read_bytes(), manual_payload)
+                    await plugin.remove_bundle(WANXIANG_GRAM_BUNDLE_ID)
+                    self.assertTrue(mounted_gram.is_file())
+                    self.assertEqual(os.lstat(mounted_gram).st_ino, manual_ino)
+                    self.assertEqual(mounted_gram.read_bytes(), manual_payload)
+                    self.assertTrue((await plugin.get_state())["unmanagedWanxiangGram"])
+                    mounted_gram.unlink()
+
+                    # (5) Cascade uninstalls & O(1) _snapshot_tree hardlink check
+                    await plugin.import_local_bundle(WANXIANG_GRAM_BUNDLE_ID, str(fast_raw_fp))
+                    self.assertIn(WANXIANG_GRAM_BUNDLE_ID, load_state(paths)["enabledBundles"])
+                    self.assertTrue(mounted_gram.is_file())
+
+                    # Verify _snapshot_tree hardlinks .gram without copying
+                    snap_dst = troot / "snap-check"
+                    rpc_lexicon._snapshot_tree(paths.rime_user_dir, snap_dst)
+                    self.assertEqual(
+                        os.lstat(mounted_gram).st_ino,
+                        os.lstat(snap_dst / WANXIANG_GRAM_FILENAME).st_ino,
+                        "_snapshot_tree must hardlink .gram files in O(1)",
+                    )
+
+                    # 5a) remove_runtime_bundle disables rime-wanxiang-gram AND flags rimeNeedsRedeploy=True
+                    await plugin.remove_runtime_bundle()
+                    st_after_rt_rm = load_state(paths)
+                    self.assertNotIn(WANXIANG_GRAM_BUNDLE_ID, st_after_rt_rm["enabledBundles"])
+                    self.assertTrue(st_after_rt_rm.get("rimeNeedsRedeploy"))
+
+                    # Reinstalling runtime automatically triggers _redeploy_if_flagged_after_runtime_ready and unmounts .gram!
+                    await plugin.install_runtime()
+                    self.assertFalse(load_state(paths).get("rimeNeedsRedeploy"))
+                    self.assertFalse(mounted_gram.exists())
+                    self.assertNotIn(
+                        "wanxiang-lts-zh-hans",
+                        (paths.rime_user_dir / "build" / "rime_ice.schema.yaml").read_text(encoding="utf-8"),
+                    )
+
+                    # 5b) Re-enable grammar, then uninstall_repo("rime-ice") -> cascades rime-wanxiang-gram off & cleans rime-user
+                    await plugin.set_enabled(True)
+                    await plugin.set_bundle_enabled(WANXIANG_GRAM_BUNDLE_ID, True)
+                    self.assertTrue(mounted_gram.is_file())
+                    await plugin.uninstall_repo("rime-ice")
+                    self.assertNotIn(WANXIANG_GRAM_BUNDLE_ID, load_state(paths)["enabledBundles"])
+                    self.assertFalse(mounted_gram.exists())
+
+                    # 5c) Re-bootstrap rime-ice + re-enable grammar, then remove_rime_core_assets -> cascades rime-wanxiang-gram off
+                    await plugin.bootstrap_core_engine("rime-ice")
+                    await plugin.set_bundle_enabled(WANXIANG_GRAM_BUNDLE_ID, True)
+                    self.assertTrue(mounted_gram.is_file())
+                    await plugin.remove_rime_core_assets()
+                    self.assertNotIn(WANXIANG_GRAM_BUNDLE_ID, load_state(paths)["enabledBundles"])
+                    self.assertFalse(mounted_gram.exists())
+
+                finally:
+                    await plugin._unload()
+
+        asyncio.run(_scenario())
+
+
+if __name__ == "__main__":
+    unittest.main()

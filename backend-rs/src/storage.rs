@@ -1,9 +1,11 @@
 //! Categorized disk usage inspection, `statvfs` free-space gating, and FD-anchored cache/trace cleanup.
 use crate::paths::KBPaths;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::RawFd;
 use std::path::Path;
 
@@ -87,7 +89,26 @@ fn list_dir_entries_fd(dir_fd: RawFd) -> Vec<(CString, String)> {
     out
 }
 
-fn walk_size_and_files_fd(dir_fd: RawFd, depth: usize) -> (u64, u64) {
+fn is_voice_bundle_entry(name: &str) -> bool {
+    name == "voice-zh-offline" || name.starts_with(".voice-zh-offline.")
+}
+
+fn is_rime_gram_bundle_entry(name: &str) -> bool {
+    name == "rime-wanxiang-gram" || name.starts_with(".rime-wanxiang-gram.")
+}
+
+fn count_regular_stat(st: &libc::stat, seen_hardlinks: &mut HashSet<(u64, u64)>) -> (u64, u64) {
+    if (st.st_nlink as u64) > 1 && !seen_hardlinks.insert((st.st_dev as u64, st.st_ino as u64)) {
+        return (0, 0);
+    }
+    (st.st_size.max(0) as u64, 1)
+}
+
+fn walk_size_and_files_fd(
+    dir_fd: RawFd,
+    depth: usize,
+    seen_hardlinks: &mut HashSet<(u64, u64)>,
+) -> (u64, u64) {
     if depth > MAX_DIR_WALK_DEPTH {
         return (0, 0);
     }
@@ -108,12 +129,13 @@ fn walk_size_and_files_fd(dir_fd: RawFd, depth: usize) -> (u64, u64) {
         }
         let ftype = st.st_mode & libc::S_IFMT;
         if ftype == libc::S_IFREG {
-            bytes = bytes.saturating_add(st.st_size.max(0) as u64);
-            files = files.saturating_add(1);
+            let (b, f) = count_regular_stat(&st, seen_hardlinks);
+            bytes = bytes.saturating_add(b);
+            files = files.saturating_add(f);
         } else if ftype == libc::S_IFDIR
             && let Some(sub) = open_subdir_at_nofollow(dir_fd, &c_name)
         {
-            let (b, f) = walk_size_and_files_fd(sub.0, depth + 1);
+            let (b, f) = walk_size_and_files_fd(sub.0, depth + 1, seen_hardlinks);
             bytes = bytes.saturating_add(b);
             files = files.saturating_add(f);
         }
@@ -121,7 +143,7 @@ fn walk_size_and_files_fd(dir_fd: RawFd, depth: usize) -> (u64, u64) {
     (bytes, files)
 }
 
-fn walk_size_and_files(path: &Path) -> (u64, u64) {
+fn walk_size_and_files(path: &Path, seen_hardlinks: &mut HashSet<(u64, u64)>) -> (u64, u64) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return (0, 0);
     };
@@ -129,15 +151,21 @@ fn walk_size_and_files(path: &Path) -> (u64, u64) {
         return (0, 0);
     }
     if meta.file_type().is_file() {
+        if meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino())) {
+            return (0, 0);
+        }
         return (meta.len(), 1);
     }
     let Some(dir_fd) = open_dir_nofollow(path) else {
         return (0, 0);
     };
-    walk_size_and_files_fd(dir_fd.0, 0)
+    walk_size_and_files_fd(dir_fd.0, 0, seen_hardlinks)
 }
 
-fn inspect_cache_split(paths: &KBPaths) -> ((u64, u64), (u64, u64)) {
+fn inspect_cache_split(
+    paths: &KBPaths,
+    seen_hardlinks: &mut HashSet<(u64, u64)>,
+) -> ((u64, u64), (u64, u64)) {
     let Some(data_fd) = open_dir_nofollow(&paths.data_dir) else {
         return ((0, 0), (0, 0));
     };
@@ -168,10 +196,10 @@ fn inspect_cache_split(paths: &KBPaths) -> ((u64, u64), (u64, u64)) {
         }
         let ftype = st.st_mode & libc::S_IFMT;
         let (b, f) = if ftype == libc::S_IFREG {
-            (st.st_size.max(0) as u64, 1u64)
+            count_regular_stat(&st, seen_hardlinks)
         } else if ftype == libc::S_IFDIR {
             open_subdir_at_nofollow(cache_fd.0, &c_name)
-                .map(|sub| walk_size_and_files_fd(sub.0, 1))
+                .map(|sub| walk_size_and_files_fd(sub.0, 1, seen_hardlinks))
                 .unwrap_or((0, 0))
         } else {
             (0, 0)
@@ -259,43 +287,67 @@ pub fn compute_storage_usage(paths: &KBPaths) -> Value {
         });
     }
 
+    let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+
+    // Scan primary large opt-in bundles (`voice-zh-offline` and `rime-wanxiang-gram`) FIRST
+    // so cross-directory hardlinks mounted into `rime-user/` are attributed once to their bundle
+    // without doubling `totalBytes` or leaking into `rimeData` / `swipeAssets`.
     let bundles_dir = paths.bundles_dir();
-    let bundles_real = open_dir_nofollow(&bundles_dir).is_some();
-    let (voice_bytes, voice_files) = if bundles_real {
-        walk_size_and_files(&bundles_dir.join("voice-zh-offline"))
-    } else {
-        (0, 0)
-    };
-
-    let (repos_bytes, repos_files) = walk_size_and_files(&paths.repos_dir());
-    let (rime_user_bytes, rime_user_files) = walk_size_and_files(&paths.rime_user_dir());
-    let rime_bytes = repos_bytes.saturating_add(rime_user_bytes);
-    let rime_files = repos_files.saturating_add(rime_user_files);
-
+    let mut voice_bytes = 0u64;
+    let mut voice_files = 0u64;
+    let mut gram_bytes = 0u64;
+    let mut gram_files = 0u64;
     let mut swipe_bundle_bytes = 0u64;
     let mut swipe_bundle_files = 0u64;
+
     if let Some(bfd) = open_dir_nofollow(&bundles_dir) {
-        for (c_name, name) in list_dir_entries_fd(bfd.0) {
-            if name == "voice-zh-offline" {
+        let bundle_entries = list_dir_entries_fd(bfd.0);
+        for (c_name, name) in &bundle_entries {
+            if is_voice_bundle_entry(name) {
+                if let Some(sub) = open_subdir_at_nofollow(bfd.0, c_name) {
+                    let (b, f) = walk_size_and_files_fd(sub.0, 1, &mut seen_hardlinks);
+                    voice_bytes = voice_bytes.saturating_add(b);
+                    voice_files = voice_files.saturating_add(f);
+                }
+            } else if is_rime_gram_bundle_entry(name) {
+                if let Some(sub) = open_subdir_at_nofollow(bfd.0, c_name) {
+                    let (b, f) = walk_size_and_files_fd(sub.0, 1, &mut seen_hardlinks);
+                    gram_bytes = gram_bytes.saturating_add(b);
+                    gram_files = gram_files.saturating_add(f);
+                }
+            }
+        }
+        for (c_name, name) in &bundle_entries {
+            if is_voice_bundle_entry(name) || is_rime_gram_bundle_entry(name) {
                 continue;
             }
-            if let Some(sub) = open_subdir_at_nofollow(bfd.0, &c_name) {
-                let (b, f) = walk_size_and_files_fd(sub.0, 1);
+            if let Some(sub) = open_subdir_at_nofollow(bfd.0, c_name) {
+                let (b, f) = walk_size_and_files_fd(sub.0, 1, &mut seen_hardlinks);
                 swipe_bundle_bytes = swipe_bundle_bytes.saturating_add(b);
                 swipe_bundle_files = swipe_bundle_files.saturating_add(f);
             }
         }
     }
-    let ((ptrie_bytes, ptrie_files), (dl_bytes, dl_files)) = inspect_cache_split(paths);
+
+    let (repos_bytes, repos_files) = walk_size_and_files(&paths.repos_dir(), &mut seen_hardlinks);
+    let (rime_user_bytes, rime_user_files) =
+        walk_size_and_files(&paths.rime_user_dir(), &mut seen_hardlinks);
+    let rime_bytes = repos_bytes.saturating_add(rime_user_bytes);
+    let rime_files = repos_files.saturating_add(rime_user_files);
+
+    let ((ptrie_bytes, ptrie_files), (dl_bytes, dl_files)) =
+        inspect_cache_split(paths, &mut seen_hardlinks);
     let swipe_bytes = swipe_bundle_bytes.saturating_add(ptrie_bytes);
     let swipe_files = swipe_bundle_files.saturating_add(ptrie_files);
 
-    let (rt_bytes, rt_files) = walk_size_and_files(&paths.runtime_dir());
-    let (ibus_bytes, ibus_files) = walk_size_and_files(&paths.ibus_dir());
-    let (wall_bytes, wall_files) = walk_size_and_files(&paths.wallpapers_dir());
-    let (trace_bytes, trace_files) = walk_size_and_files(&paths.traces_dir());
+    let (rt_bytes, rt_files) = walk_size_and_files(&paths.runtime_dir(), &mut seen_hardlinks);
+    let (ibus_bytes, ibus_files) = walk_size_and_files(&paths.ibus_dir(), &mut seen_hardlinks);
+    let (wall_bytes, wall_files) =
+        walk_size_and_files(&paths.wallpapers_dir(), &mut seen_hardlinks);
+    let (trace_bytes, trace_files) = walk_size_and_files(&paths.traces_dir(), &mut seen_hardlinks);
 
     let total_bytes = voice_bytes
+        .saturating_add(gram_bytes)
         .saturating_add(rime_bytes)
         .saturating_add(swipe_bytes)
         .saturating_add(rt_bytes)
@@ -322,6 +374,13 @@ pub fn compute_storage_usage(paths: &KBPaths) -> Value {
             "bytes": voice_bytes,
             "files": voice_files,
             "percent": pct(voice_bytes),
+            "cleanable": false,
+        }),
+        json!({
+            "id": "rimeGrammar",
+            "bytes": gram_bytes,
+            "files": gram_files,
+            "percent": pct(gram_bytes),
             "cleanable": false,
         }),
         json!({
@@ -735,6 +794,86 @@ mod tests {
         let res = clear_storage_category(&paths, "devTraces").unwrap();
         assert_eq!(res["ok"].as_bool(), Some(true));
         assert!(fs::symlink_metadata(data_dir.join("traces/dangling.wav")).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storage_usage_deduplicates_rime_grammar_hardlink_and_attributes_unmanaged_single_gram_to_rime_data() {
+        let tmp = std::env::temp_dir().join(format!("kb-storage-gram-test-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = KBPaths::isolated_for_test(
+            unsafe { libc::getuid() },
+            tmp.join("home"),
+            tmp.join("data"),
+        );
+
+        let gram_bundle_dir = paths.bundles_dir().join("rime-wanxiang-gram");
+        let gram_stage_dir = paths.bundles_dir().join(".rime-wanxiang-gram.stage-123");
+        let voice_stage_dir = paths.bundles_dir().join(".voice-zh-offline.stage-123");
+        let swipe_en_dir = paths.bundles_dir().join("swipe-en-lexicon");
+        fs::create_dir_all(gram_bundle_dir.join("licenses")).unwrap();
+        fs::create_dir_all(&gram_stage_dir).unwrap();
+        fs::create_dir_all(&voice_stage_dir).unwrap();
+        fs::create_dir_all(&swipe_en_dir).unwrap();
+        fs::create_dir_all(paths.rime_user_dir()).unwrap();
+
+        let bundle_gram_fp = gram_bundle_dir.join("wanxiang-lts-zh-hans.gram");
+        fs::write(&bundle_gram_fp, vec![0x42u8; 65_536]).unwrap();
+        fs::write(gram_bundle_dir.join("licenses/CC-BY-4.0.txt"), vec![0x41u8; 1024]).unwrap();
+        fs::write(gram_stage_dir.join("partial.bin"), vec![0x11u8; 512]).unwrap();
+        fs::write(voice_stage_dir.join("vstage.bin"), vec![0x22u8; 256]).unwrap();
+        fs::write(swipe_en_dir.join("en.json"), vec![0x33u8; 2048]).unwrap();
+        fs::write(paths.rime_user_dir().join("rime_ice.schema.yaml"), vec![0x55u8; 1000]).unwrap();
+
+        // Mount zero-copy hardlink into rime-user/wanxiang-lts-zh-hans.gram (st_nlink == 2)
+        let mounted_gram_fp = paths.rime_user_dir().join("wanxiang-lts-zh-hans.gram");
+        fs::hard_link(&bundle_gram_fp, &mounted_gram_fp).unwrap();
+        assert_eq!(fs::symlink_metadata(&mounted_gram_fp).unwrap().nlink(), 2);
+
+        let snap = compute_storage_usage(&paths);
+        assert_eq!(snap["ok"].as_bool(), Some(true));
+        let cats = snap["categories"].as_array().unwrap();
+
+        // Verify category ordering: offlineVoice -> rimeGrammar -> rimeData -> swipeAssets
+        assert_eq!(cats[0]["id"].as_str(), Some("offlineVoice"));
+        assert_eq!(cats[1]["id"].as_str(), Some("rimeGrammar"));
+        assert_eq!(cats[2]["id"].as_str(), Some("rimeData"));
+        assert_eq!(cats[3]["id"].as_str(), Some("swipeAssets"));
+
+        // rimeGrammar includes bundle + .rime-wanxiang-gram.* stage, swipeAssets NEVER includes grammar/voice stages,
+        // and rimeData has ZERO duplicate bytes for the hardlinked .gram!
+        assert_eq!(cats[0]["bytes"].as_u64(), Some(256));
+        assert_eq!(cats[1]["bytes"].as_u64(), Some(65_536 + 1024 + 512));
+        assert_eq!(cats[1]["files"].as_u64(), Some(3));
+        assert_eq!(cats[1]["cleanable"].as_bool(), Some(false));
+        assert_eq!(cats[2]["bytes"].as_u64(), Some(1000));
+        assert_eq!(cats[2]["files"].as_u64(), Some(1));
+        assert_eq!(cats[3]["bytes"].as_u64(), Some(2048));
+        assert_eq!(
+            snap["totalBytes"].as_u64(),
+            Some(256 + (65_536 + 1024 + 512) + 1000 + 2048),
+            "Hardlinked .gram MUST NOT double totalBytes!"
+        );
+
+        // Remove bundle & managed hardlink -> rimeGrammar drops to 0
+        fs::remove_file(&mounted_gram_fp).unwrap();
+        fs::remove_dir_all(&gram_bundle_dir).unwrap();
+        fs::remove_dir_all(&gram_stage_dir).unwrap();
+        let snap_removed = compute_storage_usage(&paths);
+        let cats_removed = snap_removed["categories"].as_array().unwrap();
+        assert_eq!(cats_removed[1]["id"].as_str(), Some("rimeGrammar"));
+        assert_eq!(cats_removed[1]["bytes"].as_u64(), Some(0));
+        assert_eq!(cats_removed[1]["files"].as_u64(), Some(0));
+
+        // Standalone unmanaged rime-user/wanxiang-lts-zh-hans.gram (st_nlink == 1, no bundle) -> counted in rimeData, rimeGrammar == 0
+        fs::write(&mounted_gram_fp, vec![0x77u8; 32_768]).unwrap();
+        assert_eq!(fs::symlink_metadata(&mounted_gram_fp).unwrap().nlink(), 1);
+        let snap_unmanaged = compute_storage_usage(&paths);
+        let cats_unmanaged = snap_unmanaged["categories"].as_array().unwrap();
+        assert_eq!(cats_unmanaged[1]["bytes"].as_u64(), Some(0));
+        assert_eq!(cats_unmanaged[2]["bytes"].as_u64(), Some(1000 + 32_768));
+        assert_eq!(cats_unmanaged[2]["files"].as_u64(), Some(2));
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -163,6 +163,28 @@ AUDITED_ARCHIVE_LICENSE_DIGESTS: dict[str, dict[str, tuple[int, str, tuple[str, 
             ("Redistribution and use in source and binary forms",),
         ),
     },
+    "rime-wanxiang-gram": {
+        "licenses/CC-BY-4.0.txt": (
+            18656,
+            "9e5f1b3c610b9c2da5c313bf81d577a7d1acec686bdb0384edefa6df0f90cd94",
+            (
+                "Attribution 4.0 International",
+                "Licensed Rights",
+                "Disclaimer of Warranties and Limitation of Liability",
+            ),
+        ),
+        "licenses/Wanxiang-LTS-NOTICE.md": (
+            1503,
+            "2076843a4381adc05857b6336cf5136bf2915eb588be551bc4707846c9d2a3d3",
+            (
+                "amzxyz/rime-wanxiang-data",
+                "amzxyz/RIME-LMDG",
+                "CC-BY-4.0",
+                "383,997,996",
+                "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b",
+            ),
+        ),
+    },
 }
 
 # Exact required component-by-component input & output provenance specifications for H2-A01
@@ -302,7 +324,10 @@ def verify_all_four_release_archives(
                     chunks: list[bytes] = []
                     tail_buf = b""
                     sz_read = 0
+                    head_buf = b""
                     while buf := f.read(4 * 1024 * 1024):
+                        if len(head_buf) < 64:
+                            head_buf = (head_buf + buf)[:64]
                         sz_read += len(buf)
                         if need_hash:
                             mh.update(buf)
@@ -310,6 +335,8 @@ def verify_all_four_release_archives(
                             chunks.append(buf)
                         if need_tail:
                             tail_buf = (tail_buf + buf)[-65536:]
+                    if not need_full and head_buf:
+                        member_bytes[key + "#head"] = head_buf
                     if need_hash:
                         digests[key] = (sz_read, mh.hexdigest())
                     if need_full:
@@ -505,6 +532,45 @@ def verify_all_four_release_archives(
             seen_outputs.add(apath)
 
     tc.assertEqual(seen_outputs, voice_outputs)
+
+    # 5. rime-wanxiang-gram: Full SHA-256, byte count, unpackedSize, Octagram binary header, CC-BY-4.0 & PROVENANCE.json
+    gram_arc = cdn_dir / "rime-wanxiang-gram-zh-hans-v1.tar.zst"
+    sha, sz, unpacked, members, digests = inspect_zst_archive(
+        gram_arc,
+        hash_members={"wanxiang-lts-zh-hans.gram", "PROVENANCE.json"},
+    )
+    tc.assertEqual(sha, bundles["rime-wanxiang-gram"]["sha256"])
+    tc.assertEqual(sz, bundles["rime-wanxiang-gram"]["size"])
+    tc.assertEqual(unpacked, bundles["rime-wanxiang-gram"]["unpackedSize"])
+    tc.assertEqual(
+        digests["wanxiang-lts-zh-hans.gram"],
+        (383997996, "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b"),
+    )
+    gram_head = members["wanxiang-lts-zh-hans.gram#head"][:44]
+    tc.assertEqual(len(gram_head), 44)
+    tc.assertTrue(gram_head.startswith(b"Rime::Grammar/1.0\x00"), f"Unexpected .gram magic: {gram_head[:20]!r}")
+    _ck, da_size, da_rel_off = struct.unpack("<IIi", gram_head[32:44])
+    tc.assertGreaterEqual(da_size, 256)
+    tc.assertEqual(da_size % 256, 0)
+    tc.assertGreater(da_rel_off, 0)
+    tc.assertLessEqual(40 + da_rel_off + da_size * 4, 383997996)
+    assert_audited_license_texts("rime-wanxiang-gram", members)
+
+    gram_prov = json.loads(members["PROVENANCE.json"].decode("utf-8"))
+    tc.assertEqual(gram_prov["bundleId"], "rime-wanxiang-gram")
+    tc.assertEqual(gram_prov["version"], bundles["rime-wanxiang-gram"]["version"])
+    tc.assertEqual(gram_prov["license"], "CC-BY-4.0")
+    tc.assertEqual(gram_prov["input"]["size"], 383997996)
+    tc.assertEqual(
+        gram_prov["input"]["sha256"],
+        "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b",
+    )
+    tc.assertEqual(gram_prov["output"]["archivePath"], "wanxiang-lts-zh-hans.gram")
+    tc.assertEqual(gram_prov["output"]["size"], 383997996)
+    tc.assertEqual(
+        gram_prov["output"]["sha256"],
+        "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b",
+    )
 
 
 class TestLicenseCompliance(unittest.TestCase):
@@ -840,7 +906,7 @@ class TestLicenseCompliance(unittest.TestCase):
 
                 # Verify ALL mandatory static optional assets and repo documents exist and are readable (restored R0 coverage!)
                 opt_by_id = {a["id"]: a for a in catalog["optionalAssets"]}
-                for req_opt in ("librime-runtime", "swipe-en-lexicon", "swipe-ctc-encoder", "voice-zh-offline"):
+                for req_opt in ("librime-runtime", "swipe-en-lexicon", "swipe-ctc-encoder", "voice-zh-offline", "rime-wanxiang-gram"):
                     self.assertIn(req_opt, opt_by_id, f"Missing optionalAsset {req_opt}")
                     self.assertTrue(opt_by_id[req_opt]["license"].strip())
                     self.assertTrue(opt_by_id[req_opt]["source"].strip())
@@ -1171,6 +1237,71 @@ class TestLicenseCompliance(unittest.TestCase):
             bundles=bundles,
             rt_art=rt_art,
         )
+
+
+
+    def test_wanxiang_gram_bundle_licenses_catalog_install_and_remove_closure(self) -> None:
+        """Verify get_licenses() optionalAssets & runtimeFiles transition cleanly on rime-wanxiang-gram install & removal."""
+        from keyboard_buddy.bundles import materialize_wanxiang_gram_licenses, remove_bundle
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp) / "data"
+                plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+                paths = plugin._host.paths()
+
+                # 1) Before install: optionalAssets includes rime-wanxiang-gram with installed=False & zero runtimeFiles
+                cat0 = await plugin.get_licenses()
+                opt0 = {a["id"]: a for a in cat0["optionalAssets"]}
+                self.assertIn("rime-wanxiang-gram", opt0)
+                self.assertEqual(opt0["rime-wanxiang-gram"]["license"], "CC-BY-4.0")
+                self.assertFalse(opt0["rime-wanxiang-gram"]["installed"])
+                self.assertFalse(any(f["assetId"] == "rime-wanxiang-gram" for f in cat0["runtimeFiles"]))
+
+                # 2) Materialize valid Octagram header + canonical CC-BY-4.0 licenses + receipt
+                bdir = paths.bundles_dir / "rime-wanxiang-gram"
+                bdir.mkdir(parents=True, exist_ok=True)
+                valid_header = b"Rime::Grammar/1.0\x00" + b"\x00" * 14 + struct.pack("<IIi", 1, 256, 4)
+                (bdir / "wanxiang-lts-zh-hans.gram").write_bytes(valid_header + b"\x00" * (256 * 4))
+                materialize_wanxiang_gram_licenses(bdir, plugin_dir=REPO_ROOT)
+                (bdir / ".installed.json").write_text(
+                    json.dumps(
+                        {
+                            "version": "wanxiang-lts-20251207-r1",
+                            "sha256": "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b",
+                            "installedAt": 1700000000,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                cat1 = await plugin.get_licenses()
+                opt1 = {a["id"]: a for a in cat1["optionalAssets"]}
+                self.assertTrue(opt1["rime-wanxiang-gram"]["installed"])
+                self.assertEqual(opt1["rime-wanxiang-gram"]["version"], "wanxiang-lts-20251207-r1")
+                gram_doc_ids = {f["docId"] for f in cat1["runtimeFiles"] if f["assetId"] == "rime-wanxiang-gram"}
+                self.assertEqual(
+                    gram_doc_ids,
+                    {
+                        "bundle:rime-wanxiang-gram:PROVENANCE.json",
+                        "bundle:rime-wanxiang-gram:licenses/CC-BY-4.0.txt",
+                        "bundle:rime-wanxiang-gram:licenses/Wanxiang-LTS-NOTICE.md",
+                    },
+                )
+                cc_doc = await plugin.get_license_document("bundle:rime-wanxiang-gram:licenses/CC-BY-4.0.txt", 0, 32768)
+                self.assertIn("Attribution 4.0 International", cc_doc["content"])
+                self.assertIn("Disclaimer of Warranties and Limitation of Liability", cc_doc["content"])
+                notice_doc = await plugin.get_license_document("bundle:rime-wanxiang-gram:licenses/Wanxiang-LTS-NOTICE.md", 0, 8192)
+                self.assertIn("amzxyz/rime-wanxiang-data", notice_doc["content"])
+
+                # 3) After remove_bundle: installed reverts to False and runtimeFiles entries disappear
+                remove_bundle(paths, "rime-wanxiang-gram")
+                cat2 = await plugin.get_licenses()
+                opt2 = {a["id"]: a for a in cat2["optionalAssets"]}
+                self.assertFalse(opt2["rime-wanxiang-gram"]["installed"])
+                self.assertFalse(any(f["assetId"] == "rime-wanxiang-gram" for f in cat2["runtimeFiles"]))
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":
