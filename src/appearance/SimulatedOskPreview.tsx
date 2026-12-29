@@ -598,15 +598,16 @@ export function SimulatedOskPreview({
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
+    const win = el.ownerDocument?.defaultView || (typeof window !== "undefined" ? window : undefined);
     const measure = () => {
       const cw = el.clientWidth;
-      const ch = el.clientHeight;
-      if (cw > 80 && ch > 80) {
-        setStageSize((prev) => (prev.w === cw && prev.h === ch ? prev : { w: cw, h: ch }));
+      const vh = win?.innerHeight || 534;
+      const baseH = Math.max(252, Math.min(440, vh - 282));
+      if (cw > 80) {
+        setStageSize((prev) => (prev.w === cw && prev.h === baseH ? prev : { w: cw, h: baseH }));
       }
     };
     measure();
-    const win = el.ownerDocument?.defaultView || (typeof window !== "undefined" ? window : undefined);
     const RO = (win as any)?.ResizeObserver ?? (typeof ResizeObserver === "function" ? ResizeObserver : undefined);
     let ro: ResizeObserver | undefined;
     if (typeof RO === "function") {
@@ -782,6 +783,7 @@ export function SimulatedOskPreview({
 
   const {
     unitScale,
+    effectiveStageH,
     simKeyH,
     simRow0H,
     simGap,
@@ -850,11 +852,24 @@ export function SimulatedOskPreview({
     simLeft = Math.round(minX + nx * (maxX - minX));
     baseBodySimTop = Math.round(bodyMinY + ny * (bodyMaxY - bodyMinY));
   }
+  const appearanceStageHeightPx = !effFloating
+    ? Math.max(effectiveStageH, SIM_STAGE_TOP_HUD_PX + 8 + simActualPanelH)
+    : baseBodySimTop - (hasActiveIme ? simImeTotalH : 0) < minSimPanelTop ||
+        minSimPanelTop + simActualPanelH + 6 > effectiveStageH
+      ? Math.max(effectiveStageH, minSimPanelTop + simActualPanelH + 18)
+      : effectiveStageH;
+
   const simTop = voiceStudio
     ? voiceStageHeightPx - voiceBottomPad - simActualPanelH
     : effFloating
-      ? Math.max(minSimPanelTop, Math.min(stageSize.h - simActualPanelH - 2, baseBodySimTop - (hasActiveIme ? simImeTotalH : 0)))
-      : stageSize.h - simActualPanelH;
+      ? Math.max(
+          minSimPanelTop,
+          Math.min(
+            appearanceStageHeightPx - simActualPanelH - 2,
+            baseBodySimTop - (hasActiveIme ? simImeTotalH : 0),
+          ),
+        )
+      : appearanceStageHeightPx - simActualPanelH;
 
   const hasWallpaper = Boolean(cfg.enabled && !pureStock && wpDataUrl);
   const scrimAlpha = pureStock ? 1 : hasWallpaper ? effCfg.wallpaperScrim : effCfg.bgOpacity;
@@ -1965,18 +1980,15 @@ export function SimulatedOskPreview({
   });
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 6, flexShrink: 0 }}>
       <div
         ref={stageRef}
         className={`kb-sim-stage${voiceStudio ? " is-voice-stage" : ""}`}
-        style={
-          voiceStudio
-            ? {
-                height: `${voiceStageHeightPx}px`,
-                transition: "height 160ms cubic-bezier(0.22, 1, 0.36, 1)",
-              }
-            : undefined
-        }
+        style={{
+          height: `${voiceStudio ? voiceStageHeightPx : appearanceStageHeightPx}px`,
+          flexShrink: 0,
+          transition: "height 160ms cubic-bezier(0.22, 1, 0.36, 1)",
+        }}
         aria-label={t("appearancePreviewStage")}
       >
         {/* Top Interactive HUD: Live Scale Ratio + Click-to-Summon Real 1:1 OSK Input + Direct 1:1 Toggle Button */}

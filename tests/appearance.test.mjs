@@ -249,15 +249,15 @@ test("Appearance Studio HUD exposes live scale ratio badge, interactive TextFiel
 });
 
 test("Appearance Studio floating dragbar preserves full vertical travel across 30..54px key heights and decouples unitScale from keyHeightPx", () => {
-  const calc = (keyHeightPx) => {
+  const calc = (keyHeightPx, stageW = 782, stageH = 252, floating = true) => {
     const imeRowBaseH = Math.max(25, Math.min(33, Math.round(keyHeightPx * 0.66)));
     const row0BaseH = Math.round(keyHeightPx * 0.96);
     const keysBodyBaseH = 10 + (row0BaseH + 3) + 4 * (keyHeightPx + 3);
     const totalWithImeBaseH = keysBodyBaseH + (imeRowBaseH + 3 + 5);
     return computeSimStageVerticalMetrics({
-      stageW: 782,
-      stageH: 252, // Exact Steam Deck 854x534 logical viewport stage height
-      floating: true,
+      stageW,
+      stageH, // Base floor height on Steam Deck 854x534 logical viewport
+      floating,
       isVoiceStage: false,
       dragBarEnabled: true,
       compactLayout: true,
@@ -271,22 +271,35 @@ test("Appearance Studio floating dragbar preserves full vertical travel across 3
   const m30 = calc(30);
   const m42 = calc(42);
   const m54 = calc(54);
+  const mDocked42 = calc(42, 782, 252, false);
+  const mExpandedSidebar30 = calc(30, 612, 252, true);
 
-  // 1. unitScale stays invariant when adjusting keyHeightPx so key height changes don't inversely zoom the whole keyboard
+  // 1. unitScale is permanently locked to stageW / STEAM_SCREEN_W (782 / 854 = 0.9157), invariant across keyHeightPx and floating
+  assert.equal(m30.unitScale, Number((782 / STEAM_SCREEN_W).toFixed(4)));
+  assert.equal(m30.unitScale, 0.9157);
   assert.equal(m30.unitScale, m42.unitScale);
   assert.equal(m42.unitScale, m54.unitScale);
+  assert.equal(mDocked42.unitScale, m42.unitScale);
   assert.ok(m30.simKeysBodyH < m42.simKeysBodyH && m42.simKeysBodyH < m54.simKeysBodyH);
 
-  // 2. Vertical drag range (bodyMaxY - bodyMinY) is positive across all key heights and strictly expands as keyHeightPx decreases
+  // 2. effectiveStageH stays compact at 252px when content fits (expanded sidebar 612px @ 30px keys)
+  //    and adaptively expands (m54.effectiveStageH > m42.effectiveStageH > 252) when taller keyboards need more vertical space
+  assert.equal(mExpandedSidebar30.effectiveStageH, 252);
+  assert.ok(
+    m54.effectiveStageH > m42.effectiveStageH && m42.effectiveStageH > 252,
+    `expected m54 (${m54.effectiveStageH}) > m42 (${m42.effectiveStageH}) > 252`,
+  );
+
+  // 3. Vertical drag range (bodyMaxY - bodyMinY) stays positive across all key heights (travel30 > travel42 > travel54 >= 28)
   const travel30 = m30.bodyMaxY - m30.bodyMinY;
   const travel42 = m42.bodyMaxY - m42.bodyMinY;
   const travel54 = m54.bodyMaxY - m54.bodyMinY;
-  assert.ok(travel54 >= 28, `even max 54px key height must allow vertical drag (>=28px), got ${travel54}`);
-  assert.ok(travel42 >= 60, `default 42px key height must allow >=60px vertical drag, got ${travel42}`);
-  assert.ok(travel30 >= 95, `compact 30px key height must allow >=95px vertical drag, got ${travel30}`);
+  assert.ok(travel54 >= 36 && travel54 >= 28, `even max 54px key height must allow vertical drag (>=36px), got ${travel54}`);
+  assert.ok(travel42 >= 50, `default 42px key height must allow >=50px vertical drag, got ${travel42}`);
+  assert.ok(travel30 >= 65, `compact 30px key height must allow >=65px vertical drag, got ${travel30}`);
   assert.ok(travel30 > travel42 && travel42 > travel54);
 
-  // 3. Topmost drag position keeps .kb-sim-dragbar (top: -13px) clear of the 28px top HUD
+  // 4. Topmost drag position keeps .kb-sim-dragbar (top: -13px) clear of the 28px top HUD
   assert.ok(m42.bodyMinY - 13 >= SIM_STAGE_TOP_HUD_PX, `dragbar top (${m42.bodyMinY - 13}) must stay below HUD (${SIM_STAGE_TOP_HUD_PX})`);
 });
 
@@ -491,12 +504,16 @@ test("stampKeyboardStructure preserves keycap face when extended popup mounts as
 });
 
 
-test("Appearance Studio preview stage restores original clamp(252px, ...) height and full-width workspace while preserving 1:1 isotropic keyboard aspect ratio", () => {
+test("Appearance Studio preview stage locks unitScale to stageW / STEAM_SCREEN_W, adaptively expands effectiveStageH, and preserves 1:1 isotropic keyboard aspect ratio", () => {
   // Real SteamOS OSK geometry constants stay exported intact for OskAppearanceController
   assert.equal(STEAM_SCREEN_W, 854);
   assert.equal(STEAM_USABLE_WORKSPACE_H, 494);
 
-  for (const [stageW, stageH] of [[780, 252], [783, 253], [960, 252]]) {
+  for (const [stageW, stageH] of [[612, 252], [780, 252], [782, 252], [783, 253], [960, 252]]) {
+    const expectedScale = Number((stageW / STEAM_SCREEN_W).toFixed(4));
+    if (stageW === 782) assert.equal(expectedScale, 0.9157);
+    if (stageW === 783) assert.equal(expectedScale, 0.9169);
+
     for (const floating of [true, false]) {
       for (const widthPct of [44, 54, 62, 76, 85, 100]) {
         for (const keyHeightPx of [30, 40, 44, 54]) {
@@ -519,15 +536,20 @@ test("Appearance Studio preview stage restores original clamp(252px, ...) height
             totalWithImeBaseH: keysBodyBaseH + 36,
           });
 
+          assert.equal(m.unitScale, expectedScale, "unitScale must permanently equal stageW / STEAM_SCREEN_W");
+          assert.ok(m.effectiveStageH >= Math.max(252, stageH));
           assert.equal(m.simScreenW, stageW, "stage workspace must span 100% of stageW without sidebars");
           assert.equal(m.simScreenLeft, 0, "stage workspace must have zero horizontal letterbox inset");
           assert.equal(m.simScreenTop, SIM_STAGE_TOP_HUD_PX);
-          assert.equal(m.simScreenH, stageH - SIM_STAGE_TOP_HUD_PX);
+          assert.equal(m.simScreenH, m.effectiveStageH - SIM_STAGE_TOP_HUD_PX);
 
           // 1:1 Isotropic keyboard aspect ratio invariant (both effective widthPct & direct widthPct within <= 3% rounding tolerance)
           for (const pct of [effWidthPct, widthPct]) {
             const realW = STEAM_SCREEN_W * (pct / 100);
             const simPanelW = Math.round(STEAM_SCREEN_W * (pct / 100) * m.unitScale);
+            if (pct === 100) {
+              assert.equal(simPanelW, stageW, `widthPct=100% must span exact full stageW (${stageW})`);
+            }
             const realAspect = realW / keysBodyBaseH;
             const simAspect = simPanelW / m.simKeysBodyH;
             const relErr = Math.abs(simAspect - realAspect) / realAspect;
@@ -553,6 +575,10 @@ test("Appearance Studio preview stage restores original clamp(252px, ...) height
   assert.doesNotMatch(layoutCss, /\.kb-sim-screen-aspect-tag/);
 
   assert.match(simPreviewSrc, /useState\(\{\s*w:\s*780,\s*h:\s*252\s*\}\)/);
+  assert.doesNotMatch(simPreviewSrc, /el\.clientHeight/, "ResizeObserver must not feed el.clientHeight back into stageSize.h");
+  assert.match(simPreviewSrc, /Math\.max\(252,\s*Math\.min\(440,\s*vh\s*-\s*282\)\)/);
+  assert.match(simPreviewSrc, /height:\s*`\$\{voiceStudio\s*\?\s*voiceStageHeightPx\s*:\s*appearanceStageHeightPx\}px`/);
+  assert.match(simPreviewSrc, /flexShrink:\s*0/);
   assert.match(simPreviewSrc, /width:\s*`\$\{simPanelW\}px`/);
   assert.match(simPreviewSrc, /STEAM_SCREEN_W\s*\*\s*\(\(effFloating\s*\?\s*effWidthPct\s*:\s*100\)\s*\/\s*100\)\s*\*\s*unitScale/);
   assert.match(simPreviewSrc, /scaleX:\s*Math\.max\(0\.25,\s*unitScale\)/);
