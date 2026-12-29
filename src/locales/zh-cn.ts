@@ -281,6 +281,7 @@ export const zhCn: Record<MessageKey, string> = {
   assetDeleteBtn: "删除",
   repoUpdateShortBtn: "更新",
   repoUpdatingBtn: "更新中…",
+  repoUpdatedShortBtn: "已更新",
   voiceLocalSelfTestRowTitle: "本地五段工作流实测自检",
   voiceLocalSelfTestRowDesc: "逐段演练收音切分至标点恢复，上方五个阶段块依次亮起并展示耗时、CPU / 内存占用与释放状态（上方舞台按住语音键说话实测同理）。",
   voiceLocalStageRunning: "运行中",

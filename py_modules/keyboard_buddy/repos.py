@@ -1230,18 +1230,77 @@ def _compute_repo_dir_sha256(repo_dir: Path) -> str:
     import hashlib
 
     h = hashlib.sha256()
-    if not repo_dir.is_dir():
+    if not repo_dir.is_dir() or repo_dir.is_symlink():
         return ""
+    found_any = False
     for p in sorted(repo_dir.rglob("*")):
         if p.is_symlink() or not p.is_file():
             continue
+        found_any = True
         rel = p.relative_to(repo_dir).as_posix()
         h.update(rel.encode("utf-8") + b"\x00")
         with p.open("rb") as fh:
             while chunk := fh.read(262144):
                 h.update(chunk)
         h.update(b"\x00")
-    return h.hexdigest()
+    return h.hexdigest() if found_any else ""
+
+
+def is_repo_workspace_synced(
+    paths: KBPaths,
+    meta: dict[str, Any],
+    repo_id: str,
+    st_now: dict[str, Any],
+) -> bool:
+    import stat as _stat
+
+    if bool(st_now.get("rimeNeedsRedeploy")):
+        return False
+    if not paths.rime_user_dir.is_dir() or paths.rime_user_dir.is_symlink():
+        return False
+    build_default = paths.rime_user_dir / "build" / "default.yaml"
+    if build_default.is_symlink() or not build_default.is_file():
+        return False
+    repo_dir = paths.repos_dir / repo_id
+    if not repo_dir.is_dir() or repo_dir.is_symlink():
+        return False
+    kind = str(meta.get("kind") or "").strip()
+    if kind == "dict-addon":
+        dict_files = [p for p in sorted(repo_dir.glob("*.dict.yaml")) if p.is_file() and not p.is_symlink()]
+        if not dict_files:
+            return False
+        for p in dict_files:
+            ws_p = paths.rime_user_dir / p.name
+            try:
+                st_src = os.lstat(p)
+                st_ws = os.lstat(ws_p)
+            except OSError:
+                return False
+            if _stat.S_ISLNK(st_ws.st_mode) or not _stat.S_ISREG(st_ws.st_mode):
+                return False
+            if st_src.st_size != st_ws.st_size:
+                return False
+            src_sha = _sha256_regular_file(p)
+            ws_sha = _sha256_regular_file(ws_p)
+            if not src_sha or src_sha != ws_sha:
+                return False
+        return True
+    if kind == "schema-pack":
+        default_schema = str(meta.get("defaultSchema") or "").strip()
+        if not default_schema:
+            return False
+        ws_schema = paths.rime_user_dir / f"{default_schema}.schema.yaml"
+        build_schema = paths.rime_user_dir / "build" / f"{default_schema}.schema.yaml"
+        manifest_fp = paths.rime_user_dir / MANAGED_RIME_MANIFEST_NAME
+        return (
+            not ws_schema.is_symlink()
+            and ws_schema.is_file()
+            and not build_schema.is_symlink()
+            and build_schema.is_file()
+            and not manifest_fp.is_symlink()
+            and manifest_fp.is_file()
+        )
+    return False
 
 
 def download_repo(
@@ -1577,9 +1636,76 @@ def download_repo(
                 shutil.move(str(item), str(stage_dir / item.name))
             shutil.rmtree(extract_root, ignore_errors=True)
 
-        if target_dir.exists():
-            shutil.rmtree(target_dir)
-        stage_dir.rename(target_dir)
+        staged_sha = _compute_repo_dir_sha256(stage_dir)
+        existing_disk_sha = (
+            _compute_repo_dir_sha256(target_dir)
+            if (target_dir.is_dir() and not target_dir.is_symlink())
+            else ""
+        )
+        installed = load_installed_repos(paths)
+        raw_prev = installed.get(repo_id)
+        prev_entry = raw_prev if isinstance(raw_prev, dict) else {}
+        prev_seq = int(prev_entry.get("installSeq") or 0)
+
+        if bool(staged_sha) and existing_disk_sha == staged_sha:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            if (
+                prev_entry.get("contentSha256") == staged_sha
+                and prev_entry.get("versionRef") == version_ref
+                and prev_entry.get("kind") == meta["kind"]
+                and prev_seq > 0
+                and int(prev_entry.get("installedAt") or 0) > 0
+                and int(prev_entry.get("installedAtNs") or 0) > 0
+            ):
+                return {**installed[repo_id], "unchanged": True}
+            now_ns = time.time_ns()
+            prev_at = int(prev_entry.get("installedAt") or 0)
+            prev_at_ns = int(prev_entry.get("installedAtNs") or 0)
+            installed[repo_id] = {
+                **prev_entry,
+                "installedAt": prev_at if prev_at > 0 else int(now_ns // 1_000_000_000),
+                "installedAtNs": (
+                    prev_at_ns
+                    if prev_at_ns > 0
+                    else (prev_at * 1_000_000_000 if prev_at > 0 else now_ns)
+                ),
+                "installSeq": prev_seq if prev_seq > 0 else 1,
+                "contentSha256": staged_sha,
+                "versionRef": version_ref,
+                "kind": meta["kind"],
+            }
+            save_installed_repos(paths, installed)
+            return {**installed[repo_id], "unchanged": True}
+
+        backup_old: Path | None = None
+        if target_dir.exists() or target_dir.is_symlink():
+            backup_old = paths.repos_dir / f".old-{repo_id}-.pid{os.getpid()}.{time.time_ns()}"
+            register_active_stage_path(backup_old)
+            try:
+                target_dir.rename(backup_old)
+            except Exception:
+                unregister_active_stage_path(backup_old)
+                raise
+        try:
+            stage_dir.rename(target_dir)
+        except Exception:
+            if backup_old is not None and (backup_old.exists() or backup_old.is_symlink()):
+                try:
+                    if not target_dir.exists() and not target_dir.is_symlink():
+                        backup_old.rename(target_dir)
+                finally:
+                    unregister_active_stage_path(backup_old)
+            elif backup_old is not None:
+                unregister_active_stage_path(backup_old)
+            raise
+        if backup_old is not None:
+            try:
+                if backup_old.is_symlink() or backup_old.is_file():
+                    backup_old.unlink(missing_ok=True)
+                elif backup_old.exists():
+                    shutil.rmtree(backup_old, ignore_errors=True)
+            finally:
+                unregister_active_stage_path(backup_old)
         invalidate_tree_bytes_cache(paths.repos_dir)
         ensure_owned_by_target_user(paths.repos_dir, paths.user)
     except Exception:
@@ -1589,20 +1715,17 @@ def download_repo(
     finally:
         unregister_active_stage_path(stage_dir)
 
-    installed = load_installed_repos(paths)
-    prev_entry = installed.get(repo_id) if isinstance(installed.get(repo_id), dict) else {}
-    prev_seq = int(prev_entry.get("installSeq") or 0)
     now_ns = time.time_ns()
     installed[repo_id] = {
         "installedAt": int(now_ns // 1_000_000_000),
         "installedAtNs": now_ns,
         "installSeq": prev_seq + 1,
-        "contentSha256": _compute_repo_dir_sha256(target_dir),
+        "contentSha256": staged_sha,
         "versionRef": version_ref,
         "kind": meta["kind"],
     }
     save_installed_repos(paths, installed)
-    return installed[repo_id]
+    return {**installed[repo_id], "unchanged": False}
 
 
 def _parse_dict_yaml_imports(dict_yaml_path: Path) -> list[str]:

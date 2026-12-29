@@ -439,6 +439,7 @@ export const en = {
   assetDeleteBtn: "Delete",
   repoUpdateShortBtn: "Update",
   repoUpdatingBtn: "Updating…",
+  repoUpdatedShortBtn: "Updated",
   voiceLocalSelfTestRowTitle: "Local 5-Stage Workflow Self-Test",
   voiceLocalSelfTestRowDesc: "Run all 5 local stages sequentially—stage borders light up above with live latency, CPU/RAM usage, and release status (live stage dictation works identically).",
   voiceLocalStageRunning: "Running",

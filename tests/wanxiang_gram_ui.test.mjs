@@ -828,6 +828,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
     ],
   };
   let getStorageUsageImpl = async () => storageUsagePayload;
+  let updateRepoImpl = async () => makeBaseState({ task: { status: "idle", phase: "done", message: "", progress: 100 } });
 
   function h(type, props, ...children) {
     const normalizedProps = { ...(props || {}) };
@@ -948,6 +949,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
       rpcCalls.push({ method, args });
       if (method === "get_custom_phrases") return [];
       if (method === "get_storage_usage") return getStorageUsageImpl();
+      if (method === "update_repo") return updateRepoImpl(...args);
       if (method === "get_update_status") {
         return {
           ok: true,
@@ -1149,6 +1151,83 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
     rpcCalls.some((c) => c.method === "remove_bundle" && c.args[0] === "rime-wanxiang-gram"),
     "Confirming RepositoriesPage delete modal must invoke remove_bundle(rime-wanxiang-gram)",
   );
+
+  // RepositoriesPage addon Update button instant feedback: phase="up_to_date" -> "Up to date"/"已是最新" (kb-btn-active), phase="done" -> "Updated"/"已更新" (kb-btn-active)
+  const savedActiveStateForStorage = activeState;
+  activeState = makeBaseState({
+    enabledAddons: ["sogou-popular-current"],
+    repositories: makeBaseState().repositories.map((r) =>
+      r.id === "sogou-popular-current"
+        ? { ...r, installed: true, active: true, diskBytes: 2097152 }
+        : r,
+    ),
+  });
+  currentHooks = [];
+  rpcCalls.length = 0;
+  setLocale("en");
+  rerenderFn();
+
+  const findAddonUpdateBtn = (expectedLabel) =>
+    collectNodes(
+      tree,
+      (n) =>
+        typeof n.props?.onClick === "function" &&
+        typeof n.props?.className === "string" &&
+        n.props.className.includes("kb-btn") &&
+        collectText(n).includes(expectedLabel),
+    );
+
+  // EN: task.phase === "up_to_date" -> Up to date (kb-btn-active)
+  const addonUpdateBtnsInitial = findAddonUpdateBtn(en.repoUpdateShortBtn);
+  assert.equal(
+    addonUpdateBtnsInitial.length,
+    2,
+    "Both primary schema and installed addon must initially render Update ghost buttons",
+  );
+  updateRepoImpl = async () => ({
+    ...activeState,
+    task: { status: "idle", phase: "up_to_date", message: "Up to date", progress: 100 },
+  });
+  addonUpdateBtnsInitial[1].props.onClick();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(
+    rpcCalls.some((c) => c.method === "update_repo" && c.args[0] === "sogou-popular-current"),
+    "Clicking addon Update button must invoke update_repo(sogou-popular-current)",
+  );
+  const upToDateBtnEn = findAddonUpdateBtn(en.updaterUpToDate)[0];
+  assert.ok(upToDateBtnEn, "Addon Update button must immediately render Up to date when task.phase === up_to_date");
+  assert.match(upToDateBtnEn.props.className, /\bkb-btn-active\b/);
+
+  // ZH-CN: verify same feedback state renders "已是最新"
+  setLocale("zh-cn");
+  rerenderFn();
+  const upToDateBtnZh = findAddonUpdateBtn(zhCn.updaterUpToDate)[0];
+  assert.ok(upToDateBtnZh, "Addon Update button must render 已是最新 in zh-cn when task.phase === up_to_date");
+  assert.match(upToDateBtnZh.props.className, /\bkb-btn-active\b/);
+
+  // ZH-CN -> click Update again when task.phase === "done" -> "已更新" & EN "Updated" (kb-btn-active)
+  rpcCalls.length = 0;
+  updateRepoImpl = async () => ({
+    ...activeState,
+    task: { status: "idle", phase: "done", message: "更新完成", progress: 100 },
+  });
+  upToDateBtnZh.props.onClick();
+  await new Promise((r) => setTimeout(r, 15));
+  const updatedBtnZh = findAddonUpdateBtn(zhCn.repoUpdatedShortBtn)[0];
+  assert.ok(updatedBtnZh, "Addon Update button must render 已更新 in zh-cn when task.phase === done");
+  assert.match(updatedBtnZh.props.className, /\bkb-btn-active\b/);
+
+  setLocale("en");
+  rerenderFn();
+  const updatedBtnEn = findAddonUpdateBtn(en.repoUpdatedShortBtn)[0];
+  assert.ok(updatedBtnEn, "Addon Update button must render Updated in en when task.phase === done");
+  assert.match(updatedBtnEn.props.className, /\bkb-btn-active\b/);
+
+  // Trigger unmount cleanup to verify zero dangling feedback timers & restore activeState
+  for (const slot of currentHooks) {
+    if (typeof slot?.cleanup === "function") slot.cleanup();
+  }
+  activeState = savedActiveStateForStorage;
 
   // StorageUsagePanel: renders rimeGrammar category (#f59e0b), orders item right after voice-zh-offline,
   // auto-refreshes when gramBundle changes, and opens IDENTICAL confirmation modal contract!

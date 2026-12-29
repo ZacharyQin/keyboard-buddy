@@ -612,7 +612,13 @@ async def activate_repo(host: HostContext, repo_id: str, enabled: bool = True) -
 
 
 async def update_repo(host: HostContext, repo_id: str) -> None:
-    from .repos import assemble_rime_workspace, download_repo, load_recommended_repos, run_rime_deploy_subprocess
+    from .repos import (
+        assemble_rime_workspace,
+        download_repo,
+        is_repo_workspace_synced,
+        load_recommended_repos,
+        run_rime_deploy_subprocess,
+    )
 
     async with host.lock():
         paths = host.paths()
@@ -624,6 +630,7 @@ async def update_repo(host: HostContext, repo_id: str) -> None:
         if not is_core_assets_configurable(paths, cur_st):
             raise ValueError("请先初始化核心词库引擎")
 
+        pause_attempted = False
         try:
             host.set_task("running", "downloading", f"正在拉取 {meta['name']} 最新更新...", 16)
 
@@ -635,11 +642,12 @@ async def update_repo(host: HostContext, repo_id: str) -> None:
                 else:
                     host.set_task("running", "downloading", f"正在更新 {meta['name']} ({done // 1024} KiB)...", pct)
 
-            await run_ephemeral_worker(download_repo, host.plugin_dir, paths, repo_id, None, _progress, True)
+            dl_info = await run_ephemeral_worker(download_repo, host.plugin_dir, paths, repo_id, None, _progress, True)
+            is_unchanged = isinstance(dl_info, dict) and bool(dl_info.get("unchanged"))
             st_now = load_state(paths)
             active_id = st_now.get("activeRepoId")
             enabled_addons = set(st_now.get("enabledAddons") or [])
-            needs_redeploy = (
+            is_active_target = (
                 bool(active_id)
                 and paths.librime_so.is_file()
                 and (
@@ -647,15 +655,28 @@ async def update_repo(host: HostContext, repo_id: str) -> None:
                     or (meta["kind"] == "dict-addon" and repo_id in enabled_addons)
                 )
             )
-            if needs_redeploy:
+            if is_unchanged and (not is_active_target or is_repo_workspace_synced(paths, meta, repo_id, st_now)):
+                host.set_task("idle", "up_to_date", f"{meta['name']} 已是最新", 100)
+                return
+
+            if is_active_target:
                 host.set_task("running", "deploying", f"正在重新编译部署 Rime 词库（{meta['name']}）...", 76)
+                pause_attempted = True
                 await host.pause_core_before_rime_deploy(paths)
                 await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
                 await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
+                if bool(st_now.get("rimeNeedsRedeploy")):
+                    save_state(paths, {"rimeNeedsRedeploy": False})
                 await check_reconcile_ibus(host, paths, force_restart=True)
             host.set_task("idle", "done", f"{meta['name']} 更新完成", 100)
-        except Exception as e:
-            host.set_task("error", "error", str(e), 0)
+        except BaseException as e:
+            rec_err = await _recover_ibus_safely(host, paths, force_restart=True) if pause_attempted else ""
+            msg = str(e) or e.__class__.__name__
+            if rec_err:
+                msg = f"{msg} (服务恢复异常: {rec_err})"
+            host.set_task("error", "error", msg, 0)
+            if rec_err:
+                raise RuntimeError(msg) from e
             raise
 
 

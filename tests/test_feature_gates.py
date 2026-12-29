@@ -328,5 +328,199 @@ class FeatureGateStateMachineTests(unittest.TestCase):
                 self.assertFalse(load_state(paths)["shuangpin"]["keycapHints"])
 
 
+    def test_download_repo_sha256_shortcircuit_and_atomic_update(self) -> None:
+        import os
+        from keyboard_buddy import repos
+        from keyboard_buddy.paths import KBPaths
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = KBPaths.resolve(Path(td) / "data")
+
+            # 1. Built-in addon (`deck-tech-gaming`): initial install -> unchanged=False, installSeq=1
+            r_builtin_1 = repos.download_repo(REPO_ROOT, paths, "deck-tech-gaming")
+            self.assertFalse(r_builtin_1["unchanged"])
+            self.assertEqual(r_builtin_1["installSeq"], 1)
+            self.assertTrue(bool(r_builtin_1["contentSha256"]))
+            builtin_yaml = paths.repos_dir / "deck-tech-gaming" / "deck_tech_gaming.dict.yaml"
+            ino_before = os.lstat(builtin_yaml).st_ino
+            state_mtime_before = os.lstat(paths.repos_state_file).st_mtime_ns
+
+            # Re-downloading identical built-in addon -> unchanged=True, installSeq unchanged, target_dir untouched
+            r_builtin_2 = repos.download_repo(REPO_ROOT, paths, "deck-tech-gaming")
+            self.assertTrue(r_builtin_2["unchanged"])
+            self.assertEqual(r_builtin_2["installSeq"], 1)
+            self.assertEqual(r_builtin_2["installedAtNs"], r_builtin_1["installedAtNs"])
+            self.assertEqual(r_builtin_2["contentSha256"], r_builtin_1["contentSha256"])
+            self.assertEqual(os.lstat(builtin_yaml).st_ino, ino_before, "target_dir must not be rewritten when unchanged")
+            self.assertEqual(os.lstat(paths.repos_state_file).st_mtime_ns, state_mtime_before)
+
+            # 2. Local archive addon (`zhwiki-web-slang`): same content vs legacy backfill vs updated content
+            src_v1 = Path(td) / "slang_v1.dict.yaml"
+            src_v1.write_text(
+                "---\nname: slang\nversion: 1.0\n...\n掌机玩家\tzhang ji wan jia\t180\n",
+                encoding="utf-8",
+            )
+            r_v1 = repos.download_repo(REPO_ROOT, paths, "zhwiki-web-slang", local_archive=src_v1)
+            self.assertFalse(r_v1["unchanged"])
+            self.assertEqual(r_v1["installSeq"], 1)
+
+            r_v1_repeat = repos.download_repo(REPO_ROOT, paths, "zhwiki-web-slang", local_archive=src_v1)
+            self.assertTrue(r_v1_repeat["unchanged"])
+            self.assertEqual(r_v1_repeat["installSeq"], 1)
+
+            # Legacy record missing contentSha256 -> backfills contentSha256 without bumping installSeq
+            inst_map = repos.load_installed_repos(paths)
+            inst_map["zhwiki-web-slang"] = {
+                "installedAt": 1700000123,
+                "installedAtNs": 1700000123000000000,
+                "installSeq": 5,
+                "versionRef": "local",
+                "kind": "dict-addon",
+            }
+            repos.save_installed_repos(paths, inst_map)
+            r_backfill = repos.download_repo(REPO_ROOT, paths, "zhwiki-web-slang", local_archive=src_v1)
+            self.assertTrue(r_backfill["unchanged"])
+            self.assertEqual(r_backfill["installSeq"], 5)
+            self.assertEqual(r_backfill["installedAt"], 1700000123)
+            self.assertEqual(r_backfill["contentSha256"], r_v1["contentSha256"])
+
+            # Content changed -> atomic swap via .old-* backup, unchanged=False, installSeq + 1
+            src_v2 = Path(td) / "slang_v2.dict.yaml"
+            src_v2.write_text(
+                "---\nname: slang\nversion: 1.1\n...\n掌机玩家\tzhang ji wan jia\t180\n帧率拉满\tzhen lv la man\t220\n",
+                encoding="utf-8",
+            )
+            r_v2 = repos.download_repo(REPO_ROOT, paths, "zhwiki-web-slang", local_archive=src_v2)
+            self.assertFalse(r_v2["unchanged"])
+            self.assertEqual(r_v2["installSeq"], 6)
+            self.assertNotEqual(r_v2["contentSha256"], r_v1["contentSha256"])
+            leftover = [p.name for p in paths.repos_dir.iterdir() if p.name.startswith(".")]
+            self.assertEqual(leftover, [], "No .repo-* or .old-* temporary directories may remain")
+
+    def test_update_repo_sha256_shortcircuit_and_workspace_repair(self) -> None:
+        import shutil
+        from unittest.mock import patch
+        from keyboard_buddy import repos, rpc_lexicon
+        from keyboard_buddy.paths import KBPaths, load_state, save_state
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = KBPaths.resolve(Path(td) / "data")
+            paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+            paths.librime_so.write_bytes(b"ELF")
+            (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
+            (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list: []\n", encoding="utf-8")
+            (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
+
+            # Stage real deck-tech-gaming addon in repos/deck-tech-gaming
+            dl_initial = repos.download_repo(REPO_ROOT, paths, "deck-tech-gaming")
+            self.assertFalse(dl_initial["unchanged"])
+            addon_src_yaml = paths.repos_dir / "deck-tech-gaming" / "deck_tech_gaming.dict.yaml"
+            addon_ws_yaml = paths.rime_user_dir / "deck_tech_gaming.dict.yaml"
+            shutil.copy2(addon_src_yaml, addon_ws_yaml)
+
+            save_state(
+                paths,
+                {
+                    "enabled": True,
+                    "activeRepoId": "rime-ice",
+                    "activeSchema": "rime_ice",
+                    "enabledAddons": ["deck-tech-gaming"],
+                    "rimeNeedsRedeploy": False,
+                },
+            )
+
+            calls: list[str] = []
+
+            class DummyLock:
+                async def __aenter__(self):
+                    return None
+
+                async def __aexit__(self, *a):
+                    return False
+
+            class DummyHost:
+                plugin_dir = REPO_ROOT
+
+                def __init__(self) -> None:
+                    self.task: dict[str, object] = {}
+
+                def lock(self):
+                    return DummyLock()
+
+                def paths(self):
+                    return paths
+
+                def set_task(self, status: str, phase: str, message: str, progress: int) -> None:
+                    self.task = {"status": status, "phase": phase, "message": message, "progress": progress}
+
+                async def pause_core_before_rime_deploy(self, p):
+                    calls.append("pause")
+
+                async def reconcile_ibus(self, p, force_restart=False):
+                    calls.append("reconcile")
+
+            next_dl_result: dict[str, object] = {"unchanged": True, "contentSha256": dl_initial["contentSha256"]}
+            fail_deploy = False
+
+            async def fake_worker(fn, *args):
+                calls.append(fn.__name__)
+                if fn.__name__ == "download_repo":
+                    return dict(next_dl_result)
+                if fn.__name__ == "run_rime_deploy_subprocess" and fail_deploy:
+                    raise RuntimeError("mock deploy failure")
+                return {}
+
+            host = DummyHost()
+            with patch.object(rpc_lexicon, "run_ephemeral_worker", side_effect=fake_worker):
+                # 1. Enabled addon synced in rime-user + build/default.yaml + unchanged=True -> 0 deploy/reconcile calls & phase="up_to_date"
+                asyncio.run(rpc_lexicon.update_repo(host, "deck-tech-gaming"))
+                self.assertEqual(calls, ["download_repo"])
+                self.assertEqual(host.task.get("phase"), "up_to_date")
+                self.assertEqual(host.task.get("status"), "idle")
+
+                # 2. Missing .dict.yaml in rime-user -> repairs workspace via full redeploy even when unchanged=True
+                calls.clear()
+                addon_ws_yaml.unlink()
+                asyncio.run(rpc_lexicon.update_repo(host, "deck-tech-gaming"))
+                self.assertEqual(
+                    calls,
+                    ["download_repo", "pause", "assemble_rime_workspace", "run_rime_deploy_subprocess", "reconcile"],
+                )
+                self.assertEqual(host.task.get("phase"), "done")
+
+                # 3. rimeNeedsRedeploy == True -> triggers full redeploy and clears rimeNeedsRedeploy even when unchanged=True
+                shutil.copy2(addon_src_yaml, addon_ws_yaml)
+                save_state(paths, {"rimeNeedsRedeploy": True})
+                calls.clear()
+                asyncio.run(rpc_lexicon.update_repo(host, "deck-tech-gaming"))
+                self.assertEqual(
+                    calls,
+                    ["download_repo", "pause", "assemble_rime_workspace", "run_rime_deploy_subprocess", "reconcile"],
+                )
+                self.assertFalse(bool(load_state(paths).get("rimeNeedsRedeploy")))
+                self.assertEqual(host.task.get("phase"), "done")
+
+                # 4. Content updated (unchanged=False) -> full redeploy & phase="done"
+                next_dl_result = {"unchanged": False, "contentSha256": "f" * 64}
+                calls.clear()
+                asyncio.run(rpc_lexicon.update_repo(host, "deck-tech-gaming"))
+                self.assertEqual(
+                    calls,
+                    ["download_repo", "pause", "assemble_rime_workspace", "run_rime_deploy_subprocess", "reconcile"],
+                )
+                self.assertEqual(host.task.get("phase"), "done")
+
+                # 5. Deploy failure after pause -> safely recovers IBus/daemon so service does not stay paused
+                fail_deploy = True
+                calls.clear()
+                with self.assertRaisesRegex(RuntimeError, "mock deploy failure"):
+                    asyncio.run(rpc_lexicon.update_repo(host, "deck-tech-gaming"))
+                self.assertEqual(
+                    calls,
+                    ["download_repo", "pause", "assemble_rime_workspace", "run_rime_deploy_subprocess", "reconcile"],
+                )
+                self.assertEqual(host.task.get("status"), "error")
+
+
 if __name__ == "__main__":
     unittest.main()

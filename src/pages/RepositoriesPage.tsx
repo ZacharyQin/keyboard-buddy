@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { FaDownload, FaSyncAlt, FaTools, FaTrashAlt } from "react-icons/fa";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { FaCheck, FaDownload, FaSyncAlt, FaTools, FaTrashAlt } from "react-icons/fa";
 import {
   activateRepo,
   bootstrapCoreEngine,
@@ -63,13 +63,24 @@ export function RepositoriesPage({
 }) {
   const [showMaint, setShowMaint] = useState(false);
   const [pendingTarget, setPendingTarget] = useState<string>("");
+  const [updateFeedback, setUpdateFeedback] = useState<Record<string, "up-to-date" | "updated">>({});
+  const feedbackTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const mountedRef = useRef(true);
   const [phrases, setPhrases] = useState<PhraseItem[]>([]);
   const [word, setWord] = useState("");
   const [code, setCode] = useState("");
   const [weight, setWeight] = useState("100000");
 
   useEffect(() => {
+    mountedRef.current = true;
     void getCustomPhrases().then(setPhrases).catch(() => undefined);
+    return () => {
+      mountedRef.current = false;
+      for (const timer of Object.values(feedbackTimersRef.current)) {
+        clearTimeout(timer);
+      }
+      feedbackTimersRef.current = {};
+    };
   }, []);
 
   const schemaPacks = useMemo(() => (state?.repositories || []).filter((repo) => repo.kind === "schema-pack"), [state]);
@@ -86,6 +97,62 @@ export function RepositoriesPage({
   const runTracked = (targetId: string, fn: () => Promise<unknown>) => {
     setPendingTarget(targetId);
     void runAction(fn).finally(() => setPendingTarget(""));
+  };
+
+  const triggerRepoUpdate = (repoId: string, runUpdate: () => Promise<PluginState> = () => updateRepo(repoId)) => {
+    const existingTimer = feedbackTimersRef.current[repoId];
+    if (existingTimer !== undefined) {
+      clearTimeout(existingTimer);
+      delete feedbackTimersRef.current[repoId];
+    }
+    setUpdateFeedback((prev) => {
+      if (!(repoId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[repoId];
+      return copy;
+    });
+    runTracked(repoId, async () => {
+      const next = await runUpdate();
+      const phase = next?.task?.phase;
+      if (mountedRef.current && (phase === "up_to_date" || phase === "done")) {
+        setUpdateFeedback((prev) => ({
+          ...prev,
+          [repoId]: phase === "up_to_date" ? "up-to-date" : "updated",
+        }));
+        feedbackTimersRef.current[repoId] = setTimeout(() => {
+          delete feedbackTimersRef.current[repoId];
+          setUpdateFeedback((prev) => {
+            if (!(repoId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[repoId];
+            return copy;
+          });
+        }, 4000);
+      }
+      return next;
+    });
+  };
+
+  const renderRepoUpdateBtn = (repo: RepoItem, isThisBusy: boolean) => {
+    const fb = !isThisBusy ? updateFeedback[repo.id] : undefined;
+    return (
+      <ActionButton
+        variant={fb ? "active" : "ghost"}
+        disabled={taskRunning}
+        onClick={() => triggerRepoUpdate(repo.id, () => updateRepo(repo.id))}
+      >
+        {fb ? (
+          <>
+            <FaCheck aria-hidden="true" />{" "}
+            {fb === "up-to-date" ? t("updaterUpToDate") : t("repoUpdatedShortBtn")}
+          </>
+        ) : (
+          <>
+            <FaSyncAlt aria-hidden="true" /> {isThisBusy ? t("repoUpdatingBtn") : t("repoUpdateShortBtn")}
+          </>
+        )}
+      </ActionButton>
+    );
   };
 
   const canSavePhrase = Boolean(word.trim() && code.trim());
@@ -355,13 +422,7 @@ export function RepositoriesPage({
             />
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-            <ActionButton
-              variant="ghost"
-              disabled={taskRunning}
-              onClick={() => runTracked(repo.id, () => updateRepo(repo.id))}
-            >
-              <FaSyncAlt aria-hidden="true" /> {isThisBusy ? t("repoUpdatingBtn") : t("repoUpdateShortBtn")}
-            </ActionButton>
+            {renderRepoUpdateBtn(repo, isThisBusy)}
             <ActionButton variant="danger" disabled={taskRunning} onClick={confirmRemove} ariaLabel={t("assetDeleteBtn")}>
               <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
             </ActionButton>
@@ -426,13 +487,7 @@ export function RepositoriesPage({
                 <StatusPill ok={Boolean(state.enabled)}>
                   {state.enabled ? t("repoActive") : t("commonDisabled")}
                 </StatusPill>
-                <ActionButton
-                  variant="ghost"
-                  disabled={taskRunning}
-                  onClick={() => runTracked(repo.id, () => updateRepo(repo.id))}
-                >
-                  <FaSyncAlt aria-hidden="true" /> {isThisBusy ? t("repoUpdatingBtn") : t("repoUpdateShortBtn")}
-                </ActionButton>
+                {renderRepoUpdateBtn(repo, isThisBusy)}
                 <ActionButton variant="danger" disabled={taskRunning} onClick={confirmRemove} ariaLabel={t("assetDeleteBtn")}>
                   <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
                 </ActionButton>
@@ -446,13 +501,7 @@ export function RepositoriesPage({
                 >
                   {t("assetSwitchBtn")}
                 </ActionButton>
-                <ActionButton
-                  variant="ghost"
-                  disabled={taskRunning}
-                  onClick={() => runTracked(repo.id, () => updateRepo(repo.id))}
-                >
-                  <FaSyncAlt aria-hidden="true" /> {isThisBusy ? t("repoUpdatingBtn") : t("repoUpdateShortBtn")}
-                </ActionButton>
+                {renderRepoUpdateBtn(repo, isThisBusy)}
                 <ActionButton variant="danger" disabled={taskRunning} onClick={confirmRemove} ariaLabel={t("assetDeleteBtn")}>
                   <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
                 </ActionButton>
