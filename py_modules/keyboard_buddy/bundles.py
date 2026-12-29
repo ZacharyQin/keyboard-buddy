@@ -1685,7 +1685,7 @@ def remove_bundle(paths: KBPaths, bundle_id: str) -> None:
 
 
 def stage_bundle_for_removal(paths: KBPaths, bundle_id: str, tx_token: str) -> Path | None:
-    """Phase 1 of two-phase bundle removal: acquire publish lock + exclusive .lease and atomically rename bundle to `.removing-<id>-<tx>`."""
+    """Phase 1 of two-phase bundle removal: acquire publish lock + exclusive .lease and atomically rename bundle to `.{id}.old-removing-<tx>`."""
     safe_id = _validate_bundle_id(bundle_id)
     if paths.bundles_dir.is_symlink():
         raise ValueError("Unsafe bundles root: symbolic links are not allowed")
@@ -1701,7 +1701,7 @@ def stage_bundle_for_removal(paths: KBPaths, bundle_id: str, tx_token: str) -> P
                 return None
             if _stat.S_ISDIR(st_target.st_mode) and not _stat.S_ISLNK(st_target.st_mode):
                 _ensure_tree_removable_no_follow(target, paths.bundles_dir, safe_id)
-            retiring = paths.bundles_dir / f".removing-{safe_id}-{tx_token}"
+            retiring = paths.bundles_dir / f".{safe_id}.old-removing-{tx_token}"
             register_active_stage_path(retiring)
             try:
                 target.rename(retiring)
@@ -1713,27 +1713,28 @@ def stage_bundle_for_removal(paths: KBPaths, bundle_id: str, tx_token: str) -> P
 
 
 def restore_staged_bundle_removal(paths: KBPaths, bundle_id: str, staged_path: Path | None) -> bool:
-    """Rollback Phase 1 staged bundle removal by renaming `.removing-<id>-<tx>` back to `bundles/<id>`."""
+    """Rollback Phase 1 staged bundle removal by renaming `.{id}.old-removing-<tx>` back to `bundles/<id>`."""
     safe_id = _validate_bundle_id(bundle_id)
     if staged_path is None:
         return True
     if paths.bundles_dir.is_symlink():
         raise ValueError("Unsafe bundles root: symbolic links are not allowed")
-    with _acquire_bundle_publish_lock(paths, safe_id):
-        target = _bundle_path(paths, safe_id)
-        if (staged_path.exists() or staged_path.is_symlink()) and not (target.exists() or target.is_symlink()):
-            staged_path.rename(target)
-            unregister_active_stage_path(staged_path)
-            invalidate_tree_bytes_cache(paths.bundles_dir)
+    try:
+        with _acquire_bundle_publish_lock(paths, safe_id):
+            target = _bundle_path(paths, safe_id)
+            if (staged_path.exists() or staged_path.is_symlink()) and not (target.exists() or target.is_symlink()):
+                staged_path.rename(target)
+                invalidate_tree_bytes_cache(paths.bundles_dir)
+                return True
+        if not (staged_path.exists() or staged_path.is_symlink()):
             return True
-    if not (staged_path.exists() or staged_path.is_symlink()):
+        return False
+    finally:
         unregister_active_stage_path(staged_path)
-        return True
-    return False
 
 
 def commit_staged_bundle_removal(paths: KBPaths, bundle_id: str, staged_path: Path | None) -> None:
-    """Phase 2 commit of two-phase bundle removal: permanently purge `.removing-<id>-<tx>` and orphan residues."""
+    """Phase 2 commit of two-phase bundle removal: permanently purge `.{id}.old-removing-<tx>` and orphan residues."""
     safe_id = _validate_bundle_id(bundle_id)
     if paths.bundles_dir.is_symlink():
         raise ValueError("Unsafe bundles root: symbolic links are not allowed")

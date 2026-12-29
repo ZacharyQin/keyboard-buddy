@@ -312,6 +312,18 @@ async def set_bundle_enabled(host: HostContext, bundle_id: str, enabled: bool = 
     await check_reconcile_ibus(host, paths, force_restart=False)
 
 
+def _probe_bundle_dir_inode(bundle_dir: Path) -> tuple[int, int] | None:
+    import stat as _stat
+
+    try:
+        st = os.lstat(bundle_dir)
+    except OSError:
+        return None
+    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISDIR(st.st_mode):
+        return None
+    return (int(st.st_dev), int(st.st_ino))
+
+
 async def _run_gram_install_transaction(
     host: HostContext,
     paths: KBPaths,
@@ -335,10 +347,12 @@ async def _run_gram_install_transaction(
     snap_present, snap_absent = _capture_gram_state_snapshot(st_before)
     tx_token = f"{os.getpid()}-{time.time_ns()}"
     target_bundle_dir = paths.bundles_dir / bundle_id
-    had_prior_bundle = target_bundle_dir.is_dir() and not target_bundle_dir.is_symlink()
-    backup_prev_bundle = paths.bundles_dir / f".backup-{bundle_id}-{tx_token}"
+    orig_bundle_inode = _probe_bundle_dir_inode(target_bundle_dir)
+    had_prior_bundle = orig_bundle_inode is not None
+    backup_prev_bundle = paths.bundles_dir / f".{bundle_id}.stage-backup-{tx_token}"
     backup_rime_user = paths.data_dir / f".rime-user-tx-{tx_token}"
 
+    backup_stage_registered = False
     prev_bundle_snapshotted = False
     bundle_installed_this_tx = False
     pause_attempted = False
@@ -349,6 +363,7 @@ async def _run_gram_install_transaction(
     try:
         if had_prior_bundle:
             register_active_stage_path(backup_prev_bundle)
+            backup_stage_registered = True
             await run_ephemeral_worker(snapshot_rime_user_tree, target_bundle_dir, backup_prev_bundle)
             prev_bundle_snapshotted = True
 
@@ -391,22 +406,45 @@ async def _run_gram_install_transaction(
             except BaseException as stop_e:
                 rb_errors.append(f"re-pause daemon: {stop_e}")
 
-        if bundle_installed_this_tx:
+        cur_target_exists = os.path.lexists(target_bundle_dir)
+        cur_bundle_inode = _probe_bundle_dir_inode(target_bundle_dir)
+        new_bundle_on_disk = cur_target_exists and (
+            not had_prior_bundle
+            or cur_bundle_inode != orig_bundle_inode
+            or bundle_installed_this_tx
+        )
+        prev_bundle_restored = not prev_bundle_snapshotted
+
+        if new_bundle_on_disk:
             try:
                 await run_ephemeral_worker(_remove_bundle_on_disk, paths, bundle_id)
-                if prev_bundle_snapshotted and backup_prev_bundle.is_dir():
+                if prev_bundle_snapshotted and backup_prev_bundle.is_dir() and not backup_prev_bundle.is_symlink():
                     backup_prev_bundle.rename(target_bundle_dir)
                     invalidate_tree_bytes_cache(paths.bundles_dir)
+                    prev_bundle_restored = True
             except BaseException as rb_e:
                 rb_errors.append(f"rollback bundle {bundle_id}: {rb_e}")
+        elif prev_bundle_snapshotted:
+            if cur_bundle_inode is not None and cur_bundle_inode == orig_bundle_inode:
+                prev_bundle_restored = True
+            elif not cur_target_exists and backup_prev_bundle.is_dir() and not backup_prev_bundle.is_symlink():
+                try:
+                    backup_prev_bundle.rename(target_bundle_dir)
+                    invalidate_tree_bytes_cache(paths.bundles_dir)
+                    prev_bundle_restored = True
+                except BaseException as rb_e:
+                    rb_errors.append(f"restore previous bundle {bundle_id}: {rb_e}")
 
-        if prev_bundle_snapshotted:
+        if backup_stage_registered:
             unregister_active_stage_path(backup_prev_bundle)
+        if prev_bundle_restored:
             if backup_prev_bundle.exists() or backup_prev_bundle.is_symlink():
                 try:
                     await run_ephemeral_worker(purge_entry_no_follow, backup_prev_bundle, paths.bundles_dir)
                 except BaseException:
                     pass
+        elif backup_prev_bundle.exists() or backup_prev_bundle.is_symlink():
+            rb_errors.append(f"preserved backup {backup_prev_bundle.name}")
 
         ws_restored = not (rime_user_touched and snapshot_created)
         if rime_user_touched and snapshot_created and backup_rime_user.is_dir():
@@ -444,19 +482,21 @@ async def _run_gram_install_transaction(
             raise RuntimeError(msg) from exc
         raise
 
-    if prev_bundle_snapshotted:
+    cleanup_warns: list[str] = []
+    if backup_stage_registered:
         unregister_active_stage_path(backup_prev_bundle)
-        if backup_prev_bundle.exists() or backup_prev_bundle.is_symlink():
-            try:
-                await run_ephemeral_worker(purge_entry_no_follow, backup_prev_bundle, paths.bundles_dir)
-            except BaseException:
-                pass
+    if prev_bundle_snapshotted and (backup_prev_bundle.exists() or backup_prev_bundle.is_symlink()):
+        try:
+            await run_ephemeral_worker(purge_entry_no_follow, backup_prev_bundle, paths.bundles_dir)
+        except BaseException as cl_exc:
+            cleanup_warns.append(f"bundle backup: {cl_exc}")
     if snapshot_created and (backup_rime_user.exists() or backup_rime_user.is_symlink()):
         try:
             await run_ephemeral_worker(purge_entry_no_follow, backup_rime_user)
-        except BaseException:
-            pass
-    host.set_task("idle", "done", done_message, 100)
+        except BaseException as cl_exc:
+            cleanup_warns.append(f"rime-user snapshot: {cl_exc}")
+    warn_suffix = f"（清理警告：{'; '.join(cleanup_warns)}）" if cleanup_warns else ""
+    host.set_task("idle", "done", f"{done_message}{warn_suffix}", 100)
 
 
 async def install_bundle(host: HostContext, bundle_id: str, custom_url: str = "", custom_sha256: str = "") -> None:
@@ -617,6 +657,7 @@ async def remove_bundle(host: HostContext, bundle_id: str) -> None:
     from .feature_gates import is_core_lexicon_active
     from .repos import (
         assemble_rime_workspace,
+        clean_managed_rime_user_entries,
         ensure_managed_manifest_migrated,
         is_active_primary_repo_installed,
         purge_rime_build_dir_safely,
@@ -651,7 +692,7 @@ async def remove_bundle(host: HostContext, bundle_id: str) -> None:
                     await run_ephemeral_worker(snapshot_rime_user_tree, paths.rime_user_dir, backup_rime_user)
                     snapshot_created = True
 
-                # Step 2: Acquire publish lock + exclusive .lease and rename bundle to `.removing-rime-wanxiang-gram-<tx>`
+                # Step 2: Acquire publish lock + exclusive .lease and rename bundle to `.rime-wanxiang-gram.old-removing-<tx>`
                 staged_bundle = await run_ephemeral_worker(stage_bundle_for_removal, paths, bundle_id, tx_token)
 
                 # Step 3: Atomically clean enabledBundles (and flag rimeNeedsRedeploy when librime.so is offline)
@@ -673,7 +714,7 @@ async def remove_bundle(host: HostContext, bundle_id: str) -> None:
                 state_attempted = True
                 update_state_atomic(paths, _strip_gram_state)
 
-                # Step 4: Re-assemble & recompile Rime workspace (unlinks managed .gram hardlink & restores .custom.yaml)
+                # Step 4: Re-assemble & recompile Rime workspace (or clean all managed rime-user entries including .gram hardlink when no primary repo is active)
                 rime_user_touched = True
                 if primary_installed:
                     await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
@@ -682,7 +723,7 @@ async def remove_bundle(host: HostContext, bundle_id: str) -> None:
                     else:
                         await run_ephemeral_worker(purge_rime_build_dir_safely, paths)
                 else:
-                    await run_ephemeral_worker(purge_rime_build_dir_safely, paths)
+                    await run_ephemeral_worker(clean_managed_rime_user_entries, paths, True)
 
                 # Step 5: Reconcile & bring up new core daemon BEFORE permanently purging staged bundle!
                 await check_reconcile_ibus(host, paths, force_restart=True)
@@ -743,14 +784,18 @@ async def remove_bundle(host: HostContext, bundle_id: str) -> None:
                     raise RuntimeError(msg) from exc
                 raise
 
-            # Commit phase: permanently purge staged bundle & rime-user snapshot
-            cleanup_warn = ""
+            # Commit phase: permanently purge staged bundle & rime-user snapshot in independent try/except blocks
+            cleanup_warns: list[str] = []
             try:
                 await run_ephemeral_worker(commit_staged_bundle_removal, paths, bundle_id, staged_bundle)
-                if snapshot_created and (backup_rime_user.exists() or backup_rime_user.is_symlink()):
-                    await run_ephemeral_worker(purge_entry_no_follow, backup_rime_user)
             except BaseException as cl_exc:
-                cleanup_warn = f"（清理警告：{cl_exc}）"
+                cleanup_warns.append(f"staged bundle: {cl_exc}")
+            if snapshot_created and (backup_rime_user.exists() or backup_rime_user.is_symlink()):
+                try:
+                    await run_ephemeral_worker(purge_entry_no_follow, backup_rime_user)
+                except BaseException as cl_exc:
+                    cleanup_warns.append(f"rime-user snapshot: {cl_exc}")
+            cleanup_warn = f"（清理警告：{'; '.join(cleanup_warns)}）" if cleanup_warns else ""
             host.set_task("idle", "done", f"万象 LTS 中文语法模型已卸载并同步更新方案{cleanup_warn}", 100)
             return
 

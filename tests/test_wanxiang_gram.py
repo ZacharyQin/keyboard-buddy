@@ -942,8 +942,11 @@ class TestWanxiangGramBackend(unittest.TestCase):
                     self.assertIn(WANXIANG_GRAM_BUNDLE_ID, load_state(paths)["enabledBundles"])
                     self.assertEqual(paths.custom_phrase_file.read_text("utf-8"), user_phrase_text)
                     self.assertFalse(
-                        any(p.name.startswith(".removing-") for p in paths.bundles_dir.iterdir()),
-                        "Zero .removing-* directories may remain after rollback",
+                        any(
+                            p.name.startswith((".removing-", f".{WANXIANG_GRAM_BUNDLE_ID}.old-", f".{WANXIANG_GRAM_BUNDLE_ID}.stage-"))
+                            for p in paths.bundles_dir.iterdir()
+                        ),
+                        "Zero staged removal/backup directories may remain after rollback",
                     )
                     self.assertFalse(
                         any(p.name.startswith(".rime-user-tx-") for p in paths.data_dir.iterdir()),
@@ -1085,6 +1088,495 @@ class TestWanxiangGramBackend(unittest.TestCase):
                     repos.download_repo(REPO_ROOT, KBPaths.resolve(troot / "dl-enospc"), "rime-ice")
             self.assertEqual(repo_enospc.exception.errno, errno.ENOSPC)
             self.assertEqual(len(enospc_calls), 1, "ENOSPC must immediately re-raise without retrying other mirrors")
+
+
+
+    def test_r2_01_remove_bundle_without_active_primary_repo_cleans_managed_gram_preserves_unmanaged(self) -> None:
+        """P1-R2-03: remove_bundle('rime-wanxiang-gram') when activeRepoId is None must purge managed .gram hardlink while keeping unmanaged user .gram."""
+        async def _scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                troot = Path(tmp)
+                plugin, paths, raw_gram_fp, _gram_bytes, _gram_sha = self._setup_synthetic_plugin_env(troot)
+                mounted_gram = paths.rime_user_dir / WANXIANG_GRAM_FILENAME
+                bundle_dir = paths.bundles_dir / WANXIANG_GRAM_BUNDLE_ID
+                bundle_gram = bundle_dir / WANXIANG_GRAM_FILENAME
+
+                try:
+                    with (
+                        mock.patch("keyboard_buddy.repos.run_rime_deploy_subprocess", side_effect=self._fake_rime_deploy),
+                        mock.patch.object(plugin._host, "pause_core_before_rime_deploy", new=mock.AsyncMock()),
+                        mock.patch.object(plugin._host, "reconcile_ibus", new=mock.AsyncMock(return_value=True)),
+                    ):
+                        # (A) Managed .gram hardlink + manifest present, but primary repo no longer active (activeRepoId=None)
+                        await plugin.import_local_bundle(WANXIANG_GRAM_BUNDLE_ID, str(raw_gram_fp))
+                        self.assertTrue(mounted_gram.is_file())
+                        self.assertEqual(os.lstat(mounted_gram).st_ino, os.lstat(bundle_gram).st_ino)
+                        user_phrases = "# user custom phrases\n掌机玩家\tzj wj\t999\n"
+                        paths.custom_phrase_file.write_text(user_phrases, encoding="utf-8")
+
+                        save_state(paths, {"activeRepoId": None, "enabled": False})
+                        await plugin.remove_bundle(WANXIANG_GRAM_BUNDLE_ID)
+
+                        self.assertFalse(bundle_dir.exists())
+                        self.assertFalse(mounted_gram.exists(), "Managed .gram hardlink must be removed even when activeRepoId is None")
+                        self.assertFalse((paths.rime_user_dir / "build").exists())
+                        self.assertFalse((paths.rime_user_dir / repos.MANAGED_RIME_MANIFEST_NAME).exists())
+                        self.assertEqual(paths.custom_phrase_file.read_text("utf-8"), user_phrases)
+
+                        # (B) Managed .gram hardlink left WITHOUT .kb-managed-files.json (inode-only ownership) and activeRepoId=None
+                        bundles.import_local_bundle(plugin._host.plugin_dir, paths, WANXIANG_GRAM_BUNDLE_ID, raw_gram_fp)
+                        os.link(bundle_gram, mounted_gram)
+                        (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
+                        (paths.rime_user_dir / "build" / "default.yaml").write_text("test\n", encoding="utf-8")
+                        self.assertFalse((paths.rime_user_dir / repos.MANAGED_RIME_MANIFEST_NAME).exists())
+
+                        await plugin.remove_bundle(WANXIANG_GRAM_BUNDLE_ID)
+                        self.assertFalse(bundle_dir.exists())
+                        self.assertFalse(
+                            mounted_gram.exists(),
+                            "Inode-matched .gram hardlink must be cleaned BEFORE staged bundle is purged when activeRepoId is None",
+                        )
+                        self.assertFalse((paths.rime_user_dir / "build").exists())
+                        self.assertEqual(paths.custom_phrase_file.read_text("utf-8"), user_phrases)
+
+                        # (C) Independent unmanaged user .gram (distinct inode, absent from manifest) with activeRepoId=None MUST be 100% preserved!
+                        bundles.import_local_bundle(plugin._host.plugin_dir, paths, WANXIANG_GRAM_BUNDLE_ID, raw_gram_fp)
+                        unmanaged_bytes = make_synthetic_valid_gram_bytes(b"USER-STANDALONE-GRAM-NO-PRIMARY-REPO")
+                        mounted_gram.write_bytes(unmanaged_bytes)
+                        unmanaged_ino = os.lstat(mounted_gram).st_ino
+                        self.assertNotEqual(unmanaged_ino, os.lstat(bundle_gram).st_ino)
+
+                        await plugin.remove_bundle(WANXIANG_GRAM_BUNDLE_ID)
+                        self.assertFalse(bundle_dir.exists())
+                        self.assertTrue(mounted_gram.is_file(), "User unmanaged .gram must NEVER be deleted when activeRepoId is None")
+                        self.assertEqual(os.lstat(mounted_gram).st_ino, unmanaged_ino)
+                        self.assertEqual(mounted_gram.read_bytes(), unmanaged_bytes)
+                finally:
+                    await plugin._unload()
+
+        asyncio.run(_scenario())
+
+    def test_r2_02_update_rollbacks_inode_detection_unique_backup_protection_and_independent_post_commit(self) -> None:
+        """P1-R2-01, P1-R2-02, P2-R2-02: update rollbacks (deploy/reconcile/post-publish), unique backup protection, unified prefixes, independent post-commit."""
+        async def _scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                troot = Path(tmp)
+                plugin, paths, raw_v1_fp, v1_bytes, v1_sha = self._setup_synthetic_plugin_env(troot)
+                mounted_gram = paths.rime_user_dir / WANXIANG_GRAM_FILENAME
+                bundle_dir = paths.bundles_dir / WANXIANG_GRAM_BUNDLE_ID
+                bundle_gram = bundle_dir / WANXIANG_GRAM_FILENAME
+
+                v2_bytes = make_synthetic_valid_gram_bytes(b"SYNTHETIC-CI-GRAM-MODEL-V2-UPGRADE-PAYLOAD")
+                v2_sha = hashlib.sha256(v2_bytes).hexdigest()
+                raw_v2_fp = troot / "v2-wanxiang-lts-zh-hans.gram"
+                raw_v2_fp.write_bytes(v2_bytes)
+
+                def _set_manifest_raw_gram(sha: str, size: int) -> None:
+                    mf_path = plugin._host.plugin_dir / "config" / "bundles-manifest.json"
+                    mf_obj = json.loads(mf_path.read_text("utf-8"))
+                    mf_obj["bundles"][WANXIANG_GRAM_BUNDLE_ID]["rawFallback"]["sha256"] = sha
+                    mf_obj["bundles"][WANXIANG_GRAM_BUNDLE_ID]["rawFallback"]["size"] = size
+                    mf_obj["bundles"][WANXIANG_GRAM_BUNDLE_ID]["unpackedSize"] = size + 21209
+                    mf_path.write_text(json.dumps(mf_obj), encoding="utf-8")
+
+                try:
+                    # Install v1 cleanly first
+                    with (
+                        mock.patch("keyboard_buddy.repos.run_rime_deploy_subprocess", side_effect=self._fake_rime_deploy),
+                        mock.patch.object(plugin._host, "pause_core_before_rime_deploy", new=mock.AsyncMock()),
+                        mock.patch.object(plugin._host, "reconcile_ibus", new=mock.AsyncMock(return_value=True)),
+                    ):
+                        await plugin.import_local_bundle(WANXIANG_GRAM_BUNDLE_ID, str(raw_v1_fp))
+
+                    self.assertEqual(bundle_gram.read_bytes(), v1_bytes)
+                    self.assertEqual(mounted_gram.read_bytes(), v1_bytes)
+
+                    # (1) Overwrite update v1 -> v2 fails during run_rime_deploy_subprocess -> rolls back to v1!
+                    _set_manifest_raw_gram(v2_sha, len(v2_bytes))
+                    with (
+                        mock.patch(
+                            "keyboard_buddy.repos.run_rime_deploy_subprocess",
+                            side_effect=RuntimeError("v2 deploy boom"),
+                        ),
+                        mock.patch.object(plugin._host, "pause_core_before_rime_deploy", new=mock.AsyncMock()),
+                        mock.patch.object(plugin._host, "reconcile_ibus", new=mock.AsyncMock(return_value=True)),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "v2 deploy boom"):
+                            await plugin.import_local_bundle(WANXIANG_GRAM_BUNDLE_ID, str(raw_v2_fp))
+
+                    self.assertTrue(is_wanxiang_gram_bundle_ready(bundle_dir))
+                    self.assertEqual(bundle_gram.read_bytes(), v1_bytes, "Failed v2 deploy must restore v1 bundle")
+                    self.assertEqual(mounted_gram.read_bytes(), v1_bytes, "Failed v2 deploy must restore v1 mounted .gram")
+                    self.assertEqual(os.lstat(bundle_gram).st_ino, os.lstat(mounted_gram).st_ino)
+                    st_after_rb1 = {b["id"]: b for b in bundles.get_bundle_statuses(plugin._host.plugin_dir, paths)}
+                    self.assertFalse(st_after_rb1[WANXIANG_GRAM_BUNDLE_ID]["hasResidue"])
+
+                    # (2) Overwrite update v1 -> v2 succeeds deploy, but initial check_reconcile_ibus fails (and recovery reconcile succeeds) -> rolls back to v1!
+                    reconcile_calls = 0
+
+                    async def _fail_first_reconcile(*_a: object, **_kw: object) -> bool:
+                        nonlocal reconcile_calls
+                        reconcile_calls += 1
+                        if reconcile_calls == 1:
+                            raise RuntimeError("first reconcile failed after v2 deploy")
+                        return True
+
+                    with (
+                        mock.patch("keyboard_buddy.repos.run_rime_deploy_subprocess", side_effect=self._fake_rime_deploy),
+                        mock.patch.object(plugin._host, "pause_core_before_rime_deploy", new=mock.AsyncMock()),
+                        mock.patch.object(plugin._host, "reconcile_ibus", side_effect=_fail_first_reconcile),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "first reconcile failed after v2 deploy"):
+                            await plugin.import_local_bundle(WANXIANG_GRAM_BUNDLE_ID, str(raw_v2_fp))
+
+                    self.assertEqual(reconcile_calls, 2, "Must invoke recovery reconcile after initial reconcile failure")
+                    self.assertEqual(bundle_gram.read_bytes(), v1_bytes, "Failed initial reconcile must restore v1 bundle")
+                    self.assertEqual(mounted_gram.read_bytes(), v1_bytes)
+                    self.assertIn(WANXIANG_GRAM_BUNDLE_ID, load_state(paths)["enabledBundles"])
+
+                    # (3) P1-R2-01: install_step publishes v2 to target_bundle_dir (new dir inode) then throws BEFORE returning!
+                    orig_install_raw = bundles._install_raw_wanxiang_gram_file
+
+                    def _publish_then_throw(*args: object, **kwargs: object) -> dict[str, object]:
+                        orig_install_raw(*args, **kwargs)
+                        # At this point target_bundle_dir has ALREADY been replaced by v2 (new dir inode),
+                        # then trailing save_state / cleanup raises before install_step returns!
+                        raise RuntimeError("post-publish save_state crash")
+
+                    with (
+                        mock.patch("keyboard_buddy.bundles._install_raw_wanxiang_gram_file", side_effect=_publish_then_throw),
+                        mock.patch.object(plugin._host, "pause_core_before_rime_deploy", new=mock.AsyncMock()),
+                        mock.patch.object(plugin._host, "reconcile_ibus", new=mock.AsyncMock(return_value=True)),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "post-publish save_state crash"):
+                            await plugin.import_local_bundle(WANXIANG_GRAM_BUNDLE_ID, str(raw_v2_fp))
+
+                    self.assertEqual(
+                        bundle_gram.read_bytes(),
+                        v1_bytes,
+                        "P1-R2-01: post-publish crash inside install_step must still detect new dir inode and restore v1!",
+                    )
+
+                    # (4) P1-R2-02 & P2-R2-02: Update rollback where backup_prev_bundle.rename(target_bundle_dir) raises OSError -> MUST preserve unique .stage-backup-*!
+                    orig_path_rename = Path.rename
+
+                    def _fail_backup_restore_rename(self_p: Path, target_p: Path) -> Path:
+                        if self_p.name.startswith(f".{WANXIANG_GRAM_BUNDLE_ID}.stage-backup-") and Path(target_p) == bundle_dir:
+                            raise OSError(errno.EIO, "simulated rename failure restoring backup")
+                        return orig_path_rename(self_p, target_p)
+
+                    with (
+                        mock.patch(
+                            "keyboard_buddy.repos.run_rime_deploy_subprocess",
+                            side_effect=RuntimeError("v2 deploy boom before rename fail"),
+                        ),
+                        mock.patch.object(Path, "rename", _fail_backup_restore_rename),
+                        mock.patch.object(plugin._host, "pause_core_before_rime_deploy", new=mock.AsyncMock()),
+                        mock.patch.object(plugin._host, "reconcile_ibus", new=mock.AsyncMock(return_value=True)),
+                    ):
+                        with self.assertRaises(RuntimeError) as ctx_p1_r2_02:
+                            await plugin.import_local_bundle(WANXIANG_GRAM_BUNDLE_ID, str(raw_v2_fp))
+
+                    err_text = str(ctx_p1_r2_02.exception)
+                    preserved_backups = [
+                        p for p in paths.bundles_dir.iterdir()
+                        if p.name.startswith(f".{WANXIANG_GRAM_BUNDLE_ID}.stage-backup-")
+                    ]
+                    self.assertEqual(len(preserved_backups), 1, "Must preserve the sole .stage-backup-* copy when restore rename fails!")
+                    backup_dir = preserved_backups[0]
+                    self.assertIn(backup_dir.name, err_text, "rb_errors must explicitly report preserved backup directory name")
+                    self.assertEqual((backup_dir / WANXIANG_GRAM_FILENAME).read_bytes(), v1_bytes)
+
+                    # Verify get_bundle_statuses automatically detects .rime-wanxiang-gram.stage-backup-* as hasResidue=True
+                    st_res_map = {b["id"]: b for b in bundles.get_bundle_statuses(plugin._host.plugin_dir, paths)}
+                    self.assertFalse(st_res_map[WANXIANG_GRAM_BUNDLE_ID]["installed"])
+                    self.assertTrue(st_res_map[WANXIANG_GRAM_BUNDLE_ID]["hasResidue"])
+                    self.assertGreater(st_res_map[WANXIANG_GRAM_BUNDLE_ID]["diskBytes"], len(v1_bytes))
+
+                    # Manually recover from preserved backup and verify stage_bundle_for_removal prefix + independent post-commit cleanup
+                    backup_dir.rename(bundle_dir)
+                    _set_manifest_raw_gram(v1_sha, len(v1_bytes))
+                    staged_p = bundles.stage_bundle_for_removal(paths, WANXIANG_GRAM_BUNDLE_ID, "test-tx-99")
+                    assert staged_p is not None
+                    self.assertEqual(staged_p.name, f".{WANXIANG_GRAM_BUNDLE_ID}.old-removing-test-tx-99")
+                    self.assertTrue(repos._is_same_inode_as_installed_gram_bundle(paths, mounted_gram))
+                    self.assertTrue(bundles.restore_staged_bundle_removal(paths, WANXIANG_GRAM_BUNDLE_ID, staged_p))
+
+                    # Verify independent post-commit try/except in remove_bundle: commit_staged_bundle_removal raising still purges backup_rime_user!
+                    with (
+                        mock.patch("keyboard_buddy.repos.run_rime_deploy_subprocess", side_effect=self._fake_rime_deploy),
+                        mock.patch(
+                            "keyboard_buddy.bundles.commit_staged_bundle_removal",
+                            side_effect=OSError(errno.EIO, "simulated commit stage purge failure"),
+                        ),
+                        mock.patch.object(plugin._host, "pause_core_before_rime_deploy", new=mock.AsyncMock()),
+                        mock.patch.object(plugin._host, "reconcile_ibus", new=mock.AsyncMock(return_value=True)),
+                    ):
+                        await plugin.remove_bundle(WANXIANG_GRAM_BUNDLE_ID)
+
+                    self.assertIn("清理警告", plugin._host.task["message"])
+                    self.assertFalse(
+                        any(p.name.startswith(".rime-user-tx-") for p in paths.data_dir.iterdir()),
+                        "backup_rime_user MUST still be purged even when commit_staged_bundle_removal raises!",
+                    )
+                finally:
+                    await plugin._unload()
+
+        asyncio.run(_scenario())
+
+    def test_r2_03_exdev_exact_boundary_manifest_isdir_abort_and_user_atomic_replace_inode_guard(self) -> None:
+        """P2-02, P1-R2-04, P1-R2-05: EXDEV exact -1/+64MiB boundary, .kb-managed-files.json dir abort, and inode-verified rollback."""
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            plugin, paths, raw_gram_fp, gram_bytes, _gram_sha = self._setup_synthetic_plugin_env(troot)
+            bundles.import_local_bundle(plugin._host.plugin_dir, paths, WANXIANG_GRAM_BUNDLE_ID, raw_gram_fp)
+            rpc_swipe.enable_bundle_flag(paths, WANXIANG_GRAM_BUNDLE_ID)
+            mounted_gram = paths.rime_user_dir / WANXIANG_GRAM_FILENAME
+
+            # (1) EXDEV exact byte boundary: MIN_POST_INSTALL_FREE_BYTES + len(gram_bytes) - 1 rejects, + 64 MiB allows!
+            with (
+                mock.patch("os.link", side_effect=OSError(errno.EXDEV, "cross-device link")),
+                mock.patch(
+                    "keyboard_buddy.paths._statvfs_available_bytes_strict",
+                    return_value=MIN_POST_INSTALL_FREE_BYTES + len(gram_bytes) - 1,
+                ),
+            ):
+                with self.assertRaises(OSError) as ctx_minus_one:
+                    repos.assemble_rime_workspace(plugin._host.plugin_dir, paths)
+                self.assertEqual(ctx_minus_one.exception.errno, errno.ENOSPC)
+            self.assertFalse(mounted_gram.exists())
+
+            with (
+                mock.patch("os.link", side_effect=OSError(errno.EXDEV, "cross-device link")),
+                mock.patch(
+                    "keyboard_buddy.paths._statvfs_available_bytes_strict",
+                    return_value=MIN_POST_INSTALL_FREE_BYTES + len(gram_bytes) + 64 * 1024 * 1024,
+                ),
+            ):
+                repos.assemble_rime_workspace(plugin._host.plugin_dir, paths)
+            self.assertTrue(mounted_gram.is_file())
+
+            # (2) P1-R2-04: .kb-managed-files.json occupied by a directory -> refuses commit with IsADirectoryError,
+            # NEVER deletes the directory, and leaves ZERO untracked EXDEV .gram copy!
+            repos.clean_managed_rime_user_entries(paths, remove_manifest=True)
+            self.assertFalse(mounted_gram.exists())
+            mf_dir = paths.rime_user_dir / repos.MANAGED_RIME_MANIFEST_NAME
+            mf_dir.mkdir(parents=True, exist_ok=True)
+            (mf_dir / "keep.txt").write_text("precious user file", encoding="utf-8")
+
+            with (
+                mock.patch("os.link", side_effect=OSError(errno.EXDEV, "cross-device link")),
+                mock.patch(
+                    "keyboard_buddy.paths._statvfs_available_bytes_strict",
+                    return_value=MIN_POST_INSTALL_FREE_BYTES + len(gram_bytes) + 64 * 1024 * 1024,
+                ),
+            ):
+                with self.assertRaises(IsADirectoryError):
+                    repos.assemble_rime_workspace(plugin._host.plugin_dir, paths)
+
+            self.assertTrue(mf_dir.is_dir(), "Directory named .kb-managed-files.json must NEVER be deleted")
+            self.assertEqual((mf_dir / "keep.txt").read_text("utf-8"), "precious user file")
+            self.assertFalse(
+                mounted_gram.exists(),
+                "EXDEV copied .gram MUST be rolled back when .kb-managed-files.json cannot be persisted!",
+            )
+            (mf_dir / "keep.txt").unlink()
+            mf_dir.rmdir()
+
+            # Also verify _sha256_regular_file returning None raises OSError("Failed to hash staged managed Rime file") and cleans newly created .gram
+            orig_sha_fn = repos._sha256_regular_file
+
+            def _fail_gram_hash(fp: Path) -> str | None:
+                if fp.name == WANXIANG_GRAM_FILENAME:
+                    return None
+                return orig_sha_fn(fp)
+
+            with mock.patch("keyboard_buddy.repos._sha256_regular_file", side_effect=_fail_gram_hash):
+                with self.assertRaisesRegex(OSError, "Failed to hash staged managed Rime file"):
+                    repos.assemble_rime_workspace(plugin._host.plugin_dir, paths)
+            self.assertFalse(mounted_gram.exists())
+
+            # (3) P1-R2-05: If an external user atomically replaces a newly created file with a different Inode mid-flight before rollback,
+            # rollback MUST unlink unmodified plugin-created files while NEVER unlinking the user's replaced file!
+            user_override_bytes = make_synthetic_valid_gram_bytes(b"USER-CONCURRENT-ATOMIC-REPLACE-PROTECTED")
+            user_replacement_ino = -1
+
+            def _replace_and_crash(*_a: object, **_kw: object) -> str:
+                nonlocal user_replacement_ino
+                self.assertTrue(mounted_gram.is_file())
+                plugin_ino = os.lstat(mounted_gram).st_ino
+                tmp_user = paths.rime_user_dir / ".user-atomic-gram.tmp"
+                tmp_user.write_bytes(user_override_bytes)
+                os.replace(tmp_user, mounted_gram)
+                user_replacement_ino = os.lstat(mounted_gram).st_ino
+                self.assertNotEqual(user_replacement_ino, plugin_ino)
+                raise RuntimeError("abort after concurrent user atomic replace")
+
+            with mock.patch("keyboard_buddy.repos._write_managed_rime_manifest", side_effect=_replace_and_crash):
+                with self.assertRaisesRegex(RuntimeError, "abort after concurrent user atomic replace"):
+                    repos.assemble_rime_workspace(plugin._host.plugin_dir, paths)
+
+            self.assertTrue(mounted_gram.is_file(), "User-replaced file with new Inode MUST survive rollback!")
+            self.assertEqual(os.lstat(mounted_gram).st_ino, user_replacement_ino)
+            self.assertEqual(mounted_gram.read_bytes(), user_override_bytes)
+            self.assertFalse(
+                (paths.rime_user_dir / "rime_ice.custom.yaml").exists(),
+                "Plugin-created files still carrying plugin Inode MUST be rolled back!",
+            )
+
+    def test_r2_04_download_repo_requires_default_schema_yaml_and_aborts_on_local_fatal_io(self) -> None:
+        """P2-R2-01: download_repo rejects valid tar.zst missing <defaultSchema>.schema.yaml, avoids duplicate scans, and aborts on local fatal I/O."""
+        import shutil
+        import subprocess
+
+        zstd_bin = shutil.which("zstd")
+
+        def _make_zst_or_gz(src_dir: Path, arcname: str, out_base: Path) -> bytes:
+            raw_tar = out_base.with_suffix(".tar")
+            with tarfile.open(raw_tar, "w") as tf:
+                tf.add(src_dir, arcname=arcname)
+            try:
+                from compression import zstd as stdlib_zstd  # type: ignore[import-not-found]
+            except ImportError:
+                stdlib_zstd = None  # type: ignore[assignment]
+            if stdlib_zstd is not None:
+                return stdlib_zstd.compress(raw_tar.read_bytes())
+            if zstd_bin:
+                zst_p = out_base.with_suffix(".tar.zst")
+                subprocess.run([zstd_bin, "-1", "-f", "-q", str(raw_tar), "-o", str(zst_p)], check=True)
+                return zst_p.read_bytes()
+            gz_p = out_base.with_suffix(".tar.gz")
+            with tarfile.open(gz_p, "w:gz") as tf:
+                tf.add(src_dir, arcname=arcname)
+            return gz_p.read_bytes()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+
+            # Build fake valid archive (>1024B) MISSING rime_ice.schema.yaml
+            bad_tree = troot / "wrong-repo"
+            bad_tree.mkdir()
+            (bad_tree / "wrong_other.schema.yaml").write_text("schema:\n  schema_id: wrong_other\n", encoding="utf-8")
+            (bad_tree / "filler.dict.yaml").write_text(" filler\tfi\t1\n" * 400, encoding="utf-8")
+            bad_archive_bytes = _make_zst_or_gz(bad_tree, "wrong-repo-main", troot / "bad")
+            if len(bad_archive_bytes) <= 1024:
+                (bad_tree / "entropy.yaml").write_bytes(b"# " + os.urandom(2048).hex().encode("ascii") + b"\n")
+                bad_archive_bytes = _make_zst_or_gz(bad_tree, "wrong-repo-main", troot / "bad2")
+            self.assertGreater(len(bad_archive_bytes), 1024)
+
+            # Build genuine archive containing nested rime_ice.schema.yaml
+            good_tree = troot / "good-repo"
+            good_tree.mkdir()
+            (good_tree / "rime_ice.schema.yaml").write_text("schema:\n  schema_id: rime_ice\n", encoding="utf-8")
+            (good_tree / "rime_ice.dict.yaml").write_text(
+                "# " + os.urandom(2048).hex() + "\n你好\tni hao\t100\n",
+                encoding="utf-8",
+            )
+            good_archive_bytes = _make_zst_or_gz(good_tree, "rime-ice-snapshot", troot / "good")
+            self.assertGreater(len(good_archive_bytes), 1024)
+
+            # (1) Mirror #1 returns valid >1024B tar.zst missing rime_ice.schema.yaml -> falls back to Mirror #2 and scans Mirror #2 only ONCE!
+            dl_urls: list[str] = []
+            orig_inspect = cdn_fetch.inspect_tar_archive_summary
+            inspect_calls = 0
+
+            def _spy_inspect(*args: object, **kwargs: object) -> int:
+                nonlocal inspect_calls
+                inspect_calls += 1
+                return orig_inspect(*args, **kwargs)  # type: ignore[arg-type]
+
+            def _fake_dl_missing_schema(url: str, dest: Path, **_kw: object) -> None:
+                dl_urls.append(url)
+                if len(dl_urls) == 1:
+                    dest.write_bytes(bad_archive_bytes)
+                else:
+                    dest.write_bytes(good_archive_bytes)
+
+            p1 = KBPaths.resolve(troot / "dl-schema-check")
+            with (
+                mock.patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
+                mock.patch("keyboard_buddy.repos._download_file", side_effect=_fake_dl_missing_schema),
+                mock.patch("keyboard_buddy.cdn_fetch.inspect_tar_archive_summary", side_effect=_spy_inspect),
+            ):
+                info = repos.download_repo(REPO_ROOT, p1, "rime-ice")
+
+            self.assertEqual(len(dl_urls), 2, "Must skip valid tar.zst lacking rime_ice.schema.yaml and succeed on mirror #2")
+            self.assertEqual(inspect_calls, 2, "1 scan for bad mirror #1 + 1 reused scan for good mirror #2 (zero duplicate post-loop scan!)")
+            self.assertTrue((p1.repos_dir / "rime-ice" / "rime_ice.schema.yaml").is_file())
+            self.assertTrue(info["contentSha256"])
+
+            # If all mirrors return archives lacking rime_ice.schema.yaml, existing installed repo MUST remain intact!
+            sentinel_schema = "schema:\n  schema_id: rime_ice # EXISTING-GOOD-KEEP\n"
+            (p1.repos_dir / "rime-ice" / "rime_ice.schema.yaml").write_text(sentinel_schema, encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
+                mock.patch(
+                    "keyboard_buddy.repos._download_file",
+                    side_effect=lambda _u, dest, **_k: dest.write_bytes(bad_archive_bytes),
+                ),
+            ):
+                with self.assertRaises(RuntimeError):
+                    repos.download_repo(REPO_ROOT, p1, "rime-ice")
+            self.assertEqual((p1.repos_dir / "rime-ice" / "rime_ice.schema.yaml").read_text("utf-8"), sentinel_schema)
+
+            # (2) Local fatal filesystem errors (EROFS, EACCES, EPERM, EIO) on local write path abort immediately (1 mirror attempt),
+            # whereas network urlopen PermissionError(EPERM) falls back to mirror #2!
+            class _FakeStreamResp:
+                def __init__(self, data: bytes) -> None:
+                    self._bio = io.BytesIO(data)
+                    self.headers = {"Content-Length": str(len(data))}
+
+                def read(self, n: int = -1) -> bytes:
+                    return self._bio.read(n)
+
+                def __enter__(self) -> "_FakeStreamResp":
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    pass
+
+            for fatal_errno in (errno.EROFS, errno.EACCES, errno.EPERM, errno.EIO):
+                attempts = 0
+                orig_open = Path.open
+
+                def _fail_local_open(self_p: Path, mode: str = "r", *a: object, **kw: object):  # type: ignore[no-untyped-def]
+                    if "w" in mode and self_p.name == "_archive.tar":
+                        raise OSError(fatal_errno, f"local write failure {fatal_errno}", str(self_p))
+                    return orig_open(self_p, mode, *a, **kw)  # type: ignore[arg-type]
+
+                def _counting_urlopen(*_a: object, **_kw: object) -> _FakeStreamResp:
+                    nonlocal attempts
+                    attempts += 1
+                    return _FakeStreamResp(good_archive_bytes)
+
+                with (
+                    mock.patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
+                    mock.patch("urllib.request.urlopen", side_effect=_counting_urlopen),
+                    mock.patch.object(Path, "open", _fail_local_open),
+                ):
+                    with self.assertRaises(OSError) as fatal_ctx:
+                        repos.download_repo(REPO_ROOT, KBPaths.resolve(troot / f"fatal-{fatal_errno}"), "rime-ice")
+                self.assertEqual(fatal_ctx.exception.errno, fatal_errno)
+                self.assertEqual(attempts, 1, f"Local write errno={fatal_errno} must abort immediately without polling other mirrors")
+
+            # Network-side EPERM (e.g. local firewall rejecting mirror #1) MUST still fall back to mirror #2!
+            net_attempts = 0
+
+            def _net_eperm_then_ok(*_a: object, **_kw: object) -> _FakeStreamResp:
+                nonlocal net_attempts
+                net_attempts += 1
+                if net_attempts == 1:
+                    raise PermissionError(errno.EPERM, "socket connect blocked by firewall")
+                return _FakeStreamResp(good_archive_bytes)
+
+            p_net = KBPaths.resolve(troot / "net-eperm-fallback")
+            with (
+                mock.patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
+                mock.patch("urllib.request.urlopen", side_effect=_net_eperm_then_ok),
+            ):
+                repos.download_repo(REPO_ROOT, p_net, "rime-ice")
+            self.assertEqual(net_attempts, 2, "Network socket EPERM on mirror #1 must fall back to mirror #2")
+            self.assertTrue((p_net.repos_dir / "rime-ice" / "rime_ice.schema.yaml").is_file())
 
 
 if __name__ == "__main__":

@@ -516,8 +516,9 @@ def inspect_tar_archive_summary(
     archive_path: Path,
     *,
     forbidden_root_entries: frozenset[str] | set[str] | None = None,
+    required_member_basenames: frozenset[str] | set[str] | None = None,
 ) -> int:
-    """Inspect actual uncompressed payload byte sum and reject forbidden top-level reserved entries."""
+    """Inspect actual uncompressed payload byte sum, reject forbidden root entries, and verify required member basenames."""
     import shutil
     import subprocess
     import tarfile
@@ -527,13 +528,30 @@ def inspect_tar_archive_summary(
     with archive_path.open("rb") as fh:
         magic = fh.read(6)
 
+    required_set = {str(x) for x in (required_member_basenames or ()) if str(x)}
+    found_basenames: set[str] = set()
+
     def _accumulate(tf: Any) -> int:
         subtotal = 0
         for m in tf:
             if forbidden_root_entries:
                 _check_tar_member_forbidden_roots(m, forbidden_root_entries)
             if m.isfile():
-                subtotal += max(0, int(m.size))
+                fsize = max(0, int(m.size))
+                subtotal += fsize
+                if required_set and fsize > 0:
+                    bname = Path(str(m.name).replace("\\", "/")).name
+                    if bname in required_set:
+                        found_basenames.add(bname)
+        return subtotal
+
+    def _finalize(subtotal: int) -> int:
+        if required_set:
+            missing = sorted(required_set - found_basenames)
+            if missing:
+                raise ValueError(
+                    f"Archive {archive_path.name} missing required member file(s): {', '.join(missing)}"
+                )
         return subtotal
 
     if magic[:4] == bytes.fromhex("28b52ffd"):
@@ -544,7 +562,7 @@ def inspect_tar_archive_summary(
         if stdlib_zstd is not None:
             with stdlib_zstd.open(archive_path, "rb") as zfh:
                 with tarfile.open(fileobj=zfh, mode="r|") as tf:
-                    return _accumulate(tf)
+                    return _finalize(_accumulate(tf))
         zstd_bin = shutil.which("zstd")
         if not zstd_bin:
             raise RuntimeError("zstd decompression requires Python 3.14+ compression.zstd or zstd CLI")
@@ -562,7 +580,7 @@ def inspect_tar_archive_summary(
             if rc != 0:
                 stderr_b = proc.stderr.read() if proc.stderr else b""
                 raise ValueError(f"zstd header scan failed (rc={rc}): {stderr_b.decode('utf-8', 'ignore').strip()}")
-            return total
+            return _finalize(total)
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -573,7 +591,7 @@ def inspect_tar_archive_summary(
                 proc.stderr.close()
 
     with tarfile.open(archive_path, mode="r:*") as tf:
-        return _accumulate(tf)
+        return _finalize(_accumulate(tf))
 
 
 def inspect_tar_unpacked_bytes(archive_path: Path) -> int:

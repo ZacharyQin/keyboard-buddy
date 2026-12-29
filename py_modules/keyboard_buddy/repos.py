@@ -276,11 +276,17 @@ def _read_managed_rime_manifest(rime_user_dir: Path) -> dict[str, str] | None:
         return None
 
 
-def _write_managed_rime_manifest(paths: KBPaths, file_hashes: dict[str, str]) -> None:
+def _write_managed_rime_manifest(
+    paths: KBPaths,
+    file_hashes: dict[str, str],
+    *,
+    require_persisted: bool = False,
+) -> None:
     import stat as _stat
 
     if paths.rime_user_dir.is_symlink():
         raise ValueError("Unsafe rime-user root: symbolic links are not allowed")
+    clean = {k: v.lower() for k, v in sorted(file_hashes.items()) if _is_safe_rel_path(k)}
     mf = paths.rime_user_dir / MANAGED_RIME_MANIFEST_NAME
     try:
         st_m = os.lstat(mf)
@@ -288,10 +294,11 @@ def _write_managed_rime_manifest(paths: KBPaths, file_hashes: dict[str, str]) ->
             raise ValueError("Unsafe managed manifest symlink in rime-user")
         if _stat.S_ISDIR(st_m.st_mode):
             # B1-2: If user or anomaly created a directory named `.kb-managed-files.json`, NEVER delete or overwrite it!
+            if require_persisted or bool(clean):
+                raise IsADirectoryError("Managed Rime manifest path .kb-managed-files.json is occupied by a directory")
             return
     except FileNotFoundError:
         pass
-    clean = {k: v.lower() for k, v in sorted(file_hashes.items()) if _is_safe_rel_path(k)}
     serialized = json.dumps({"schemaVersion": 2, "files": clean}, indent=2, ensure_ascii=False) + "\n"
     atomic_write_text_no_follow(
         mf,
@@ -431,12 +438,16 @@ def _is_same_inode_as_gram_bundle_in_bundles_dir(bundles_dir: Path, cand_fp: Pat
         return False
 
     cand_dirs: list[Path] = [bundles_dir / WANXIANG_GRAM_BUNDLE_ID]
-    retire_prefix = f".removing-{WANXIANG_GRAM_BUNDLE_ID}-"
-    backup_prefix = f".backup-{WANXIANG_GRAM_BUNDLE_ID}-"
+    stage_prefixes = (
+        f".{WANXIANG_GRAM_BUNDLE_ID}.old-",
+        f".{WANXIANG_GRAM_BUNDLE_ID}.stage-",
+        f".removing-{WANXIANG_GRAM_BUNDLE_ID}-",
+        f".backup-{WANXIANG_GRAM_BUNDLE_ID}-",
+    )
     try:
         with os.scandir(bundles_dir) as it:
             for ent in it:
-                if ent.name.startswith((retire_prefix, backup_prefix)) and not ent.is_symlink() and ent.is_dir(follow_symlinks=False):
+                if ent.name.startswith(stage_prefixes) and not ent.is_symlink() and ent.is_dir(follow_symlinks=False):
                     cand_dirs.append(Path(ent.path))
     except OSError:
         pass
@@ -888,7 +899,10 @@ def ensure_managed_manifest_migrated(paths: KBPaths) -> dict[str, str]:
             return existing
         verified = snapshot_verified_managed_files(paths)
         if verified:
-            _write_managed_rime_manifest(paths, verified)
+            try:
+                _write_managed_rime_manifest(paths, verified)
+            except IsADirectoryError:
+                pass
         return verified
 
 
@@ -1144,6 +1158,30 @@ def list_catalog_with_status(plugin_dir: Path, paths: KBPaths) -> list[dict[str,
     return result
 
 
+_FATAL_LOCAL_IO_ERRNOS = (errno.ENOSPC, errno.EROFS, errno.EACCES, errno.EPERM, errno.EIO)
+
+
+def _is_fatal_local_write_oserror(
+    exc: OSError,
+    *,
+    after_network_download: bool = False,
+    local_roots: tuple[Path, ...] = (),
+) -> bool:
+    if exc.errno not in _FATAL_LOCAL_IO_ERRNOS:
+        return False
+    if exc.errno in (errno.ENOSPC, errno.EROFS):
+        return True
+    if after_network_download or bool(getattr(exc, "_kb_local_io", False)):
+        return True
+    if exc.filename:
+        fn_str = str(exc.filename)
+        for root_p in local_roots:
+            r_str = str(root_p)
+            if fn_str == r_str or fn_str.startswith(r_str + os.sep):
+                return True
+    return False
+
+
 def _download_file(
     url: str,
     dest: Path,
@@ -1156,21 +1194,36 @@ def _download_file(
     from .cdn_fetch import _set_response_read_timeout
 
     req = urllib.request.Request(url, headers={"User-Agent": "KeyboardBuddy/0.1"})
-    with urllib.request.urlopen(req, timeout=connect_timeout_sec, context=create_ssl_context()) as resp, dest.open("wb") as out:
+    with urllib.request.urlopen(req, timeout=connect_timeout_sec, context=create_ssl_context()) as resp:
         _set_response_read_timeout(resp, float(read_timeout_sec))
         cl_raw = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
         content_len = int(cl_raw) if (cl_raw and str(cl_raw).isdigit()) else 0
         total = content_len if content_len > 0 else max(0, int(estimated_size or 0))
         done = 0
-        while True:
-            chunk = resp.read(128 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
-            done += len(chunk)
-            if on_progress:
-                eff_total = max(total, done) if total > 0 else 0
-                on_progress(done, eff_total)
+        try:
+            out_fh = dest.open("wb")
+        except OSError as exc:
+            setattr(exc, "_kb_local_io", True)
+            raise
+        with out_fh as out:
+            while True:
+                chunk = resp.read(128 * 1024)
+                if not chunk:
+                    break
+                try:
+                    out.write(chunk)
+                except OSError as exc:
+                    setattr(exc, "_kb_local_io", True)
+                    raise
+                done += len(chunk)
+                if on_progress:
+                    eff_total = max(total, done) if total > 0 else 0
+                    on_progress(done, eff_total)
+            try:
+                out.flush()
+            except OSError as exc:
+                setattr(exc, "_kb_local_io", True)
+                raise
 
 
 def _compute_repo_dir_sha256(repo_dir: Path) -> str:
@@ -1208,7 +1261,7 @@ def download_repo(
         apply_github_mirror_prefix,
         build_asset_candidate_urls,
         extract_tar_any,
-        inspect_tar_unpacked_bytes,
+        inspect_tar_archive_summary,
         resolve_effective_download_region,
         resolve_local_sim_cdn_dir,
         stream_from_local_sim_cdn,
@@ -1228,6 +1281,10 @@ def download_repo(
         mirror_prefix = ""
     effective_region = resolve_effective_download_region(state)
 
+    default_schema = str(meta.get("defaultSchema") or "").strip()
+    req_schema_basenames = frozenset({f"{default_schema}.schema.yaml"}) if (meta["kind"] != "dict-addon" and default_schema) else None
+    scanned_unpacked_sz: int | None = None
+
     local_arch_ready = bool(local_archive and local_archive.is_file())
     repo_margin = (16 * 1024 * 1024) if meta["kind"] == "dict-addon" else (32 * 1024 * 1024)
     repo_unpacked_est = int(meta.get("unpackedSize") or 0) or (
@@ -1236,7 +1293,10 @@ def download_repo(
         else max(estimated_size * 2, 16 * 1024 * 1024)
     )
     if local_arch_ready and local_archive is not None and meta["kind"] != "dict-addon":
-        repo_unpacked_est = max(repo_unpacked_est, inspect_tar_unpacked_bytes(local_archive))
+        scanned_unpacked_sz = inspect_tar_archive_summary(local_archive)
+        if scanned_unpacked_sz <= 0:
+            raise ValueError("Local repository archive is empty or invalid")
+        repo_unpacked_est = max(repo_unpacked_est, scanned_unpacked_sz)
     peak_repo_bytes = compute_install_space_needed(
         local_archive.stat().st_size if local_arch_ready and local_archive is not None else estimated_size,
         repo_unpacked_est,
@@ -1451,20 +1511,32 @@ def download_repo(
                     cand_urls.extend(codeload_cands)
                 cand_urls.extend(cdn_r2_tail)
 
+                local_io_roots = (stage_dir, paths.repos_dir, paths.data_dir)
                 last_exc: Exception | None = None
                 for ref_label, url in cand_urls:
+                    dl_completed = False
                     try:
                         _download_file(url, tmp_tar, on_progress=on_progress, estimated_size=estimated_size)
+                        dl_completed = True
                         if not tmp_tar.is_file() or tmp_tar.stat().st_size <= 1024:
                             raise ValueError("Downloaded repository archive is missing or too small")
-                        if inspect_tar_unpacked_bytes(tmp_tar) <= 0:
+                        cand_unpacked = inspect_tar_archive_summary(
+                            tmp_tar,
+                            required_member_basenames=req_schema_basenames,
+                        )
+                        if cand_unpacked <= 0:
                             raise ValueError("Downloaded repository archive is empty or invalid")
+                        scanned_unpacked_sz = cand_unpacked
                         version_ref = ref_label
                         downloaded = True
                         break
                     except OSError as exc:
                         tmp_tar.unlink(missing_ok=True)
-                        if exc.errno == errno.ENOSPC:
+                        if _is_fatal_local_write_oserror(
+                            exc,
+                            after_network_download=dl_completed,
+                            local_roots=local_io_roots,
+                        ):
                             raise
                         last_exc = exc
                     except Exception as exc:
@@ -1474,7 +1546,13 @@ def download_repo(
                     raise RuntimeError(f"无法下载词库方案 {slug}: {last_exc}")
 
             actual_tar_sz = archive_src.stat().st_size if archive_src.is_file() else 0
-            actual_unpacked_sz = inspect_tar_unpacked_bytes(archive_src)
+            actual_unpacked_sz = (
+                scanned_unpacked_sz
+                if scanned_unpacked_sz is not None
+                else inspect_tar_archive_summary(archive_src)
+            )
+            if actual_unpacked_sz <= 0:
+                raise ValueError("Repository archive is empty or invalid")
             ensure_disk_space(
                 paths.repos_dir,
                 compute_install_space_needed(
@@ -1742,9 +1820,11 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
 
         had_user_custom_phrase = paths.custom_phrase_file.is_file()
 
+        import stat as _stat
+
         clean_managed_rime_user_entries(paths, remove_manifest=False)
         managed_hashes: dict[str, str] = {}
-        newly_created_rels: set[str] = set()
+        newly_created_inodes: dict[str, tuple[int, int]] = {}
 
         def _can_write_managed(rel_posix: str, dst_fp: Path) -> bool:
             if dst_fp.is_symlink():
@@ -1755,16 +1835,17 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                 return False
             return True
 
-        def _track_newly_created(rel_posix: str, existed_before: bool) -> None:
-            if not existed_before:
-                newly_created_rels.add(rel_posix)
+        def _record_newly_created_inode(rel_posix: str, dst_fp: Path, existed_before: bool) -> None:
+            if not existed_before or rel_posix in newly_created_inodes:
+                st_new = os.lstat(dst_fp)
+                if not _stat.S_ISLNK(st_new.st_mode) and _stat.S_ISREG(st_new.st_mode):
+                    newly_created_inodes[rel_posix] = (int(st_new.st_dev), int(st_new.st_ino))
 
         def _write_managed_text(rel_posix: str, content: str) -> bool:
             dst_fp = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, rel_posix, create_parents=True)
             if not _can_write_managed(rel_posix, dst_fp):
                 return False
-            existed_before = dst_fp.exists()
-            _track_newly_created(rel_posix, existed_before)
+            existed_before = os.path.lexists(dst_fp)
             atomic_write_text_no_follow(
                 dst_fp,
                 content,
@@ -1772,38 +1853,39 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                 anchor_root=paths.rime_user_dir,
                 skip_if_unchanged=True,
             )
+            _record_newly_created_inode(rel_posix, dst_fp, existed_before)
             digest = _sha256_regular_file(dst_fp)
-            if digest:
-                managed_hashes[rel_posix] = digest
+            if not digest:
+                raise OSError("Failed to hash staged managed Rime file")
+            managed_hashes[rel_posix] = digest
             return True
 
         def _copy_managed_file(src_fp: Path, rel_posix: str) -> bool:
             dst_fp = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, rel_posix, create_parents=True)
             if not _can_write_managed(rel_posix, dst_fp):
                 return False
-            existed_before = dst_fp.exists()
-            _track_newly_created(rel_posix, existed_before)
+            existed_before = os.path.lexists(dst_fp)
             atomic_copy_file_no_follow(
                 src_fp,
                 dst_fp,
                 user=paths.user,
                 anchor_root=paths.rime_user_dir,
             )
+            _record_newly_created_inode(rel_posix, dst_fp, existed_before)
             digest = _sha256_regular_file(dst_fp)
-            if digest:
-                managed_hashes[rel_posix] = digest
+            if not digest:
+                raise OSError("Failed to hash staged managed Rime file")
+            managed_hashes[rel_posix] = digest
             return True
 
         def _link_or_copy_managed_file(src_fp: Path, rel_posix: str) -> bool:
-            import stat as _stat
-
             st_src = os.lstat(src_fp)
             if _stat.S_ISLNK(st_src.st_mode) or not _stat.S_ISREG(st_src.st_mode):
                 raise ValueError(f"Refusing to mount non-regular or symlinked file into rime-user: {src_fp}")
             dst_fp = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, rel_posix, create_parents=True)
             if not _can_write_managed(rel_posix, dst_fp):
                 return False
-            existed_before = dst_fp.exists()
+            existed_before = os.path.lexists(dst_fp)
 
             linked = False
             tmp_fp = dst_fp.parent / f".{dst_fp.name}.{os.getpid()}.{os.urandom(8).hex()}.lnk"
@@ -1815,8 +1897,8 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                         raise ValueError(f"Unsafe target detected before hardlink replace: {dst_fp}")
                 except FileNotFoundError:
                     pass
-                _track_newly_created(rel_posix, existed_before)
                 os.replace(tmp_fp, dst_fp)
+                _record_newly_created_inode(rel_posix, dst_fp, existed_before)
                 linked = True
             except OSError as exc:
                 tmp_fp.unlink(missing_ok=True)
@@ -1834,16 +1916,17 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                     net_install_bytes=int(st_src.st_size),
                     min_post_install_free_bytes=MIN_POST_INSTALL_FREE_BYTES,
                 )
-                _track_newly_created(rel_posix, existed_before)
                 atomic_copy_file_no_follow(
                     src_fp,
                     dst_fp,
                     user=paths.user,
                     anchor_root=paths.rime_user_dir,
                 )
+                _record_newly_created_inode(rel_posix, dst_fp, existed_before)
             digest = _sha256_regular_file(dst_fp)
-            if digest:
-                managed_hashes[rel_posix] = digest
+            if not digest:
+                raise OSError("Failed to hash staged managed Rime file")
+            managed_hashes[rel_posix] = digest
             return True
 
         manifest_committed = False
@@ -1919,22 +2002,25 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                         ),
                     )
 
-            cpd_existed_before = (paths.rime_user_dir / "custom_phrase_double.txt").exists()
+            cpd_fp = paths.rime_user_dir / "custom_phrase_double.txt"
+            cpd_existed_before = os.path.lexists(cpd_fp)
             if sync_custom_phrase_double(
                 paths,
                 sp_state["scheme"],
                 allow_unmanaged_check=_can_write_managed,
                 update_manifest=False,
             ):
-                _track_newly_created("custom_phrase_double.txt", cpd_existed_before)
-                cp_double_sha = _sha256_regular_file(paths.rime_user_dir / "custom_phrase_double.txt")
-                if cp_double_sha:
-                    managed_hashes["custom_phrase_double.txt"] = cp_double_sha
+                _record_newly_created_inode("custom_phrase_double.txt", cpd_fp, cpd_existed_before)
+                cp_double_sha = _sha256_regular_file(cpd_fp)
+                if not cp_double_sha:
+                    raise OSError("Failed to hash staged managed Rime file")
+                managed_hashes["custom_phrase_double.txt"] = cp_double_sha
 
             base_dict = detect_base_dictionary(base_schema_file, base_default_schema)
             if addon_dict_names:
                 base_dict_rel = f"{base_dict}.dict.yaml"
-                bd_existed_before = (paths.rime_user_dir / base_dict_rel).exists()
+                bd_fp = paths.rime_user_dir / base_dict_rel
+                bd_existed_before = os.path.lexists(bd_fp)
                 if inject_addons_into_base_dictionary(
                     paths.rime_user_dir,
                     base_dict,
@@ -1942,10 +2028,11 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                     allow_write_fn=_can_write_managed,
                     user=paths.user,
                 ):
-                    _track_newly_created(base_dict_rel, bd_existed_before)
-                    bd_sha = _sha256_regular_file(paths.rime_user_dir / base_dict_rel)
-                    if bd_sha:
-                        managed_hashes[base_dict_rel] = bd_sha
+                    _record_newly_created_inode(base_dict_rel, bd_fp, bd_existed_before)
+                    bd_sha = _sha256_regular_file(bd_fp)
+                    if not bd_sha:
+                        raise OSError("Failed to hash staged managed Rime file")
+                    managed_hashes[base_dict_rel] = bd_sha
 
             from .bundles import is_wanxiang_gram_bundle_ready
 
@@ -1999,19 +2086,24 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                 "default.custom.yaml",
                 render_default_custom_yaml(base_default_schema, schema_id),
             )
-            _write_managed_rime_manifest(paths, managed_hashes)
+            _write_managed_rime_manifest(paths, managed_hashes, require_persisted=True)
             manifest_committed = True
         except BaseException:
-            if not manifest_committed and newly_created_rels:
+            if not manifest_committed and newly_created_inodes:
                 touched_cleanup_dirs: set[Path] = set()
                 resolved_rdir = paths.rime_user_dir.resolve()
-                for rel_clean in sorted(newly_created_rels):
+                for rel_clean, expected_inode in sorted(newly_created_inodes.items()):
                     try:
                         fp_clean = _validate_rime_user_rel_no_symlink(paths.rime_user_dir, rel_clean, create_parents=False)
                     except ValueError:
                         continue
                     try:
-                        if not fp_clean.is_symlink() and fp_clean.is_file():
+                        st_cur = os.lstat(fp_clean)
+                        if (
+                            not _stat.S_ISLNK(st_cur.st_mode)
+                            and _stat.S_ISREG(st_cur.st_mode)
+                            and (int(st_cur.st_dev), int(st_cur.st_ino)) == expected_inode
+                        ):
                             fp_clean.unlink(missing_ok=True)
                     except OSError:
                         pass
