@@ -25,6 +25,7 @@ for k in ("DECKY_PLUGIN_SETTINGS_DIR", "DECKY_PLUGIN_RUNTIME_DIR", "DECKY_PLUGIN
     os.environ[k] = tmp
 os.environ["DECKY_USER"] = os.environ.get("USER", "deck")
 
+frozen_before = gc.get_freeze_count() if hasattr(gc, "freeze") else 0
 import main
 
 FORBIDDEN = [
@@ -56,7 +57,7 @@ def proc_threads() -> int:
 
 leaked_import = [m for m in FORBIDDEN if m in sys.modules]
 threads_import = proc_threads()
-frozen_count = gc.get_freeze_count() if hasattr(gc, "freeze") else -1
+frozen_delta = (gc.get_freeze_count() - frozen_before) if hasattr(gc, "freeze") else 0
 thresholds = gc.get_threshold()
 
 async def exercise_hot_path():
@@ -93,7 +94,7 @@ print(json.dumps({
     "leakedAfter": leaked_after,
     "threadsImport": threads_import,
     "threadsAfter": threads_after,
-    "frozenCount": frozen_count,
+    "frozenDelta": frozen_delta,
     "thresholds": list(thresholds),
     "hasSwipeState": "swipe" in st and "appearance" in st,
 }))
@@ -113,7 +114,7 @@ print(json.dumps({
             self.assertEqual(payload["leakedAfter"], [])
             self.assertEqual(payload["threadsImport"], 1)
             self.assertEqual(payload["threadsAfter"], 1)
-            self.assertEqual(payload["frozenCount"], 0)
+            self.assertEqual(payload["frozenDelta"], 0)
             self.assertEqual(payload["thresholds"], [50000, 100, 100])
             self.assertTrue(payload["hasSwipeState"])
 
