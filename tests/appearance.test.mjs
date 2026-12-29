@@ -491,46 +491,63 @@ test("stampKeyboardStructure preserves keycap face when extended popup mounts as
 });
 
 
-test("Scheme A 16:10 virtual Steam Deck screen frame preserves 1:1 isotropic keyboard W/H aspect ratio across widths and key heights", () => {
-  for (const widthPct of [44, 62, 85, 100]) {
-    for (const keyHeightPx of [30, 42, 54]) {
-      const compactLayout = widthPct <= 62;
-      const keyGapPx = 4;
-      const row0BaseH = compactLayout ? Math.round(keyHeightPx * 0.96) : keyHeightPx;
-      const keysBodyBaseH = 10 + (row0BaseH + keyGapPx) + 4 * (keyHeightPx + keyGapPx);
-      const realW = 854 * (widthPct / 100);
-      const realAspect = realW / keysBodyBaseH;
+test("Appearance Studio preview stage restores original clamp(252px, ...) height and full-width workspace without hardcoded 854x494 inset box", () => {
+  // Real SteamOS OSK geometry constants stay exported intact for OskAppearanceController
+  assert.equal(STEAM_SCREEN_W, 854);
+  assert.equal(STEAM_USABLE_WORKSPACE_H, 494);
 
-      const m = computeSimStageVerticalMetrics({
-        stageW: 783,
-        stageH: 308,
-        floating: true,
-        isVoiceStage: false,
-        dragBarEnabled: true,
-        compactLayout,
-        pureStock: false,
-        keyHeightPx,
-        keyGapPx,
-        totalWithImeBaseH: keysBodyBaseH + 36,
-      });
+  for (const stageW of [780, 783, 960]) {
+    for (const floating of [true, false]) {
+      for (const widthPct of [44, 62, 85, 100]) {
+        for (const keyHeightPx of [30, 42, 54]) {
+          const compactLayout = floating && widthPct <= 62;
+          const keyGapPx = floating ? 4 : 3;
+          const row0BaseH = compactLayout ? Math.round(keyHeightPx * 0.96) : keyHeightPx;
+          const keysBodyBaseH = 10 + (row0BaseH + keyGapPx) + 4 * (keyHeightPx + keyGapPx);
 
-      // Virtual screen frame matches usable workspace below 40px top Steam status bar (854:494 = 1.729)
-      const screenAspect = m.simScreenW / m.simScreenH;
-      assert.ok(
-        Math.abs(screenAspect - STEAM_SCREEN_W / STEAM_USABLE_WORKSPACE_H) < 0.015,
-        `screenAspect=${screenAspect}`,
-      );
+          const m = computeSimStageVerticalMetrics({
+            stageW,
+            stageH: 252,
+            floating,
+            isVoiceStage: false,
+            dragBarEnabled: true,
+            compactLayout,
+            pureStock: false,
+            keyHeightPx,
+            keyGapPx,
+            totalWithImeBaseH: keysBodyBaseH + 36,
+          });
 
-      // Simulated keyboard W/H matches real OSK W/H within 3% rounding tolerance across all configs
-      const simW = Math.round(m.simScreenW * (widthPct / 100));
-      const simAspect = simW / m.simKeysBodyH;
-      const relErr = Math.abs(simAspect - realAspect) / realAspect;
-      assert.ok(
-        relErr <= 0.03,
-        `widthPct=${widthPct} keyH=${keyHeightPx}: simAspect=${simAspect.toFixed(3)} vs realAspect=${realAspect.toFixed(3)} (err=${(relErr * 100).toFixed(2)}%)`,
-      );
+          assert.equal(m.simScreenW, stageW, "stage workspace must span 100% of stageW without sidebars");
+          assert.equal(m.simScreenLeft, 0, "stage workspace must have zero horizontal letterbox inset");
+          assert.equal(m.simScreenTop, SIM_STAGE_TOP_HUD_PX);
+          assert.equal(m.simScreenH, 252 - SIM_STAGE_TOP_HUD_PX);
+
+          if (widthPct === 100 || !floating) {
+            const effPct = floating ? widthPct : 100;
+            assert.equal(Math.round(m.simScreenW * (effPct / 100)), stageW);
+          }
+        }
+      }
     }
   }
+
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const simOskCss = fs.readFileSync(path.join(rootDir, "src/styles/sim-osk.ts"), "utf8");
+  const layoutCss = fs.readFileSync(path.join(rootDir, "src/styles/layout.ts"), "utf8");
+  const simPreviewSrc = fs.readFileSync(path.join(rootDir, "src/appearance/SimulatedOskPreview.tsx"), "utf8");
+
+  assert.match(simOskCss, /\.kb-fullpage\s+\.kb-sim-stage\s*\{[\s\S]*?height:\s*clamp\(252px,\s*calc\(100vh\s*-\s*282px\),\s*440px\);/);
+  assert.doesNotMatch(layoutCss, /\.kb-sim-stage:not\(\.is-voice-stage\)/);
+  assert.doesNotMatch(layoutCss, /\.kb-sim-screen-frame/);
+  assert.doesNotMatch(layoutCss, /\.kb-sim-footer-bar/);
+  assert.doesNotMatch(layoutCss, /\.kb-sim-screen-aspect-tag/);
+
+  assert.match(simPreviewSrc, /useState\(\{\s*w:\s*780,\s*h:\s*252\s*\}\)/);
+  assert.doesNotMatch(simPreviewSrc, /854×494/);
+  assert.doesNotMatch(simPreviewSrc, /kb-sim-screen-aspect-tag/);
+  assert.doesNotMatch(simPreviewSrc, /kb-sim-footer-bar/);
+  assert.doesNotMatch(simPreviewSrc, /kb-sim-screen-frame/);
 });
 
 
