@@ -35,6 +35,7 @@ import {
   OfflineVoiceEngineIcon,
   RimeRuntimeChipIcon,
   RimeSchemaIcon,
+  WanxiangGramIcon,
 } from "../FeatureIcons";
 import { getLocale, t, useLocale } from "../i18n";
 import type { MessageKey } from "../locales/en";
@@ -44,6 +45,7 @@ import {
   computeAssetUninstallPlan,
   computePrimaryRepoUninstallCascadeKeys,
   type UninstallableAssetId,
+  WANXIANG_GRAM_BUNDLE_ID,
 } from "../oskState";
 import { encodeQrMatrix, qrToSvgPath } from "../qr/qrCode";
 import type {
@@ -70,6 +72,7 @@ export function formatBytes(bytes: number): string {
 
 const CATEGORY_COLORS: Record<StorageCategoryId, string> = {
   offlineVoice: "#38bdf8",
+  rimeGrammar: "#f59e0b",
   rimeData: "#34d399",
   swipeAssets: "#a78bfa",
   runtime: "#60a5fa",
@@ -81,6 +84,7 @@ const CATEGORY_COLORS: Record<StorageCategoryId, string> = {
 
 const CATEGORY_LABEL_KEYS: Record<StorageCategoryId, MessageKey> = {
   offlineVoice: "storageCatOfflineVoice",
+  rimeGrammar: "storageCatRimeGrammar",
   rimeData: "storageCatRimeData",
   swipeAssets: "storageCatSwipeAssets",
   runtime: "storageCatRuntime",
@@ -322,6 +326,7 @@ export function dispatchStorageUninstall(target: StorageUninstallTarget): Promis
     case "rime-runtime-only":
       return removeRuntimeBundle();
     case "voice-zh-offline":
+    case "rime-wanxiang-gram":
     case "swipe-ctc-encoder":
     case "swipe-en-lexicon":
       return removeBundle(target.assetId);
@@ -353,6 +358,8 @@ export function StorageUsagePanel({
     }
   };
 
+  const gramBundle = state?.bundles?.find((b) => b.id === WANXIANG_GRAM_BUNDLE_ID);
+
   useEffect(() => {
     void refresh();
   }, [
@@ -362,6 +369,10 @@ export function StorageUsagePanel({
     state?.runtime?.installed,
     state?.runtime?.hasResidue,
     state?.voice?.offlineInstalled,
+    gramBundle?.installed,
+    gramBundle?.hasResidue,
+    gramBundle?.enabled,
+    state?.unmanagedWanxiangGram,
     state?.swipe?.enLexiconInstalled,
     state?.swipe?.ctcEncoderInstalled,
     state?.appearance?.wallpapers?.length,
@@ -433,10 +444,12 @@ export function StorageUsagePanel({
   const dlBytes = usage?.categories.find((c) => c.id === "downloadCache")?.bytes || 0;
   const traceBytes = usage?.categories.find((c) => c.id === "devTraces")?.bytes || 0;
   const voiceUsageBytes = usage?.categories.find((c) => c.id === "offlineVoice")?.bytes || 0;
+  const gramUsageBytes = usage?.categories.find((c) => c.id === "rimeGrammar")?.bytes || 0;
   const rtUsageBytes = usage?.categories.find((c) => c.id === "runtime")?.bytes || 0;
   const rimeDataUsageBytes = usage?.categories.find((c) => c.id === "rimeData")?.bytes || 0;
 
   const voicePlan = computeAssetUninstallPlan(state, "voice-zh-offline");
+  const gramPlan = computeAssetUninstallPlan(state, WANXIANG_GRAM_BUNDLE_ID);
   const ctcPlan = computeAssetUninstallPlan(state, "swipe-ctc-encoder");
   const enPlan = computeAssetUninstallPlan(state, "swipe-en-lexicon");
   const rimeCorePlan = computeAssetUninstallPlan(state, "rime-core");
@@ -476,6 +489,23 @@ export function StorageUsagePanel({
       confirmTitle: t("storageAssetVoiceRemoveTitle"),
       confirmDesc: t("storageAssetVoiceRemoveDesc"),
       cascadeLines: voicePlan.cascadeKeys.map((k) => t(k)),
+    });
+  }
+
+  if (gramPlan.installed || gramPlan.hasResidue) {
+    const bytes = gramUsageBytes > 0 ? gramUsageBytes : gramPlan.displayBytes;
+    installedItems.push({
+      key: "asset:rime-wanxiang-gram",
+      target: { kind: "asset", assetId: "rime-wanxiang-gram" },
+      title: t("storageAssetGramTitle"),
+      desc: t("storageAssetGramDesc"),
+      sizeText: bytes > 0 ? formatBytes(bytes) : gramPlan.hasResidue ? formatBytes(0) : "",
+      active: gramPlan.effectivelyActive,
+      isResidue: gramPlan.hasResidue,
+      icon: <WanxiangGramIcon active={gramPlan.effectivelyActive} />,
+      confirmTitle: t("storageAssetGramRemoveTitle"),
+      confirmDesc: t("storageAssetGramRemoveDesc"),
+      cascadeLines: gramPlan.cascadeKeys.map((k) => t(k)),
     });
   }
 

@@ -22,6 +22,7 @@ export const LiveKbRpcLayer = Layer.succeed(KbRpc, {
   getState: () => wrapRpc("get_state", () => backend.getState()),
   setEnabled: (enabled) => wrapRpc("set_enabled", () => backend.setEnabled(enabled)),
   setCdnBaseUrl: (url) => wrapRpc("set_cdn_base_url", () => backend.setCdnBaseUrl(url)),
+  setDownloadRegion: (region) => wrapRpc("set_download_region", () => backend.setDownloadRegion(region)),
   installRuntime: (url, sha) => wrapRpc("install_runtime", () => backend.installRuntime(url, sha)),
   importLocalRuntime: (p) => wrapRpc("import_local_runtime", () => backend.importLocalRuntime(p)),
   removeRuntimeBundle: () => wrapRpc("remove_runtime_bundle", () => backend.removeRuntimeBundle()),

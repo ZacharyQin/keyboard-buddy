@@ -71,6 +71,23 @@ export function isCoreLexiconActive(state?: PluginState | null): boolean {
   return Boolean(state?.enabled && isCoreEngineReady(state));
 }
 
+export const WANXIANG_GRAM_BUNDLE_ID = "rime-wanxiang-gram";
+
+/** True iff the plugin-managed Wanxiang LTS Chinese grammar bundle is installed. */
+export function isWanxiangGramInstalled(state: PluginState | null | undefined): boolean {
+  return Boolean(state?.bundles?.find((b) => b.id === WANXIANG_GRAM_BUNDLE_ID)?.installed);
+}
+
+/** True iff Wanxiang 3-gram contextual sentence enhancement is effectively active on the live Rime engine. */
+export function isWanxiangGramEffectivelyActive(state: PluginState | null | undefined): boolean {
+  if (!isCoreLexiconActive(state)) return false;
+  const gramBundle = state?.bundles?.find((b) => b.id === WANXIANG_GRAM_BUNDLE_ID);
+  if (gramBundle?.installed) {
+    return Boolean(gramBundle.enabled);
+  }
+  return Boolean(state?.unmanagedWanxiangGram === true && state?.activeRepoId === "rime-wanxiang");
+}
+
 /** Resolves normalized Shuangpin scheme ID (`flypy` default). */
 export function resolveShuangpinScheme(state?: PluginState | null): ShuangpinSchemeId {
   const raw = state?.shuangpin?.scheme;
@@ -193,6 +210,7 @@ export function resolveAppearanceLocks(cfg?: Partial<AppearanceConfig> | null): 
 
 export type UninstallableAssetId =
   | "voice-zh-offline"
+  | "rime-wanxiang-gram"
   | "swipe-ctc-encoder"
   | "swipe-en-lexicon"
   | "rime-core"
@@ -202,10 +220,13 @@ export type AssetCascadeMessageKey =
   | "storageAssetVoiceCascadePause"
   | "storageAssetVoiceCascadeOnlineReady"
   | "storageAssetVoiceCascadeKeepOnline"
+  | "storageAssetGramCascadeRebuild"
+  | "storageAssetGramCascadeIdle"
   | "storageAssetCtcCascadeFallback"
   | "storageAssetEnSwipeCascadeDisableAll"
   | "storageAssetEnSwipeCascadeKeepZh"
   | "storageAssetRimeCoreCascadeBase"
+  | "storageAssetRimeCoreCascadeGramOff"
   | "storageAssetRimeCoreCascadeCtcOff"
   | "storageAssetRimeCoreCascadeSwipeOff"
   | "storageAssetRimeCoreCascadeKeepEnSwipe"
@@ -226,6 +247,7 @@ export interface AssetUninstallPlan {
 
 const UNPACKED_FALLBACK_BYTES: Record<string, number> = {
   "voice-zh-offline": 488626535,
+  "rime-wanxiang-gram": 384020000,
   "swipe-ctc-encoder": 4210688,
   "swipe-en-lexicon": 244736,
 };
@@ -253,10 +275,14 @@ function resolveBundleDisplayBytes(
 }
 
 function buildRimeSharedTailKeys(state: PluginState | null | undefined): {
+  gramPrefOn: boolean;
   ctcPrefOn: boolean;
   swipeTailKey: AssetCascadeMessageKey;
   ibusLineKey: AssetCascadeMessageKey;
+  tailKeys: readonly AssetCascadeMessageKey[];
 } {
+  const gramBundle = (state?.bundles || []).find((b) => b.id === WANXIANG_GRAM_BUNDLE_ID);
+  const gramPrefOn = Boolean(gramBundle?.installed && gramBundle?.enabled);
   const ctcBundle = (state?.bundles || []).find((b) => b.id === "swipe-ctc-encoder");
   const ctcPrefOn = Boolean(
     (ctcBundle?.installed ?? state?.swipe?.ctcEncoderInstalled) &&
@@ -276,19 +302,24 @@ function buildRimeSharedTailKeys(state: PluginState | null | undefined): {
     ? "storageAssetRimeCoreRemoveIbusKeepEn"
     : "storageAssetRimeCoreRemoveIbusFullFallback";
 
-  return { ctcPrefOn, swipeTailKey, ibusLineKey };
+  const tailKeys: readonly AssetCascadeMessageKey[] = [
+    ...(gramPrefOn ? (["storageAssetRimeCoreCascadeGramOff"] as const) : []),
+    ...(ctcPrefOn ? (["storageAssetRimeCoreCascadeCtcOff"] as const) : []),
+    swipeTailKey,
+    ibusLineKey,
+  ];
+
+  return { gramPrefOn, ctcPrefOn, swipeTailKey, ibusLineKey, tailKeys };
 }
 
 /** Dedicated cascade plan when uninstalling the currently selected primary Rime schema repository. */
 export function computePrimaryRepoUninstallCascadeKeys(
   state: PluginState | null | undefined,
 ): readonly AssetCascadeMessageKey[] {
-  const { ctcPrefOn, swipeTailKey, ibusLineKey } = buildRimeSharedTailKeys(state);
+  const { tailKeys } = buildRimeSharedTailKeys(state);
   return [
     "storageRepoPrimaryCascadeBase",
-    ...(ctcPrefOn ? (["storageAssetRimeCoreCascadeCtcOff"] as const) : []),
-    swipeTailKey,
-    ibusLineKey,
+    ...tailKeys,
   ];
 }
 
@@ -299,6 +330,7 @@ export function computeAssetUninstallPlan(
 ): AssetUninstallPlan {
   const bundles = state?.bundles || [];
   const voiceBundle = bundles.find((b) => b.id === "voice-zh-offline");
+  const gramBundle = bundles.find((b) => b.id === WANXIANG_GRAM_BUNDLE_ID);
   const ctcBundle = bundles.find((b) => b.id === "swipe-ctc-encoder");
   const enBundle = bundles.find((b) => b.id === "swipe-en-lexicon");
 
@@ -316,6 +348,26 @@ export function computeAssetUninstallPlan(
           : "storageAssetVoiceCascadePause"
         : "storageAssetVoiceCascadeKeepOnline";
     return { assetId, installed, hasResidue, effectivelyActive, displayBytes, cascadeKeys: [key] };
+  }
+
+  if (assetId === WANXIANG_GRAM_BUNDLE_ID) {
+    const installed = Boolean(gramBundle?.installed);
+    const hasResidue = Boolean(!installed && gramBundle?.hasResidue);
+    const effectivelyActive = Boolean(installed && gramBundle?.enabled && isCoreLexiconActive(state));
+    const displayBytes = resolveBundleDisplayBytes(gramBundle, installed, hasResidue, WANXIANG_GRAM_BUNDLE_ID);
+    const cascadeKeys: readonly AssetCascadeMessageKey[] = [
+      installed && gramBundle?.enabled && (state?.activeRepoId || state?.deployed)
+        ? "storageAssetGramCascadeRebuild"
+        : "storageAssetGramCascadeIdle",
+    ];
+    return {
+      assetId,
+      installed,
+      hasResidue,
+      effectivelyActive,
+      displayBytes,
+      cascadeKeys,
+    };
   }
 
   if (assetId === "swipe-ctc-encoder") {
@@ -351,7 +403,7 @@ export function computeAssetUninstallPlan(
     };
   }
 
-  const { ctcPrefOn, swipeTailKey, ibusLineKey } = buildRimeSharedTailKeys(state);
+  const { tailKeys } = buildRimeSharedTailKeys(state);
 
   if (assetId === "rime-runtime-only") {
     const installed = Boolean(state?.runtime?.installed);
@@ -365,9 +417,7 @@ export function computeAssetUninstallPlan(
       displayBytes,
       cascadeKeys: [
         "storageAssetRimeRuntimeOnlyCascadeBase",
-        ...(ctcPrefOn ? (["storageAssetRimeCoreCascadeCtcOff"] as const) : []),
-        swipeTailKey,
-        ibusLineKey,
+        ...tailKeys,
       ],
     };
   }
@@ -388,9 +438,7 @@ export function computeAssetUninstallPlan(
     displayBytes,
     cascadeKeys: [
       "storageAssetRimeCoreCascadeBase",
-      ...(ctcPrefOn ? (["storageAssetRimeCoreCascadeCtcOff"] as const) : []),
-      swipeTailKey,
-      ibusLineKey,
+      ...tailKeys,
     ],
   };
 }

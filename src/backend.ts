@@ -5,6 +5,7 @@ import type {
   LanInputSessionState,
   DiagnosticExportPayload,
   DiagnosticShareState,
+  DownloadRegionMode,
   FrontendDiagnosticProbe,
   FrontendErrorEntry,
   LicenseDocumentPage,
@@ -28,6 +29,7 @@ export const getState = callable<[], PluginState>("get_state");
 export const setEnabled = callable<[enabled: boolean], PluginState>("set_enabled");
 export const setCdnBaseUrl = callable<[cdn_base_url: string], PluginState>("set_cdn_base_url");
 export const setMirrorPrefix = callable<[mirror_prefix?: string], PluginState>("set_mirror_prefix");
+export const setDownloadRegion = callable<[region?: DownloadRegionMode], PluginState>("set_download_region");
 export const setBundleEnabled = callable<[bundle_id: string, enabled?: boolean], PluginState>("set_bundle_enabled");
 export const bootstrapCoreEngine = callable<[repo_id?: string], PluginState>("bootstrap_core_engine");
 export const installRuntime = callable<[custom_url?: string, custom_sha256?: string], PluginState>("install_runtime");

@@ -9,6 +9,7 @@ import type {
   SwipeDecodeResult,
   SwipeInjectResult,
   CursorConfigPatch,
+  DownloadRegionMode,
   LanInputActionEvent,
   LanInputSessionState,
   VoiceConfigPatch,
@@ -44,6 +45,7 @@ export interface KbRpcService {
   readonly getState: () => Effect.Effect<PluginState, KbRpcError>;
   readonly setEnabled: (enabled: boolean) => Effect.Effect<PluginState, KbRpcError>;
   readonly setCdnBaseUrl: (url: string) => Effect.Effect<PluginState, KbRpcError>;
+  readonly setDownloadRegion: (region: DownloadRegionMode) => Effect.Effect<PluginState, KbRpcError>;
   readonly installRuntime: (customUrl?: string, customSha256?: string) => Effect.Effect<PluginState, KbRpcError>;
   readonly importLocalRuntime: (archivePath: string) => Effect.Effect<PluginState, KbRpcError>;
   readonly removeRuntimeBundle: () => Effect.Effect<PluginState, KbRpcError>;
@@ -106,6 +108,8 @@ export interface KbRpcService {
   readonly lanInputStop?: () => Effect.Effect<LanInputSessionState, KbRpcError>;
   readonly lanInputStatus?: () => Effect.Effect<LanInputSessionState, KbRpcError>;
 }
+
+export type KbRpcClientShape = KbRpcService;
 
 export class KbRpc extends Context.Service<KbRpc, KbRpcService>()("KbRpc") {}
 

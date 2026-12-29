@@ -5,10 +5,13 @@ import {
   bootstrapCoreEngine,
   getCustomPhrases,
   installAndActivateRepo,
+  installBundle,
   redeployRime,
+  removeBundle,
   removeCustomPhrase,
   removeRuntimeBundle,
   saveCustomPhrase,
+  setBundleEnabled,
   setEnabled,
   uninstallRepo,
   updateRepo,
@@ -32,9 +35,18 @@ import {
   RimeRuntimeChipIcon,
   RimeSchemaIcon,
   RimeWorkspaceIcon,
+  WanxiangGramIcon,
 } from "../FeatureIcons";
 import { t } from "../i18n";
-import { canConfigureLexiconAssets, computeAssetUninstallPlan, computePrimaryRepoUninstallCascadeKeys, formatCompactSize, isCoreEngineReady } from "../oskState";
+import {
+  canConfigureLexiconAssets,
+  computeAssetUninstallPlan,
+  computePrimaryRepoUninstallCascadeKeys,
+  formatCompactSize,
+  isCoreEngineReady,
+  isWanxiangGramEffectivelyActive,
+  WANXIANG_GRAM_BUNDLE_ID,
+} from "../oskState";
 import type { PhraseItem, PluginState, RepoItem } from "../types";
 
 export function RepositoriesPage({
@@ -134,6 +146,131 @@ export function RepositoriesPage({
           <span>{state.task.message || t("assetDownloading")}</span>
           <span>{pct}%</span>
         </div>
+      </div>
+    );
+  };
+
+  const renderWanxiangGram = () => {
+    const gramBundle = (state.bundles || []).find((b) => b.id === WANXIANG_GRAM_BUNDLE_ID);
+    const gramPlan = computeAssetUninstallPlan(state, WANXIANG_GRAM_BUNDLE_ID);
+    const effectiveRegion = state.effectiveDownloadRegion ?? (state.mirrorPrefix ? "cn" : "global");
+    const dlSizeText = formatCompactSize(gramBundle?.expectedSize || 176160768);
+    const diskSizeText = formatCompactSize(gramBundle?.unpackedSize || 384020000);
+    const taskMsg = state.task.message || "";
+    const taskMsgLower = taskMsg.toLowerCase();
+    const isGramBusy =
+      taskRunning &&
+      (pendingTarget === WANXIANG_GRAM_BUNDLE_ID ||
+        taskMsgLower.includes("wanxiang") ||
+        taskMsgLower.includes("grammar") ||
+        taskMsgLower.includes(".gram") ||
+        (gramBundle?.name ? taskMsg.includes(gramBundle.name) : false) ||
+        taskMsg.includes(t("storageCatRimeGrammar")) ||
+        taskMsg.includes(t("gramTaskKeyword")));
+
+    const confirmRemoveGram = () =>
+      confirmDestructive({
+        title: t("storageAssetGramRemoveTitle"),
+        description: t("storageAssetGramRemoveDesc"),
+        cascadeItems: gramPlan.cascadeKeys.map((k) => t(k)),
+        okText: gramPlan.hasResidue ? t("storageCleanResidueBtn") : t("commonDelete"),
+        cancelText: t("commonCancel"),
+        onConfirm: () => runTracked(WANXIANG_GRAM_BUNDLE_ID, () => removeBundle(WANXIANG_GRAM_BUNDLE_ID)),
+      });
+
+    if (!gramPlan.installed) {
+      const unmanagedActive = isWanxiangGramEffectivelyActive(state);
+      const iconActive = Boolean(isGramBusy || unmanagedActive);
+      return (
+        <div className="kb-bento-tile" key={WANXIANG_GRAM_BUNDLE_ID}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+            <div className="kb-u-minw0" style={{ flex: 1, display: "flex", alignItems: "center", gap: 10 }}>
+              <span className={`kb-tile-icon ${iconActive ? "is-on" : "is-off"}`}>
+                <WanxiangGramIcon active={iconActive} />
+              </span>
+              <div className="kb-u-minw0" style={{ flex: 1 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <span className="kb-list-title">{t("gramModelTitle")}</span>
+                  <span className="kb-mono-tag">
+                    {t("gramSizeCapsuleFmt", { download: dlSizeText, disk: diskSizeText })}
+                  </span>
+                  <span className="kb-mono-tag">{gramBundle?.license || "CC-BY-4.0"}</span>
+                  <span className="kb-preset-badge">
+                    {effectiveRegion === "cn" ? t("gramMirrorBadgeCn") : t("gramMirrorBadgeGlobal")}
+                  </span>
+                  {gramPlan.hasResidue && <StatusPill ok={false}>{t("storageResidueBadge")}</StatusPill>}
+                  {Boolean(state.unmanagedWanxiangGram) && (
+                    <StatusPill ok={unmanagedActive}>{t("gramUnmanagedDetectedBadge")}</StatusPill>
+                  )}
+                </div>
+                <div className="kb-list-desc" style={{ marginTop: 3 }}>
+                  {t("gramModelDesc")}
+                </div>
+              </div>
+            </div>
+            <FocusGrid style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              {gramPlan.hasResidue && (
+                <ActionButton
+                  variant="danger"
+                  disabled={taskRunning}
+                  ariaLabel={`${t("storageCleanResidueBtn")} ${t("gramModelTitle")}`}
+                  onClick={confirmRemoveGram}
+                >
+                  <FaTrashAlt aria-hidden="true" /> {t("storageCleanResidueBtn")}
+                </ActionButton>
+              )}
+              <ActionButton
+                variant="primary"
+                disabled={taskRunning}
+                onClick={() => runTracked(WANXIANG_GRAM_BUNDLE_ID, () => installBundle(WANXIANG_GRAM_BUNDLE_ID))}
+              >
+                <FaDownload aria-hidden="true" /> {isGramBusy ? t("assetDownloading") : t("assetDownloadPlainBtn")}
+              </ActionButton>
+            </FocusGrid>
+          </div>
+          {isGramBusy && renderProgressBlock()}
+        </div>
+      );
+    }
+
+    const displaySize = formatCompactSize(gramPlan.displayBytes);
+    return (
+      <div className={`kb-bento-tile${gramBundle?.enabled ? " highlight" : ""}`} key={WANXIANG_GRAM_BUNDLE_ID}>
+        <FocusGrid style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <ToggleRow
+              icon={<WanxiangGramIcon active={Boolean(gramBundle?.enabled && state.enabled)} />}
+              title={t("gramModelTitle")}
+              badge={
+                <>
+                  {displaySize && <span className="kb-mono-tag">{displaySize}</span>}
+                  <span className="kb-mono-tag">{gramBundle?.license || "CC-BY-4.0"}</span>
+                </>
+              }
+              description={
+                gramBundle?.enabled
+                  ? t("gramInstalledEnabledDesc", { size: displaySize })
+                  : t("gramInstalledDisabledDesc", { size: displaySize })
+              }
+              checked={Boolean(gramBundle?.enabled)}
+              disabled={taskRunning}
+              onChange={(next) =>
+                runTracked(WANXIANG_GRAM_BUNDLE_ID, () => setBundleEnabled(WANXIANG_GRAM_BUNDLE_ID, next))
+              }
+            />
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <ActionButton
+              variant="danger"
+              disabled={taskRunning}
+              onClick={confirmRemoveGram}
+              ariaLabel={`${t("assetDeleteBtn")} ${t("gramModelTitle")}`}
+            >
+              <FaTrashAlt aria-hidden="true" /> {t("assetDeleteBtn")}
+            </ActionButton>
+          </div>
+        </FocusGrid>
+        {isGramBusy && renderProgressBlock()}
       </div>
     );
   };
@@ -380,13 +517,10 @@ export function RepositoriesPage({
       </Card>
 
       <Card title={t("engineEnhancementsTitle")} locked={!lexiconAssetsUnlocked} lockedReason={t("lockNeedCoreInit")}>
-        {addons.length ? (
-          <FocusGrid style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {addons.map(renderAddon)}
-          </FocusGrid>
-        ) : (
-          <EmptyState>{t("commonNone")}</EmptyState>
-        )}
+        <FocusGrid style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {renderWanxiangGram()}
+          {addons.map(renderAddon)}
+        </FocusGrid>
       </Card>
 
       <Card

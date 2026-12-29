@@ -470,3 +470,46 @@ export function ShuangpinKeymapIcon({ active }: { active: boolean }) {
     </svg>
   );
 }
+
+export function WanxiangGramIcon({ active = false }: { active?: boolean }) {
+  if (active) {
+    return (
+      <svg className="kb-ficon is-on" width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <path
+          d="M4.1 12.6C5.6 7.8 7.4 5.4 9 5.4C10.6 5.4 12.4 7.8 13.9 12.6"
+          stroke="currentColor"
+          strokeOpacity="0.32"
+          strokeWidth="1.2"
+          strokeLinecap="round"
+        />
+        <path
+          className="kb-ico-trail-flow"
+          d="M3.8 12.8L9 4.8L14.2 12.8M4.6 12.8H13.4"
+          stroke="currentColor"
+          strokeWidth="1.35"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <circle cx="3.8" cy="12.8" r="1.55" fill="currentColor" fillOpacity="0.88" />
+        <circle className="kb-ico-sparkle" cx="9" cy="4.6" r="1.95" fill="currentColor" />
+        <circle cx="14.2" cy="12.8" r="1.55" fill="currentColor" />
+      </svg>
+    );
+  }
+  return (
+    <svg className="kb-ficon is-off" width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path
+        d="M3.8 12.8L9 4.8L14.2 12.8M4.8 12.8H13.2"
+        stroke="currentColor"
+        strokeOpacity="0.45"
+        strokeWidth="1.2"
+        strokeDasharray="2 2.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <circle cx="3.8" cy="12.8" r="1.4" stroke="currentColor" strokeOpacity="0.65" strokeWidth="1.2" />
+      <circle cx="9" cy="4.6" r="1.65" stroke="currentColor" strokeOpacity="0.72" strokeWidth="1.25" />
+      <circle cx="14.2" cy="12.8" r="1.4" stroke="currentColor" strokeOpacity="0.65" strokeWidth="1.2" />
+    </svg>
+  );
+}

@@ -83,6 +83,15 @@ function makeTestLayer(handlers = {}) {
     getState: handlers.getState ?? (() => Effect.succeed(makeMockPluginState())),
     setEnabled: handlers.setEnabled ?? notImpl("setEnabled"),
     setCdnBaseUrl: notImpl("setCdnBaseUrl"),
+    setDownloadRegion:
+      handlers.setDownloadRegion ??
+      ((region) =>
+        Effect.succeed(
+          makeMockPluginState({
+            downloadRegion: region,
+            effectiveDownloadRegion: region === "cn" ? "cn" : "global",
+          }),
+        )),
     installRuntime: notImpl("installRuntime"),
     importLocalRuntime: notImpl("importLocalRuntime"),
     removeRuntimeBundle: notImpl("removeRuntimeBundle"),

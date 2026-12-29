@@ -840,6 +840,7 @@ test("B-A02, H-A03 & M2-A01: Real React 19 lifecycle proves first load, failure 
       return d.promise;
     },
     setMirrorPrefix: async () => {},
+    setDownloadRegion: async () => ({}),
   };
 
   const { LicensesPage, computeInstalledAssetsSignature } = await compileLicensesPageForReactTest(backendMock);
