@@ -248,7 +248,7 @@ export function ManagerPage() {
             tabIndex={-1}
             style={{ touchAction: "pan-y", overscrollBehaviorY: "contain" }}
           >
-            <ErrorBanner error={error} />
+            <ErrorBanner error={error || (state?.task?.status === "error" ? state.task.message : "")} />
             {pageContent(page, state, loading, busy, refresh, runAction)}
           </main>
         </Focusable>

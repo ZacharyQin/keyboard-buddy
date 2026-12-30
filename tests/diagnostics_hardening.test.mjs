@@ -34,6 +34,7 @@ import {
   canNavigateExternalWebHost,
   clearRecentFrontendErrorsForTests,
   collectFrontendDiagnosticProbe,
+  computeAdaptiveRescueLiftPad,
   computeRescueScrollTop,
   detectDeckyVersion,
   executeHonestOtaInstallFlow,
@@ -408,7 +409,8 @@ test("H-05 OTA full host-rejection matrix (canDirectInstall=true/false x false/{
 test("Multi-NIC candidate URL switching, calibrated boolean API key privacy copy, rescue scroll math, and 52,162-byte core CSS invariant", () => {
   assert.equal(kbCoreStyles.length, 52162);
   assert.match(kbLayoutUtilityStyles, /\.kb-fullpage\s+\.kb-content\.kb-rescue-kb-lift/);
-  assert.match(kbLayoutUtilityStyles, /padding-bottom:\s*420px\s*!important/);
+  assert.match(kbLayoutUtilityStyles, /padding-bottom:\s*var\(--kb-rescue-lift-pad,\s*0px\)\s*!important/);
+  assert.doesNotMatch(kbLayoutUtilityStyles, /:has\(\[data-kb-mirror-rescue="1"\]\)/);
 
   const share = {
     ok: true,
@@ -459,4 +461,9 @@ test("Multi-NIC candidate URL switching, calibrated boolean API key privacy copy
   assert.equal(computeRescueScrollTop(120, 410, 80, 18), 432);
   // Extra lift when tall card pushes focused <input> bottom below visible keyboard limit
   assert.equal(computeRescueScrollTop(0, 500, 48, 18, 760, 260, 16), 516);
+  // Adaptive rescue padding: 0px when unfocused, 0px when natural content below already covers targetTop, exact bounded px when focused at bottom
+  assert.equal(computeAdaptiveRescueLiftPad(516, 820, 620, false), 0);
+  assert.equal(computeAdaptiveRescueLiftPad(180, 1400, 620, true), 0);
+  assert.equal(computeAdaptiveRescueLiftPad(516, 820, 620, true), 332);
+  assert.equal(computeAdaptiveRescueLiftPad(900, 820, 620, true), 340);
 });

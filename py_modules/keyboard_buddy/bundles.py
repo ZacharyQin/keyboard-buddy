@@ -1615,28 +1615,34 @@ def _download_and_install_raw_wanxiang_gram(
             on_progress(sz_c, sz_c)
     else:
         raw_dl_path = paths.data_dir / f".dl-raw-{bundle_id}-{os.getpid()}-{raw_fname}"
+        used_local_raw = False
         if has_local_raw and local_raw is not None:
-            if is_update_check:
-                local_sz = int(local_raw.stat().st_size)
-                local_sha = sha256_file(local_raw).lower()
-                stream_from_local_sim_cdn(
-                    local_raw,
-                    raw_dl_path,
-                    expected_sha256=local_sha,
-                    grand_total=local_sz,
-                    max_download_bytes=min(raw_max_dl, local_sz) if local_sz > 0 else raw_max_dl,
-                    on_progress=on_progress,
-                )
-            else:
-                stream_from_local_sim_cdn(
-                    local_raw,
-                    raw_dl_path,
-                    expected_sha256=pin_sha,
-                    grand_total=pin_size,
-                    max_download_bytes=eff_raw_max_dl,
-                    on_progress=on_progress,
-                )
-        else:
+            try:
+                if is_update_check:
+                    local_sz = int(local_raw.stat().st_size)
+                    local_sha = sha256_file(local_raw).lower()
+                    stream_from_local_sim_cdn(
+                        local_raw,
+                        raw_dl_path,
+                        expected_sha256=local_sha,
+                        grand_total=local_sz,
+                        max_download_bytes=min(raw_max_dl, local_sz) if local_sz > 0 else raw_max_dl,
+                        on_progress=on_progress,
+                    )
+                else:
+                    stream_from_local_sim_cdn(
+                        local_raw,
+                        raw_dl_path,
+                        expected_sha256=pin_sha,
+                        grand_total=pin_size,
+                        max_download_bytes=eff_raw_max_dl,
+                        on_progress=on_progress,
+                    )
+                used_local_raw = True
+            except (ValueError, FileNotFoundError):
+                raw_dl_path.unlink(missing_ok=True)
+                raw_dl_path.with_name(f"{raw_dl_path.name}.part").unlink(missing_ok=True)
+        if not used_local_raw:
             raw_cands = _build_raw_fallback_candidates(
                 raw_fb,
                 effective_region=effective_region,

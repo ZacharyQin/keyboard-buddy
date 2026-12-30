@@ -20,7 +20,7 @@ from keyboard_buddy.version import __version__
 
 class TestM1M2(unittest.TestCase):
     def test_version_source_is_used_by_ibus_assets(self):
-        self.assertEqual(__version__, "0.0.1")
+        self.assertEqual(__version__, "0.0.2")
         with tempfile.TemporaryDirectory() as td:
             paths = KBPaths.resolve(Path(td) / "kb-data")
             sync_ibus_assets(REPO_ROOT, paths)

@@ -302,6 +302,55 @@ class TestM3(unittest.TestCase):
             self.assertEqual(moe_meta["versionRef"], "local-sim-cdn")
             self.assertTrue((paths.repos_dir / "mw2fcitx-moegirl" / "moegirl.dict.yaml").is_file())
 
+    def test_local_sim_cdn_ignores_unopted_xdg_local_share_and_falls_back_on_sha_mismatch(self):
+        import hashlib
+        import os
+        from unittest import mock
+        from keyboard_buddy.cdn_fetch import fetch_verified_asset, resolve_local_sim_cdn_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            xdg_share = troot / ".local" / "share"
+            live_kb = xdg_share / "keyboard-buddy"
+            stale_sim = xdg_share / "keyboard-buddy-local-cdn"
+            live_kb.mkdir(parents=True)
+            stale_sim.mkdir(parents=True)
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("KB_LOCAL_CDN_DIR", None)
+                os.environ.pop("KB_ENABLE_LOCAL_SIM_CDN", None)
+                self.assertIsNone(resolve_local_sim_cdn_dir(live_kb))
+
+            with mock.patch.dict(os.environ, {"KB_ENABLE_LOCAL_SIM_CDN": "1"}, clear=False):
+                self.assertEqual(resolve_local_sim_cdn_dir(live_kb), stale_sim)
+
+            # Even when local_sim_cdn is active, a stale local file with mismatched SHA-256 falls back to network CDN
+            sandbox_kb = troot / "sandbox" / "keyboard-buddy"
+            sandbox_sim = troot / "sandbox" / "keyboard-buddy-local-cdn"
+            sandbox_kb.mkdir(parents=True)
+            sandbox_sim.mkdir(parents=True)
+            (sandbox_sim / "librime-runtime-linux-x86_64.tar.zst").write_bytes(b"stale-dev-fixture")
+
+            expected_payload = b"fresh-public-cdn-runtime-archive"
+            expected_sha = hashlib.sha256(expected_payload).hexdigest()
+
+            def _fake_network_dl(cands, dest, **kwargs):
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(expected_payload)
+                return cands[0][1] if cands else "https://fastly.jsdelivr.net/mock"
+
+            with mock.patch("keyboard_buddy.cdn_fetch._download_single_with_fallback", side_effect=_fake_network_dl) as m_dl:
+                dl_file = fetch_verified_asset(
+                    asset_id="fallback-rt",
+                    filename="librime-runtime-linux-x86_64.tar.zst",
+                    expected_sha256=expected_sha,
+                    expected_size=len(expected_payload),
+                    work_dir=sandbox_kb,
+                    cache_dir=sandbox_kb / "cache",
+                )
+                self.assertEqual(m_dl.call_count, 1)
+                self.assertEqual(dl_file.read_bytes(), expected_payload)
+
 
 
     def test_orthogonal_lexicon_bootstrap_and_swipe_bundle_decoupling(self):

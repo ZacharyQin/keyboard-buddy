@@ -209,16 +209,17 @@ export function RepositoriesPage({
     );
   }
 
-  const renderProgressBlock = () => {
-    if (!taskRunning) return null;
-    const pct = Math.max(4, Math.min(100, state.task.progress || 8));
+  const renderProgressBlock = (optimisticBusy = false) => {
+    if (!taskRunning && !optimisticBusy) return null;
+    const pct = taskRunning ? Math.max(4, Math.min(100, state.task.progress || 8)) : 6;
+    const msg = (taskRunning && state.task.message) ? state.task.message : t("assetDownloading");
     return (
       <div style={{ marginTop: 8 }}>
         <div className="kb-progress">
           <span style={{ width: `${pct}%` }} />
         </div>
         <div className="kb-muted" style={{ marginTop: 4, display: "flex", justifyContent: "space-between", gap: 8 }}>
-          <span>{state.task.message || t("assetDownloading")}</span>
+          <span>{msg}</span>
           <span>{pct}%</span>
         </div>
       </div>
@@ -549,14 +550,14 @@ export function RepositoriesPage({
               </div>
               <ActionButton
                 variant="primary"
-                disabled={taskRunning}
+                disabled={taskRunning || pendingTarget === "bootstrap"}
                 onClick={() => runTracked("bootstrap", () => bootstrapCoreEngine("rime-ice"))}
               >
                 <FaDownload aria-hidden="true" />{" "}
-                {taskRunning ? t("assetDownloading") : t("engineBootstrapBtn")}
+                {taskRunning || pendingTarget === "bootstrap" ? t("assetDownloading") : t("engineBootstrapBtn")}
               </ActionButton>
             </div>
-            {(pendingTarget === "bootstrap" || !pendingTarget) && renderProgressBlock()}
+            {(pendingTarget === "bootstrap" || !pendingTarget) && renderProgressBlock(pendingTarget === "bootstrap")}
           </div>
         </Card>
       ) : (

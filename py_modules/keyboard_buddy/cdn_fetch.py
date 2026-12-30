@@ -61,7 +61,11 @@ def resolve_local_sim_cdn_dir(base_dir: Path | None = None) -> Path | None:
         if cand.is_dir() and not cand.is_symlink():
             return cand
     if base_dir is not None:
-        sibling = Path(base_dir).resolve().parent / "keyboard-buddy-local-cdn"
+        resolved_base = Path(base_dir).resolve()
+        is_live_user_data = any(part == ".local" for part in resolved_base.parts)
+        if is_live_user_data and str(os.environ.get("KB_ENABLE_LOCAL_SIM_CDN") or "").strip() != "1":
+            return None
+        sibling = resolved_base.parent / "keyboard-buddy-local-cdn"
         if sibling.is_dir() and not sibling.is_symlink():
             return sibling
     return None
@@ -915,15 +919,19 @@ def fetch_verified_asset(
     if local_sim_cdn is not None and filename:
         local_single = local_sim_cdn / Path(filename).name
         if local_single.is_file() and not local_single.is_symlink():
-            stream_from_local_sim_cdn(
-                local_single,
-                dest_archive,
-                expected_sha256=expected,
-                grand_total=expected_size,
-                max_download_bytes=eff_max_dl,
-                on_progress=on_progress,
-            )
-            return dest_archive
+            try:
+                stream_from_local_sim_cdn(
+                    local_single,
+                    dest_archive,
+                    expected_sha256=expected,
+                    grand_total=expected_size,
+                    max_download_bytes=eff_max_dl,
+                    on_progress=on_progress,
+                )
+                return dest_archive
+            except (ValueError, FileNotFoundError):
+                dest_archive.unlink(missing_ok=True)
+                dest_part.unlink(missing_ok=True)
 
     valid_chunks = [c for c in (chunks or []) if isinstance(c, dict) and c.get("filename") and c.get("sha256")]
     if valid_chunks and not str(custom_url or "").strip():
@@ -950,17 +958,23 @@ def fetch_verified_asset(
                     continue
 
                 local_chunk = (local_sim_cdn / Path(cfname).name) if local_sim_cdn is not None else None
+                used_local_chunk = False
                 if local_chunk is not None and local_chunk.is_file() and not local_chunk.is_symlink():
-                    stream_from_local_sim_cdn(
-                        local_chunk,
-                        cpath,
-                        expected_sha256=csha,
-                        progress_offset=completed_bytes,
-                        grand_total=grand_total,
-                        max_download_bytes=rem_budget,
-                        on_progress=on_progress,
-                    )
-                else:
+                    try:
+                        stream_from_local_sim_cdn(
+                            local_chunk,
+                            cpath,
+                            expected_sha256=csha,
+                            progress_offset=completed_bytes,
+                            grand_total=grand_total,
+                            max_download_bytes=rem_budget,
+                            on_progress=on_progress,
+                        )
+                        used_local_chunk = True
+                    except (ValueError, FileNotFoundError):
+                        cpath.unlink(missing_ok=True)
+                        cpath.with_name(f"{cpath.name}.part").unlink(missing_ok=True)
+                if not used_local_chunk:
                     cands = build_asset_candidate_urls(
                         cfname,
                         expected_size=csize or JSDELIVR_MAX_SINGLE_FILE_BYTES,

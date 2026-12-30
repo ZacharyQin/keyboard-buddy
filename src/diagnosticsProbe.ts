@@ -648,6 +648,20 @@ export function computeRescueScrollTop(
   return Math.max(0, Math.round(next));
 }
 
+export function computeAdaptiveRescueLiftPad(
+  targetScrollTop: number,
+  naturalScrollHeight: number,
+  clientHeight: number,
+  isInputFocused = true,
+  maxPadPx = 340,
+): number {
+  if (!isInputFocused) return 0;
+  const naturalMaxScroll = Math.max(0, naturalScrollHeight - clientHeight);
+  const needed = Math.ceil(targetScrollTop - naturalMaxScroll + 16);
+  if (!Number.isFinite(needed) || needed <= 0) return 0;
+  return Math.min(maxPadPx, needed);
+}
+
 export function canNavigateExternalWebHost(nav: unknown): boolean {
   const fn = (nav as { NavigateToExternalWeb?: unknown } | null | undefined)?.NavigateToExternalWeb;
   return typeof fn === "function";

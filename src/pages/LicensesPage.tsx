@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaChevronDown, FaChevronUp, FaExternalLinkAlt, FaFileContract } from "react-icons/fa";
 import { getLicenseDocument, getLicenses, setDownloadRegion, setMirrorPrefix } from "../backend";
 import { ActionButton, Card, EmptyState, FocusGrid, SegmentedSwitch, StatusPill, TextInputField } from "../components";
-import { computeRescueScrollTop } from "../diagnosticsProbe";
+import { computeAdaptiveRescueLiftPad, computeRescueScrollTop } from "../diagnosticsProbe";
 import { t, useLocale } from "../i18n";
 import { canNavigateExternalWeb, openExternalWeb } from "../navigation";
 import type {
@@ -111,6 +111,16 @@ export function LicensesPage({
 
   const rescueBoxRef = useRef<HTMLDivElement | null>(null);
   const liftTimersRef = useRef<number[]>([]);
+  const appliedLiftPadRef = useRef(0);
+  const rescueInputFocusedRef = useRef(false);
+
+  const resolveRescueScroller = (): HTMLElement | null => {
+    const box = rescueBoxRef.current;
+    return (box?.closest(".kb-content") ??
+      (typeof document !== "undefined" && typeof document.querySelector === "function"
+        ? document.querySelector(".kb-fullpage .kb-content")
+        : null)) as HTMLElement | null;
+  };
 
   const clearLiftTimers = () => {
     for (const id of liftTimersRef.current) {
@@ -119,12 +129,41 @@ export function LicensesPage({
     liftTimersRef.current = [];
   };
 
-  const liftRescueAboveKeyboard = (behavior: ScrollBehavior = "smooth") => {
+  const clearRescueLiftPadding = () => {
+    const scroller = resolveRescueScroller();
+    appliedLiftPadRef.current = 0;
+    if (scroller) {
+      scroller.classList.remove("kb-rescue-kb-lift");
+      scroller.style?.removeProperty?.("--kb-rescue-lift-pad");
+    }
+  };
+
+  const revealRescueCardNaturally = () => {
     const box = rescueBoxRef.current;
-    const scroller = (box?.closest(".kb-content") ??
-      (typeof document !== "undefined" && typeof document.querySelector === "function"
-        ? document.querySelector(".kb-fullpage .kb-content")
-        : null)) as HTMLElement | null;
+    const scroller = resolveRescueScroller();
+    if (!box || !scroller) return;
+    const boxRect = box.getBoundingClientRect();
+    const scrollerRect = scroller.getBoundingClientRect();
+    if (boxRect.bottom > scrollerRect.bottom - 12) {
+      const delta = Math.min(
+        boxRect.bottom - scrollerRect.bottom + 16,
+        Math.max(0, boxRect.top - scrollerRect.top - 12),
+      );
+      if (delta > 1) {
+        const nextTop = Math.round(scroller.scrollTop + delta);
+        if (typeof scroller.scrollTo === "function") {
+          scroller.scrollTo({ top: nextTop, behavior: "smooth" });
+        } else {
+          scroller.scrollTop = nextTop;
+        }
+      }
+    }
+  };
+
+  const liftRescueAboveKeyboard = (behavior: ScrollBehavior = "smooth") => {
+    if (!rescueInputFocusedRef.current) return;
+    const box = rescueBoxRef.current;
+    const scroller = resolveRescueScroller();
     if (!box || !scroller) return;
     const boxRect = box.getBoundingClientRect();
     const scrollerRect = scroller.getBoundingClientRect();
@@ -134,8 +173,10 @@ export function LicensesPage({
     const vv = typeof window !== "undefined" ? window.visualViewport : null;
     const vvBottom = vv ? (vv.offsetTop || 0) + vv.height : scrollerRect.bottom;
     const winH = typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : scrollerRect.bottom;
-    // Account for BOTH docked OSK (visualViewport shrinks) AND floating SteamOS OSK (~340px overlay at bottom)
-    const floatingSafeTop = Math.max(scrollerRect.top + 96, winH - 350);
+    const dockedShrunk = Boolean(vv && vv.height < winH - 80);
+    const floatingSafeTop = dockedShrunk
+      ? vvBottom
+      : Math.max(scrollerRect.top + 96, Math.round(winH * 0.56));
     const visibleBottomLimit = Math.min(scrollerRect.bottom, vvBottom, floatingSafeTop);
     const targetTop = computeRescueScrollTop(
       scroller.scrollTop,
@@ -146,6 +187,21 @@ export function LicensesPage({
       visibleBottomLimit,
       16,
     );
+    const naturalScrollHeight = Math.max(0, scroller.scrollHeight - appliedLiftPadRef.current);
+    const adaptivePad = computeAdaptiveRescueLiftPad(
+      targetTop,
+      naturalScrollHeight,
+      scroller.clientHeight,
+      true,
+    );
+    appliedLiftPadRef.current = adaptivePad;
+    if (adaptivePad > 0) {
+      scroller.style?.setProperty?.("--kb-rescue-lift-pad", `${adaptivePad}px`);
+      scroller.classList.add("kb-rescue-kb-lift");
+    } else {
+      scroller.classList.remove("kb-rescue-kb-lift");
+      scroller.style?.removeProperty?.("--kb-rescue-lift-pad");
+    }
     if (typeof scroller.scrollTo === "function") {
       scroller.scrollTo({ top: targetTop, behavior });
     } else {
@@ -154,6 +210,7 @@ export function LicensesPage({
   };
 
   const scheduleRescueLift = () => {
+    if (!rescueInputFocusedRef.current) return;
     clearLiftTimers();
     liftRescueAboveKeyboard("smooth");
     liftTimersRef.current = [
@@ -163,26 +220,38 @@ export function LicensesPage({
   };
 
   useEffect(() => {
-    const box = rescueBoxRef.current;
-    const scroller = (box?.closest(".kb-content") ??
-      (typeof document !== "undefined" && typeof document.querySelector === "function"
-        ? document.querySelector(".kb-fullpage .kb-content")
-        : null)) as HTMLElement | null;
     if (!showRescue) {
+      rescueInputFocusedRef.current = false;
       clearLiftTimers();
-      scroller?.classList.remove("kb-rescue-kb-lift");
+      clearRescueLiftPadding();
       return;
     }
-    scroller?.classList.add("kb-rescue-kb-lift");
-    scheduleRescueLift();
-    const onViewportResize = () => liftRescueAboveKeyboard("auto");
+    if (!rescueInputFocusedRef.current) {
+      clearRescueLiftPadding();
+      const revealId = window.setTimeout(() => revealRescueCardNaturally(), 24);
+      const onViewportResize = () => {
+        if (rescueInputFocusedRef.current) liftRescueAboveKeyboard("auto");
+      };
+      window.addEventListener("resize", onViewportResize);
+      window.visualViewport?.addEventListener("resize", onViewportResize);
+      return () => {
+        window.clearTimeout(revealId);
+        clearLiftTimers();
+        window.removeEventListener("resize", onViewportResize);
+        window.visualViewport?.removeEventListener("resize", onViewportResize);
+        clearRescueLiftPadding();
+      };
+    }
+    const onViewportResize = () => {
+      if (rescueInputFocusedRef.current) liftRescueAboveKeyboard("auto");
+    };
     window.addEventListener("resize", onViewportResize);
     window.visualViewport?.addEventListener("resize", onViewportResize);
     return () => {
       clearLiftTimers();
       window.removeEventListener("resize", onViewportResize);
       window.visualViewport?.removeEventListener("resize", onViewportResize);
-      scroller?.classList.remove("kb-rescue-kb-lift");
+      clearRescueLiftPadding();
     };
   }, [showRescue, locale]);
 
@@ -483,8 +552,27 @@ export function LicensesPage({
             <div
               ref={rescueBoxRef}
               data-kb-mirror-rescue="1"
-              onFocusCapture={() => scheduleRescueLift()}
-              onClick={() => liftRescueAboveKeyboard("smooth")}
+              onFocusCapture={(ev) => {
+                const tag = (ev.target as HTMLElement | null)?.tagName;
+                if (tag === "INPUT" || tag === "TEXTAREA") {
+                  rescueInputFocusedRef.current = true;
+                  scheduleRescueLift();
+                }
+              }}
+              onBlurCapture={() => {
+                window.setTimeout(() => {
+                  const activeEl = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+                  const box = rescueBoxRef.current;
+                  const stillInInput = Boolean(
+                    box && activeEl && box.contains(activeEl) && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA"),
+                  );
+                  if (!stillInInput) {
+                    rescueInputFocusedRef.current = false;
+                    clearLiftTimers();
+                    clearRescueLiftPadding();
+                  }
+                }, 40);
+              }}
             >
               <Card
                 title={t("mirrorRescueToggle")}

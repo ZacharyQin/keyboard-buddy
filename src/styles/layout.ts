@@ -1822,11 +1822,10 @@ export const kbLayoutUtilityStyles = `
   font-size: 10.5px;
   line-height: 15px;
 }
-/* Mirror Rescue bottom input scroll runway above docked / floating virtual keyboard (px-only) */
-.kb-fullpage .kb-content.kb-rescue-kb-lift,
-.kb-fullpage .kb-content:has([data-kb-mirror-rescue="1"]) {
-  padding-bottom: 420px !important;
-  scroll-padding-bottom: 420px !important;
+/* Mirror Rescue adaptive bottom input scroll runway active only while mirror input is focused (px-only) */
+.kb-fullpage .kb-content.kb-rescue-kb-lift {
+  padding-bottom: var(--kb-rescue-lift-pad, 0px) !important;
+  scroll-padding-bottom: var(--kb-rescue-lift-pad, 0px) !important;
 }
 .kb-diag-nic-strip {
   display: flex;

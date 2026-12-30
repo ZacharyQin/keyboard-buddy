@@ -59,6 +59,7 @@ export function QuickPanel() {
   const { state, error, loading, refresh, runAction } = useManagerState();
   const [lanSession, setLanSession] = useState<LanInputSessionState | null>(null);
   const [lanBusy, setLanBusy] = useState(false);
+  const [bootstrapping, setBootstrapping] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -245,11 +246,14 @@ export function QuickPanel() {
               </div>
               <ActionButton
                 variant="primary"
-                disabled={taskRunning}
-                onClick={() => void runAction(() => bootstrapCoreEngine("rime-ice"))}
+                disabled={taskRunning || bootstrapping}
+                onClick={() => {
+                  setBootstrapping(true);
+                  void runAction(() => bootstrapCoreEngine("rime-ice")).finally(() => setBootstrapping(false));
+                }}
               >
                 <FaDownload aria-hidden="true" />{" "}
-                {taskRunning ? t("assetDownloading") : t("qamLexiconSetupBtn")}
+                {taskRunning || bootstrapping ? t("assetDownloading") : t("qamLexiconSetupBtn")}
               </ActionButton>
             </div>
           )}
@@ -321,20 +325,20 @@ export function QuickPanel() {
             onChange={(next) => void runAction(() => setCursorConfig({ spaceCursorEnabled: next }))}
           />
 
-          {taskRunning && (
+          {(taskRunning || bootstrapping) && (
             <div style={{ marginTop: 8 }}>
               <div className="kb-progress">
-                <span style={{ width: `${Math.max(4, Math.min(100, state.task.progress || 8))}%` }} />
+                <span style={{ width: `${taskRunning ? Math.max(4, Math.min(100, state.task.progress || 8)) : 6}%` }} />
               </div>
               <div className="kb-muted kb-u-mt-5">
-                {state.task.message || t("qamTask")} ({Math.max(4, Math.min(100, state.task.progress || 8))}%)
+                {(taskRunning && state.task.message) ? state.task.message : t("assetDownloading")} ({taskRunning ? Math.max(4, Math.min(100, state.task.progress || 8)) : 6}%)
               </div>
             </div>
           )}
         </Card>
       )}
 
-      <ErrorBanner error={error} />
+      <ErrorBanner error={error || (state?.task?.status === "error" ? state.task.message : "")} />
 
       <div style={{ padding: "2px 12px 2px" }}>
         <ActionButton

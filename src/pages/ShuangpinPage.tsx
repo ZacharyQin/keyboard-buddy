@@ -1206,6 +1206,7 @@ export function ShuangpinPage({
   const keycapHintsEffectiveOn = isShuangpinKeycapHintsEffectivelyActive(state);
   const schemeId = resolveShuangpinScheme(state);
   const activeSpec = getShuangpinSchemeSpec(schemeId);
+  const [bootstrapping, setBootstrapping] = useState(false);
   const taskRunning = state?.task?.status === "running";
 
   const stageCardLocked = !coreReady;
@@ -1229,11 +1230,14 @@ export function ShuangpinPage({
               </ActionButton>
               <ActionButton
                 variant="primary"
-                disabled={taskRunning}
-                onClick={() => void runAction(() => bootstrapCoreEngine("rime-ice"))}
+                disabled={taskRunning || bootstrapping}
+                onClick={() => {
+                  setBootstrapping(true);
+                  void runAction(() => bootstrapCoreEngine("rime-ice")).finally(() => setBootstrapping(false));
+                }}
               >
                 <FaDownload aria-hidden="true" />{" "}
-                {taskRunning ? t("assetDownloading") : t("spGoInitBtn")}
+                {taskRunning || bootstrapping ? t("assetDownloading") : t("spGoInitBtn")}
               </ActionButton>
             </div>
           </div>
