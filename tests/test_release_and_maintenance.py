@@ -2050,5 +2050,37 @@ class TestReleaseAndMaintenance(unittest.TestCase):
         asyncio.run(scenario())
 
 
+    def test_upload_diagnostics_rpc_delegates_sanitized_category_and_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, isolated_kb_env(Path(tmp)) as (_home, data_dir, _sock):
+            plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+            fake_reply = {
+                "ok": True,
+                "code": "KB-8F3K-2A9C",
+                "category": "voice",
+                "retentionDays": 90,
+                "deduped": False,
+                "sizeBytes": 4120,
+            }
+            with patch(
+                "keyboard_buddy.rpc_maintenance._run_maintenance_cli",
+                new=AsyncMock(return_value=fake_reply),
+            ) as mocked_cli:
+                res = asyncio.run(
+                    plugin.upload_diagnostics(
+                        category=" VOICE ",
+                        frontend_errors=[{"source": "voice.start", "message": "[KB_ERR] Error:RUNTIME_FAULT", "at": 1}],
+                        frontend_probe={"deckyVersion": "3.1.0"},
+                    )
+                )
+            self.assertEqual(res["ok"], True)
+            self.assertEqual(res["code"], "KB-8F3K-2A9C")
+            mocked_cli.assert_awaited_once()
+            _, call_args, call_kwargs = mocked_cli.mock_calls[0]
+            self.assertEqual(call_args[1]["action"], "diag_upload")
+            self.assertEqual(call_args[1]["category"], "voice")
+            self.assertEqual(len(call_args[1]["frontendErrors"]), 1)
+            self.assertEqual(call_kwargs["timeout_sec"], 18.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -590,6 +590,29 @@ export interface DiagnosticExportPayload {
   error?: string;
 }
 
+export type DiagnosticCategoryId =
+  | "general"
+  | "ime"
+  | "swipe"
+  | "voice"
+  | "appearance"
+  | "lan"
+  | "storage";
+
+export interface DiagnosticUploadPayload {
+  ok: boolean;
+  code?: string;
+  category?: DiagnosticCategoryId | string;
+  expiresAt?: number | null;
+  retentionDays?: number;
+  deduped?: boolean;
+  sizeBytes?: number;
+  summaryText?: string;
+  feedbackEmail?: string;
+  issueUrl?: string;
+  error?: string;
+}
+
 export interface DiagnosticShareState {
   ok: boolean;
   active: boolean;

@@ -727,6 +727,12 @@ export const en = {
   mirrorRegionEffectiveCn: "Active: China Mainland Mirror",
   mirrorRegionEffectiveGlobal: "Active: Global Direct",
   mirrorRegionHint: "China Mainland routing prioritizes domestic mirrors (mirror.nju.edu.cn, cnb.cool & hf-mirror.com), while Global routing connects directly to GitHub Releases & HuggingFace; any failed route automatically falls back across regions within 10s.",
+  diagUploadBtn: "Upload Diagnostics",
+  diagUploadingBtn: "Uploading...",
+  diagUploadSuccessTitle: "Diagnostic Code",
+  diagUploadCopyBtn: "Copy Code",
+  diagUploadCopiedBtn: "Copied",
+  diagUploadHintFmt: "Paste {code} in your GitHub Issue or email {email} (auto-expires in {days} days).",
 } as const;
 
 export type MessageKey = keyof typeof en;

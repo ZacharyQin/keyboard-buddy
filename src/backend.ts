@@ -3,8 +3,10 @@ import type {
   AppearanceConfig,
   CursorConfigPatch,
   LanInputSessionState,
+  DiagnosticCategoryId,
   DiagnosticExportPayload,
   DiagnosticShareState,
+  DiagnosticUploadPayload,
   DownloadRegionMode,
   FrontendDiagnosticProbe,
   FrontendErrorEntry,
@@ -143,6 +145,14 @@ export const exportDiagnostics = callable<
   [frontend_errors?: FrontendErrorEntry[], frontend_probe?: FrontendDiagnosticProbe],
   DiagnosticExportPayload
 >("export_diagnostics");
+export const uploadDiagnostics = callable<
+  [
+    category?: DiagnosticCategoryId | string,
+    frontend_errors?: FrontendErrorEntry[],
+    frontend_probe?: FrontendDiagnosticProbe,
+  ],
+  DiagnosticUploadPayload
+>("upload_diagnostics");
 export const startDiagnosticShare = callable<
   [
     frontend_errors?: FrontendErrorEntry[],

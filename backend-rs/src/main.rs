@@ -1,4 +1,4 @@
-use keyboard_buddy_core::diagnostics::export_diagnostic_report_with;
+use keyboard_buddy_core::diagnostics::{CurlDiagnosticTransport, export_diagnostic_report_with, upload_diagnostic_report_with};
 use keyboard_buddy_core::ibus_dbus::{connect_ibus_channel, resolve_ibus_address};
 use keyboard_buddy_core::paths::{
     KBPaths, MAX_CRASHES, VERSION, check_modes, fallback_to_native_execv,
@@ -58,6 +58,20 @@ fn run_maintenance_oneshot(paths: &KBPaths, plugin_dir_opt: Option<PathBuf>) {
                 .unwrap_or(&[]);
             let fe_probe = req.get("frontendProbe");
             match export_diagnostic_report_with(paths, &plugin_dir, fe, fe_probe, None) {
+                Ok(v) => v,
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "diag_upload" => {
+            let cat = req.get("category").and_then(Value::as_str).unwrap_or("general");
+            let fe = req
+                .get("frontendErrors")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let fe_probe = req.get("frontendProbe");
+            let transport = CurlDiagnosticTransport::new(paths.cache_dir());
+            match upload_diagnostic_report_with(paths, &plugin_dir, cat, fe, fe_probe, None, &transport) {
                 Ok(v) => v,
                 Err(e) => json!({"ok": false, "error": e}),
             }

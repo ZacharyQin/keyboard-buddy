@@ -569,4 +569,10 @@ export const zhCn: Record<MessageKey, string> = {
   mirrorRegionEffectiveCn: "当前生效：中国大陆镜像优先",
   mirrorRegionEffectiveGlobal: "当前生效：海外直连源优先",
   mirrorRegionHint: "中国大陆线路优先连接 mirror.nju.edu.cn、cnb.cool 与 hf-mirror.com 等国内镜像，海外线路优先直连 GitHub Releases 与 HuggingFace；任一线路连接失败均会在 10 秒内自动跨区回退。",
+  diagUploadBtn: "一键上传诊断包",
+  diagUploadingBtn: "上传中...",
+  diagUploadSuccessTitle: "云端诊断短码",
+  diagUploadCopyBtn: "复制短码",
+  diagUploadCopiedBtn: "已复制",
+  diagUploadHintFmt: "提交 GitHub Issue 或发邮件至 {email} 时附上短码 {code} 即可（{days} 天自动过期清理）。",
 };

@@ -1,13 +1,21 @@
 name: Bug & Input Compatibility Report
-description: Report an IBus, OSK layout, Shuangpin, Swipe, or Voice issue using a privacy-safe Keyboard Buddy diagnostic snapshot.
+description: Report an IBus, OSK layout, Shuangpin, Swipe, or Voice issue using a privacy-safe Keyboard Buddy diagnostic code or snapshot.
 title: "[Bug] "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Please open **Keyboard Buddy → Settings → Privacy Diagnostics & Phone QR Feedback** (**设置 → 白名单隐私诊断与手机扫码反馈**), click **Export Diagnostics** (**导出诊断包**) or **Phone QR Pickup** (**手机扫码取包与反馈**), and attach the exported `keyboard-buddy-diag-*.json` file below or email it to `eliasjohnston2732@gmail.com` with `[KeyboardBuddy]` in the subject.
-        *(Privacy guarantee: the diagnostic snapshot strictly collects zero keystrokes, zero candidates, zero custom phrases, zero voice audio/transcripts, zero API keys, and zero device serial/IP identifiers.)*
+        Please open **Keyboard Buddy → Settings → Privacy Diagnostics & Phone QR Feedback** (**设置 → 白名单隐私诊断与手机扫码反馈**), click **Upload Diagnostics** (**一键上传诊断包**) to get a short code like `KB-8F3K-2A9C`, or export/scan `keyboard-buddy-diag-*.json` via **Phone QR Pickup** (**手机扫码取包与反馈**) / email `eliasjohnston2732@gmail.com`.
+        *(Privacy guarantee: zero background telemetry — diagnostic upload runs strictly when you click Upload, collecting zero keystrokes, zero candidates, zero custom phrases, zero voice audio/transcripts, zero API keys, and zero device serial/IP identifiers.)*
+  - type: input
+    id: diag_code
+    attributes:
+      label: Cloud Diagnostic Code (Optional, Recommended)
+      description: Paste the `KB-XXXX-XXXX` code shown after clicking **Upload Diagnostics** (**一键上传诊断包**).
+      placeholder: "e.g. KB-8F3K-2A9C"
+    validations:
+      required: false
   - type: input
     id: device
     attributes:
@@ -38,7 +46,7 @@ body:
   - type: textarea
     id: report
     attributes:
-      label: Diagnostic Summary or Attached JSON
+      label: Diagnostic Summary or Attached JSON (If Not Using KB-XXXX-XXXX Code)
       description: Paste the plain-text summary or drag-and-drop the exported `keyboard-buddy-diag-*.json` file here.
     validations:
       required: false

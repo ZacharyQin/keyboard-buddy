@@ -170,6 +170,23 @@ async def export_diagnostics(
     return await _run_maintenance_cli(host, req, timeout_sec=12.0)
 
 
+async def upload_diagnostics(
+    host: HostContext,
+    category: str = "general",
+    frontend_errors: list[dict[str, Any]] | None = None,
+    frontend_probe: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    clean_errs = [e for e in (frontend_errors or []) if isinstance(e, dict)][:20]
+    req: dict[str, Any] = {
+        "action": "diag_upload",
+        "category": str(category or "general").strip().lower() or "general",
+        "frontendErrors": clean_errs,
+    }
+    if isinstance(frontend_probe, dict):
+        req["frontendProbe"] = frontend_probe
+    return await _run_maintenance_cli(host, req, timeout_sec=18.0)
+
+
 _SHARE_TOKEN_SEQ = 0
 
 

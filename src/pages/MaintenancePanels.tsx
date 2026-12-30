@@ -17,6 +17,7 @@ import {
   startDiagnosticShare,
   stopDiagnosticShare,
   uninstallRepo,
+  uploadDiagnostics,
 } from "../backend";
 import { ActionButton, Card, confirmDestructive, ErrorBanner, FocusGrid, StatusPill } from "../components";
 import {
@@ -51,6 +52,7 @@ import { encodeQrMatrix, qrToSvgPath } from "../qr/qrCode";
 import type {
   DiagnosticExportPayload,
   DiagnosticShareState,
+  DiagnosticUploadPayload,
   PluginState,
   StorageCategoryId,
   StorageUsagePayload,
@@ -889,9 +891,11 @@ let nextDiagPanelInstanceSeq = 0;
 export function DiagnosticsPanel() {
   const locale = useLocale();
   const [exported, setExported] = useState<DiagnosticExportPayload | null>(null);
+  const [uploaded, setUploaded] = useState<DiagnosticUploadPayload | null>(null);
+  const [codeCopied, setCodeCopied] = useState(false);
   const [share, setShare] = useState<DiagnosticShareState | null>(null);
   const [selectedIp, setSelectedIp] = useState<string | null>(null);
-  const [busy, setBusy] = useState<"export" | "qr-start" | "qr-stop" | null>(null);
+  const [busy, setBusy] = useState<"upload" | "export" | "qr-start" | "qr-stop" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showPlainIssueUrl, setShowPlainIssueUrl] = useState(false);
   const [localeSyncTick, setLocaleSyncTick] = useState(0);
@@ -1132,6 +1136,70 @@ export function DiagnosticsPanel() {
     }
   }, [isActive, activeUrl]);
 
+  const handleUpload = async () => {
+    if (busy) return;
+    setBusy("upload");
+    setError(null);
+    setCodeCopied(false);
+    try {
+      const res = await uploadDiagnostics(
+        "general",
+        getRecentFrontendErrors(),
+        collectFrontendDiagnosticProbe(),
+      );
+      if (!mountedRef.current) return;
+      if (res.ok && res.code) {
+        setUploaded(res);
+      } else {
+        setError(res.error || "Diagnostic upload failed");
+      }
+    } catch (err) {
+      recordFrontendError("diag.upload", err);
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusy(null);
+      }
+    }
+  };
+
+  const handleCopyUploadedCode = () => {
+    const code = uploaded?.code;
+    if (!code) return;
+    const markCopied = () => {
+      if (!mountedRef.current) return;
+      setCodeCopied(true);
+      window.setTimeout(() => {
+        if (mountedRef.current) setCodeCopied(false);
+      }, 2000);
+    };
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(code).then(markCopied).catch(() => undefined);
+        return;
+      }
+    } catch {
+      // fall through to execCommand fallback
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = code;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (ok) markCopied();
+    } catch {
+      // ignore clipboard restriction in embedded CEF
+    }
+  };
+
   const handleExport = async () => {
     if (busy) return;
     setBusy("export");
@@ -1243,7 +1311,7 @@ export function DiagnosticsPanel() {
     }
   };
 
-  const issueUrl = share?.issueUrl || exported?.issueUrl || DEFAULT_ISSUE_URL;
+  const issueUrl = uploaded?.issueUrl || share?.issueUrl || exported?.issueUrl || DEFAULT_ISSUE_URL;
   const handleOpenIssue = () => {
     if (!openExternalWeb(issueUrl)) {
       setShowPlainIssueUrl((prev) => !prev);
@@ -1257,6 +1325,45 @@ export function DiagnosticsPanel() {
       <div className="kb-list-desc" style={{ marginBottom: 8 }}>
         {t("diagPrivacyHint")}
       </div>
+      {uploaded?.ok && uploaded.code && (
+        <div
+          className="kb-bento-tile"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            marginBottom: 8,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ flex: 1, minWidth: 180 }}>
+            <div className="kb-list-desc">{t("diagUploadSuccessTitle")}</div>
+            <div
+              className="kb-list-title"
+              style={{
+                fontFamily: "var(--kb-mono)",
+                fontSize: 16,
+                letterSpacing: "0.06em",
+                color: "#7dd3fc",
+                marginTop: 2,
+              }}
+            >
+              {uploaded.code}
+            </div>
+            <div className="kb-list-desc" style={{ marginTop: 4 }}>
+              {t("diagUploadHintFmt", {
+                code: uploaded.code,
+                email: uploaded.feedbackEmail || "eliasjohnston2732@gmail.com",
+                days: uploaded.retentionDays || 90,
+              })}
+            </div>
+          </div>
+          <ActionButton onClick={handleCopyUploadedCode}>
+            {codeCopied ? t("diagUploadCopiedBtn") : t("diagUploadCopyBtn")}
+          </ActionButton>
+        </div>
+      )}
       {(exported?.displayPath || share?.displayPath) && (
         <div className="kb-muted" style={{ fontFamily: "var(--kb-mono)", marginBottom: 8 }}>
           {t("diagSavedFmt", { path: share?.displayPath || exported?.displayPath || "" })}
@@ -1341,7 +1448,7 @@ export function DiagnosticsPanel() {
           {busy === "export" ? t("diagExportingBtn") : t("diagExportBtn")}
         </ActionButton>
         <ActionButton
-          variant={isActive || isStopping ? "default" : "primary"}
+          variant={isActive || isStopping ? "active" : "default"}
           onClick={() => void handleToggleQr()}
           disabled={busy !== null || isStopping}
         >
@@ -1352,6 +1459,13 @@ export function DiagnosticsPanel() {
               : isActive
                 ? t("diagQrStopBtn")
                 : t("diagQrStartBtn")}
+        </ActionButton>
+        <ActionButton
+          variant="primary"
+          onClick={() => void handleUpload()}
+          disabled={busy !== null}
+        >
+          {busy === "upload" ? t("diagUploadingBtn") : t("diagUploadBtn")}
         </ActionButton>
       </FocusGrid>
     </Card>

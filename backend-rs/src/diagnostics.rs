@@ -17,15 +17,16 @@ use crate::trigger::probe_neptune_hidraw;
 use crate::updater::random_hex_128;
 use crate::voice::{VoiceDiagnosticMetadata, is_offline_voice_bundle_ready};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
     Arc, Mutex,
@@ -2080,6 +2081,278 @@ pub fn export_diagnostic_report_with(
         "feedbackEmail": FEEDBACK_EMAIL,
         "issueUrl": FEEDBACK_ISSUE_URL,
         "report": report,
+    }))
+}
+
+pub const DIAG_CLOUD_GATEWAY_URL: &str = "https://diag.192168233.xyz";
+const DIAG_UPLOAD_TIMEOUT_SECS: u64 = 14;
+const MAX_DIAG_GATEWAY_RESP_BYTES: usize = 4096;
+pub const VALID_KB_DIAG_CATEGORIES: [&str; 7] = [
+    "general",
+    "ime",
+    "swipe",
+    "voice",
+    "appearance",
+    "lan",
+    "storage",
+];
+
+pub fn normalize_kb_diag_category(raw: &str) -> &'static str {
+    let cleaned = raw.trim().to_ascii_lowercase();
+    for cand in VALID_KB_DIAG_CATEGORIES {
+        if cleaned == cand {
+            return cand;
+        }
+    }
+    "general"
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Solves a lightweight 12-bit SHA-256 prefix puzzle (`000` hex = ~4096 hashes, < 1 ms).
+pub fn solve_diag_pow_12bit(prefix: &str) -> String {
+    let mut counter: u64 = 0;
+    loop {
+        let nonce = format!("{counter:x}");
+        let mut hasher = Sha256::new();
+        hasher.update(prefix.as_bytes());
+        hasher.update(nonce.as_bytes());
+        let digest = hasher.finalize();
+        if digest[0] == 0 && (digest[1] & 0xf0) == 0 {
+            return nonce;
+        }
+        counter = counter.wrapping_add(1);
+    }
+}
+
+pub fn sanitize_diag_gateway_error(raw: &str) -> String {
+    let mut cleaned = raw
+        .replace(DIAG_CLOUD_GATEWAY_URL, "cloud-gateway")
+        .replace("diag.192168233.xyz", "cloud-gateway")
+        .replace("192168233.xyz", "cloud-gateway");
+    cleaned = truncate_utf8_bytes(&cleaned, 180).trim().to_string();
+    cleaned
+}
+
+pub trait DiagnosticCloudTransport: Send + Sync {
+    fn post_json(
+        &self,
+        path: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String>;
+}
+
+pub struct CurlDiagnosticTransport {
+    scratch_dir: PathBuf,
+}
+
+impl CurlDiagnosticTransport {
+    pub fn new(scratch_dir: PathBuf) -> Self {
+        Self { scratch_dir }
+    }
+}
+
+struct TempDiagUploadGuard(PathBuf);
+impl Drop for TempDiagUploadGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+impl DiagnosticCloudTransport for CurlDiagnosticTransport {
+    fn post_json(
+        &self,
+        path: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        fs::create_dir_all(&self.scratch_dir)
+            .map_err(|e| format!("Failed to prepare diagnostic scratch directory: {e}"))?;
+        let token = &random_hex_128()[..16];
+        let tmp_path = self.scratch_dir.join(format!(".kb-diag-upload-{token}.tmp"));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed to stage diagnostic upload payload: {e}"))?;
+        let guard = TempDiagUploadGuard(tmp_path.clone());
+        file.write_all(body)
+            .and_then(|_| file.flush())
+            .map_err(|e| format!("Failed to write diagnostic upload payload: {e}"))?;
+        drop(file);
+
+        let secs = timeout.as_secs().max(2).to_string();
+        let conn = timeout.as_secs().clamp(2, 4).to_string();
+        let url = format!("{DIAG_CLOUD_GATEWAY_URL}{path}");
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            &conn,
+            "--max-time",
+            &secs,
+            "--max-filesize",
+            &MAX_DIAG_GATEWAY_RESP_BYTES.to_string(),
+            "--user-agent",
+            &format!("keyboard-buddy/{VERSION}"),
+            "--header",
+            "Content-Type: application/json; charset=utf-8",
+        ]);
+        for (k, v) in headers {
+            cmd.arg("--header").arg(format!("{k}: {v}"));
+        }
+        cmd.arg("--data-binary")
+            .arg(format!("@{}", tmp_path.display()))
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to invoke curl for diagnostic upload: {e}"))?;
+        let deadline = Instant::now() + timeout + Duration::from_secs(2);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        drop(guard);
+                        return Err("Diagnostic upload timed out".to_string());
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(guard);
+                    return Err(sanitize_diag_gateway_error(&e.to_string()));
+                }
+            }
+        };
+
+        let mut stdout_buf = Vec::with_capacity(512);
+        if let Some(out) = child.stdout.take() {
+            let _ = out
+                .take((MAX_DIAG_GATEWAY_RESP_BYTES + 1) as u64)
+                .read_to_end(&mut stdout_buf);
+        }
+        let mut stderr_buf = Vec::with_capacity(256);
+        if let Some(err) = child.stderr.take() {
+            let _ = err.take(1024).read_to_end(&mut stderr_buf);
+        }
+        drop(guard);
+
+        if !status.success() {
+            let err_str = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+            let msg = if err_str.is_empty() {
+                format!("curl exited with {status}")
+            } else {
+                err_str
+            };
+            return Err(sanitize_diag_gateway_error(&msg));
+        }
+        if stdout_buf.len() > MAX_DIAG_GATEWAY_RESP_BYTES {
+            return Err("Diagnostic upload response exceeded size ceiling".to_string());
+        }
+        Ok(stdout_buf)
+    }
+}
+
+pub fn upload_diagnostic_payload_bytes(
+    payload: &[u8],
+    category: &str,
+    transport: &dyn DiagnosticCloudTransport,
+) -> Result<Value, String> {
+    let norm_cat = normalize_kb_diag_category(category);
+    let body_sha = sha256_hex_bytes(payload);
+    let nonce = solve_diag_pow_12bit(&format!("kb-diag-v1:{body_sha}:"));
+    let headers = [
+        ("X-Diag-Plugin", "keyboard-buddy"),
+        ("X-KB-Nonce", nonce.as_str()),
+        ("X-KB-Category", norm_cat),
+    ];
+    let raw_resp = transport
+        .post_json(
+            "/v1/diagnostics",
+            payload,
+            &headers,
+            Duration::from_secs(DIAG_UPLOAD_TIMEOUT_SECS),
+        )
+        .map_err(|e| sanitize_diag_gateway_error(&e))?;
+    let parsed: Value = serde_json::from_slice(&raw_resp)
+        .map_err(|_| "Invalid response from diagnostic upload service".to_string())?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        let reason = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("upload_rejected");
+        return Err(format!("Diagnostic upload failed ({reason})"));
+    }
+    let code = parsed
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Diagnostic upload response missing code".to_string())?;
+    Ok(json!({
+        "code": code,
+        "category": norm_cat,
+        "expiresAt": parsed.get("expires_at").and_then(Value::as_i64),
+        "retentionDays": parsed.get("retention_days").and_then(Value::as_i64).unwrap_or(90),
+        "deduped": parsed.get("deduped").and_then(Value::as_bool).unwrap_or(false),
+    }))
+}
+
+pub fn upload_diagnostic_report_with(
+    paths: &KBPaths,
+    plugin_dir: &Path,
+    category: &str,
+    frontend_errors: &[Value],
+    frontend_probe: Option<&Value>,
+    live_daemon: Option<&DaemonLiveSnapshot>,
+    transport: &dyn DiagnosticCloudTransport,
+) -> Result<Value, String> {
+    let (mut report, summary) = build_whitelisted_diagnostic_report_with(
+        paths,
+        plugin_dir,
+        frontend_errors,
+        frontend_probe,
+        live_daemon,
+    );
+    let payload = serialize_report_within_ceiling(&mut report)?;
+    let uploaded = upload_diagnostic_payload_bytes(&payload, category, transport)?;
+    Ok(json!({
+        "ok": true,
+        "code": uploaded["code"],
+        "category": uploaded["category"],
+        "expiresAt": uploaded["expiresAt"],
+        "retentionDays": uploaded["retentionDays"],
+        "deduped": uploaded["deduped"],
+        "sizeBytes": payload.len(),
+        "summaryText": summary,
+        "feedbackEmail": FEEDBACK_EMAIL,
+        "issueUrl": FEEDBACK_ISSUE_URL,
     }))
 }
 
@@ -4617,6 +4890,80 @@ mod tests {
         let (rep2, _) = build_whitelisted_diagnostic_report(&paths, &plugin_dir, &[]);
         assert_eq!(rep2["assets"]["rimeWanxiangGram"]["installed"].as_bool(), Some(false));
         assert_eq!(rep2["assets"]["rimeWanxiangGram"]["staleReceipt"].as_bool(), Some(true));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    struct MockKbCloudTransport;
+    impl DiagnosticCloudTransport for MockKbCloudTransport {
+        fn post_json(
+            &self,
+            path: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+            _timeout: Duration,
+        ) -> Result<Vec<u8>, String> {
+            assert_eq!(path, "/v1/diagnostics");
+            let doc: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+            assert_eq!(doc["plugin"]["name"].as_str(), Some("Keyboard Buddy"));
+            let plugin_hdr = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("X-Diag-Plugin"))
+                .map(|(_, v)| *v);
+            assert_eq!(plugin_hdr, Some("keyboard-buddy"));
+            let nonce = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("X-KB-Nonce"))
+                .map(|(_, v)| *v)
+                .unwrap_or("");
+            let body_sha = sha256_hex_bytes(body);
+            let pow = sha256_hex_bytes(format!("kb-diag-v1:{body_sha}:{nonce}").as_bytes());
+            assert!(pow.starts_with("000"), "12-bit PoW failed: {pow}");
+            Ok(serde_json::to_vec(&json!({
+                "ok": true,
+                "code": "KB-8F3K-2A9C",
+                "expires_at": 1_820_000_000i64,
+                "retention_days": 90,
+                "deduped": false,
+            }))
+            .unwrap())
+        }
+    }
+
+    #[test]
+    fn cloud_diagnostic_upload_solves_kb_pow_returns_kb_code_and_redacts_gateway_domain() {
+        let tmp = std::env::temp_dir().join(format!("kb-diag-cloud-test-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&tmp);
+        let plugin_dir = tmp.join("plugin");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        let paths = KBPaths::isolated_for_test(
+            unsafe { libc::getuid() },
+            tmp.join("home"),
+            tmp.join("data"),
+        );
+        fs::create_dir_all(&paths.data_dir).unwrap();
+
+        let res = upload_diagnostic_report_with(
+            &paths,
+            &plugin_dir,
+            " VOICE ",
+            &[],
+            None,
+            None,
+            &MockKbCloudTransport,
+        )
+        .unwrap();
+        assert_eq!(res["ok"].as_bool(), Some(true));
+        assert_eq!(res["code"].as_str(), Some("KB-8F3K-2A9C"));
+        assert_eq!(res["category"].as_str(), Some("voice"));
+        assert_eq!(res["retentionDays"].as_i64(), Some(90));
+        assert!(res["sizeBytes"].as_u64().unwrap_or(0) > 100);
+        assert!(res["sizeBytes"].as_u64().unwrap_or(0) <= MAX_DIAGNOSTIC_REPORT_BYTES as u64);
+
+        let redacted = sanitize_diag_gateway_error("curl: (6) Could not resolve host: diag.192168233.xyz");
+        assert!(!redacted.contains("192168233.xyz"));
+        assert_eq!(normalize_kb_diag_category("swipe"), "swipe");
+        assert_eq!(normalize_kb_diag_category("unknown"), "general");
 
         let _ = fs::remove_dir_all(&tmp);
     }
