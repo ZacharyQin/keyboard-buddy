@@ -373,9 +373,15 @@ async def get_storage_usage(host: HostContext) -> dict[str, Any]:
 
 
 async def clear_storage_category(host: HostContext, category: str = "allSafe") -> dict[str, Any]:
+    cat = str(category or "allSafe")
     async with host.lock():
-        return await _run_maintenance_cli(
+        res = await _run_maintenance_cli(
             host,
-            {"action": "storage_clear", "category": str(category or "allSafe")},
+            {"action": "storage_clear", "category": cat},
             timeout_sec=12.0,
         )
+        if res.get("ok") and cat in ("downloadCache", "allSafe"):
+            clear_paused = getattr(host, "clear_paused_download_unlocked", None)
+            if callable(clear_paused):
+                await clear_paused()
+        return res

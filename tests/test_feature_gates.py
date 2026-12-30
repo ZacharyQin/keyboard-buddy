@@ -594,7 +594,7 @@ class FeatureGateStateMachineTests(unittest.TestCase):
                 + os.urandom(2048).hex()
                 + "\n雾凇拼音\twu song pin yin\t200\n"
             )
-            with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_STORED) as zf:
                 zf.writestr("cn_dicts/", b"")
                 zf.writestr("rime_ice.schema.yaml", schema_body.encode("utf-8"))
                 zf.writestr("rime_ice.dict.yaml", dict_body.encode("utf-8"))
@@ -870,6 +870,306 @@ class FeatureGateStateMachineTests(unittest.TestCase):
                     frost_urls,
                     ["https://codeload.github.com/gaboolic/rime-frost/tar.gz/refs/heads/master"],
                 )
+
+    def test_repo_update_head_etag_zero_byte_shortcircuit_legacy_backfill_and_405_fallback(self) -> None:
+        import io
+        import os
+        import tempfile
+        import zipfile
+        from unittest.mock import patch
+        from keyboard_buddy import repos
+        from keyboard_buddy.paths import KBPaths, save_state
+
+        def _make_ice_zip(tag_marker: str) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr(
+                    "rime_ice.schema.yaml",
+                    f"schema:\n  schema_id: rime_ice\n  version: '{tag_marker}'\n" + ("# pad\n" * 300),
+                )
+                zf.writestr("rime_ice.dict.yaml", f"---\nname: rime_ice\nversion: '{tag_marker}'\n...\n你好\tni hao\t100\n")
+            return buf.getvalue()
+
+        v1_zip = _make_ice_zip("2026-12-01")
+        v2_zip = _make_ice_zip("2026-12-30")
+
+        class _MockHttpResp:
+            def __init__(self, body: bytes, etag: str, status: int = 200) -> None:
+                self._buf = io.BytesIO(body)
+                self.status = status
+                self.headers = {"ETag": etag, "Content-Length": str(len(body))} if etag else {"Content-Length": str(len(body))}
+
+            def getcode(self) -> int:
+                return self.status
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self) -> "_MockHttpResp":
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = KBPaths.resolve(Path(td) / "data-head-etag")
+            save_state(paths, {"downloadRegion": "global"})
+
+            current_etag = '"etag-ice-v1"'
+            current_payload = v1_zip
+            head_Return405 = False
+            req_log: list[tuple[str, str]] = []
+
+            def _fake_urlopen(req, timeout=10, context=None):  # noqa: ANN001
+                import urllib.error
+                method = req.get_method()
+                url = req.full_url
+                req_log.append((method, url))
+                if method == "HEAD":
+                    if head_Return405:
+                        raise urllib.error.HTTPError(url, 405, "Method Not Allowed", {}, None)
+                    return _MockHttpResp(b"", current_etag, status=200)
+                return _MockHttpResp(current_payload, current_etag, status=200)
+
+            with (
+                patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
+                patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+            ):
+                # Step 1: initial install records sourceValidators; simulate legacy v0.0.1 state by stripping sourceValidators
+                r_inst = repos.download_repo(REPO_ROOT, paths, "rime-ice", prefer_upstream=False)
+                self.assertFalse(r_inst["unchanged"])
+                inst_map = repos.load_installed_repos(paths)
+                self.assertTrue(inst_map["rime-ice"].get("sourceValidators"))
+                inst_map["rime-ice"].pop("sourceValidators", None)
+                repos.save_installed_repos(paths, inst_map)
+
+                # Step 2: first update on legacy entry has no validator for codeload URL -> performs 1 GET and backfills sourceValidators
+                req_log.clear()
+                r_upd1 = repos.download_repo(REPO_ROOT, paths, "rime-ice", prefer_upstream=True)
+                self.assertTrue(r_upd1["unchanged"])
+                self.assertEqual([m for m, _u in req_log], ["GET"])
+                self.assertIn(
+                    "https://codeload.github.com/iDvel/rime-ice/tar.gz/refs/heads/main",
+                    repos.load_installed_repos(paths)["rime-ice"].get("sourceValidators", {}),
+                )
+
+                # Step 3: second update sees matching ETag via HEAD -> 0 GET requests, prechecked=True!
+                req_log.clear()
+                r_upd2 = repos.download_repo(REPO_ROOT, paths, "rime-ice", prefer_upstream=True)
+                self.assertTrue(r_upd2["unchanged"])
+                self.assertTrue(r_upd2.get("prechecked"))
+                self.assertEqual([m for m, _u in req_log], ["HEAD"])
+
+                # Step 4: upstream ETag rotates -> HEAD sees mismatch, falls through to GET and updates content!
+                current_etag = '"etag-ice-v2"'
+                current_payload = v2_zip
+                req_log.clear()
+                r_upd3 = repos.download_repo(REPO_ROOT, paths, "rime-ice", prefer_upstream=True)
+                self.assertFalse(r_upd3["unchanged"])
+                self.assertEqual([m for m, _u in req_log], ["HEAD", "GET"])
+                self.assertIn("2026-12-30", (paths.repos_dir / "rime-ice" / "rime_ice.schema.yaml").read_text(encoding="utf-8"))
+
+                # Step 5: mirror returns 405 on HEAD -> gracefully falls through to GET without error
+                head_Return405 = True
+                req_log.clear()
+                r_upd4 = repos.download_repo(REPO_ROOT, paths, "rime-ice", prefer_upstream=True)
+                self.assertTrue(r_upd4["unchanged"])
+                self.assertEqual([m for m, _u in req_log], ["HEAD", "GET"])
+
+
+    def test_formal_conformance_mid_deploy_snapshot_isolation_and_enable_postconditions(self) -> None:
+        """[TLA+ NoTornMidDeployVisibility & EnableActionEstablishesActive] Verify 0 torn '已停用' mid-deploy reads, rollback, and enable-verb postconditions."""
+        import io
+        import os
+        import zipfile
+        from unittest.mock import patch
+        from keyboard_buddy import rpc_lexicon
+
+        def _make_schema_zip(schema_id: str) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr(
+                    f"{schema_id}.schema.yaml",
+                    f"schema:\n  schema_id: {schema_id}\n" + ("# pad\n" * 260),
+                )
+                zf.writestr(f"{schema_id}.dict.yaml", f"---\nname: {schema_id}\nversion: '1'\n...\n你好\tni hao\t100\n")
+            return buf.getvalue()
+
+        ice_zip = _make_schema_zip("rime_ice")
+        frost_zip = _make_schema_zip("rime_frost")
+
+        async def _scenario() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                data_dir = Path(td) / "kb-mid-deploy"
+                plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+                paths = plugin._host.paths()
+                paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                paths.librime_so.write_bytes(b"\x7fELF\x02mock")
+
+                async def _noop_reconcile(_p, force_restart: bool = False):
+                    if not bool(load_state(_p).get("enabled", False)) or not bool(load_state(_p).get("swipeEnabled", False)):
+                        from keyboard_buddy.rpc_host import purge_compiled_swipe_caches
+                        purge_compiled_swipe_caches(_p)
+                    return {"ok": True}
+
+                plugin._host.reconcile_ibus = _noop_reconcile  # type: ignore[method-assign]
+
+                def _fake_dl_file(url: str, dest: Path, **_kw: object) -> str:
+                    dest.write_bytes(frost_zip if "frost" in url else ice_zip)
+                    return 'etag:"v1"'
+
+                mid_deploy_snapshots: list[dict[str, object]] = []
+                fail_next_deploy = False
+
+                def _fake_deploy_subproc(_pdir: Path, p: KBPaths, *_a: object, **_kw: object) -> None:
+                    # Simulate rime_deployer writing build/default.yaml 1s into a 12s build!
+                    bdir = p.rime_user_dir / "build"
+                    bdir.mkdir(parents=True, exist_ok=True)
+                    (bdir / "default.yaml").write_text("schema_list:\n  - schema: rime_ice\n", encoding="utf-8")
+                    if fail_next_deploy:
+                        raise RuntimeError("simulated rime_deployer failure after early default.yaml")
+
+                orig_worker = rpc_lexicon.run_ephemeral_worker
+
+                async def _intercepting_worker(fn, *args):
+                    res = await orig_worker(fn, *args)
+                    if getattr(fn, "side_effect", None) is _fake_deploy_subproc or getattr(fn, "__name__", "") == "run_rime_deploy_subprocess":
+                        # Poll real plugin.get_state() AT THE EXACT MOMENT rime_deployer wrote build/default.yaml
+                        # BEFORE bootstrap_core_engine / install_and_activate_repo commits state.json!
+                        snap = await plugin.get_state()
+                        mid_deploy_snapshots.append(
+                            {
+                                "deployed": snap["deployed"],
+                                "activeRepoId": snap["activeRepoId"],
+                                "enabled": snap["enabled"],
+                            }
+                        )
+                    return res
+
+                try:
+                    with (
+                        patch.dict(os.environ, {"KB_LOCAL_CDN_DIR": ""}, clear=False),
+                        patch("keyboard_buddy.repos._download_file", side_effect=_fake_dl_file),
+                        patch("keyboard_buddy.repos.run_rime_deploy_subprocess", side_effect=_fake_deploy_subproc),
+                        patch.object(rpc_lexicon, "run_ephemeral_worker", side_effect=_intercepting_worker),
+                    ):
+                        # Step 1: Initial bootstrap -> enabled=True, deployed=True
+                        st1 = await plugin.bootstrap_core_engine("rime-ice")
+                        self.assertTrue(st1["enabled"])
+                        self.assertTrue(st1["deployed"])
+                        self.assertEqual(st1["activeRepoId"], "rime-ice")
+                        self.assertEqual(mid_deploy_snapshots[-1], {"deployed": False, "activeRepoId": None, "enabled": False})
+
+                        # Step 2 & 3: User's exact sequence: turn OFF -> delete rime-ice (keeping librime.so)
+                        st2 = await plugin.set_enabled(False)
+                        self.assertFalse(st2["enabled"])
+                        st3 = await plugin.uninstall_repo("rime-ice")
+                        self.assertIsNone(st3["activeRepoId"])
+                        self.assertFalse(st3["enabled"])
+                        self.assertTrue(st3["runtime"]["installed"])
+
+                        # Step 3b: Verify mid-deploy failure rolls back cleanly without leaving partial build/default.yaml
+                        fail_next_deploy = True
+                        with self.assertRaisesRegex(RuntimeError, "simulated rime_deployer failure"):
+                            await plugin.bootstrap_core_engine("rime-ice")
+                        st_err = await plugin.get_state()
+                        self.assertFalse(st_err["deployed"])
+                        self.assertIsNone(st_err["activeRepoId"])
+                        self.assertFalse((paths.rime_user_dir / "build" / "default.yaml").exists())
+                        fail_next_deploy = False
+
+                        # Step 4: One-click re-bootstrap ("一键下载并启用") -> mid-deploy MUST stay deployed=False & activeRepoId=None
+                        # (never flashing "已停用"), and post-commit MUST be enabled=True!
+                        mid_deploy_snapshots.clear()
+                        st4 = await plugin.bootstrap_core_engine("rime-ice")
+                        self.assertEqual(
+                            mid_deploy_snapshots,
+                            [{"deployed": False, "activeRepoId": None, "enabled": False}],
+                            "Mid-deploy poll MUST NOT expose early default.yaml as deployed=True or flash 已停用!",
+                        )
+                        self.assertTrue(st4["enabled"])
+                        self.assertTrue(st4["deployed"])
+                        self.assertEqual(st4["activeRepoId"], "rime-ice")
+
+                        # Step 5: While Rime is temporarily OFF, clicking "下载并启用" (install_and_activate_repo) on rime-frost
+                        # MUST commit enabled=True (never leaving rime-frost in "已停用")!
+                        await plugin.set_enabled(False)
+                        st5 = await plugin.install_and_activate_repo("rime-frost")
+                        self.assertEqual(st5["activeRepoId"], "rime-frost")
+                        self.assertTrue(st5["enabled"], "下载并启用 must establish enabled=True even when another repo existed while disabled")
+
+                        # Step 6: While Rime is temporarily OFF, clicking "切换启用" (activate_repo(..., True)) on rime-ice
+                        # MUST commit enabled=True!
+                        await plugin.set_enabled(False)
+                        st6 = await plugin.activate_repo("rime-ice", True)
+                        self.assertEqual(st6["activeRepoId"], "rime-ice")
+                        self.assertTrue(st6["enabled"], "切换启用 must establish enabled=True")
+                finally:
+                    await plugin._unload()
+
+        asyncio.run(_scenario())
+
+    def test_formal_conformance_swipe_cache_and_dependency_delete_lands_disabled(self) -> None:
+        """[TLA+ SwipeCacheMatchesActiveNeed & NoDormantSwipeOnDependencyRestore] Deleting Swipe dependencies purges 50MB cache & keeps Swipe OFF on restore."""
+        async def _scenario() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                data_dir = Path(td) / "kb-swipe-cascade"
+                plugin = Plugin(plugin_dir=REPO_ROOT, data_dir=data_dir)
+                paths = plugin._host.paths()
+                paths.librime_so.parent.mkdir(parents=True, exist_ok=True)
+                paths.librime_so.write_bytes(b"\x7fELF\x02mock")
+                (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
+                (paths.repos_dir / "rime-ice" / "rime_ice.schema.yaml").write_text("schema:\n  schema_id: rime_ice\n", encoding="utf-8")
+                (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
+                (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list:\n  - schema: rime_ice\n", encoding="utf-8")
+                save_state(paths, {"activeRepoId": "rime-ice", "activeSchema": "rime_ice", "enabled": True})
+
+                # Seed simulated 50MB Mandarin PTrie + embedded EN cache and turn Swipe ON
+                paths.cache_dir.mkdir(parents=True, exist_ok=True)
+                paths.ptrie_cache_file.write_bytes(b"KBPT_MOCK_50MB")
+                (paths.cache_dir / "rime-embedded-en-v1.json").write_text("{}", encoding="utf-8")
+
+                try:
+                    st_sw_on = await plugin.set_swipe_config(True, True, False, True, False)
+                    self.assertTrue(st_sw_on["swipe"]["enabled"])
+                    self.assertTrue(paths.ptrie_cache_file.is_file())
+
+                    # 1) Uninstall primary schema rime-ice while Swipe is ON -> MUST delete Mandarin swipe cache AND reset swipeEnabled=False!
+                    st_after_rm = await plugin.uninstall_repo("rime-ice")
+                    self.assertFalse(paths.ptrie_cache_file.exists(), "Deleting Rime dependency must purge pinyin-ptrie-v5.bin")
+                    self.assertFalse((paths.cache_dir / "rime-embedded-en-v1.json").exists(), "Deleting Rime dependency must purge rime-embedded-en-v1.json")
+                    self.assertFalse(bool(load_state(paths).get("swipeEnabled")), "Stored swipeEnabled must reset to False when last dependency is deleted")
+                    self.assertFalse(st_after_rm["swipe"]["enabled"])
+
+                    # Re-restore Rime -> Swipe MUST land cleanly in OFF state (0 B cache, no zombie re-activation)!
+                    (paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
+                    (paths.rime_user_dir / "build").mkdir(parents=True, exist_ok=True)
+                    (paths.rime_user_dir / "build" / "default.yaml").write_text("schema_list:\n  - schema: rime_ice\n", encoding="utf-8")
+                    save_state(paths, {"activeRepoId": "rime-ice", "activeSchema": "rime_ice"})
+                    st_reenabled = await plugin.set_enabled(True)
+                    self.assertTrue(st_reenabled["enabled"])
+                    self.assertFalse(st_reenabled["swipe"]["enabled"], "Re-enabling Rime after deletion MUST keep Swipe in OFF state!")
+
+                    # 2) Both Rime + English Swipe active, Swipe ON -> deleting Rime MUST STILL purge 50MB Mandarin PTrie cache!
+                    en_dir = paths.bundles_dir / "swipe-en-lexicon"
+                    en_dir.mkdir(parents=True, exist_ok=True)
+                    (en_dir / "en.json").write_text('{"version":"v1","entries":[["deck",10]]}', encoding="utf-8")
+                    await plugin.set_swipe_config(True, True, False, True, True)
+                    paths.ptrie_cache_file.write_bytes(b"KBPT_MOCK_50MB_2")
+                    await plugin.set_enabled(False)
+                    self.assertFalse(paths.ptrie_cache_file.exists(), "Disabling Rime while English Swipe remains on must still purge Mandarin PTrie cache")
+                    self.assertTrue(bool(load_state(paths).get("swipeEnabled")), "English Swipe keeps swipeEnabled on while active")
+
+                    # 3) Now delete English Swipe bundle (last remaining dependency!) -> swipeEnabled resets to False & stays False when Rime turns back ON!
+                    await plugin.remove_bundle("swipe-en-lexicon")
+                    self.assertFalse(bool(load_state(paths).get("swipeEnabled")), "Removing English Swipe when Rime is off must reset swipeEnabled to False")
+                    st_rime_back = await plugin.set_enabled(True)
+                    self.assertFalse(st_rime_back["swipe"]["enabled"], "Re-enabling Rime after English Swipe deletion must land with Swipe OFF")
+                finally:
+                    await plugin._unload()
+
+        asyncio.run(_scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

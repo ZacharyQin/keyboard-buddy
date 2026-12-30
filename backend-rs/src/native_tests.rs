@@ -5133,3 +5133,67 @@ fn test_styled_osk_30_candidate_window_global_selection_and_pua_keysyms() {
 
     let _ = fs::remove_dir_all(&td);
 }
+
+
+#[test]
+fn test_swipe_ptrie_lazy_on_demand_and_auto_purged_when_disabled() {
+    let td = make_temp_dir("ptrie-lazy-purge");
+    let paths = KBPaths::isolated_for_test(unsafe { libc::getuid() }, td.join("_home"), td.clone());
+    fs::create_dir_all(paths.cache_dir()).unwrap();
+
+    // 1) Rime enabled, swipeEnabled = false -> reload_state MUST NOT compile pinyin-ptrie-v5.bin or rime-embedded-en-v1.json
+    atomic_write_bytes(
+        &paths.state_file(),
+        serde_json::to_vec(&json!({
+            "enabled": true,
+            "swipeEnabled": false,
+            "activeSchema": "rime_ice"
+        }))
+        .unwrap()
+        .as_slice(),
+        0o600,
+    )
+    .unwrap();
+    let mut daemon = CoreDaemon::new(paths.clone(), false);
+    let r_off = daemon.handle_ipc_request(&json!({"action": "reload_state"}));
+    assert_eq!(r_off.get("mandarinSynced").and_then(Value::as_bool), Some(false));
+    assert!(!paths.ptrie_cache_file().exists(), "PTrie cache must stay 0 B while swipeEnabled is false");
+    assert!(!paths.embedded_en_cache_file().exists(), "Embedded EN cache must stay 0 B while swipeEnabled is false");
+
+    // 2) Turning swipeEnabled = true -> reload_state builds & mmaps PTrie on demand
+    atomic_write_bytes(
+        &paths.state_file(),
+        serde_json::to_vec(&json!({
+            "enabled": true,
+            "swipeEnabled": true,
+            "activeSchema": "rime_ice"
+        }))
+        .unwrap()
+        .as_slice(),
+        0o600,
+    )
+    .unwrap();
+    let r_on = daemon.handle_ipc_request(&json!({"action": "reload_state"}));
+    assert_eq!(r_on.get("mandarinSynced").and_then(Value::as_bool), Some(true));
+    assert!(paths.ptrie_cache_file().is_file(), "PTrie cache must build on demand when swipeEnabled becomes true");
+    assert!(daemon.swipe.is_known_phrase("ni'hao"));
+
+    // 3) Turning swipeEnabled = false -> reload_state immediately munmaps & deletes PTrie + embedded EN cache!
+    atomic_write_bytes(
+        &paths.state_file(),
+        serde_json::to_vec(&json!({
+            "enabled": true,
+            "swipeEnabled": false,
+            "activeSchema": "rime_ice"
+        }))
+        .unwrap()
+        .as_slice(),
+        0o600,
+    )
+    .unwrap();
+    let r_off2 = daemon.handle_ipc_request(&json!({"action": "reload_state"}));
+    assert_eq!(r_off2.get("mandarinSynced").and_then(Value::as_bool), Some(false));
+    assert!(!daemon.swipe.is_known_phrase("ni'hao"), "In-memory PTrie mmap must be dropped when swipeEnabled turns off");
+    assert!(!paths.ptrie_cache_file().exists(), "pinyin-ptrie-v5.bin must be unlinked automatically when swipeEnabled turns off");
+    assert!(!paths.embedded_en_cache_file().exists(), "rime-embedded-en-v1.json must be unlinked automatically when swipeEnabled turns off");
+}

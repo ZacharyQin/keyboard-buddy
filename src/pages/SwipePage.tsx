@@ -1,3 +1,4 @@
+import { DownloadTaskControls, isTaskMatchingTarget } from "../DownloadTaskControls";
 import { useState } from "react";
 import { FaDownload, FaTrashAlt } from "react-icons/fa";
 import { DualPadIcon, EnglishLexiconIcon, NeuralEncoderIcon, SwipeTrailIcon, TouchGlideIcon, TrailGlowIcon } from "../FeatureIcons";
@@ -83,24 +84,42 @@ export function SwipePage({
     (ctcInstalled && ctcBundle?.diskBytes && ctcBundle.diskBytes > 0 ? ctcBundle.diskBytes : ctcBundle?.expectedSize) || 1735153,
   );
 
-  const renderProgress = () => {
-    if (!taskRunning) return null;
-    const pct = Math.max(4, Math.min(100, state?.task.progress || 10));
+  const taskPaused = state?.task?.status === "paused";
+  const renderProgress = (optimistic = false) => {
+    const active = taskRunning || taskPaused || optimistic;
+    if (!active) return null;
+    const hasServer = taskRunning || taskPaused;
+    const pct = hasServer ? Math.max(4, Math.min(100, state?.task.progress || 10)) : 6;
     return (
       <div style={{ marginTop: 8 }}>
         <div className="kb-progress">
           <span style={{ width: `${pct}%` }} />
         </div>
-        <div className="kb-muted" style={{ marginTop: 4, display: "flex", justifyContent: "space-between", gap: 8 }}>
-          <span>{state?.task.message || t("assetDownloading")}</span>
+        <div
+          className="kb-muted"
+          style={{
+            marginTop: 4,
+            display: "flex",
+            justifyContent: "space-between",
+            gap: 8,
+            color: taskPaused ? "#f6c177" : undefined,
+          }}
+        >
+          <span>{(hasServer && state?.task.message) ? state.task.message : t("assetDownloading")}</span>
           <span>{pct}%</span>
         </div>
       </div>
     );
   };
 
-  const isEnBusy = taskRunning && (pendingBundle === EN_BUNDLE_ID || Boolean(state?.task.message.includes("英文")));
-  const isCtcBusy = taskRunning && (pendingBundle === CTC_BUNDLE_ID || Boolean(state?.task.message.includes("编码器")));
+  const enFallback = taskRunning && Boolean(state?.task.message.includes("英文"));
+  const ctcFallback = taskRunning && Boolean(state?.task.message.includes("编码器"));
+  const isEnBusy =
+    pendingBundle === EN_BUNDLE_ID ||
+    isTaskMatchingTarget(state?.task, EN_BUNDLE_ID, undefined, enFallback);
+  const isCtcBusy =
+    pendingBundle === CTC_BUNDLE_ID ||
+    isTaskMatchingTarget(state?.task, CTC_BUNDLE_ID, undefined, ctcFallback);
 
   return (
     <>
@@ -181,22 +200,33 @@ export function SwipePage({
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     <span className="kb-list-title">{t("swipeEnglishTitle")}</span>
                     {enSizeLabel && <span className="kb-mono-tag">{enSizeLabel}</span>}
-                    <span className="kb-mono-tag">{enBundle?.license || "CC-BY-SA-4.0"}</span>
                   </div>
                   <div className="kb-list-desc" style={{ marginTop: 3 }}>
                     {t("swipeStandaloneDesc")}
                   </div>
                 </div>
               </div>
-              <ActionButton
-                variant="primary"
-                disabled={!state || taskRunning}
-                onClick={() => runBundle(EN_BUNDLE_ID, () => installBundle(EN_BUNDLE_ID))}
-              >
-                <FaDownload aria-hidden="true" /> {isEnBusy ? t("assetDownloading") : t("assetDownloadPlainBtn")}
-              </ActionButton>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <DownloadTaskControls
+                  targetId={EN_BUNDLE_ID}
+                  task={state?.task}
+                  optimisticBusy={pendingBundle === EN_BUNDLE_ID}
+                  defaultResumable={true}
+                  fallbackMatch={enFallback}
+                  onResume={() => runBundle(EN_BUNDLE_ID, () => installBundle(EN_BUNDLE_ID))}
+                  idleNode={
+                    <ActionButton
+                      variant="primary"
+                      disabled={!state || taskRunning}
+                      onClick={() => runBundle(EN_BUNDLE_ID, () => installBundle(EN_BUNDLE_ID))}
+                    >
+                      <FaDownload aria-hidden="true" /> {t("assetDownloadPlainBtn")}
+                    </ActionButton>
+                  }
+                />
+              </div>
             </FocusGrid>
-            {isEnBusy && renderProgress()}
+            {isEnBusy && renderProgress(pendingBundle === EN_BUNDLE_ID)}
           </div>
         ) : (
           <div className={`kb-bento-tile${enEnabled ? " highlight" : ""}`}>
@@ -206,12 +236,7 @@ export function SwipePage({
                   bare
                   icon={<EnglishLexiconIcon active={enEnabled} />}
                   title={t("swipeEnglishEnabled")}
-                  badge={
-                    <>
-                      {enSizeLabel && <span className="kb-mono-tag">{enSizeLabel}</span>}
-                      <span className="kb-mono-tag">{enBundle?.license || "CC-BY-SA-4.0"}</span>
-                    </>
-                  }
+                  badge={enSizeLabel ? <span className="kb-mono-tag">{enSizeLabel}</span> : undefined}
                   description={t("swipeStandaloneDesc")}
                   checked={enEnabled}
                   disabled={!state || taskRunning}
@@ -261,22 +286,33 @@ export function SwipePage({
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     <span className="kb-list-title">{t("swipeCtcName")}</span>
                     {ctcSizeLabel && <span className="kb-mono-tag">{ctcSizeLabel}</span>}
-                    <span className="kb-mono-tag">{ctcBundle?.license || "BSD-3-Clause AND MIT"}</span>
                   </div>
                   <div className="kb-list-desc" style={{ marginTop: 3 }}>
                     {t("swipeCtcDesc")}
                   </div>
                 </div>
               </div>
-              <ActionButton
-                variant="primary"
-                disabled={!state || taskRunning}
-                onClick={() => runBundle(CTC_BUNDLE_ID, () => installBundle(CTC_BUNDLE_ID))}
-              >
-                <FaDownload aria-hidden="true" /> {isCtcBusy ? t("assetDownloading") : t("assetDownloadPlainBtn")}
-              </ActionButton>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <DownloadTaskControls
+                  targetId={CTC_BUNDLE_ID}
+                  task={state?.task}
+                  optimisticBusy={pendingBundle === CTC_BUNDLE_ID}
+                  defaultResumable={true}
+                  fallbackMatch={ctcFallback}
+                  onResume={() => runBundle(CTC_BUNDLE_ID, () => installBundle(CTC_BUNDLE_ID))}
+                  idleNode={
+                    <ActionButton
+                      variant="primary"
+                      disabled={!state || taskRunning}
+                      onClick={() => runBundle(CTC_BUNDLE_ID, () => installBundle(CTC_BUNDLE_ID))}
+                    >
+                      <FaDownload aria-hidden="true" /> {t("assetDownloadPlainBtn")}
+                    </ActionButton>
+                  }
+                />
+              </div>
             </FocusGrid>
-            {isCtcBusy && renderProgress()}
+            {isCtcBusy && renderProgress(pendingBundle === CTC_BUNDLE_ID)}
           </div>
         ) : (
           <div className={`kb-bento-tile${ctcEnabled ? " highlight" : ""}`}>
@@ -286,12 +322,7 @@ export function SwipePage({
                   bare
                   icon={<NeuralEncoderIcon active={ctcEnabled} />}
                   title={t("swipeCtcEnabled")}
-                  badge={
-                    <>
-                      {ctcSizeLabel && <span className="kb-mono-tag">{ctcSizeLabel}</span>}
-                      <span className="kb-mono-tag">{ctcBundle?.license || "BSD-3-Clause AND MIT"}</span>
-                    </>
-                  }
+                  badge={ctcSizeLabel ? <span className="kb-mono-tag">{ctcSizeLabel}</span> : undefined}
                   description={t("swipeCtcDesc")}
                   checked={ctcEnabled}
                   disabled={!state || taskRunning}

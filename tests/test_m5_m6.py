@@ -226,14 +226,14 @@ class TestM5M6(unittest.TestCase):
                     self.assertTrue(initial["cursor"]["spaceCursorEnabled"])
                     self.assertEqual(initial["bundles"][0]["id"], "swipe-en-lexicon")
 
+                    en_dir = data_dir / "bundles" / "swipe-en-lexicon"
+                    en_dir.mkdir(parents=True)
+                    (en_dir / "en.json").write_text('{"version":"v1","entries":[["hello",100],["world",90]]}', encoding="utf-8")
+
                     updated = await plugin.set_swipe_config(True, False, True, False, True)
                     self.assertTrue(updated["swipe"]["enabled"])
                     self.assertFalse(updated["swipe"]["touchEnabled"])
                     self.assertTrue(updated["swipe"]["enLexiconEnabled"])
-
-                    en_dir = data_dir / "bundles" / "swipe-en-lexicon"
-                    en_dir.mkdir(parents=True)
-                    (en_dir / "en.json").write_text('{"version":"v1","entries":[["hello",100],["world",90]]}', encoding="utf-8")
                     keys, centers = _qwerty_fixture()
                     res_en = await plugin.swipe_decode_trace(
                         "en",

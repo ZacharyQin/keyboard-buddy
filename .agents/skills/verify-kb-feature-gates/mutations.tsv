@@ -6,3 +6,8 @@ ctc-without-pinyin	CtcRequiresPinyinSwipe
 voice-phantom-on	NoPhantomActiveFeature
 tuner-voice-bypass	AllSurfacesAgreeOnGates
 half-locked-appearance	WholeBlockHierarchyCoherence
+torn-mid-deploy	NoTornMidDeployVisibility
+install-activate-stays-disabled	EnableActionEstablishesActive
+leak-swipe-cache-on-off	SwipeCacheMatchesActiveNeed
+leak-swipe-cache-on-dep-delete	SwipeCacheMatchesActiveNeed
+stale-swipe-pref-on-dep-delete	NoDormantSwipeOnDependencyRestore

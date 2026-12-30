@@ -950,6 +950,12 @@ test("Primary schema uninstall uses dedicated cascade copy, empty 0-byte residue
   await new Promise((r) => setTimeout(r, 20));
   rerenderFn();
 
+  // Verify empty-state cleanup button visibility: downloadCache (2048 B) is enabled, while devTraces (0 B) stays visible in disabled '(Empty)' state!
+  const cleanCacheBtn = collectNodes(latestPanelTree, (n) => typeof n.props?.onClick === "function" && collectText(n).trim() === "Clear Download Cache")[0];
+  assert.ok(cleanCacheBtn, "Non-empty downloadCache must render enabled clickable Clear Download Cache button");
+  const emptyTracesBtn = collectNodes(latestPanelTree, (n) => n.props?.["aria-disabled"] === "true" && collectText(n).trim() === "Clear Debug Traces (Empty)")[0];
+  assert.ok(emptyTracesBtn && typeof emptyTracesBtn.props?.onClick === "undefined", "0 B devTraces must render explicit disabled Clear Debug Traces (Empty) button");
+
   // Verify M06: clicking "Free Cleanable" opens `allSafe` dialog that lists BOTH cache/ AND traces/ even when devTraces was 0 B!
   const freeAllBtn = collectNodes(latestPanelTree, (n) => typeof n.props?.onClick === "function").find((b) =>
     collectText(b).includes("Free Cleanable"),

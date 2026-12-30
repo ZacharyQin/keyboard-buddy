@@ -25,6 +25,7 @@ def resolve_tla2tools() -> Path:
     candidates.extend([
         Path.home() / ".cache" / "tlaplus" / "tla2tools-1.7.4.jar",
         Path.home() / ".cache" / "tlaplus" / "tla2tools.jar",
+        Path.home() / ".cache" / "poteto-mode-openbot" / "toolchain" / "tla2tools.jar",
     ])
     for cand in candidates:
         p = cand.expanduser().resolve()
@@ -121,8 +122,8 @@ def run_tlc_checks(out: Path, include_mutations: bool) -> bool:
             if expected
             else (res.returncode == 0 and "No error has been found" in res.stdout)
         )
-        cnt = re.search(r"([\d,]+) distinct states found", res.stdout)
-        detail = f"{cnt.group(1)} states" if cnt else f"exit {res.returncode}"
+        cnts = re.findall(r"([\d,]+) distinct states found", res.stdout)
+        detail = f"{cnts[-1]} states" if cnts else f"exit {res.returncode}"
         suffix = f"; {actual} violated" if actual else ""
         print(f"{module}/{name}: {"PASS" if passed else "FAIL"} — {detail}{suffix} ({log})", flush=True)
         return passed
@@ -159,10 +160,10 @@ def run_source_suite(repo: Path, out: Path, label_prefix: str = "source") -> tup
 
 def copy_isolated_repo(src: Path, dst: Path) -> None:
     dst.mkdir(parents=True, exist_ok=True)
-    for entry in ("src", "py_modules", "tests", "config", "backend-rs", "package.json", "tsconfig.json", "node_modules"):
+    for entry in ("src", "py_modules", "tests", "config", "backend-rs", "bin", "ibus", "licenses", "package.json", "tsconfig.json", "node_modules"):
         sp = src / entry
         dp = dst / entry
-        if entry == "node_modules" and sp.is_dir():
+        if entry in ("node_modules", "bin") and sp.is_dir():
             dp.symlink_to(sp.resolve(), target_is_directory=True)
         elif entry == "backend-rs" and sp.is_dir():
             shutil.copytree(sp, dp, ignore=shutil.ignore_patterns("target", "__pycache__", "._*"))
@@ -191,6 +192,18 @@ def run_prove_break(repo: Path, out: Path) -> bool:
             "py_modules/keyboard_buddy/feature_gates.py",
             "return bool(state.get(\"activeRepoId\")) and paths.librime_so.is_file()",
             "return True",
+        ),
+        (
+            "break-torn-mid-deploy",
+            "py_modules/keyboard_buddy/plugin.py",
+            'deployed = (not self._host._uncommitted_core_deploy) and (paths.rime_user_dir / "build" / "default.yaml").is_file()',
+            'deployed = (paths.rime_user_dir / "build" / "default.yaml").is_file()',
+        ),
+        (
+            "break-stale-swipe-on-dep-delete",
+            "py_modules/keyboard_buddy/rpc_lexicon.py",
+            '    if not is_en_swipe_lexicon_active(paths, st) and st.get("swipeEnabled"):\n        updates["swipeEnabled"] = False',
+            '    if False and st.get("swipeEnabled"):\n        updates["swipeEnabled"] = False',
         ),
     ]
     for label, rel_path, needle, broken in breaks:

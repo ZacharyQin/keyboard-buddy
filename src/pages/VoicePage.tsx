@@ -1,3 +1,4 @@
+import { DownloadTaskControls, isTaskMatchingTarget } from "../DownloadTaskControls";
 import {
   Focusable,
   Menu,
@@ -138,7 +139,11 @@ export function VoicePage({
   const offlineInstalled = Boolean(voice?.offlineInstalled ?? offlineBundle?.installed);
   const voiceMode: VoiceModeId = resolveVoiceMode(state);
   const provider: VoiceProviderId = voice?.provider === "elevenlabs" ? "elevenlabs" : "openai_compat";
+  const [installingOffline, setInstallingOffline] = useState(false);
   const taskRunning = state?.task?.status === "running";
+  const isOfflineTaskActive =
+    installingOffline ||
+    isTaskMatchingTarget(state?.task, "voice-zh-offline", undefined, taskRunning);
 
   const [dock, setDock] = useState<VoiceStudioDockId>("service");
   const [spotlight, setSpotlight] = useState<VoiceStudioSpotlight>(() =>
@@ -421,10 +426,14 @@ export function VoicePage({
 
   const handleInstallOfflineWorkflow = () => {
     setTestResult(null);
+    setInstallingOffline(true);
     void runAction(async () => {
-      await installBundle("voice-zh-offline");
-      return setVoiceConfig({ mode: "local" });
-    });
+      const next = await installBundle("voice-zh-offline");
+      if (next?.bundles?.some((b) => b.id === "voice-zh-offline" && b.installed)) {
+        return setVoiceConfig({ mode: "local" });
+      }
+      return next;
+    }).finally(() => setInstallingOffline(false));
   };
 
   const handleRemoveOfflineWorkflow = () => {
@@ -1294,15 +1303,17 @@ export function VoicePage({
                           ? t("voiceLocalReadyDesc")
                           : t("voiceLocalUninstalledDesc")}
                       </div>
-                      {taskRunning && (
+                      {isOfflineTaskActive && (
                         <div style={{ marginTop: 5 }}>
-                          <div style={{ fontSize: "9.8px", color: "var(--kb-cyan)" }}>
-                            {state?.task?.message || t("voiceLocalDownloading")}
+                          <div style={{ fontSize: "9.8px", color: state?.task?.status === "paused" ? "#f6c177" : "var(--kb-cyan)" }}>
+                            {(state?.task?.status === "running" || state?.task?.status === "paused") && state?.task?.message
+                              ? state.task.message
+                              : t("voiceLocalDownloading")}
                           </div>
                           <div className="kb-offline-prog-track">
                             <div
                               className="kb-offline-prog-fill"
-                              style={{ width: `${Math.max(5, state?.task?.progress ?? 10)}%` }}
+                              style={{ width: `${Math.max(5, state?.task?.progress ?? 8)}%` }}
                             />
                           </div>
                         </div>
@@ -1332,14 +1343,23 @@ export function VoicePage({
                         </ActionButton>
                       </>
                     ) : (
-                      <ActionButton
-                        variant="primary"
-                        disabled={taskRunning}
-                        onClick={handleInstallOfflineWorkflow}
-                      >
-                        <FaDownload aria-hidden="true" />{" "}
-                        {taskRunning ? t("voiceLocalDownloading") : t("voiceLocalDownloadBtn")}
-                      </ActionButton>
+                      <DownloadTaskControls
+                        targetId="voice-zh-offline"
+                        task={state?.task}
+                        optimisticBusy={installingOffline}
+                        defaultResumable={true}
+                        fallbackMatch={taskRunning}
+                        onResume={handleInstallOfflineWorkflow}
+                        idleNode={
+                          <ActionButton
+                            variant="primary"
+                            disabled={taskRunning}
+                            onClick={handleInstallOfflineWorkflow}
+                          >
+                            <FaDownload aria-hidden="true" /> {t("voiceLocalDownloadBtn")}
+                          </ActionButton>
+                        }
+                      />
                     )}
                   </FocusGrid>
                 </div>

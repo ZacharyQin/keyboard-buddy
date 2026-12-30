@@ -351,6 +351,144 @@ class TestM3(unittest.TestCase):
                 self.assertEqual(m_dl.call_count, 1)
                 self.assertEqual(dl_file.read_bytes(), expected_payload)
 
+    def test_download_pause_http206_resume_cancel_cleanup_and_resumability_matrix(self):
+        import asyncio
+        import hashlib
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import os
+        import tarfile
+        import threading
+        from unittest import mock
+        from keyboard_buddy.plugin import Plugin
+        from keyboard_buddy.repos import is_repo_download_resumable, load_recommended_repos
+
+        plugin_root = Path(__file__).resolve().parents[1]
+        catalog = {r["id"]: r for r in load_recommended_repos(plugin_root)}
+        self.assertTrue(is_repo_download_resumable(catalog["rime-ice"], prefer_upstream=False))
+        self.assertFalse(is_repo_download_resumable(catalog["rime-ice"], prefer_upstream=True))
+        self.assertFalse(is_repo_download_resumable(catalog["rime-wanxiang"], prefer_upstream=False))
+        self.assertFalse(is_repo_download_resumable(catalog["rime-frost"], prefer_upstream=False))
+        self.assertTrue(is_repo_download_resumable(catalog["mw2fcitx-moegirl"], prefer_upstream=False))
+        self.assertFalse(is_repo_download_resumable(catalog["deck-tech-gaming"], prefer_upstream=False))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            # Build a real multi-chunk .tar archive (~768 KiB) for swipe-en-lexicon so 64 KiB reads can pause mid-stream
+            bundle_src = troot / "en_src"
+            bundle_src.mkdir()
+            (bundle_src / "en.json").write_bytes(b'{"entries":[{"w":"hello","f":100},{"w":"steam","f":90}]}' + b" " * (768 * 1024))
+            archive_file = troot / "swipe-en-lexicon-v1.tar"
+            with tarfile.open(archive_file, "w") as tf:
+                tf.add(bundle_src / "en.json", arcname="en.json")
+            payload = archive_file.read_bytes()
+            payload_sha = hashlib.sha256(payload).hexdigest()
+
+            range_headers_seen = []
+            gate_pause_ready = threading.Event()
+            allow_rest = threading.Event()
+
+            class RangeHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_args):
+                    pass
+
+                def do_GET(self):
+                    rng = self.headers.get("Range")
+                    range_headers_seen.append(rng)
+                    start = 0
+                    if rng and rng.startswith("bytes="):
+                        start = int(rng.split("=", 1)[1].split("-", 1)[0])
+                        self.send_response(206)
+                        self.send_header("Content-Range", f"bytes {start}-{len(payload)-1}/{len(payload)}")
+                    else:
+                        self.send_response(200)
+                    rem = payload[start:]
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", str(len(rem)))
+                    self.end_headers()
+                    off = 0
+                    chunk_len = 64 * 1024
+                    while off < len(rem):
+                        piece = rem[off : off + chunk_len]
+                        try:
+                            self.wfile.write(piece)
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                        off += len(piece)
+                        if start == 0 and off >= 192 * 1024 and not allow_rest.is_set():
+                            gate_pause_ready.set()
+                            allow_rest.wait(timeout=4.0)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
+            port = srv.server_address[1]
+            srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            srv_thread.start()
+
+            try:
+                async def run_scenario():
+                    kb_data = troot / "kb-data"
+                    plugin = Plugin(plugin_dir=plugin_root, data_dir=kb_data)
+                    async def _noop_reconcile(*_a, **_kw):
+                        return {"ok": True}
+                    plugin._host.reconcile_ibus = _noop_reconcile  # type: ignore[method-assign]
+
+                    url = f"http://127.0.0.1:{port}/swipe-en-lexicon-v1.tar"
+                    with mock.patch("keyboard_buddy.cdn_fetch.build_asset_candidate_urls", return_value=[("local-range", url)]):
+                        # 1) Start download and pause mid-stream
+                        dl_task = asyncio.create_task(plugin.install_bundle("swipe-en-lexicon", url, payload_sha))
+                        await asyncio.to_thread(gate_pause_ready.wait, 3.0)
+                        st_paused = await plugin.pause_download_task()
+                        st_ret = await dl_task
+                        self.assertEqual(st_paused["task"]["status"], "paused")
+                        self.assertEqual(st_ret["task"]["status"], "paused")
+                        self.assertEqual(st_ret["task"]["targetId"], "swipe-en-lexicon")
+                        self.assertTrue(st_ret["task"]["resumable"])
+                        part_files = list((kb_data / "cache").glob(".resume-bundle-swipe-en-lexicon-*.part"))
+                        self.assertEqual(len(part_files), 1)
+                        paused_bytes = part_files[0].stat().st_size
+                        self.assertGreaterEqual(paused_bytes, 128 * 1024)
+                        self.assertLess(paused_bytes, len(payload))
+
+                        # 2) Resume -> verifies HTTP Range header sent, completes install, and cleans .resume-* file!
+                        allow_rest.set()
+                        st_done = await plugin.install_bundle("swipe-en-lexicon", url, payload_sha)
+                        self.assertEqual(st_done["task"]["status"], "idle")
+                        self.assertEqual(st_done["task"]["phase"], "done")
+                        self.assertTrue(any(h and h.startswith(f"bytes={paused_bytes}-") for h in range_headers_seen))
+                        self.assertTrue((kb_data / "bundles" / "swipe-en-lexicon" / "en.json").is_file())
+                        self.assertEqual(list((kb_data / "cache").glob(".resume-*")), [])
+
+                        # 3) Pause then Cancel -> purges 100% of .resume-* partial files!
+                        await plugin.remove_bundle("swipe-en-lexicon")
+                        gate_pause_ready.clear()
+                        allow_rest.clear()
+                        dl_task2 = asyncio.create_task(plugin.install_bundle("swipe-en-lexicon", url, payload_sha))
+                        await asyncio.to_thread(gate_pause_ready.wait, 3.0)
+                        await plugin.pause_download_task()
+                        await dl_task2
+                        self.assertEqual(len(list((kb_data / "cache").glob(".resume-bundle-swipe-en-lexicon-*.part"))), 1)
+                        st_cancelled = await plugin.cancel_download_task()
+                        self.assertEqual(st_cancelled["task"]["status"], "idle")
+                        self.assertEqual(list((kb_data / "cache").glob(".resume-*")), [])
+                        self.assertFalse((kb_data / "bundles" / "swipe-en-lexicon").exists())
+
+                        # 4) Cancel directly mid-stream while running -> purges 100% of partial files immediately!
+                        gate_pause_ready.clear()
+                        allow_rest.clear()
+                        dl_task3 = asyncio.create_task(plugin.install_bundle("swipe-en-lexicon", url, payload_sha))
+                        await asyncio.to_thread(gate_pause_ready.wait, 3.0)
+                        st_cancel_live = await plugin.cancel_download_task()
+                        await dl_task3
+                        self.assertEqual(st_cancel_live["task"]["status"], "idle")
+                        self.assertEqual(list((kb_data / "cache").glob(".resume-*")), [])
+                        self.assertFalse((kb_data / "bundles" / "swipe-en-lexicon").exists())
+
+                asyncio.run(run_scenario())
+            finally:
+                allow_rest.set()
+                srv.shutdown()
+                srv.server_close()
+
 
 
     def test_orthogonal_lexicon_bootstrap_and_swipe_bundle_decoupling(self):
@@ -487,13 +625,28 @@ class TestM3(unittest.TestCase):
             save_state(KBPaths.resolve(lex_only_dir), {"cdnBaseUrl": cdn_dir.as_uri(), "enabledBundles": []})
             p_lex = Plugin(plugin_dir=plugin_dir, data_dir=lex_only_dir)
 
-            def _fake_deploy(_pdir: Path, paths: KBPaths) -> None:
+            def _fake_deploy(_pdir: Path, paths: KBPaths, *_a: object, **_kw: object) -> None:
                 bdir = paths.rime_user_dir / "build"
                 bdir.mkdir(parents=True, exist_ok=True)
                 (bdir / "default.yaml").write_text("schema_list: [{schema: rime_ice}]\n", encoding="utf-8")
 
+            # Plant an upstream demo custom_phrase.txt inside rime-ice archive or verify fresh bootstrap starts with 0 phrases
             with mock.patch.object(repos_mod, "run_rime_deploy_subprocess", side_effect=_fake_deploy):
                 st_lex = asyncio.run(p_lex.bootstrap_core_engine("rime-ice"))
+            self.assertEqual(list_phrases(KBPaths.resolve(lex_only_dir)), [])
+            # Even if upstream repo ships demo custom_phrase.txt, fresh workspace assembly keeps 0 personal phrases
+            fresh_cp_dir = tdir / "data-fresh-zero-phrases"
+            fresh_paths = KBPaths.resolve(fresh_cp_dir)
+            (fresh_paths.repos_dir / "rime-ice").mkdir(parents=True, exist_ok=True)
+            for src_item in (KBPaths.resolve(lex_only_dir).repos_dir / "rime-ice").iterdir():
+                if src_item.is_file():
+                    (fresh_paths.repos_dir / "rime-ice" / src_item.name).write_bytes(src_item.read_bytes())
+            (fresh_paths.repos_dir / "rime-ice" / "custom_phrase.txt").write_text(
+                "# upstream demo\n噷\thm\nGolang\tgolang\n", encoding="utf-8"
+            )
+            save_state(fresh_paths, {"activeRepoId": "rime-ice", "enabled": True})
+            repos_mod.assemble_rime_workspace(plugin_dir, fresh_paths)
+            self.assertEqual(list_phrases(fresh_paths), [])
 
             self.assertTrue(st_lex["enabled"])
             self.assertTrue(st_lex["runtime"]["installed"])

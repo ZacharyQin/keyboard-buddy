@@ -39,10 +39,14 @@ export interface RepoItem {
 }
 
 export interface TaskStatus {
-  status: "idle" | "running" | "error";
+  status: "idle" | "running" | "paused" | "error";
   phase: string;
   message: string;
   progress: number;
+  targetId?: string;
+  actionKind?: string;
+  resumable?: boolean;
+  cancellable?: boolean;
 }
 
 export interface IBusStatus {

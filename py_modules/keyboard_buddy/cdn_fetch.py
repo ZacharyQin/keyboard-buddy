@@ -39,6 +39,135 @@ DEFAULT_PRIMARY_CDN_BASE = DEFAULT_CDN_SOURCES[0][1]
 DEFAULT_R2_FALLBACK_BASE = DEFAULT_CDN_SOURCES[-1][1]
 
 
+class DownloadPausedError(Exception):
+    """Raised when an active download is paused by user request while preserving resumable .part state."""
+
+
+class DownloadCancelledError(Exception):
+    """Raised when an active download is cancelled by user request and partial artifacts must be purged."""
+
+
+class DownloadControlToken:
+    """Zero-import cooperative + socket-closing interrupt token for active downloads."""
+
+    def __init__(self, *, resumable: bool = True) -> None:
+        self.resumable: bool = bool(resumable)
+        self.action: str = ""
+        self._active_resps: list[Any] = []
+
+    def register_response(self, resp: Any) -> None:
+        self._active_resps.append(resp)
+        if self.action:
+            self._close_resp_socket(resp)
+
+    def unregister_response(self, resp: Any) -> None:
+        try:
+            self._active_resps.remove(resp)
+        except ValueError:
+            pass
+
+    @staticmethod
+    def _close_resp_socket(resp: Any) -> None:
+        import socket as _socket
+
+        for chain in (("fp", "raw", "_sock"), ("fp", "_sock"), ("_sock",)):
+            obj = resp
+            try:
+                for attr in chain:
+                    obj = getattr(obj, attr)
+                if obj is not None:
+                    try:
+                        obj.shutdown(_socket.SHUT_RDWR)
+                    except Exception:
+                        pass
+                    try:
+                        obj.close()
+                    except Exception:
+                        pass
+                    break
+            except Exception:
+                continue
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+    def trigger(self, mode: str) -> bool:
+        if mode == "pause" and not self.resumable:
+            return False
+        if self.action == "cancel":
+            return True
+        if mode not in ("pause", "cancel"):
+            return False
+        self.action = mode
+        for resp in tuple(self._active_resps):
+            self._close_resp_socket(resp)
+        return True
+
+    def check(self) -> None:
+        if self.action == "cancel":
+            raise DownloadCancelledError("下载已取消")
+        if self.action == "pause":
+            raise DownloadPausedError("下载已暂停")
+
+
+_ACTIVE_DOWNLOAD_CONTROL: DownloadControlToken | None = None
+
+
+def set_active_download_control(token: DownloadControlToken | None) -> None:
+    global _ACTIVE_DOWNLOAD_CONTROL
+    _ACTIVE_DOWNLOAD_CONTROL = token
+
+
+def get_active_download_control() -> DownloadControlToken | None:
+    return _ACTIVE_DOWNLOAD_CONTROL
+
+
+def check_active_download_control() -> None:
+    tok = _ACTIVE_DOWNLOAD_CONTROL
+    if tok is not None:
+        tok.check()
+
+
+def compute_existing_resume_bytes(cache_dir: Path | None, prefix: str) -> int:
+    if cache_dir is None or not cache_dir.is_dir() or cache_dir.is_symlink():
+        return 0
+    total = 0
+    try:
+        for entry in cache_dir.iterdir():
+            if entry.name.startswith(prefix) and not entry.is_symlink():
+                if entry.is_file():
+                    total += entry.stat().st_size
+                elif entry.is_dir():
+                    total += sum(
+                        p.stat().st_size for p in entry.rglob("*") if p.is_file() and not p.is_symlink()
+                    )
+    except OSError:
+        pass
+    return total
+
+
+def purge_partial_download_prefixes(roots: tuple[Path, ...], prefixes: tuple[str, ...]) -> None:
+    import shutil as _shutil
+
+    for root in roots:
+        if not root.is_dir() or root.is_symlink():
+            continue
+        try:
+            for entry in list(root.iterdir()):
+                if not any(entry.name.startswith(pfx) for pfx in prefixes):
+                    continue
+                try:
+                    if entry.is_symlink() or entry.is_file():
+                        entry.unlink(missing_ok=True)
+                    elif entry.is_dir():
+                        _shutil.rmtree(entry, ignore_errors=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+
 def sha256_file(path: Path) -> str:
     import hashlib
 
@@ -127,6 +256,7 @@ def stream_from_local_sim_cdn(
     try:
         with src_file.open("rb") as in_fh, part_file.open("wb") as out_fh:
             while True:
+                check_active_download_control()
                 buf = in_fh.read(chunk_sz)
                 if not buf:
                     break
@@ -751,11 +881,29 @@ def _download_single_with_fallback(
         raise ValueError("No download candidate URLs available")
 
     part_file = dest_file.with_name(f"{dest_file.name}.part")
+    part_file.parent.mkdir(parents=True, exist_ok=True)
+    ctrl = get_active_download_control()
+    if ctrl is not None:
+        ctrl.check()
+
+    if expected_sha256 and part_file.is_file() and not part_file.is_symlink():
+        existing_full = part_file.stat().st_size
+        if expected_size > 0 and existing_full == expected_size:
+            if sha256_file(part_file).lower() == expected_sha256.lower():
+                if on_progress:
+                    rep = grand_total if grand_total > 0 else existing_full
+                    on_progress(progress_offset + existing_full, max(rep, progress_offset + existing_full))
+                part_file.replace(dest_file)
+                return "resumed-cache"
+            part_file.unlink(missing_ok=True)
+
     ssl_ctx = create_ssl_context()
     errors: list[str] = []
 
     for src_name, url in candidates:
         try:
+            if ctrl is not None:
+                ctrl.check()
             parsed_scheme = urllib.parse.urlsplit(url).scheme.lower()
             existing = part_file.stat().st_size if (part_file.is_file() and parsed_scheme in ("http", "https")) else 0
             if max_download_bytes is not None and existing > max_download_bytes:
@@ -771,43 +919,65 @@ def _download_single_with_fallback(
             ctx_kw: dict[str, Any] = {"context": ssl_ctx} if parsed_scheme == "https" else {}
             eff_connect_to = float(connect_timeout_sec) if connect_timeout_sec > 0 else float(timeout_sec)
             with urllib.request.urlopen(req, timeout=eff_connect_to, **ctx_kw) as resp:
-                _set_response_read_timeout(resp, float(timeout_sec))
-                status = getattr(resp, "status", None) or resp.getcode() or 200
-                resuming = existing > 0 and status == 206
-                if not resuming:
-                    existing = 0
-                cl_raw = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
-                content_len = int(cl_raw) if (cl_raw and str(cl_raw).isdigit()) else 0
-                if max_download_bytes is not None and content_len > 0 and (existing + content_len) > max_download_bytes:
-                    part_file.unlink(missing_ok=True)
-                    raise OSError(
-                        errno.ENOSPC,
-                        f"下载体积超出可用磁盘安全预算（{src_name} 响应大小 {(existing + content_len) / (1024 * 1024):.1f} MiB > 上限 {max_download_bytes / (1024 * 1024):.1f} MiB） / "
-                        f"Download Content-Length ({existing + content_len} B) exceeds safe disk budget ({max_download_bytes} B)",
-                    )
-                file_total = (existing + content_len) if content_len > 0 else expected_size
-                report_total = grand_total if grand_total > 0 else file_total
+                if ctrl is not None:
+                    ctrl.register_response(resp)
+                try:
+                    _set_response_read_timeout(resp, float(timeout_sec))
+                    status = getattr(resp, "status", None) or resp.getcode() or 200
+                    resuming = existing > 0 and status == 206
+                    if not resuming:
+                        existing = 0
+                    cl_raw = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
+                    content_len = int(cl_raw) if (cl_raw and str(cl_raw).isdigit()) else 0
+                    if max_download_bytes is not None and content_len > 0 and (existing + content_len) > max_download_bytes:
+                        part_file.unlink(missing_ok=True)
+                        raise OSError(
+                            errno.ENOSPC,
+                            f"下载体积超出可用磁盘安全预算（{src_name} 响应大小 {(existing + content_len) / (1024 * 1024):.1f} MiB > 上限 {max_download_bytes / (1024 * 1024):.1f} MiB） / "
+                            f"Download Content-Length ({existing + content_len} B) exceeds safe disk budget ({max_download_bytes} B)",
+                        )
+                    file_total = (existing + content_len) if content_len > 0 else expected_size
+                    report_total = grand_total if grand_total > 0 else file_total
 
-                mode = "ab" if resuming else "wb"
-                downloaded = existing
-                with part_file.open(mode) as out:
-                    if on_progress and downloaded > 0:
-                        on_progress(progress_offset + downloaded, report_total)
-                    while True:
-                        buf = resp.read(128 * 1024)
-                        if not buf:
-                            break
-                        if max_download_bytes is not None and (downloaded + len(buf)) > max_download_bytes:
-                            raise OSError(
-                                errno.ENOSPC,
-                                f"流式下载体积超出可用磁盘安全预算（已接收 {(downloaded + len(buf)) / (1024 * 1024):.1f} MiB > 上限 {max_download_bytes / (1024 * 1024):.1f} MiB） / "
-                                f"Streaming download ({downloaded + len(buf)} B) exceeded safe disk budget ({max_download_bytes} B)",
-                            )
-                        out.write(buf)
-                        downloaded += len(buf)
-                        if on_progress:
-                            eff_total = max(report_total, progress_offset + downloaded) if report_total > 0 else 0
-                            on_progress(progress_offset + downloaded, eff_total)
+                    mode = "ab" if resuming else "wb"
+                    downloaded = existing
+                    with part_file.open(mode) as out:
+                        if on_progress and downloaded > 0:
+                            on_progress(progress_offset + downloaded, report_total)
+                        while True:
+                            if ctrl is not None:
+                                out.flush()
+                                ctrl.check()
+                            try:
+                                buf = resp.read(64 * 1024 if ctrl is not None else 128 * 1024)
+                            except BaseException:
+                                out.flush()
+                                if ctrl is not None:
+                                    ctrl.check()
+                                raise
+                            if ctrl is not None:
+                                out.flush()
+                                ctrl.check()
+                            if not buf:
+                                break
+                            if max_download_bytes is not None and (downloaded + len(buf)) > max_download_bytes:
+                                raise OSError(
+                                    errno.ENOSPC,
+                                    f"流式下载体积超出可用磁盘安全预算（已接收 {(downloaded + len(buf)) / (1024 * 1024):.1f} MiB > 上限 {max_download_bytes / (1024 * 1024):.1f} MiB） / "
+                                    f"Streaming download ({downloaded + len(buf)} B) exceeded safe disk budget ({max_download_bytes} B)",
+                                )
+                            out.write(buf)
+                            downloaded += len(buf)
+                            if on_progress:
+                                eff_total = max(report_total, progress_offset + downloaded) if report_total > 0 else 0
+                                on_progress(progress_offset + downloaded, eff_total)
+                        out.flush()
+                finally:
+                    if ctrl is not None:
+                        ctrl.unregister_response(resp)
+
+            if ctrl is not None:
+                ctrl.check()
 
             if expected_sha256:
                 actual = sha256_file(part_file).lower()
@@ -817,7 +987,15 @@ def _download_single_with_fallback(
 
             part_file.replace(dest_file)
             return src_name
+        except DownloadPausedError:
+            raise
+        except DownloadCancelledError:
+            part_file.unlink(missing_ok=True)
+            dest_file.unlink(missing_ok=True)
+            raise
         except Exception as exc:
+            if ctrl is not None and ctrl.action:
+                ctrl.check()
             if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
                 part_file.unlink(missing_ok=True)
                 raise
@@ -912,8 +1090,35 @@ def fetch_verified_asset(
     else:
         eff_max_dl = min(HARD_MAX_ARCHIVE_DOWNLOAD_BYTES, max(0, int(max_download_bytes)))
 
-    dest_archive = work_dir / f".dl-{asset_id}-{os.getpid()}-{filename or 'archive.tar'}"
+    safe_base_name = Path(filename or "archive.tar").name
+    cache_resume_archive = (
+        cache_dir / f".resume-{asset_id}-{expected[:16]}-{safe_base_name}"
+        if cache_dir is not None
+        else None
+    )
+    cache_resume_part = (
+        cache_resume_archive.with_name(f"{cache_resume_archive.name}.part")
+        if cache_resume_archive is not None
+        else None
+    )
+    use_cache_resume = cache_resume_archive is not None and (
+        get_active_download_control() is not None
+        or (cache_resume_part is not None and cache_resume_part.is_file() and not cache_resume_part.is_symlink())
+    )
+    if use_cache_resume and cache_resume_archive is not None:
+        assert cache_dir is not None
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        dest_archive = cache_resume_archive
+    else:
+        dest_archive = work_dir / f".dl-{asset_id}-{os.getpid()}-{safe_base_name}"
     dest_part = dest_archive.with_name(f"{dest_archive.name}.part")
+    existing_part_bytes = (
+        dest_part.stat().st_size
+        if (use_cache_resume and dest_part.is_file() and not dest_part.is_symlink())
+        else 0
+    )
+    if existing_part_bytes > 0:
+        eff_max_dl = min(HARD_MAX_ARCHIVE_DOWNLOAD_BYTES, eff_max_dl + existing_part_bytes)
 
     local_sim_cdn = resolve_local_sim_cdn_dir(work_dir) if not str(custom_url or "").strip() else None
     if local_sim_cdn is not None and filename:
@@ -1022,6 +1227,13 @@ def fetch_verified_asset(
                 raise ValueError(f"Assembled archive SHA-256 mismatch for {asset_id}")
             shutil.rmtree(chunk_root, ignore_errors=True)
             return dest_archive
+        except DownloadPausedError:
+            dest_archive.unlink(missing_ok=True)
+            raise
+        except DownloadCancelledError:
+            dest_archive.unlink(missing_ok=True)
+            shutil.rmtree(chunk_root, ignore_errors=True)
+            raise
         except Exception as exc:
             dest_archive.unlink(missing_ok=True)
             if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
@@ -1060,6 +1272,13 @@ def fetch_verified_asset(
             max_download_bytes=eff_max_dl,
             on_progress=on_progress,
         )
+    except DownloadPausedError:
+        dest_archive.unlink(missing_ok=True)
+        raise
+    except DownloadCancelledError:
+        dest_archive.unlink(missing_ok=True)
+        dest_part.unlink(missing_ok=True)
+        raise
     except Exception:
         dest_archive.unlink(missing_ok=True)
         dest_part.unlink(missing_ok=True)

@@ -173,3 +173,5 @@ export const getDiagnosticShareStatus = callable<[], DiagnosticShareState>("get_
 
 export const getStorageUsage = callable<[], StorageUsagePayload>("get_storage_usage");
 export const clearStorageCategory = callable<[category?: string], StorageUsagePayload>("clear_storage_category");
+export const pauseDownloadTask = callable<[], PluginState>("pause_download_task");
+export const cancelDownloadTask = callable<[], PluginState>("cancel_download_task");

@@ -1,3 +1,4 @@
+import { Focusable, GamepadButton } from "@decky/ui";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { FaChevronDown, FaChevronUp, FaExternalLinkAlt, FaTrashAlt } from "react-icons/fa";
 import {
@@ -63,6 +64,167 @@ export { recordFrontendError };
 
 const DEFAULT_RELEASE_URL = "https://github.com/ZacharyQin/keyboard-buddy/releases/latest";
 const DEFAULT_ISSUE_URL = "https://github.com/ZacharyQin/keyboard-buddy/issues";
+
+
+function renderInlineCodeSpans(text: string, keyPrefix: string): ReactNode[] {
+  const out: ReactNode[] = [];
+  const re = /`([^`\n]+)`/g;
+  let last = 0;
+  let idx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    out.push(
+      <code key={`${keyPrefix}-c${idx++}`} className="kb-upd-notes-code">
+        {m[1]}
+      </code>,
+    );
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+export function renderInlineReleaseMarkdown(text: string, keyPrefix = "md"): ReactNode[] {
+  const out: ReactNode[] = [];
+  const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\n]+\))/g;
+  let last = 0;
+  let idx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(text)) !== null) {
+    if (m.index > last) {
+      out.push(text.slice(last, m.index));
+    }
+    const tok = m[0];
+    const k = `${keyPrefix}-${idx++}`;
+    if (tok.startsWith("`") && tok.endsWith("`")) {
+      out.push(
+        <code key={k} className="kb-upd-notes-code">
+          {tok.slice(1, -1)}
+        </code>,
+      );
+    } else if (tok.startsWith("**") && tok.endsWith("**")) {
+      out.push(
+        <strong key={k} className="kb-upd-notes-strong">
+          {renderInlineCodeSpans(tok.slice(2, -2), k)}
+        </strong>,
+      );
+    } else if (tok.startsWith("[")) {
+      const closeBracket = tok.indexOf("](");
+      const label = closeBracket > 1 ? tok.slice(1, closeBracket) : tok;
+      out.push(
+        <span key={k} className="kb-upd-notes-link">
+          {renderInlineCodeSpans(label, k)}
+        </span>,
+      );
+    } else {
+      out.push(tok);
+    }
+    last = m.index + tok.length;
+  }
+  if (last < text.length) {
+    out.push(text.slice(last));
+  }
+  return out;
+}
+
+function renderBulletContent(rawItem: string, keyPrefix: string): ReactNode {
+  if (!rawItem.includes("**")) {
+    const colonMatch = rawItem.match(/^([^：:\n]{2,64}(?:：|:\s))([\s\S]+)$/);
+    if (
+      colonMatch &&
+      !colonMatch[1].includes("http:") &&
+      !colonMatch[1].includes("https:") &&
+      (colonMatch[1].match(/`/g) || []).length % 2 === 0
+    ) {
+      return (
+        <>
+          <strong className="kb-upd-notes-strong">
+            {renderInlineReleaseMarkdown(colonMatch[1], `${keyPrefix}-lead`)}
+          </strong>
+          {renderInlineReleaseMarkdown(colonMatch[2], `${keyPrefix}-rest`)}
+        </>
+      );
+    }
+  }
+  return renderInlineReleaseMarkdown(rawItem, keyPrefix);
+}
+
+export function renderReleaseNotesMarkdown(notes: string): ReactNode[] {
+  const blocks: ReactNode[] = [];
+  const lines = notes.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+    if (!trimmed || /^---+$/.test(trimmed)) continue;
+
+    const headingMatch = trimmed.match(/^#{1,6}\s+(.+)$/);
+    const bracketCatMatch = !headingMatch ? trimmed.match(/^(?:【(.+)】|\[([^\]]+)\])$/) : null;
+    if (headingMatch || bracketCatMatch) {
+      const catText = (headingMatch ? headingMatch[1] : bracketCatMatch![1] || bracketCatMatch![2] || "").trim();
+      if (catText) {
+        blocks.push(
+          <div key={`cat-${i}`} className="kb-upd-notes-cat">
+            {renderInlineReleaseMarkdown(catText, `cat-${i}`)}
+          </div>,
+        );
+        continue;
+      }
+    }
+
+    const bulletMatch = rawLine.match(/^(\s*)[-*•]\s+(.+)$/);
+    if (bulletMatch) {
+      const isSub = bulletMatch[1].length >= 2;
+      const bodyText = bulletMatch[2].trim();
+      blocks.push(
+        <div key={`li-${i}`} className={isSub ? "kb-upd-notes-item is-sub" : "kb-upd-notes-item"}>
+          <span className="kb-upd-notes-dot" aria-hidden="true" />
+          <div className="kb-upd-notes-body">{renderBulletContent(bodyText, `li-${i}`)}</div>
+        </div>,
+      );
+      continue;
+    }
+
+    const quoteMatch = trimmed.match(/^>\s*(.+)$/);
+    const paraText = quoteMatch ? quoteMatch[1].trim() : trimmed;
+    blocks.push(
+      <div key={`p-${i}`} className="kb-upd-notes-p">
+        {renderInlineReleaseMarkdown(paraText, `p-${i}`)}
+      </div>,
+    );
+  }
+  return blocks;
+}
+
+export function ReleaseNotesBox({ notes }: { notes: string }) {
+  const rendered = useMemo(() => renderReleaseNotesMarkdown(notes), [notes]);
+  return (
+    <Focusable
+      className="kb-updater-notes"
+      onActivate={() => {}}
+      onGamepadDirection={(evt: CustomEvent) => {
+        const el = (evt as unknown as { currentTarget?: HTMLElement | null })?.currentTarget;
+        if (!el || typeof el.scrollHeight !== "number" || typeof el.clientHeight !== "number") {
+          return false;
+        }
+        const dir = (evt as unknown as { detail?: { button?: number } })?.detail?.button;
+        const maxScroll = el.scrollHeight - el.clientHeight;
+        if (maxScroll <= 2) return false;
+        if (dir === GamepadButton.DIR_DOWN && el.scrollTop < maxScroll - 2) {
+          el.scrollTop = Math.min(maxScroll, el.scrollTop + 68);
+          return true;
+        }
+        if (dir === GamepadButton.DIR_UP && el.scrollTop > 2) {
+          el.scrollTop = Math.max(0, el.scrollTop - 68);
+          return true;
+        }
+        return false;
+      }}
+    >
+      {rendered}
+    </Focusable>
+  );
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -270,11 +432,7 @@ export function UpdatePanel() {
           {t("updaterRestartNeeded", { version: status.installedVersion })}
         </div>
       )}
-      {status?.updateAvailable && notes && (
-        <div className="kb-code-reader" style={{ maxHeight: 110, marginBottom: 8 }}>
-          {notes}
-        </div>
-      )}
+      {status?.updateAvailable && notes && <ReleaseNotesBox notes={notes} />}
       {error && <ErrorBanner error={error} />}
       <FocusGrid style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
         <ActionButton onClick={() => void handleCheck()} disabled={busy !== null}>
@@ -388,9 +546,11 @@ export function StorageUsagePanel({
     gramBundle?.hasResidue,
     gramBundle?.enabled,
     state?.unmanagedWanxiangGram,
+    state?.swipe?.enabled,
     state?.swipe?.enLexiconInstalled,
     state?.swipe?.ctcEncoderInstalled,
     state?.appearance?.wallpapers?.length,
+    state?.task?.status,
   ]);
 
   const anyBusy =
@@ -421,6 +581,7 @@ export function StorageUsagePanel({
           setUsage(res);
         }
         setMessage(t("storageFreedFmt", { size: formatBytes(res.freedBytes || 0) }));
+        void kbApp.refreshNow().catch(() => undefined);
       } else if (res.error) {
         setError(res.error);
       }
@@ -827,38 +988,48 @@ export function StorageUsagePanel({
       )}
       {error && <ErrorBanner error={error} />}
       <FocusGrid style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
-        {dlBytes > 0 && (
+        {!state?.swipe?.enabled && (usage?.compiledSwipeCacheBytes || 0) > 0 && (
           <ActionButton
             disabled={anyBusy}
-            onClick={() =>
-              confirmDestructive({
-                title: t("storageConfirmCacheTitle"),
-                description: t("storageConfirmCacheDescFmt", { size: formatBytes(dlBytes) }),
-                okText: t("storageCleanCacheBtn"),
-                cancelText: t("commonCancel"),
-                onConfirm: () => void handleClear("downloadCache"),
-              })
-            }
+            onClick={() => void handleClear("swipeCache")}
           >
-            {t("storageCleanCacheBtn")}
+            {t("storageCleanSwipeBtn")}
           </ActionButton>
         )}
-        {traceBytes > 0 && (
-          <ActionButton
-            disabled={anyBusy}
-            onClick={() =>
-              confirmDestructive({
-                title: t("storageConfirmTracesTitle"),
-                description: t("storageConfirmTracesDescFmt", { size: formatBytes(traceBytes) }),
-                okText: t("storageCleanTracesBtn"),
-                cancelText: t("commonCancel"),
-                onConfirm: () => void handleClear("devTraces"),
-              })
-            }
-          >
-            {t("storageCleanTracesBtn")}
-          </ActionButton>
-        )}
+        <ActionButton
+          disabled={anyBusy || dlBytes <= 0}
+          onClick={
+            dlBytes > 0
+              ? () =>
+                  confirmDestructive({
+                    title: t("storageConfirmCacheTitle"),
+                    description: t("storageConfirmCacheDescFmt", { size: formatBytes(dlBytes) }),
+                    okText: t("storageCleanCacheBtn"),
+                    cancelText: t("commonCancel"),
+                    onConfirm: () => void handleClear("downloadCache"),
+                  })
+              : undefined
+          }
+        >
+          {dlBytes > 0 ? t("storageCleanCacheBtn") : t("storageCleanCacheEmptyBtn")}
+        </ActionButton>
+        <ActionButton
+          disabled={anyBusy || traceBytes <= 0}
+          onClick={
+            traceBytes > 0
+              ? () =>
+                  confirmDestructive({
+                    title: t("storageConfirmTracesTitle"),
+                    description: t("storageConfirmTracesDescFmt", { size: formatBytes(traceBytes) }),
+                    okText: t("storageCleanTracesBtn"),
+                    cancelText: t("commonCancel"),
+                    onConfirm: () => void handleClear("devTraces"),
+                  })
+              : undefined
+          }
+        >
+          {traceBytes > 0 ? t("storageCleanTracesBtn") : t("storageCleanTracesEmptyBtn")}
+        </ActionButton>
         {reclaimable > 0 && (
           <ActionButton
             variant="primary"

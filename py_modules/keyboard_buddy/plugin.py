@@ -65,7 +65,7 @@ class Plugin:
             bundles = get_bundle_statuses(self._host.plugin_dir, paths)
         except Exception:
             bundles = []
-        deployed = (paths.rime_user_dir / "build" / "default.yaml").is_file()
+        deployed = (not self._host._uncommitted_core_deploy) and (paths.rime_user_dir / "build" / "default.yaml").is_file()
         phrases = list_phrases(paths)
         app_state = get_appearance_state(paths, st)
         swipe_st = await rpc_swipe.build_swipe_state(paths, st, bundles)
@@ -247,3 +247,5 @@ class Plugin:
     async def get_diagnostic_share_status(self) -> dict[str, Any]: return await rpc_maintenance.get_diagnostic_share_status(self._host)
     async def get_storage_usage(self) -> dict[str, Any]: return await rpc_maintenance.get_storage_usage(self._host)
     async def clear_storage_category(self, category: str = "allSafe") -> dict[str, Any]: return await rpc_maintenance.clear_storage_category(self._host, category)
+    async def pause_download_task(self) -> dict[str, Any]: await self._host.pause_download_task(); return await self.get_state()
+    async def cancel_download_task(self) -> dict[str, Any]: await self._host.cancel_download_task(); return await self.get_state()

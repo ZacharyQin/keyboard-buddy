@@ -935,6 +935,8 @@ impl CoreDaemon {
                 }
                 LanInputWorkerEvent::ConfigUpdated { session_id } => {
                     self.voice.on_reload_state(&self.paths);
+                    let lan_st = load_state(&self.paths);
+                    let _ = self.reconcile_swipe_for_state(&lan_st);
                     self.bump_focus_epoch();
                     self.broadcast_event_json(&json!({
                         "event": "lan_config_updated",
@@ -961,6 +963,31 @@ impl CoreDaemon {
             let bytes = line.as_bytes();
             self.subscribers.retain_mut(|stream| stream.write_all(bytes).is_ok());
         }
+    }
+
+    fn reconcile_swipe_for_state(&mut self, st: &serde_json::Map<String, Value>) -> (bool, bool, bool) {
+        let rime_wanted = st.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+        let swipe_wanted = st.get("swipeEnabled").and_then(Value::as_bool).unwrap_or(false);
+        if !swipe_wanted {
+            self.swipe.release_and_purge_caches(&self.paths);
+            return (false, false, false);
+        }
+        let mandarin_synced = if rime_wanted {
+            self.swipe.sync_mandarin(&self.paths)
+        } else {
+            self.swipe.release_mandarin_caches(&self.paths);
+            false
+        };
+        let en_bundle_ready = self.swipe.sync_english_bundle(&self.paths);
+        let english_bilingual = if en_bundle_ready {
+            true
+        } else if rime_wanted {
+            self.swipe.sync_bilingual_english(&self.paths)
+        } else {
+            false
+        };
+        let english_synced = en_bundle_ready || english_bilingual;
+        (mandarin_synced, en_bundle_ready, english_synced)
     }
 
     fn active_pinyin_idx(&self) -> Option<usize> {
@@ -3134,10 +3161,8 @@ impl CoreDaemon {
                     }
                 }
                 let rime_ready = rime_init_ok && live_engines_ok;
-                let mandarin_synced = self.swipe.sync_mandarin(&self.paths);
-                let en_bundle_ready = self.swipe.sync_english_bundle(&self.paths);
-                let english_bilingual = self.swipe.sync_bilingual_english(&self.paths);
-                let english_synced = en_bundle_ready || english_bilingual;
+                let (mandarin_synced, en_bundle_ready, english_synced) =
+                    self.reconcile_swipe_for_state(&st);
 
                 let mut reload_errors: Vec<&'static str> = Vec::new();
                 if rime_wanted && !rime_ready {
@@ -3421,10 +3446,10 @@ impl CoreDaemon {
         let bound_ino = fs::metadata(&sock_watch_path)
             .map(|m| (m.dev(), m.ino()))
             .ok();
-        // Pre-warm mmap PTrie & English lexicon once right after socket & D-Bus registration
-        // (with pinyin-ptrie-v5.bin mmap cache this takes ~0.05 ms!)
-        let _ = self.swipe.sync_mandarin(&self.paths);
-        let _ = self.swipe.sync_bilingual_english(&self.paths);
+        // Lazy-on-demand swipe cache policy: pre-warm mmap PTrie ONLY when `swipeEnabled` is true;
+        // otherwise purge any stale compiled swipe cache (`~50 MiB`) so disabled features cost 0 B.
+        let init_st = load_state(&self.paths);
+        let _ = self.reconcile_swipe_for_state(&init_st);
 
         let listen_fd = listener.as_raw_fd();
 

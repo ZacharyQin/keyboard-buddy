@@ -1,3 +1,4 @@
+import { DownloadTaskControls } from "../DownloadTaskControls";
 import { Focusable, NavEntryPositionPreferences } from "@decky/ui";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { FaBackspace, FaCheck, FaDownload, FaRedoAlt } from "react-icons/fa";
@@ -1228,17 +1229,28 @@ export function ShuangpinPage({
               >
                 {t("spGoEnginePageBtn")}
               </ActionButton>
-              <ActionButton
-                variant="primary"
-                disabled={taskRunning || bootstrapping}
-                onClick={() => {
+              <DownloadTaskControls
+                targetId="bootstrap"
+                task={state?.task}
+                optimisticBusy={bootstrapping}
+                defaultResumable={true}
+                onResume={() => {
                   setBootstrapping(true);
                   void runAction(() => bootstrapCoreEngine("rime-ice")).finally(() => setBootstrapping(false));
                 }}
-              >
-                <FaDownload aria-hidden="true" />{" "}
-                {taskRunning || bootstrapping ? t("assetDownloading") : t("spGoInitBtn")}
-              </ActionButton>
+                idleNode={
+                  <ActionButton
+                    variant="primary"
+                    disabled={taskRunning}
+                    onClick={() => {
+                      setBootstrapping(true);
+                      void runAction(() => bootstrapCoreEngine("rime-ice")).finally(() => setBootstrapping(false));
+                    }}
+                  >
+                    <FaDownload aria-hidden="true" /> {t("spGoInitBtn")}
+                  </ActionButton>
+                }
+              />
             </div>
           </div>
         </Card>

@@ -266,7 +266,8 @@ def reload_and_maybe_restart(paths: KBPaths, restart_service: bool = True) -> di
             engine_restored = False
             last_eng_err = ""
             import time as _time
-            for attempt in range(3):
+            _retry_waits = (0.12, 0.15, 0.20, 0.25, 0.25, 0.30, 0.30, 0.35, 0.35, 0.40, 0.40, 0.45)
+            for attempt in range(len(_retry_waits) + 1):
                 eng_res = run_as_target_user(["ibus", "engine", prev_engine], paths.user, timeout=3.0)
                 if eng_res.returncode == 0:
                     chk = run_as_target_user(["ibus", "engine"], paths.user, timeout=2.5)
@@ -276,8 +277,8 @@ def reload_and_maybe_restart(paths: KBPaths, restart_service: bool = True) -> di
                     last_eng_err = f"active engine remained {chk.stdout.strip()!r}"
                 else:
                     last_eng_err = (eng_res.stderr or eng_res.stdout or f"exit {eng_res.returncode}").strip()
-                if attempt < 2:
-                    _time.sleep(0.15)
+                if attempt < len(_retry_waits):
+                    _time.sleep(_retry_waits[attempt])
             if not engine_restored:
                 errors.append(f"Failed to restore IBus engine {prev_engine}: {last_eng_err}")
 
@@ -356,7 +357,8 @@ async def async_reload_and_maybe_restart(paths: KBPaths, restart_service: bool =
             engine_restored = False
             last_eng_err = ""
             import asyncio as _asyncio
-            for attempt in range(3):
+            _retry_waits = (0.12, 0.15, 0.20, 0.25, 0.25, 0.30, 0.30, 0.35, 0.35, 0.40, 0.40, 0.45)
+            for attempt in range(len(_retry_waits) + 1):
                 rc_eng, out_eng, err_eng = await async_run_as_target_user(
                     ["ibus", "engine", prev_engine],
                     paths.user,
@@ -370,8 +372,8 @@ async def async_reload_and_maybe_restart(paths: KBPaths, restart_service: bool =
                     last_eng_err = f"active engine remained {out_chk.strip()!r}"
                 else:
                     last_eng_err = (err_eng or out_eng or f"exit {rc_eng}").strip()
-                if attempt < 2:
-                    await _asyncio.sleep(0.15)
+                if attempt < len(_retry_waits):
+                    await _asyncio.sleep(_retry_waits[attempt])
             if not engine_restored:
                 errors.append(f"Failed to restore IBus engine {prev_engine}: {last_eng_err}")
 

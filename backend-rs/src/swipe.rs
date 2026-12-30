@@ -849,6 +849,39 @@ fn file_mtime_stamp(path: &Path) -> (i64, i64) {
         .unwrap_or((-1, -1))
 }
 
+fn is_compiled_swipe_cache_filename(name: &str) -> bool {
+    (name.starts_with("pinyin-ptrie-") && name.ends_with(".bin"))
+        || (name.starts_with("rime-embedded-en-") && name.ends_with(".json"))
+        || (name.starts_with("pinyin-swipe-skeletons-") && name.ends_with(".json"))
+        || name == "pinyin-swipe-lexicon.json"
+}
+
+pub fn purge_compiled_swipe_cache_files(paths: &KBPaths) {
+    let cache_dir = paths.cache_dir();
+    let Ok(dir_meta) = fs::symlink_metadata(&cache_dir) else {
+        return;
+    };
+    if !dir_meta.file_type().is_dir() || dir_meta.file_type().is_symlink() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(&cache_dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            continue;
+        }
+        let name = ent.file_name();
+        let name_str = name.to_string_lossy();
+        if is_compiled_swipe_cache_filename(&name_str) {
+            let _ = fs::remove_file(ent.path());
+        }
+    }
+}
+
 pub struct SwipeEngine {
     ptrie: Option<NativePTrie>,
     ptrie_sig: String,
@@ -943,6 +976,24 @@ impl SwipeEngine {
         } else {
             "native-kinematic-c-v2"
         }
+    }
+
+    pub fn release_mandarin_caches(&mut self, paths: &KBPaths) {
+        // Drop NativePTrie (munmap + close) BEFORE unlinking pinyin-ptrie-v5.bin so kernel reclaims 50 MiB immediately.
+        self.ptrie = None;
+        self.ptrie_sig.clear();
+        self.mandarin_mtime_guard = None;
+        self.bilingual_en_trie = None;
+        self.bilingual_en_sig = (String::new(), 0);
+        self.bilingual_en_mtime_guard = None;
+        purge_compiled_swipe_cache_files(paths);
+    }
+
+    pub fn release_and_purge_caches(&mut self, paths: &KBPaths) {
+        self.release_mandarin_caches(paths);
+        self.en_bundle_trie = None;
+        self.en_bundle_sig = (String::new(), 0);
+        self.en_bundle_mtime_guard = None;
     }
 
     pub fn sync_mandarin(&mut self, paths: &KBPaths) -> bool {

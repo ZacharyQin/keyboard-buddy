@@ -1861,4 +1861,112 @@ export const kbLayoutUtilityStyles = `
 .kb-fullpage .kb-toggle-row.kb-toggle-bare:is(:hover, .gpfocus, .gpfocuswithin, :focus-visible) .kb-list-title {
   color: #fff;
 }
+
+/* Plugin OTA Release Notes Markdown Reader (bounded scroll box, touch + gamepad scrollable) */
+.kb-fullpage .kb-updater-notes,
+.kb-qam .kb-updater-notes {
+  box-sizing: border-box;
+  max-height: 188px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  margin-bottom: 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(123, 220, 197, 0.22);
+  background: rgba(6, 10, 16, 0.62);
+  color: #d6e3f0;
+  font-size: 10.5px;
+  line-height: 1.52;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.kb-fullpage .kb-updater-notes:is(:hover, .gpfocus, :focus-visible),
+.kb-qam .kb-updater-notes:is(:hover, .gpfocus, :focus-visible) {
+  border-color: rgba(123, 220, 197, 0.86);
+  box-shadow: 0 0 0 1.5px rgba(123, 220, 197, 0.34);
+  outline: none;
+}
+.kb-fullpage .kb-updater-notes::-webkit-scrollbar,
+.kb-qam .kb-updater-notes::-webkit-scrollbar {
+  width: 5px;
+}
+.kb-fullpage .kb-updater-notes::-webkit-scrollbar-track,
+.kb-qam .kb-updater-notes::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 999px;
+}
+.kb-fullpage .kb-updater-notes::-webkit-scrollbar-thumb,
+.kb-qam .kb-updater-notes::-webkit-scrollbar-thumb {
+  background: rgba(123, 220, 197, 0.36);
+  border-radius: 999px;
+}
+.kb-fullpage .kb-upd-notes-cat,
+.kb-qam .kb-upd-notes-cat {
+  font-size: 10.5px;
+  font-weight: 750;
+  color: #8ce5cf;
+  letter-spacing: 0.02em;
+  margin-top: 3px;
+  padding-bottom: 2px;
+  border-bottom: 1px solid rgba(123, 220, 197, 0.16);
+}
+.kb-fullpage .kb-upd-notes-cat:first-child,
+.kb-qam .kb-upd-notes-cat:first-child {
+  margin-top: 0px;
+}
+.kb-fullpage .kb-upd-notes-item,
+.kb-qam .kb-upd-notes-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0px;
+}
+.kb-fullpage .kb-upd-notes-item.is-sub,
+.kb-qam .kb-upd-notes-item.is-sub {
+  padding-left: 12px;
+}
+.kb-fullpage .kb-upd-notes-dot,
+.kb-qam .kb-upd-notes-dot {
+  width: 4.5px;
+  height: 4.5px;
+  border-radius: 999px;
+  background: rgba(123, 220, 197, 0.82);
+  margin-top: 6px;
+  flex-shrink: 0;
+}
+.kb-fullpage .kb-upd-notes-body,
+.kb-qam .kb-upd-notes-body {
+  flex: 1 1 0%;
+  min-width: 0px;
+}
+.kb-fullpage .kb-upd-notes-p,
+.kb-qam .kb-upd-notes-p {
+  margin: 0px;
+  color: #cbd9e8;
+}
+.kb-fullpage .kb-upd-notes-strong,
+.kb-qam .kb-upd-notes-strong {
+  font-weight: 700;
+  color: #f2f8ff;
+}
+.kb-fullpage .kb-upd-notes-code,
+.kb-qam .kb-upd-notes-code {
+  font-family: var(--kb-mono);
+  font-size: 9.5px;
+  color: #9be8ff;
+  background: rgba(98, 217, 245, 0.11);
+  border: 1px solid rgba(98, 217, 245, 0.24);
+  border-radius: 4px;
+  padding: 0.5px 4.5px;
+}
+.kb-fullpage .kb-upd-notes-link,
+.kb-qam .kb-upd-notes-link {
+  color: #8ce5cf;
+  text-decoration: underline;
+}
 `;

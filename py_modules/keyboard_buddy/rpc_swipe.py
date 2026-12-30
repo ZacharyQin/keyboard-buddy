@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from .rpc_host import HostContext
 
 from .bundles import _validate_bundle_id
-from .feature_gates import can_configure_swipe_ctc, can_enable_swipe_input, is_core_assets_configurable, resolve_effective_voice_mode
+from .feature_gates import can_configure_swipe_ctc, can_enable_swipe_input, is_core_assets_configurable, is_core_lexicon_active, resolve_effective_voice_mode
 from .ibus_ipc import async_probe_core_daemon, async_send_ibus_command, is_ibus_socket_file
 from .paths import (
     invalidate_tree_bytes_cache,
@@ -26,7 +26,15 @@ from .paths import (
     unregister_active_stage_path,
     update_state_atomic,
 )
-from .rpc_host import assert_ibus_reconciled, check_reconcile_ibus, run_ephemeral_worker
+from .rpc_host import (
+    assert_ibus_reconciled,
+    check_reconcile_ibus,
+    host_clear_download_session,
+    host_enter_deploy_phase,
+    host_handle_download_interrupt,
+    host_start_download_session,
+    run_ephemeral_worker,
+)
 _MAX_TRACE_RECORDS = 5000
 _MAX_TRACE_BYTES = 20 * 1024 * 1024
 
@@ -297,8 +305,7 @@ async def set_bundle_enabled(host: HostContext, bundle_id: str, enabled: bool = 
         cur = [item for item in cur if item != bundle_id]
     updates: dict[str, Any] = {"enabledBundles": cur}
     if bundle_id == "swipe-en-lexicon" and not want:
-        rime_on = bool(st.get("enabled")) and paths.librime_so.is_file() and (paths.rime_user_dir / "build" / "default.yaml").is_file()
-        if not rime_on and st.get("swipeEnabled"):
+        if not is_core_lexicon_active(paths, st) and st.get("swipeEnabled"):
             updates["swipeEnabled"] = False
     if bundle_id == "voice-zh-offline":
         voice_raw = dict(st.get("voice") or {}) if isinstance(st.get("voice"), dict) else {}
@@ -377,6 +384,7 @@ async def _run_gram_install_transaction(
             prev_bundle_snapshotted = True
 
         dl_res = await install_step()
+        host_enter_deploy_phase(host, "正在挂载万象语法模型并重编译 Rime 方案...", 92)
         if is_update_check and isinstance(dl_res, dict) and bool(dl_res.get("unchanged")) and ws_synced:
             if backup_stage_registered:
                 unregister_active_stage_path(backup_prev_bundle)
@@ -499,6 +507,10 @@ async def _run_gram_install_transaction(
         if pause_attempted or getattr(host, "_deploy_suspended", False):
             rec_err = await _recover_ibus_safely(host, paths)
 
+        if not rb_errors and not rec_err and await host_handle_download_interrupt(host, exc):
+            return
+
+        host_clear_download_session(host)
         msg = _compose_tx_failure_message(exc, rb_errors, rec_err)
         host.set_task("error", "error", msg, 0)
         if (rb_errors or rec_err) and not isinstance(exc, asyncio.CancelledError):
@@ -547,6 +559,11 @@ async def install_bundle(host: HostContext, bundle_id: str, custom_url: str = ""
             f"正在检查{pkg_label}更新..." if is_update_check else f"正在安装{pkg_label}...",
             5,
         )
+        host_start_download_session(host, 
+            bundle_id,
+            "bundle_update" if is_update_check else "bundle",
+            resumable=True,
+        )
 
         def _progress(done: int, total: int) -> None:
             pct = int(done * 90 / total) if total > 0 else 50
@@ -562,23 +579,26 @@ async def install_bundle(host: HostContext, bundle_id: str, custom_url: str = ""
                 host.set_task("running", "downloading", f"{verb}{pkg_label} ({done // 1024} KiB)...", pct)
 
         if bundle_id == WANXIANG_GRAM_BUNDLE_ID:
-            await _run_gram_install_transaction(
-                host,
-                paths,
-                bundle_id,
-                done_message=f"{pkg_label}更新完成" if is_update_check else f"{pkg_label}安装完成",
-                up_to_date_message=f"{pkg_label}已是最新",
-                is_update_check=is_update_check,
-                install_step=lambda: run_ephemeral_worker(
-                    download_and_install_bundle,
-                    host.plugin_dir,
+            try:
+                await _run_gram_install_transaction(
+                    host,
                     paths,
                     bundle_id,
-                    custom_url.strip(),
-                    custom_sha256.strip(),
-                    _progress,
-                ),
-            )
+                    done_message=f"{pkg_label}更新完成" if is_update_check else f"{pkg_label}安装完成",
+                    up_to_date_message=f"{pkg_label}已是最新",
+                    is_update_check=is_update_check,
+                    install_step=lambda: run_ephemeral_worker(
+                        download_and_install_bundle,
+                        host.plugin_dir,
+                        paths,
+                        bundle_id,
+                        custom_url.strip(),
+                        custom_sha256.strip(),
+                        _progress,
+                    ),
+                )
+            finally:
+                host_clear_download_session(host)
             return
 
         try:
@@ -591,6 +611,7 @@ async def install_bundle(host: HostContext, bundle_id: str, custom_url: str = ""
                 custom_sha256.strip(),
                 _progress,
             )
+            host_enter_deploy_phase(host, f"正在启用{pkg_label}...", 94)
             enable_bundle_flag(paths, bundle_id)
             if bundle_id == "swipe-en-lexicon" and not load_state(paths).get("swipeEnabled"):
                 save_state(paths, {"swipeEnabled": True})
@@ -601,12 +622,17 @@ async def install_bundle(host: HostContext, bundle_id: str, custom_url: str = ""
             )
             host.set_task("idle", "done", f"{pkg_label}安装完成", 100)
         except BaseException as exc:
+            if not getattr(host, "_deploy_suspended", False) and await host_handle_download_interrupt(host, exc):
+                return
+            host_clear_download_session(host)
             rec_err = await _recover_ibus_safely(host, paths) if getattr(host, "_deploy_suspended", False) else ""
             msg = _compose_tx_failure_message(exc, [], rec_err)
             host.set_task("error", "error", msg, 0)
             if rec_err and not isinstance(exc, asyncio.CancelledError):
                 raise RuntimeError(msg) from exc
             raise
+        finally:
+            host_clear_download_session(host)
 
 
 async def import_local_bundle(host: HostContext, bundle_id: str, archive_path: str) -> None:
@@ -889,8 +915,10 @@ async def set_swipe_config(
         enabled_bundles.append("swipe-en-lexicon")
     if not en_lexicon_enabled:
         enabled_bundles = [item for item in enabled_bundles if item != "swipe-en-lexicon"]
+    candidate_state = {**state, "enabledBundles": enabled_bundles}
+    eff_swipe_enabled = bool(enabled) and can_enable_swipe_input(paths, candidate_state)
     updates: dict[str, Any] = {
-        "swipeEnabled": bool(enabled),
+        "swipeEnabled": eff_swipe_enabled,
         "swipeTouchEnabled": bool(touch_enabled),
         "swipePadsEnabled": bool(pads_enabled),
         "swipeTrailEnabled": bool(trail_enabled),

@@ -1182,6 +1182,85 @@ def _is_fatal_local_write_oserror(
     return False
 
 
+def is_repo_download_resumable(meta: dict[str, Any], *, prefer_upstream: bool = False) -> bool:
+    """Return True only when the repository's primary HTTP asset supports HTTP 206 Range resumption."""
+    if str(meta.get("builtinSource") or "").strip() or str(meta.get("generator") or "").strip():
+        return False
+    if str(meta.get("kind") or "") == "dict-addon":
+        return True
+    if prefer_upstream:
+        return False
+    return bool(
+        str(meta.get("upstreamReleaseArchiveUrl") or "").strip()
+        or bool(meta.get("cnUpstreamIsRelease", False))
+        or str(meta.get("cdnArchive") or "").strip()
+    )
+
+
+def _extract_http_validator(headers: Any, *, allow_content_length: bool = True) -> str:
+    """Extract a deterministic remote asset validator ('etag:...' or 'lm:...|cl:...') from HTTP headers."""
+    if headers is None or not hasattr(headers, "get"):
+        return ""
+    etag = str(headers.get("ETag") or "").strip()
+    if etag and not etag.startswith(("W/", "w/")):
+        return f"etag:{etag}"
+    last_mod = str(headers.get("Last-Modified") or "").strip()
+    cl_raw = str(headers.get("Content-Length") or "").strip() if allow_content_length else ""
+    if last_mod and cl_raw.isdigit() and int(cl_raw) > 0:
+        return f"lm:{last_mod}|cl:{cl_raw}"
+    if last_mod:
+        return f"lm:{last_mod}"
+    return ""
+
+
+def _probe_remote_validator_unchanged(
+    url: str,
+    saved_validator: str,
+    timeout_sec: float = 4.5,
+) -> bool:
+    """Perform a 0-byte HTTP HEAD pre-check; return True only when upstream returns 200 with identical validator."""
+    if not saved_validator or not url.startswith(("http://", "https://")):
+        return False
+    import urllib.error
+    import urllib.request
+    from .cdn_fetch import (
+        DownloadCancelledError,
+        DownloadPausedError,
+        get_active_download_control,
+    )
+
+    ctrl = get_active_download_control()
+    if ctrl is not None:
+        ctrl.check()
+
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "KeyboardBuddy/0.1"})
+    try:
+        with urllib.request.urlopen(req, timeout=max(1.5, float(timeout_sec)), context=create_ssl_context()) as resp:
+            if ctrl is not None:
+                ctrl.register_response(resp)
+            try:
+                status = getattr(resp, "status", None) or (resp.getcode() if hasattr(resp, "getcode") else None) or 200
+                if int(status) != 200:
+                    return False
+                remote_val = _extract_http_validator(getattr(resp, "headers", None), allow_content_length=True)
+                return bool(remote_val and remote_val == saved_validator)
+            finally:
+                if ctrl is not None:
+                    ctrl.unregister_response(resp)
+    except (DownloadPausedError, DownloadCancelledError):
+        raise
+    except urllib.error.HTTPError as http_exc:
+        try:
+            http_exc.close()
+        except Exception:
+            pass
+        return False
+    except Exception:
+        if ctrl is not None and ctrl.action:
+            ctrl.check()
+        return False
+
+
 def _download_file(
     url: str,
     dest: Path,
@@ -1189,41 +1268,162 @@ def _download_file(
     estimated_size: int = 0,
     connect_timeout_sec: float = 10.0,
     read_timeout_sec: int = 60,
-) -> None:
+    resume_part_path: Path | None = None,
+) -> str:
+    import shutil as _shutil
+    import urllib.error
     import urllib.request
-    from .cdn_fetch import _set_response_read_timeout
+    from .cdn_fetch import (
+        DownloadCancelledError,
+        DownloadPausedError,
+        get_active_download_control,
+        _set_response_read_timeout,
+        get_active_download_control,
+    )
 
-    req = urllib.request.Request(url, headers={"User-Agent": "KeyboardBuddy/0.1"})
-    with urllib.request.urlopen(req, timeout=connect_timeout_sec, context=create_ssl_context()) as resp:
-        _set_response_read_timeout(resp, float(read_timeout_sec))
-        cl_raw = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
-        content_len = int(cl_raw) if (cl_raw and str(cl_raw).isdigit()) else 0
-        total = content_len if content_len > 0 else max(0, int(estimated_size or 0))
-        done = 0
-        try:
-            out_fh = dest.open("wb")
-        except OSError as exc:
-            setattr(exc, "_kb_local_io", True)
-            raise
-        with out_fh as out:
-            while True:
-                chunk = resp.read(128 * 1024)
-                if not chunk:
-                    break
-                try:
-                    out.write(chunk)
-                except OSError as exc:
-                    setattr(exc, "_kb_local_io", True)
-                    raise
-                done += len(chunk)
-                if on_progress:
-                    eff_total = max(total, done) if total > 0 else 0
-                    on_progress(done, eff_total)
+    ctrl = get_active_download_control()
+    if ctrl is not None:
+        ctrl.check()
+
+    write_target = resume_part_path if resume_part_path is not None else dest
+    meta_file = write_target.with_name(f"{write_target.name}.meta") if resume_part_path is not None else None
+    write_target.parent.mkdir(parents=True, exist_ok=True)
+
+    existing = 0
+    saved_validator = ""
+    if resume_part_path is not None and write_target.is_file() and not write_target.is_symlink():
+        existing = write_target.stat().st_size
+        if meta_file is not None and meta_file.is_file():
             try:
-                out.flush()
+                m_obj = json.loads(meta_file.read_text(encoding="utf-8"))
+                if isinstance(m_obj, dict) and str(m_obj.get("url") or "") == url:
+                    saved_validator = str(m_obj.get("validator") or "").strip()
+                elif isinstance(m_obj, dict) and str(m_obj.get("url") or "") != url:
+                    existing = 0
+            except Exception:
+                existing = 0
+
+    headers: dict[str, str] = {"User-Agent": "KeyboardBuddy/0.1"}
+    if existing > 0:
+        headers["Range"] = f"bytes={existing}-"
+        if saved_validator:
+            headers["If-Range"] = saved_validator
+
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        resp_cm = urllib.request.urlopen(req, timeout=connect_timeout_sec, context=create_ssl_context())
+    except urllib.error.HTTPError as http_exc:
+        if http_exc.code == 416 and resume_part_path is not None:
+            try:
+                http_exc.close()
+            except Exception:
+                pass
+            write_target.unlink(missing_ok=True)
+            if meta_file is not None:
+                meta_file.unlink(missing_ok=True)
+            existing = 0
+            req = urllib.request.Request(url, headers={"User-Agent": "KeyboardBuddy/0.1"})
+            resp_cm = urllib.request.urlopen(req, timeout=connect_timeout_sec, context=create_ssl_context())
+        else:
+            raise
+
+    response_validator = ""
+    with resp_cm as resp:
+        if ctrl is not None:
+            ctrl.register_response(resp)
+        try:
+            _set_response_read_timeout(resp, float(read_timeout_sec))
+            status = getattr(resp, "status", None) or (resp.getcode() if hasattr(resp, "getcode") else None) or 200
+            resuming = existing > 0 and status == 206
+            response_validator = _extract_http_validator(
+                getattr(resp, "headers", None),
+                allow_content_length=(int(status) == 200 and not resuming),
+            )
+            if not resuming:
+                existing = 0
+            if meta_file is not None:
+                etag = (resp.headers.get("ETag") if hasattr(resp, "headers") and resp.headers else "") or ""
+                last_mod = (resp.headers.get("Last-Modified") if hasattr(resp, "headers") and resp.headers else "") or ""
+                validator = str(etag if (etag and not str(etag).startswith("W/")) else last_mod).strip()
+                try:
+                    meta_file.write_text(
+                        json.dumps({"url": url, "validator": validator}, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
+            cl_raw = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
+            content_len = int(cl_raw) if (cl_raw and str(cl_raw).isdigit()) else 0
+            total = (existing + content_len) if content_len > 0 else max(0, int(estimated_size or 0))
+            done = existing
+            mode = "ab" if resuming else "wb"
+            try:
+                out_fh = write_target.open(mode)
             except OSError as exc:
                 setattr(exc, "_kb_local_io", True)
                 raise
+            with out_fh as out:
+                if on_progress and done > 0:
+                    on_progress(done, max(total, done) if total > 0 else 0)
+                while True:
+                    if ctrl is not None:
+                        out.flush()
+                        ctrl.check()
+                    try:
+                        chunk = resp.read(64 * 1024)
+                    except BaseException:
+                        out.flush()
+                        if ctrl is not None:
+                            ctrl.check()
+                        raise
+                    if ctrl is not None:
+                        out.flush()
+                        ctrl.check()
+                    if not chunk:
+                        break
+                    try:
+                        out.write(chunk)
+                    except OSError as exc:
+                        setattr(exc, "_kb_local_io", True)
+                        raise
+                    done += len(chunk)
+                    if on_progress:
+                        eff_total = max(total, done) if total > 0 else 0
+                        on_progress(done, eff_total)
+                try:
+                    out.flush()
+                except OSError as exc:
+                    setattr(exc, "_kb_local_io", True)
+                    raise
+        except DownloadPausedError:
+            raise
+        except DownloadCancelledError:
+            write_target.unlink(missing_ok=True)
+            if meta_file is not None:
+                meta_file.unlink(missing_ok=True)
+            if dest != write_target:
+                dest.unlink(missing_ok=True)
+            raise
+        finally:
+            if ctrl is not None:
+                ctrl.unregister_response(resp)
+
+    if ctrl is not None:
+        ctrl.check()
+
+    if resume_part_path is not None and write_target != dest:
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                write_target.replace(dest)
+            except OSError:
+                _shutil.move(str(write_target), str(dest))
+        except OSError as exc:
+            setattr(exc, "_kb_local_io", True)
+            raise
+        if meta_file is not None:
+            meta_file.unlink(missing_ok=True)
+    return response_validator
 
 
 def _compute_repo_dir_sha256(repo_dir: Path) -> str:
@@ -1322,6 +1522,9 @@ def download_repo(
         extract_tar_any,
         inspect_tar_archive_summary,
         resolve_effective_download_region,
+        DownloadCancelledError,
+        DownloadPausedError,
+        get_active_download_control,
         resolve_local_sim_cdn_dir,
         stream_from_local_sim_cdn,
         validate_mirror_prefix,
@@ -1369,6 +1572,44 @@ def download_repo(
     register_active_stage_path(stage_dir)
 
     version_ref = "HEAD"
+    fetched_url = ""
+    fetched_validator = ""
+    pre_installed_map = load_installed_repos(paths)
+    pre_raw_entry = pre_installed_map.get(repo_id)
+    pre_entry = pre_raw_entry if isinstance(pre_raw_entry, dict) else {}
+    raw_saved_vals = pre_entry.get("sourceValidators")
+    saved_validators: dict[str, str] = (
+        {
+            str(k): str(v).strip()
+            for k, v in raw_saved_vals.items()
+            if isinstance(k, str) and isinstance(v, str) and str(v).strip()
+        }
+        if isinstance(raw_saved_vals, dict)
+        else {}
+    )
+    pre_disk_sha = (
+        _compute_repo_dir_sha256(target_dir)
+        if (
+            prefer_upstream
+            and saved_validators
+            and not (local_archive and local_archive.is_file())
+            and target_dir.is_dir()
+            and not target_dir.is_symlink()
+        )
+        else ""
+    )
+    can_head_precheck = bool(
+        pre_disk_sha
+        and str(pre_entry.get("contentSha256") or "").strip() == pre_disk_sha
+    )
+
+    cand_resume_part = paths.cache_dir / f".resume-repo-{repo_id}.part"
+    repo_resumable = (
+        is_repo_download_resumable(meta, prefer_upstream=prefer_upstream)
+        and not (local_archive and local_archive.is_file())
+        and (get_active_download_control() is not None or cand_resume_part.is_file())
+    )
+    repo_resume_part = cand_resume_part if repo_resumable else None
     try:
         local_sim_cdn = resolve_local_sim_cdn_dir(paths.data_dir) if not (local_archive and local_archive.is_file()) else None
         if meta["kind"] == "dict-addon":
@@ -1440,12 +1681,19 @@ def download_repo(
                 # Prefer direct upstream raw/releases URL (with optional user GitHub mirror prefix).
                 if not downloaded_addon and direct_asset_url:
                     for cand_url in apply_github_mirror_prefix(direct_asset_url, mirror_prefix, region=effective_region):
+                        if can_head_precheck and (sv := saved_validators.get(cand_url)):
+                            if _probe_remote_validator_unchanged(cand_url, sv):
+                                shutil.rmtree(stage_dir, ignore_errors=True)
+                                return {**pre_entry, "unchanged": True, "prechecked": True}
                         try:
-                            _download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size)
+                            fetched_validator = str(_download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size, resume_part_path=repo_resume_part) or "").strip()
+                            fetched_url = cand_url
                             version_ref = "latest"
                             actual_source_url = direct_asset_url
                             downloaded_addon = True
                             break
+                        except (DownloadPausedError, DownloadCancelledError):
+                            raise
                         except Exception:
                             raw_tmp.unlink(missing_ok=True)
                 if not downloaded_addon:
@@ -1469,27 +1717,43 @@ def download_repo(
                             raise RuntimeError(f"No matching .dict.yaml asset ({asset_prefix or '*'}) in {slug} latest release")
                         dl_url = str(dict_asset["browser_download_url"]).strip()
                         for cand_url in apply_github_mirror_prefix(dl_url, mirror_prefix, region=effective_region):
+                            if can_head_precheck and (sv := saved_validators.get(cand_url)):
+                                if _probe_remote_validator_unchanged(cand_url, sv):
+                                    shutil.rmtree(stage_dir, ignore_errors=True)
+                                    return {**pre_entry, "unchanged": True, "prechecked": True}
                             try:
-                                _download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size)
+                                fetched_validator = str(_download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size, resume_part_path=repo_resume_part) or "").strip()
+                                fetched_url = cand_url
                                 version_ref = api_tag
                                 actual_source_url = dl_url
                                 downloaded_addon = True
                                 api_err = None
                                 break
+                            except (DownloadPausedError, DownloadCancelledError):
+                                raise
                             except Exception as exc:
                                 api_err = exc
                                 raw_tmp.unlink(missing_ok=True)
+                    except (DownloadPausedError, DownloadCancelledError):
+                        raise
                     except Exception as exc:
                         api_err = exc
 
                     if not downloaded_addon and fallback_asset_url:
                         for cand_url in apply_github_mirror_prefix(fallback_asset_url, mirror_prefix, region=effective_region):
+                            if can_head_precheck and (sv := saved_validators.get(cand_url)):
+                                if _probe_remote_validator_unchanged(cand_url, sv):
+                                    shutil.rmtree(stage_dir, ignore_errors=True)
+                                    return {**pre_entry, "unchanged": True, "prechecked": True}
                             try:
-                                _download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size)
+                                fetched_validator = str(_download_file(cand_url, raw_tmp, on_progress=on_progress, estimated_size=estimated_size, resume_part_path=repo_resume_part) or "").strip()
+                                fetched_url = cand_url
                                 version_ref = "0.3.1"
                                 actual_source_url = fallback_asset_url
                                 downloaded_addon = True
                                 break
+                            except (DownloadPausedError, DownloadCancelledError):
+                                raise
                             except Exception as exc:
                                 api_err = exc
                                 raw_tmp.unlink(missing_ok=True)
@@ -1657,14 +1921,22 @@ def download_repo(
                 for cand_idx, (ref_label, url) in enumerate(cand_urls):
                     dl_completed = False
                     eff_connect_to = 5.0 if (prefer_upstream and cand_idx < total_cands - 1) else 10.0
+                    if can_head_precheck and (sv := saved_validators.get(url)):
+                        if _probe_remote_validator_unchanged(url, sv, timeout_sec=min(4.5, eff_connect_to)):
+                            shutil.rmtree(stage_dir, ignore_errors=True)
+                            return {**pre_entry, "unchanged": True, "prechecked": True}
                     try:
-                        _download_file(
-                            url,
-                            tmp_tar,
-                            on_progress=on_progress,
-                            estimated_size=estimated_size,
-                            connect_timeout_sec=eff_connect_to,
-                        )
+                        cand_val = str(
+                            _download_file(
+                                url,
+                                tmp_tar,
+                                on_progress=on_progress,
+                                estimated_size=estimated_size,
+                                connect_timeout_sec=eff_connect_to,
+                                resume_part_path=repo_resume_part,
+                            )
+                            or ""
+                        ).strip()
                         dl_completed = True
                         if not tmp_tar.is_file() or tmp_tar.stat().st_size <= 1024:
                             raise ValueError("Downloaded repository archive is missing or too small")
@@ -1676,8 +1948,12 @@ def download_repo(
                             raise ValueError("Downloaded repository archive is empty or invalid")
                         scanned_unpacked_sz = cand_unpacked
                         version_ref = ref_label
+                        fetched_url = url
+                        fetched_validator = cand_val
                         downloaded = True
                         break
+                    except (DownloadPausedError, DownloadCancelledError):
+                        raise
                     except OSError as exc:
                         tmp_tar.unlink(missing_ok=True)
                         if _is_fatal_local_write_oserror(
@@ -1760,6 +2036,21 @@ https://github.com/iDvel/rime-ice/blob/main/others/docs/Credits.md
         raw_prev = installed.get(repo_id)
         prev_entry = raw_prev if isinstance(raw_prev, dict) else {}
         prev_seq = int(prev_entry.get("installSeq") or 0)
+        cur_vals_raw = prev_entry.get("sourceValidators")
+        merged_validators: dict[str, str] = (
+            {
+                str(k): str(v).strip()
+                for k, v in cur_vals_raw.items()
+                if isinstance(k, str) and isinstance(v, str) and str(v).strip()
+            }
+            if isinstance(cur_vals_raw, dict)
+            else {}
+        )
+        if fetched_url and fetched_validator:
+            merged_validators.pop(fetched_url, None)
+            merged_validators[fetched_url] = fetched_validator
+            while len(merged_validators) > 8:
+                merged_validators.pop(next(iter(merged_validators)))
 
         if bool(staged_sha) and existing_disk_sha == staged_sha:
             shutil.rmtree(stage_dir, ignore_errors=True)
@@ -1770,12 +2061,13 @@ https://github.com/iDvel/rime-ice/blob/main/others/docs/Credits.md
                 and prev_seq > 0
                 and int(prev_entry.get("installedAt") or 0) > 0
                 and int(prev_entry.get("installedAtNs") or 0) > 0
+                and (not merged_validators or prev_entry.get("sourceValidators") == merged_validators)
             ):
                 return {**installed[repo_id], "unchanged": True}
             now_ns = time.time_ns()
             prev_at = int(prev_entry.get("installedAt") or 0)
             prev_at_ns = int(prev_entry.get("installedAtNs") or 0)
-            installed[repo_id] = {
+            entry_unchanged: dict[str, Any] = {
                 **prev_entry,
                 "installedAt": prev_at if prev_at > 0 else int(now_ns // 1_000_000_000),
                 "installedAtNs": (
@@ -1788,6 +2080,9 @@ https://github.com/iDvel/rime-ice/blob/main/others/docs/Credits.md
                 "versionRef": version_ref,
                 "kind": meta["kind"],
             }
+            if merged_validators:
+                entry_unchanged["sourceValidators"] = merged_validators
+            installed[repo_id] = entry_unchanged
             save_installed_repos(paths, installed)
             return {**installed[repo_id], "unchanged": True}
 
@@ -1830,7 +2125,10 @@ https://github.com/iDvel/rime-ice/blob/main/others/docs/Credits.md
         unregister_active_stage_path(stage_dir)
 
     now_ns = time.time_ns()
-    installed[repo_id] = {
+    fresh_validators: dict[str, str] = {}
+    if fetched_url and fetched_validator:
+        fresh_validators[fetched_url] = fetched_validator
+    new_entry: dict[str, Any] = {
         "installedAt": int(now_ns // 1_000_000_000),
         "installedAtNs": now_ns,
         "installSeq": prev_seq + 1,
@@ -1838,6 +2136,9 @@ https://github.com/iDvel/rime-ice/blob/main/others/docs/Credits.md
         "versionRef": version_ref,
         "kind": meta["kind"],
     }
+    if fresh_validators:
+        new_entry["sourceValidators"] = fresh_validators
+    installed[repo_id] = new_entry
     save_installed_repos(paths, installed)
     return {**installed[repo_id], "unchanged": False}
 
@@ -2024,14 +2325,19 @@ def verify_addon_stems_absent_from_workspace(
             )
 
 
-def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
+def assemble_rime_workspace(
+    plugin_dir: Path,
+    paths: KBPaths,
+    target_repo_id: str | None = None,
+) -> str:
     """Populate rime-user from active schema-pack + enabled dict-addons with exclusive O_NOFOLLOW writes & strict user-file protection."""
     with _get_state_mutation_lock():
         preflight_rime_workspace_safety(paths, check_repos_root=True)
 
         state = load_state(paths)
         catalog = {r["id"]: r for r in load_recommended_repos(plugin_dir)}
-        active_repo_id = state.get("activeRepoId")
+        override_repo = (target_repo_id or "").strip()
+        active_repo_id = override_repo or state.get("activeRepoId")
         if not active_repo_id or active_repo_id not in catalog:
             raise ValueError("尚未选择启用的主 Rime 方案仓库")
 
@@ -2050,7 +2356,7 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
         base_default_schema = str(catalog[active_repo_id].get("defaultSchema") or "rime_ice")
         sp_state = normalize_shuangpin_state(state)
         schema_id = resolve_effective_rime_schema(base_default_schema, state)
-        if state.get("activeSchema") != schema_id:
+        if not override_repo and state.get("activeSchema") != schema_id:
             save_state(paths, {"activeSchema": schema_id})
         ensure_real_directory_chain(paths.data_dir, paths.rime_user_dir, create=True)
         ensure_disk_space(paths.rime_user_dir, 32 * 1024 * 1024, label="Rime workspace deploy", min_post_install_free_bytes=0)
@@ -2168,24 +2474,13 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
 
         manifest_committed = False
         try:
-            seeded_phrase_from_repo = False
             for root_d, dirs, files in os.walk(repo_dir, followlinks=False):
                 dirs[:] = [d for d in dirs if not (Path(root_d) / d).is_symlink()]
                 rel_dir = Path(root_d).relative_to(repo_dir)
                 for fn in files:
                     rel_posix = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
                     if rel_posix == "custom_phrase.txt":
-                        # B3-2: Never touch or rewrite existing user `custom_phrase.txt`; only seed via O_NOFOLLOW when absent!
-                        if not had_user_custom_phrase and not paths.custom_phrase_file.exists():
-                            src_cp = Path(root_d) / fn
-                            if not src_cp.is_symlink() and src_cp.is_file():
-                                atomic_copy_file_no_follow(
-                                    src_cp,
-                                    paths.custom_phrase_file,
-                                    user=paths.user,
-                                    anchor_root=paths.rime_user_dir,
-                                )
-                                seeded_phrase_from_repo = True
+                        # Ignore upstream demo custom_phrase.txt so fresh installs start cleanly with 0 personal phrases.
                         continue
                     if not _is_safe_rel_path(rel_posix):
                         continue
@@ -2196,7 +2491,7 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
                         continue
                     _copy_managed_file(src_fp, rel_posix)
 
-            if not had_user_custom_phrase and not seeded_phrase_from_repo and not paths.custom_phrase_file.exists():
+            if not had_user_custom_phrase and not paths.custom_phrase_file.exists():
                 atomic_write_text_no_follow(
                     paths.custom_phrase_file,
                     CUSTOM_PHRASE_HEADER,
@@ -2367,13 +2662,22 @@ def assemble_rime_workspace(plugin_dir: Path, paths: KBPaths) -> str:
         return schema_id
 
 
-def run_rime_deploy_subprocess(plugin_dir: Path, paths: KBPaths, timeout: float = 180.0) -> None:
+def run_rime_deploy_subprocess(
+    plugin_dir: Path,
+    paths: KBPaths,
+    timeout: float = 180.0,
+    expected_schema_override: str | None = None,
+) -> None:
     import shutil
     if not paths.librime_so.is_file():
         raise RuntimeError("librime.so 运行时未安装，无法执行 Rime 部署编译")
 
     st_pre = load_state(paths)
-    expected_schema = str(st_pre.get("activeSchema") or "rime_ice").strip() or "rime_ice"
+    expected_schema = (
+        (expected_schema_override or "").strip()
+        or str(st_pre.get("activeSchema") or "rime_ice").strip()
+        or "rime_ice"
+    )
 
     code = "\n".join([
         "import sys",

@@ -15,6 +15,7 @@ import {
   setVoiceConfig,
 } from "../backend";
 import { ActionButton, Card, ErrorBanner, ToggleRow } from "../components";
+import { DownloadTaskControls } from "../DownloadTaskControls";
 import { kbApp } from "../effect/live.ts";
 import {
   FloatingOskIcon,
@@ -244,17 +245,30 @@ export function QuickPanel() {
                   <span className="kb-mono-tag">17.5 MB</span>
                 </div>
               </div>
-              <ActionButton
-                variant="primary"
-                disabled={taskRunning || bootstrapping}
-                onClick={() => {
-                  setBootstrapping(true);
-                  void runAction(() => bootstrapCoreEngine("rime-ice")).finally(() => setBootstrapping(false));
-                }}
-              >
-                <FaDownload aria-hidden="true" />{" "}
-                {taskRunning || bootstrapping ? t("assetDownloading") : t("qamLexiconSetupBtn")}
-              </ActionButton>
+              <Focusable flow-children="row" style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <DownloadTaskControls
+                  targetId="bootstrap"
+                  task={state.task}
+                  optimisticBusy={bootstrapping}
+                  defaultResumable={true}
+                  onResume={() => {
+                    setBootstrapping(true);
+                    void runAction(() => bootstrapCoreEngine("rime-ice")).finally(() => setBootstrapping(false));
+                  }}
+                  idleNode={
+                    <ActionButton
+                      variant="primary"
+                      disabled={taskRunning}
+                      onClick={() => {
+                        setBootstrapping(true);
+                        void runAction(() => bootstrapCoreEngine("rime-ice")).finally(() => setBootstrapping(false));
+                      }}
+                    >
+                      <FaDownload aria-hidden="true" /> {t("qamLexiconSetupBtn")}
+                    </ActionButton>
+                  }
+                />
+              </Focusable>
             </div>
           )}
 
@@ -325,13 +339,13 @@ export function QuickPanel() {
             onChange={(next) => void runAction(() => setCursorConfig({ spaceCursorEnabled: next }))}
           />
 
-          {(taskRunning || bootstrapping) && (
+          {(taskRunning || state.task.status === "paused" || bootstrapping) && (
             <div style={{ marginTop: 8 }}>
               <div className="kb-progress">
-                <span style={{ width: `${taskRunning ? Math.max(4, Math.min(100, state.task.progress || 8)) : 6}%` }} />
+                <span style={{ width: `${(taskRunning || state.task.status === "paused") ? Math.max(4, Math.min(100, state.task.progress || 8)) : 6}%` }} />
               </div>
-              <div className="kb-muted kb-u-mt-5">
-                {(taskRunning && state.task.message) ? state.task.message : t("assetDownloading")} ({taskRunning ? Math.max(4, Math.min(100, state.task.progress || 8)) : 6}%)
+              <div className="kb-muted kb-u-mt-5" style={{ color: state.task.status === "paused" ? "#f6c177" : undefined }}>
+                {((taskRunning || state.task.status === "paused") && state.task.message) ? state.task.message : t("assetDownloading")} ({(taskRunning || state.task.status === "paused") ? Math.max(4, Math.min(100, state.task.progress || 8)) : 6}%)
               </div>
             </div>
           )}

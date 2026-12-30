@@ -380,7 +380,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
     export { WanxiangGramIcon } from "./src/FeatureIcons.tsx";
     export { RepositoriesPage } from "./src/pages/RepositoriesPage.tsx";
     export { SwipePage } from "./src/pages/SwipePage.tsx";
-    export { StorageUsagePanel, dispatchStorageUninstall } from "./src/pages/MaintenancePanels.tsx";
+    export { ReleaseNotesBox, StorageUsagePanel, dispatchStorageUninstall } from "./src/pages/MaintenancePanels.tsx";
     export { LicensesPage } from "./src/pages/LicensesPage.tsx";
     export { setLocale } from "./src/i18n.ts";
   `;
@@ -519,7 +519,7 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   assert.match(reposUninstalledHtml, new RegExp(zhCn.gramModelTitle));
   assert.match(reposUninstalledHtml, /下载 366\.2 MB · 占用 366\.2 MB/);
   assert.match(reposUninstalledHtml, new RegExp(zhCn.gramMirrorBadgeCn));
-  assert.match(reposUninstalledHtml, /CC-BY-4\.0/);
+  assert.doesNotMatch(reposUninstalledHtml, /CC-BY-4\.0|GPL-3\.0/);
   assert.match(reposUninstalledHtml, new RegExp(zhCn.gramUnmanagedDetectedBadge));
   assert.match(reposUninstalledHtml, new RegExp(zhCn.storageCleanResidueBtn));
   assert.ok(
@@ -691,9 +691,10 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
   );
   assert.match(
     enhSectionHtml,
-    /Chinese Web Slang[\s\S]*?class="kb-preset-badge"[\s\S]*?2\.00 MB[\s\S]*?CC-BY-4\.0[\s\S]*?class="kb-list-desc" style="margin-top:3px"/,
-    "Installed dict-addon must preserve recommended, size, and license badges plus marginTop:3 kb-list-desc parity",
+    /Chinese Web Slang[\s\S]*?class="kb-preset-badge"[\s\S]*?2\.00 MB[\s\S]*?class="kb-list-desc" style="margin-top:3px"/,
+    "Installed dict-addon must preserve recommended and size badges plus marginTop:3 kb-list-desc parity",
   );
+  assert.doesNotMatch(enhSectionHtml, /CC-BY-4\.0/, "Feature cards on RepositoriesPage omit redundant SPDX license badges");
 
   // When master Rime switch is OFF, installed+active addon & grammar tiles keep kb-mini-toggle on, while iconActive turns kb-tile-icon is-off
   const reposMasterOffAddonsHtml = ReactDOMServer.renderToStaticMarkup(
@@ -795,8 +796,31 @@ test("Effect KbRpc setDownloadRegion contract & full React 19 SSR + interactive 
     4,
     "SwipePage master + 3 sub-feature switches outside .kb-bento-tile must keep standalone kb-toggle-row box style",
   );
-  assert.match(swipeInstalledHtml, /239 KB[\s\S]*?CC-BY-SA-4\.0/);
-  assert.match(swipeInstalledHtml, /4\.02 MB[\s\S]*?BSD-3-Clause AND MIT/);
+  assert.match(swipeInstalledHtml, /239 KB/);
+  assert.match(swipeInstalledHtml, /4\.02 MB/);
+  assert.doesNotMatch(swipeInstalledHtml, /CC-BY-SA-4\.0|BSD-3-Clause AND MIT/);
+
+  // Verify bounded scrollable ReleaseNotesBox Markdown rendering (categories, bold titles, inline code, links, <canvas> escaping)
+  assert.match(
+    kbLayoutUtilityStyles,
+    /\.kb-fullpage\s+\.kb-updater-notes,[\s\S]*?max-height:\s*188px;[\s\S]*?overflow-y:\s*auto;[\s\S]*?overflow-x:\s*hidden;/,
+    "layout.ts must enforce max-height + overflow-y:auto + overflow-x:hidden on .kb-updater-notes",
+  );
+  const sampleMd = [
+    "#### ✨ 新增",
+    "- **大体积资源断点续传**：替换单按钮为 `暂停 / 继续` 与 `<canvas>` 导光及 [重建说明](https://example.com)。",
+    "- 补齐发版与自维护工程闭环：内置 `updater.rs` 多源验签自更新。",
+  ].join("\n");
+  const notesHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(ssrModule.exports.ReleaseNotesBox, { notes: sampleMd }),
+  );
+  assert.match(notesHtml, /class="kb-updater-notes"/);
+  assert.match(notesHtml, /class="kb-upd-notes-cat">✨ 新增<\/div>/);
+  assert.match(notesHtml, /class="kb-upd-notes-strong">大体积资源断点续传<\/strong>/);
+  assert.match(notesHtml, /class="kb-upd-notes-strong">补齐发版与自维护工程闭环：<\/strong>/);
+  assert.match(notesHtml, /<code class="kb-upd-notes-code">&lt;canvas&gt;<\/code>/);
+  assert.match(notesHtml, /<span class="kb-upd-notes-link">重建说明<\/span>/);
+  assert.doesNotMatch(notesHtml, /####|\*\*/);
 
   // 2B. Stateful interactive VM harness verifying RPC dispatch, modal 1:1 parity, storage category & refresh, and 3-way mirror switcher
   const rpcCalls = [];

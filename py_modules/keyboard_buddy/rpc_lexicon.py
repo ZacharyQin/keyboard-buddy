@@ -8,7 +8,7 @@ if TYPE_CHECKING:
     from typing import Any
     from .rpc_host import HostContext
 
-from .feature_gates import is_core_assets_configurable
+from .feature_gates import is_core_assets_configurable, is_core_engine_ready, is_en_swipe_lexicon_active
 from .ibus_ipc import async_send_ibus_command
 from .paths import (
     _get_state_mutation_lock,
@@ -21,7 +21,15 @@ from .paths import (
     save_state,
     update_state_atomic,
 )
-from .rpc_host import check_reconcile_ibus, run_ephemeral_worker
+from .rpc_host import (
+    check_reconcile_ibus,
+    host_clear_download_session,
+    host_enter_deploy_phase,
+    host_handle_download_interrupt,
+    host_set_uncommitted_core_deploy,
+    host_start_download_session,
+    run_ephemeral_worker,
+)
 from .version import __version__ as PLUGIN_VERSION
 
 
@@ -136,8 +144,7 @@ async def set_enabled(host: HostContext, enabled: bool) -> None:
     else:
         async with host.lock():
             st = load_state(paths)
-            bundles = {str(x) for x in (st.get("enabledBundles") or []) if isinstance(x, str)}
-            en_on = ("swipe-en-lexicon" in bundles) and (paths.bundles_dir / "swipe-en-lexicon" / "en.json").is_file()
+            en_on = is_en_swipe_lexicon_active(paths, st)
             off_updates: dict[str, Any] = {"enabled": False}
             if not en_on and st.get("swipeEnabled"):
                 off_updates["swipeEnabled"] = False
@@ -150,7 +157,8 @@ async def install_runtime(host: HostContext, custom_url: str = "", custom_sha256
 
     async with host.lock():
         paths = host.paths()
-        host.set_task("running", "downloading", "正在下载并校验 librime 运行时...", 5)
+        host.set_task("running", "downloading", "正在下载并校验 librime 运行时...", 5, target_id="runtime", action_kind="runtime", resumable=True, cancellable=True)
+        host_start_download_session(host, "runtime", "runtime", resumable=True)
 
         def _progress(done: int, total: int) -> None:
             pct = int(done * 90 / total) if total > 0 else 50
@@ -165,11 +173,17 @@ async def install_runtime(host: HostContext, custom_url: str = "", custom_sha256
                 _progress,
                 custom_sha256.strip() or None,
             )
+            host_enter_deploy_phase(host, "正在部署 librime 运行时...", 94)
             await _redeploy_if_flagged_after_runtime_ready(host, paths, reconcile_after=True)
             host.set_task("idle", "done", "librime 运行时安装完成", 100)
         except BaseException as e:
+            if await host_handle_download_interrupt(host, e):
+                return
+            host_clear_download_session(host)
             host.set_task("error", "error", str(e) or e.__class__.__name__, 0)
             raise
+        finally:
+            host_clear_download_session(host)
 
 
 async def import_local_runtime(host: HostContext, archive_path: str) -> None:
@@ -443,7 +457,13 @@ async def remove_rime_core_assets(host: HostContext) -> None:
 
 async def bootstrap_core_engine(host: HostContext, repo_id: str = "rime-ice") -> None:
     """1-click pure Lexicon setup: install librime runtime + main Rime schema, deploy, and auto-enable lexicon enhancement."""
-    from .repos import assemble_rime_workspace, download_repo, load_recommended_repos, run_rime_deploy_subprocess
+    from .repos import (
+        assemble_rime_workspace,
+        download_repo,
+        is_repo_download_resumable,
+        load_recommended_repos,
+        run_rime_deploy_subprocess,
+    )
     from .runtime import download_and_install_runtime, get_runtime_status
 
     target_repo = (repo_id or "rime-ice").strip() or "rime-ice"
@@ -453,9 +473,21 @@ async def bootstrap_core_engine(host: HostContext, repo_id: str = "rime-ice") ->
         if target_repo not in catalog or catalog[target_repo].get("kind") != "schema-pack":
             raise ValueError(f"未知主力词库方案：{target_repo}")
         meta = catalog[target_repo]
+        rt_st = get_runtime_status(host.plugin_dir, paths)
+        boot_resumable = is_repo_download_resumable(meta, prefer_upstream=False)
+        host_start_download_session(host, 
+            "bootstrap",
+            "bootstrap",
+            resumable=boot_resumable,
+            extra_meta={
+                "repoId": target_repo,
+                "runtimeWasAbsent": None if host.task.get("status") == "paused" else (not rt_st["installed"]),
+            },
+        )
+        if host._dl_session_meta.get("runtimeWasAbsent") is None:
+            host._dl_session_meta["runtimeWasAbsent"] = not rt_st["installed"]
 
         try:
-            rt_st = get_runtime_status(host.plugin_dir, paths)
             if not rt_st["installed"] or rt_st["needsUpdate"]:
                 host.set_task("running", "downloading", "正在下载 librime 运行时...", 4)
 
@@ -488,28 +520,72 @@ async def bootstrap_core_engine(host: HostContext, repo_id: str = "rime-ice") ->
 
                 await run_ephemeral_worker(download_repo, host.plugin_dir, paths, target_repo, None, _repo_prog)
 
-            save_state(
-                paths,
-                {
-                    "activeRepoId": target_repo,
-                    "activeSchema": __import__("keyboard_buddy.shuangpin", fromlist=["resolve_effective_rime_schema"]).resolve_effective_rime_schema(str(meta.get("defaultSchema") or "rime_ice"), load_state(paths)),
-                },
-            )
+            from .repos import purge_rime_build_dir_safely
+            from .shuangpin import resolve_effective_rime_schema
 
-            host.set_task("running", "deploying", f"正在编译部署 {meta['name']}...", 80)
-            await host.pause_core_before_rime_deploy(paths)
-            await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
-            await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
-            save_state(paths, {"enabled": True})
-            await check_reconcile_ibus(host, paths, force_restart=True)
-            host.set_task("idle", "done", f"{meta['name']} 已就绪并自动启用", 100)
-        except Exception as e:
+            st_pre_deploy = load_state(paths)
+            was_unready = not is_core_engine_ready(paths, st_pre_deploy)
+            snap_present, snap_absent = _capture_lexicon_state_snapshot(st_pre_deploy)
+            planned_schema = resolve_effective_rime_schema(str(meta.get("defaultSchema") or "rime_ice"), st_pre_deploy)
+            host_enter_deploy_phase(host, f"正在编译部署 {meta['name']}...", 80)
+            if was_unready:
+                host_set_uncommitted_core_deploy(host, True)
+            pause_attempted = False
+            state_committed = False
+            try:
+                pause_attempted = True
+                await host.pause_core_before_rime_deploy(paths)
+                asm_schema = await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths, target_repo)
+                eff_schema = asm_schema if isinstance(asm_schema, str) and asm_schema.strip() else planned_schema
+                await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths, 180.0, eff_schema)
+                save_state(
+                    paths,
+                    {
+                        "activeRepoId": target_repo,
+                        "activeSchema": eff_schema,
+                        "enabled": True,
+                        "rimeNeedsRedeploy": False,
+                    },
+                )
+                state_committed = True
+                host_set_uncommitted_core_deploy(host, False)
+                await check_reconcile_ibus(host, paths, force_restart=True)
+                host.set_task("idle", "done", f"{meta['name']} 已就绪并自动启用", 100)
+            except BaseException:
+                host_set_uncommitted_core_deploy(host, False)
+                if state_committed:
+                    try:
+                        replace_state_fields_atomic(paths, snap_present, snap_absent, bump_reload_epoch=True)
+                    except BaseException:
+                        pass
+                if was_unready:
+                    try:
+                        await run_ephemeral_worker(purge_rime_build_dir_safely, paths)
+                    except BaseException:
+                        pass
+                if pause_attempted:
+                    await _recover_ibus_safely(host, paths, force_restart=True)
+                raise
+        except BaseException as e:
+            host_set_uncommitted_core_deploy(host, False)
+            if await host_handle_download_interrupt(host, e):
+                return
+            host_clear_download_session(host)
             host.set_task("error", "error", str(e), 0)
             raise
+        finally:
+            host_set_uncommitted_core_deploy(host, False)
+            host_clear_download_session(host)
 
 
 async def install_and_activate_repo(host: HostContext, repo_id: str) -> None:
-    from .repos import assemble_rime_workspace, download_repo, load_recommended_repos, run_rime_deploy_subprocess
+    from .repos import (
+        assemble_rime_workspace,
+        download_repo,
+        is_repo_download_resumable,
+        load_recommended_repos,
+        run_rime_deploy_subprocess,
+    )
     from .runtime import download_and_install_runtime
 
     async with host.lock():
@@ -522,6 +598,18 @@ async def install_and_activate_repo(host: HostContext, repo_id: str) -> None:
         if meta["kind"] != "schema-pack" and not is_core_assets_configurable(paths, cur_st):
             raise ValueError("请先初始化核心词库引擎")
         was_uninitialized = not bool(cur_st.get("activeRepoId"))
+        repo_resumable = is_repo_download_resumable(meta, prefer_upstream=False)
+        rt_absent_before = not paths.librime_so.is_file()
+        host_start_download_session(host, 
+            repo_id,
+            "repo",
+            resumable=repo_resumable,
+            extra_meta={
+                "runtimeWasAbsent": None if host.task.get("status") == "paused" else rt_absent_before,
+            },
+        )
+        if host._dl_session_meta.get("runtimeWasAbsent") is None:
+            host._dl_session_meta["runtimeWasAbsent"] = rt_absent_before
 
         try:
             if not paths.librime_so.is_file():
@@ -543,37 +631,96 @@ async def install_and_activate_repo(host: HostContext, repo_id: str) -> None:
                 else:
                     host.set_task("running", "downloading", f"正在下载 {meta['name']} ({done // 1024} KiB)...", pct)
 
+            from .repos import purge_rime_build_dir_safely
+            from .shuangpin import resolve_effective_rime_schema
+
             await run_ephemeral_worker(download_repo, host.plugin_dir, paths, repo_id, None, _progress)
+            host_enter_deploy_phase(host, f"正在编译部署 Rime 词库（{meta['name']}）...", 74)
             st = load_state(paths)
+            was_unready = not is_core_engine_ready(paths, st)
+            snap_present, snap_absent = _capture_lexicon_state_snapshot(st)
             if meta["kind"] == "schema-pack":
-                save_state(
-                    paths,
-                    {
-                        "activeRepoId": repo_id,
-                        "activeSchema": __import__("keyboard_buddy.shuangpin", fromlist=["resolve_effective_rime_schema"]).resolve_effective_rime_schema(str(meta.get("defaultSchema") or "rime_ice"), load_state(paths)),
-                    },
-                )
+                if was_unready:
+                    host_set_uncommitted_core_deploy(host, True)
+                planned_schema = resolve_effective_rime_schema(str(meta.get("defaultSchema") or "rime_ice"), st)
+                pause_attempted = False
+                state_committed = False
+                try:
+                    if paths.librime_so.is_file():
+                        pause_attempted = True
+                        await host.pause_core_before_rime_deploy(paths)
+                        asm_schema = await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths, repo_id)
+                        eff_schema = asm_schema if isinstance(asm_schema, str) and asm_schema.strip() else planned_schema
+                        await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths, 180.0, eff_schema)
+                    else:
+                        eff_schema = planned_schema
+                    save_state(
+                        paths,
+                        {
+                            "activeRepoId": repo_id,
+                            "activeSchema": eff_schema,
+                            "enabled": True,
+                            "rimeNeedsRedeploy": False,
+                        },
+                    )
+                    state_committed = True
+                    host_set_uncommitted_core_deploy(host, False)
+                    if pause_attempted:
+                        await check_reconcile_ibus(host, paths, force_restart=True)
+                except BaseException:
+                    host_set_uncommitted_core_deploy(host, False)
+                    if state_committed:
+                        try:
+                            replace_state_fields_atomic(paths, snap_present, snap_absent, bump_reload_epoch=True)
+                        except BaseException:
+                            pass
+                    if was_unready:
+                        try:
+                            await run_ephemeral_worker(purge_rime_build_dir_safely, paths)
+                        except BaseException:
+                            pass
+                    if pause_attempted:
+                        await _recover_ibus_safely(host, paths, force_restart=True)
+                    raise
             else:
                 addons = list(dict.fromkeys([*(st.get("enabledAddons") or []), repo_id]))
-                save_state(paths, {"enabledAddons": addons})
-
-            st_now = load_state(paths)
-            if st_now.get("activeRepoId") and paths.librime_so.is_file():
-                host.set_task("running", "deploying", f"正在编译部署 Rime 词库（{meta['name']}）...", 74)
-                await host.pause_core_before_rime_deploy(paths)
-                await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
-                await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
-                if was_uninitialized and meta["kind"] == "schema-pack":
-                    save_state(paths, {"enabled": True})
-                await check_reconcile_ibus(host, paths, force_restart=True)
+                pause_attempted = False
+                state_committed = False
+                try:
+                    save_state(paths, {"enabledAddons": addons})
+                    state_committed = True
+                    st_now = load_state(paths)
+                    if st_now.get("activeRepoId") and paths.librime_so.is_file():
+                        pause_attempted = True
+                        await host.pause_core_before_rime_deploy(paths)
+                        await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
+                        await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
+                        await check_reconcile_ibus(host, paths, force_restart=True)
+                except BaseException:
+                    if state_committed:
+                        try:
+                            replace_state_fields_atomic(paths, snap_present, snap_absent, bump_reload_epoch=True)
+                        except BaseException:
+                            pass
+                    if pause_attempted:
+                        await _recover_ibus_safely(host, paths, force_restart=True)
+                    raise
             host.set_task("idle", "done", f"{meta['name']} 已就绪", 100)
-        except Exception as e:
+        except BaseException as e:
+            host_set_uncommitted_core_deploy(host, False)
+            if await host_handle_download_interrupt(host, e):
+                return
+            host_clear_download_session(host)
             host.set_task("error", "error", str(e), 0)
             raise
+        finally:
+            host_set_uncommitted_core_deploy(host, False)
+            host_clear_download_session(host)
 
 
 async def activate_repo(host: HostContext, repo_id: str, enabled: bool = True) -> None:
-    from .repos import assemble_rime_workspace, load_recommended_repos, run_rime_deploy_subprocess
+    from .repos import assemble_rime_workspace, load_recommended_repos, purge_rime_build_dir_safely, run_rime_deploy_subprocess
+    from .shuangpin import resolve_effective_rime_schema
 
     async with host.lock():
         paths = host.paths()
@@ -584,29 +731,87 @@ async def activate_repo(host: HostContext, repo_id: str, enabled: bool = True) -
         st = load_state(paths)
         if meta["kind"] != "schema-pack" and not is_core_assets_configurable(paths, st):
             raise ValueError("请先初始化核心词库引擎")
+
+        was_unready = not is_core_engine_ready(paths, st)
+        snap_present, snap_absent = _capture_lexicon_state_snapshot(st)
+        pause_attempted = False
+        state_committed = False
         if meta["kind"] == "schema-pack":
-            save_state(
-                paths,
-                {
-                    "activeRepoId": repo_id,
-                    "activeSchema": __import__("keyboard_buddy.shuangpin", fromlist=["resolve_effective_rime_schema"]).resolve_effective_rime_schema(str(meta.get("defaultSchema") or "rime_ice"), load_state(paths)),
-                },
-            )
-        else:
-            cur = [a for a in (st.get("enabledAddons") or []) if a != repo_id]
-            if enabled:
-                cur.append(repo_id)
-            save_state(paths, {"enabledAddons": cur})
+            planned_schema = resolve_effective_rime_schema(str(meta.get("defaultSchema") or "rime_ice"), st)
+            next_enabled = True if bool(enabled) else bool(st.get("enabled", False))
+            if paths.librime_so.is_file():
+                host.set_task("running", "deploying", "正在重新部署 Rime 方案...", 60)
+                if was_unready:
+                    host_set_uncommitted_core_deploy(host, True)
+                try:
+                    pause_attempted = True
+                    await host.pause_core_before_rime_deploy(paths)
+                    asm_schema = await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths, repo_id)
+                    eff_schema = asm_schema if isinstance(asm_schema, str) and asm_schema.strip() else planned_schema
+                    await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths, 180.0, eff_schema)
+                    save_state(
+                        paths,
+                        {
+                            "activeRepoId": repo_id,
+                            "activeSchema": eff_schema,
+                            "enabled": next_enabled,
+                            "rimeNeedsRedeploy": False,
+                        },
+                    )
+                    state_committed = True
+                    host_set_uncommitted_core_deploy(host, False)
+                    await check_reconcile_ibus(host, paths, force_restart=True)
+                    host.set_task("idle", "done", "Rime 方案已切换生效", 100)
+                except BaseException as e:
+                    host_set_uncommitted_core_deploy(host, False)
+                    if state_committed:
+                        try:
+                            replace_state_fields_atomic(paths, snap_present, snap_absent, bump_reload_epoch=True)
+                        except BaseException:
+                            pass
+                    if was_unready:
+                        try:
+                            await run_ephemeral_worker(purge_rime_build_dir_safely, paths)
+                        except BaseException:
+                            pass
+                    if pause_attempted:
+                        await _recover_ibus_safely(host, paths, force_restart=True)
+                    host.set_task("error", "error", str(e), 0)
+                    raise
+            else:
+                save_state(
+                    paths,
+                    {
+                        "activeRepoId": repo_id,
+                        "activeSchema": planned_schema,
+                        "enabled": False,
+                    },
+                )
+            return
+
+        cur = [a for a in (st.get("enabledAddons") or []) if a != repo_id]
+        if enabled:
+            cur.append(repo_id)
+        save_state(paths, {"enabledAddons": cur})
+        state_committed = True
 
         if load_state(paths).get("activeRepoId") and paths.librime_so.is_file():
             host.set_task("running", "deploying", "正在重新部署 Rime 方案...", 60)
             try:
+                pause_attempted = True
                 await host.pause_core_before_rime_deploy(paths)
                 await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
                 await run_ephemeral_worker(run_rime_deploy_subprocess, host.plugin_dir, paths)
                 await check_reconcile_ibus(host, paths, force_restart=True)
                 host.set_task("idle", "done", "Rime 方案已切换生效", 100)
-            except Exception as e:
+            except BaseException as e:
+                if state_committed:
+                    try:
+                        replace_state_fields_atomic(paths, snap_present, snap_absent, bump_reload_epoch=True)
+                    except BaseException:
+                        pass
+                if pause_attempted:
+                    await _recover_ibus_safely(host, paths, force_restart=True)
                 host.set_task("error", "error", str(e), 0)
                 raise
 
@@ -631,9 +836,12 @@ async def update_repo(host: HostContext, repo_id: str) -> None:
             raise ValueError("请先初始化核心词库引擎")
 
         pause_attempted = False
-        try:
-            host.set_task("running", "downloading", f"正在拉取 {meta['name']} 最新更新...", 16)
+        from .repos import is_repo_download_resumable
 
+        upd_resumable = is_repo_download_resumable(meta, prefer_upstream=True)
+        host.set_task("running", "downloading", f"正在检查 {meta['name']} 版本更新...", 10)
+        host_start_download_session(host, repo_id, "repo_update", resumable=upd_resumable)
+        try:
             def _progress(done: int, total: int) -> None:
                 pct = 16 + (int(done * 52 / total) if total > 0 else 26)
                 mb = done / (1024 * 1024)
@@ -643,6 +851,7 @@ async def update_repo(host: HostContext, repo_id: str) -> None:
                     host.set_task("running", "downloading", f"正在更新 {meta['name']} ({done // 1024} KiB)...", pct)
 
             dl_info = await run_ephemeral_worker(download_repo, host.plugin_dir, paths, repo_id, None, _progress, True)
+            host_enter_deploy_phase(host, f"正在重新编译部署 Rime 词库（{meta['name']}）...", 76)
             is_unchanged = isinstance(dl_info, dict) and bool(dl_info.get("unchanged"))
             st_now = load_state(paths)
             active_id = st_now.get("activeRepoId")
@@ -660,7 +869,6 @@ async def update_repo(host: HostContext, repo_id: str) -> None:
                 return
 
             if is_active_target:
-                host.set_task("running", "deploying", f"正在重新编译部署 Rime 词库（{meta['name']}）...", 76)
                 pause_attempted = True
                 await host.pause_core_before_rime_deploy(paths)
                 await run_ephemeral_worker(assemble_rime_workspace, host.plugin_dir, paths)
@@ -670,6 +878,9 @@ async def update_repo(host: HostContext, repo_id: str) -> None:
                 await check_reconcile_ibus(host, paths, force_restart=True)
             host.set_task("idle", "done", f"{meta['name']} 更新完成", 100)
         except BaseException as e:
+            if not pause_attempted and await host_handle_download_interrupt(host, e):
+                return
+            host_clear_download_session(host)
             rec_err = await _recover_ibus_safely(host, paths, force_restart=True) if pause_attempted else ""
             msg = str(e) or e.__class__.__name__
             if rec_err:
@@ -678,6 +889,8 @@ async def update_repo(host: HostContext, repo_id: str) -> None:
             if rec_err:
                 raise RuntimeError(msg) from e
             raise
+        finally:
+            host_clear_download_session(host)
 
 
 def _snapshot_tree(src: Path, dst: Path) -> None:

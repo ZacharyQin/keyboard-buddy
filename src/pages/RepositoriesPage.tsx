@@ -16,6 +16,7 @@ import {
   uninstallRepo,
   updateRepo,
 } from "../backend";
+import { DownloadTaskControls, isTaskMatchingTarget } from "../DownloadTaskControls";
 import {
   ActionButton,
   Card,
@@ -127,7 +128,7 @@ export function RepositoriesPage({
             delete copy[repoId];
             return copy;
           });
-        }, 4000);
+        }, 12000);
       }
       return next;
     });
@@ -138,6 +139,8 @@ export function RepositoriesPage({
     isThisBusy: boolean,
     runUpdate: () => Promise<PluginState>,
     targetTitle?: string,
+    defaultResumable = false,
+    actionKind?: string,
   ) => {
     const fb = !isThisBusy ? updateFeedback[targetId] : undefined;
     const label = fb
@@ -148,19 +151,29 @@ export function RepositoriesPage({
         ? t("repoUpdatingBtn")
         : t("repoUpdateShortBtn");
     return (
-      <ActionButton
-        variant={fb ? "active" : "ghost"}
-        disabled={taskRunning}
-        ariaLabel={targetTitle ? `${label} ${targetTitle}` : undefined}
-        onClick={() => triggerRepoUpdate(targetId, runUpdate)}
-      >
-        {fb ? <FaCheck aria-hidden="true" /> : <FaSyncAlt aria-hidden="true" />} {label}
-      </ActionButton>
+      <DownloadTaskControls
+        targetId={targetId}
+        actionKind={actionKind}
+        task={state?.task}
+        optimisticBusy={pendingTarget === targetId && Boolean(actionKind)}
+        defaultResumable={defaultResumable}
+        onResume={() => triggerRepoUpdate(targetId, runUpdate)}
+        idleNode={
+          <ActionButton
+            variant={fb ? "active" : "ghost"}
+            disabled={taskRunning}
+            ariaLabel={targetTitle ? `${label} ${targetTitle}` : undefined}
+            onClick={() => triggerRepoUpdate(targetId, runUpdate)}
+          >
+            {fb ? <FaCheck aria-hidden="true" /> : <FaSyncAlt aria-hidden="true" />} {label}
+          </ActionButton>
+        }
+      />
     );
   };
 
   const renderRepoUpdateBtn = (repo: RepoItem, isThisBusy: boolean) =>
-    renderUpdateBtn(repo.id, isThisBusy, () => updateRepo(repo.id));
+    renderUpdateBtn(repo.id, isThisBusy, () => updateRepo(repo.id), repo.name, false, "repo_update");
 
   const canSavePhrase = Boolean(word.trim() && code.trim());
   const savePhrase = () => {
@@ -209,16 +222,28 @@ export function RepositoriesPage({
     );
   }
 
-  const renderProgressBlock = (optimisticBusy = false) => {
-    if (!taskRunning && !optimisticBusy) return null;
-    const pct = taskRunning ? Math.max(4, Math.min(100, state.task.progress || 8)) : 6;
-    const msg = (taskRunning && state.task.message) ? state.task.message : t("assetDownloading");
+  const taskPaused = state.task?.status === "paused";
+  const renderProgressBlock = (optimisticBusy = false, allowPaused = false) => {
+    const activeShow = taskRunning || (allowPaused && taskPaused) || optimisticBusy;
+    if (!activeShow) return null;
+    const hasServerProgress = taskRunning || (allowPaused && taskPaused);
+    const pct = hasServerProgress ? Math.max(4, Math.min(100, state.task.progress || 8)) : 6;
+    const msg = (hasServerProgress && state.task.message) ? state.task.message : t("assetDownloading");
     return (
       <div style={{ marginTop: 8 }}>
         <div className="kb-progress">
           <span style={{ width: `${pct}%` }} />
         </div>
-        <div className="kb-muted" style={{ marginTop: 4, display: "flex", justifyContent: "space-between", gap: 8 }}>
+        <div
+          className="kb-muted"
+          style={{
+            marginTop: 4,
+            display: "flex",
+            justifyContent: "space-between",
+            gap: 8,
+            color: allowPaused && taskPaused ? "#f6c177" : undefined,
+          }}
+        >
           <span>{msg}</span>
           <span>{pct}%</span>
         </div>
@@ -235,14 +260,16 @@ export function RepositoriesPage({
     const taskMsg = state.task.message || "";
     const taskMsgLower = taskMsg.toLowerCase();
     const gramBundleNameLower = (gramBundle?.name || "").trim().toLowerCase();
-    const isGramBusy =
+    const gramMsgFallback =
       taskRunning &&
-      (pendingTarget === WANXIANG_GRAM_BUNDLE_ID ||
-        isWanxiangGramTaskMessage(taskMsg) ||
+      (isWanxiangGramTaskMessage(taskMsg) ||
         (gramBundleNameLower.length > 0 && taskMsgLower.includes(gramBundleNameLower)) ||
         taskMsgLower.includes(t("gramModelTitle").toLowerCase()) ||
         taskMsgLower.includes(t("storageCatRimeGrammar").toLowerCase()) ||
         taskMsgLower.includes(t("gramTaskKeyword").toLowerCase()));
+    const isGramBusy =
+      pendingTarget === WANXIANG_GRAM_BUNDLE_ID ||
+      isTaskMatchingTarget(state.task, WANXIANG_GRAM_BUNDLE_ID, undefined, gramMsgFallback);
 
     const confirmRemoveGram = () =>
       confirmDestructive({
@@ -270,7 +297,6 @@ export function RepositoriesPage({
                   <span className="kb-mono-tag">
                     {t("gramSizeCapsuleFmt", { download: dlSizeText, disk: diskSizeText })}
                   </span>
-                  <span className="kb-mono-tag">{gramBundle?.license || "CC-BY-4.0"}</span>
                   <span className="kb-preset-badge">
                     {effectiveRegion === "cn" ? t("gramMirrorBadgeCn") : t("gramMirrorBadgeGlobal")}
                   </span>
@@ -295,16 +321,26 @@ export function RepositoriesPage({
                   <FaTrashAlt aria-hidden="true" /> {t("storageCleanResidueBtn")}
                 </ActionButton>
               )}
-              <ActionButton
-                variant="primary"
-                disabled={taskRunning}
-                onClick={() => runTracked(WANXIANG_GRAM_BUNDLE_ID, () => installBundle(WANXIANG_GRAM_BUNDLE_ID))}
-              >
-                <FaDownload aria-hidden="true" /> {isGramBusy ? t("assetDownloading") : t("assetDownloadPlainBtn")}
-              </ActionButton>
+              <DownloadTaskControls
+                targetId={WANXIANG_GRAM_BUNDLE_ID}
+                task={state.task}
+                optimisticBusy={pendingTarget === WANXIANG_GRAM_BUNDLE_ID}
+                defaultResumable={true}
+                fallbackMatch={gramMsgFallback}
+                onResume={() => runTracked(WANXIANG_GRAM_BUNDLE_ID, () => installBundle(WANXIANG_GRAM_BUNDLE_ID))}
+                idleNode={
+                  <ActionButton
+                    variant="primary"
+                    disabled={taskRunning}
+                    onClick={() => runTracked(WANXIANG_GRAM_BUNDLE_ID, () => installBundle(WANXIANG_GRAM_BUNDLE_ID))}
+                  >
+                    <FaDownload aria-hidden="true" /> {t("assetDownloadPlainBtn")}
+                  </ActionButton>
+                }
+              />
             </FocusGrid>
           </div>
-          {isGramBusy && renderProgressBlock()}
+          {isGramBusy && renderProgressBlock(pendingTarget === WANXIANG_GRAM_BUNDLE_ID, true)}
         </div>
       );
     }
@@ -322,7 +358,6 @@ export function RepositoriesPage({
               badge={
                 <>
                   {displaySize && <span className="kb-mono-tag">{displaySize}</span>}
-                  <span className="kb-mono-tag">{gramBundle?.license || "CC-BY-4.0"}</span>
                 </>
               }
               description={
@@ -345,6 +380,8 @@ export function RepositoriesPage({
               isGramBusy,
               () => installBundle(WANXIANG_GRAM_BUNDLE_ID, "__check_update__"),
               t("gramModelTitle"),
+              true,
+              "bundle_update",
             )}
             <ActionButton
               variant="danger"
@@ -356,7 +393,7 @@ export function RepositoriesPage({
             </ActionButton>
           </div>
         </FocusGrid>
-        {isGramBusy && renderProgressBlock()}
+        {isGramBusy && renderProgressBlock(pendingTarget === WANXIANG_GRAM_BUNDLE_ID, true)}
       </div>
     );
   };
@@ -364,7 +401,11 @@ export function RepositoriesPage({
   const renderAddon = (repo: RepoItem) => {
     const addonBytes = (repo.diskBytes && repo.diskBytes > 0 ? repo.diskBytes : repo.estimatedSize) || 0;
     const sizeText = addonBytes ? formatCompactSize(addonBytes) : "";
-    const isThisBusy = taskRunning && (pendingTarget === repo.id || state.task.message.includes(repo.name));
+    const addonFallback = taskRunning && state.task.message.includes(repo.name);
+    const isThisBusy =
+      pendingTarget === repo.id ||
+      isTaskMatchingTarget(state.task, repo.id, undefined, addonFallback);
+    const addonDefaultResumable = repo.id !== "deck-tech-gaming" && repo.id !== "steam-local-library";
     const isAddonEnabled = Boolean(repo.active || (state.enabledAddons || []).includes(repo.id));
     const addonCascadeKey = state.runtime.installed
       ? "repoAddonUninstallCascadeFmt"
@@ -392,22 +433,34 @@ export function RepositoriesPage({
                   <span className="kb-list-title">{repo.name}</span>
                   {repo.recommended && <span className="kb-preset-badge">{t("repoRecommended")}</span>}
                   {sizeText && <span className="kb-mono-tag">{sizeText}</span>}
-                  <span className="kb-mono-tag">{repo.license}</span>
                 </div>
                 <div className="kb-list-desc" style={{ marginTop: 3 }}>
                   {repo.description}
                 </div>
               </div>
             </div>
-            <ActionButton
-              variant="primary"
-              disabled={taskRunning}
-              onClick={() => runTracked(repo.id, () => installAndActivateRepo(repo.id))}
-            >
-              <FaDownload aria-hidden="true" /> {isThisBusy ? t("assetDownloading") : t("assetDownloadPlainBtn")}
-            </ActionButton>
+            <FocusGrid style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              <DownloadTaskControls
+                targetId={repo.id}
+                actionKind="repo"
+                task={state.task}
+                optimisticBusy={pendingTarget === repo.id}
+                defaultResumable={addonDefaultResumable}
+                fallbackMatch={addonFallback}
+                onResume={() => runTracked(repo.id, () => installAndActivateRepo(repo.id))}
+                idleNode={
+                  <ActionButton
+                    variant="primary"
+                    disabled={taskRunning}
+                    onClick={() => runTracked(repo.id, () => installAndActivateRepo(repo.id))}
+                  >
+                    <FaDownload aria-hidden="true" /> {t("assetDownloadPlainBtn")}
+                  </ActionButton>
+                }
+              />
+            </FocusGrid>
           </div>
-          {isThisBusy && renderProgressBlock()}
+          {isThisBusy && renderProgressBlock(pendingTarget === repo.id, true)}
         </div>
       );
     }
@@ -426,7 +479,6 @@ export function RepositoriesPage({
                 <>
                   {repo.recommended && <span className="kb-preset-badge">{t("repoRecommended")}</span>}
                   {sizeText && <span className="kb-mono-tag">{sizeText}</span>}
-                  <span className="kb-mono-tag">{repo.license}</span>
                 </>
               }
               description={repo.description}
@@ -450,7 +502,11 @@ export function RepositoriesPage({
   const renderSchema = (repo: RepoItem) => {
     const sizeBytes = (repo.diskBytes && repo.diskBytes > 0 ? repo.diskBytes : repo.estimatedSize) || 0;
     const sizeText = sizeBytes ? formatCompactSize(sizeBytes) : "";
-    const isThisBusy = taskRunning && (pendingTarget === repo.id || state.task.message.includes(repo.name));
+    const schemaFallback = taskRunning && state.task.message.includes(repo.name);
+    const isThisBusy =
+      pendingTarget === repo.id ||
+      isTaskMatchingTarget(state.task, repo.id, undefined, schemaFallback);
+    const schemaDefaultResumable = repo.id === "rime-ice";
     const isPrimarySelected = repo.id === state.activeRepoId || repo.active;
     const confirmRemove = () =>
       confirmDestructive({
@@ -479,7 +535,6 @@ export function RepositoriesPage({
                 <span className="kb-list-title">{repo.name}</span>
                 {repo.recommended && <span className="kb-preset-badge">{t("repoRecommended")}</span>}
                 {sizeText && <span className="kb-mono-tag">{sizeText}</span>}
-                <span className="kb-mono-tag">{repo.license}</span>
               </div>
               <div className="kb-list-desc" style={{ marginTop: 3 }}>
                 {repo.description}
@@ -489,13 +544,24 @@ export function RepositoriesPage({
 
           <FocusGrid style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
             {!repo.installed ? (
-              <ActionButton
-                variant="primary"
-                disabled={taskRunning}
-                onClick={() => runTracked(repo.id, () => installAndActivateRepo(repo.id))}
-              >
-                <FaDownload aria-hidden="true" /> {isThisBusy ? t("assetDownloading") : t("assetDownloadPlainBtn")}
-              </ActionButton>
+              <DownloadTaskControls
+                targetId={repo.id}
+                actionKind="repo"
+                task={state.task}
+                optimisticBusy={pendingTarget === repo.id}
+                defaultResumable={schemaDefaultResumable}
+                fallbackMatch={schemaFallback}
+                onResume={() => runTracked(repo.id, () => installAndActivateRepo(repo.id))}
+                idleNode={
+                  <ActionButton
+                    variant="primary"
+                    disabled={taskRunning}
+                    onClick={() => runTracked(repo.id, () => installAndActivateRepo(repo.id))}
+                  >
+                    <FaDownload aria-hidden="true" /> {t("assetDownloadPlainBtn")}
+                  </ActionButton>
+                }
+              />
             ) : repo.active ? (
               <>
                 <StatusPill ok={Boolean(state.enabled)}>
@@ -523,10 +589,14 @@ export function RepositoriesPage({
             )}
           </FocusGrid>
         </div>
-        {isThisBusy && renderProgressBlock()}
+        {isThisBusy && renderProgressBlock(pendingTarget === repo.id, true)}
       </div>
     );
   };
+
+  const isBootstrapTaskActive =
+    pendingTarget === "bootstrap" ||
+    isTaskMatchingTarget(state.task, "bootstrap", undefined, taskRunning && !pendingTarget);
 
   return (
     <>
@@ -548,16 +618,27 @@ export function RepositoriesPage({
                   </div>
                 </div>
               </div>
-              <ActionButton
-                variant="primary"
-                disabled={taskRunning || pendingTarget === "bootstrap"}
-                onClick={() => runTracked("bootstrap", () => bootstrapCoreEngine("rime-ice"))}
-              >
-                <FaDownload aria-hidden="true" />{" "}
-                {taskRunning || pendingTarget === "bootstrap" ? t("assetDownloading") : t("engineBootstrapBtn")}
-              </ActionButton>
+              <FocusGrid style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <DownloadTaskControls
+                  targetId="bootstrap"
+                  task={state.task}
+                  optimisticBusy={pendingTarget === "bootstrap"}
+                  defaultResumable={true}
+                  fallbackMatch={taskRunning && !pendingTarget}
+                  onResume={() => runTracked("bootstrap", () => bootstrapCoreEngine("rime-ice"))}
+                  idleNode={
+                    <ActionButton
+                      variant="primary"
+                      disabled={taskRunning}
+                      onClick={() => runTracked("bootstrap", () => bootstrapCoreEngine("rime-ice"))}
+                    >
+                      <FaDownload aria-hidden="true" /> {t("engineBootstrapBtn")}
+                    </ActionButton>
+                  }
+                />
+              </FocusGrid>
             </div>
-            {(pendingTarget === "bootstrap" || !pendingTarget) && renderProgressBlock(pendingTarget === "bootstrap")}
+            {isBootstrapTaskActive && renderProgressBlock(pendingTarget === "bootstrap", true)}
           </div>
         </Card>
       ) : (
@@ -580,7 +661,7 @@ export function RepositoriesPage({
             disabled={taskRunning}
             onChange={(next) => runTracked("toggle-master", () => setEnabled(next))}
           />
-          {pendingTarget === "toggle-master" || pendingTarget === "redeploy" ? renderProgressBlock() : null}
+          {pendingTarget === "toggle-master" || pendingTarget === "redeploy" || pendingTarget === "bootstrap" || (taskRunning && state.task.phase === "deploying") ? renderProgressBlock() : null}
         </Card>
       )}
 

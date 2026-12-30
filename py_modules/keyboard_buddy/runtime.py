@@ -218,7 +218,7 @@ def download_and_install_runtime(
 
     state = load_state(paths)
     filename = str(artifact.get("filename") or "librime-runtime-linux-x86_64.tar.gz")
-    expected_size = int(artifact.get("size") or 0)
+    expected_size = 0 if requested_custom_url else int(artifact.get("size") or 0)
     chunks = artifact.get("chunks") if isinstance(artifact.get("chunks"), list) else None
 
     unpacked_est = int(artifact.get("unpackedSize") or 0) or max(expected_size * 3, 16 * 1024 * 1024)
@@ -250,7 +250,7 @@ def download_and_install_runtime(
         region=resolve_effective_download_region(state),
         on_progress=on_progress,
     )
-    is_cached = paths.cache_dir in dl_path.parents
+    is_cached = (paths.cache_dir in dl_path.parents) and not dl_path.name.startswith(".resume-")
     try:
         return install_runtime_archive(
             dl_path,

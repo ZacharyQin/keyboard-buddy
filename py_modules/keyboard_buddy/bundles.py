@@ -1509,7 +1509,10 @@ def _download_and_install_raw_wanxiang_gram(
     fallback_exc: Exception | None = None,
 ) -> dict[str, Any]:
     from .cdn_fetch import (
+        DownloadCancelledError,
+        DownloadPausedError,
         _download_single_with_fallback,
+        compute_existing_resume_bytes,
         is_verified_cache_reusable,
         resolve_local_sim_cdn_dir,
         sha256_file,
@@ -1568,28 +1571,29 @@ def _download_and_install_raw_wanxiang_gram(
 
     eff_unpacked_est = max(pre_dl_unpacked_est, pin_size + 32768 + _BUNDLE_FS_METADATA_OVERHEAD_BYTES)
     raw_cached = (not is_update_check) and is_verified_cache_reusable(paths.cache_dir, raw_fname, pin_sha, "")
+    existing_raw_resume = compute_existing_resume_bytes(paths.cache_dir, f".resume-raw-{bundle_id}-")
     if data_dev == target_dev:
         raw_peak = compute_install_space_needed(
             pin_size,
             eff_unpacked_est,
             archive_already_on_disk=raw_cached,
-            reclaimable_bytes=old_target_reclaim,
+            reclaimable_bytes=old_target_reclaim + existing_raw_resume,
         )
         avail_raw = ensure_disk_space(
             paths.data_dir,
             raw_peak,
             label=f"bundle {bundle_id} (rawFallback)",
             net_install_bytes=eff_unpacked_est,
-            reclaimable_bytes=old_target_reclaim,
+            reclaimable_bytes=old_target_reclaim + existing_raw_resume,
         )
     else:
-        raw_dl_peak = (0 if raw_cached else max(0, pin_size)) + INSTALL_DISK_MARGIN_BYTES
+        raw_dl_peak = (0 if raw_cached else max(0, pin_size - existing_raw_resume)) + INSTALL_DISK_MARGIN_BYTES
         avail_raw = ensure_disk_space(
             paths.data_dir,
             raw_dl_peak,
             label=f"download bundle {bundle_id} (rawFallback)",
             net_install_bytes=0,
-            reclaimable_bytes=0,
+            reclaimable_bytes=existing_raw_resume,
             min_post_install_free_bytes=0,
         )
         ensure_disk_space(
@@ -1604,9 +1608,10 @@ def _download_and_install_raw_wanxiang_gram(
             net_install_bytes=eff_unpacked_est,
             reclaimable_bytes=old_target_reclaim,
         )
-    raw_max_dl = max(0, avail_raw - INSTALL_DISK_MARGIN_BYTES)
+    raw_max_dl = max(0, avail_raw + existing_raw_resume - INSTALL_DISK_MARGIN_BYTES)
     eff_raw_max_dl = min(raw_max_dl, pin_size) if pin_size > 0 else raw_max_dl
     paths.data_dir.mkdir(parents=True, exist_ok=True)
+    paths.cache_dir.mkdir(parents=True, exist_ok=True)
 
     if raw_cached:
         raw_dl_path = paths.cache_dir / raw_fname
@@ -1614,7 +1619,7 @@ def _download_and_install_raw_wanxiang_gram(
             sz_c = raw_dl_path.stat().st_size
             on_progress(sz_c, sz_c)
     else:
-        raw_dl_path = paths.data_dir / f".dl-raw-{bundle_id}-{os.getpid()}-{raw_fname}"
+        raw_dl_path = paths.cache_dir / f".resume-raw-{bundle_id}-{pin_sha[:16]}-{Path(raw_fname).name}"
         used_local_raw = False
         if has_local_raw and local_raw is not None:
             try:
@@ -1663,6 +1668,12 @@ def _download_and_install_raw_wanxiang_gram(
                     max_download_bytes=eff_raw_max_dl,
                     on_progress=on_progress,
                 )
+            except DownloadPausedError:
+                raise
+            except DownloadCancelledError:
+                raw_dl_path.unlink(missing_ok=True)
+                raw_dl_path.with_name(f"{raw_dl_path.name}.part").unlink(missing_ok=True)
+                raise
             except Exception as dl_exc:
                 raw_dl_path.unlink(missing_ok=True)
                 raw_dl_path.with_name(f"{raw_dl_path.name}.part").unlink(missing_ok=True)
@@ -1726,12 +1737,14 @@ def _download_and_install_raw_wanxiang_gram(
                             raise ValueError(
                                 "Invalid rolling upstream grammar model: failed >= 16 MiB size or Rime::Grammar/1.0 Darts header check"
                             )
+                except DownloadPausedError:
+                    raise
                 except Exception:
                     raw_dl_path.unlink(missing_ok=True)
                     raw_dl_path.with_name(f"{raw_dl_path.name}.part").unlink(missing_ok=True)
                     raise
 
-    raw_is_cached = paths.cache_dir in raw_dl_path.parents
+    raw_is_cached = (paths.cache_dir in raw_dl_path.parents) and not raw_dl_path.name.startswith(".resume-")
     try:
         actual_sha = sha256_file(raw_dl_path).lower()
         if is_update_check and already_ready and cur_installed_sha and actual_sha == cur_installed_sha:
@@ -1777,6 +1790,9 @@ def download_and_install_bundle(
 ) -> dict[str, Any]:
     """Download a manifest bundle across the region-aware multi-CDN chain (with directRaw / rawFallback for rime-wanxiang-gram) and install it."""
     from .cdn_fetch import (
+        DownloadCancelledError,
+        DownloadPausedError,
+        compute_existing_resume_bytes,
         fetch_verified_asset,
         is_verified_cache_reusable,
         resolve_effective_download_region,
@@ -1834,7 +1850,7 @@ def download_and_install_bundle(
 
     manifest = load_bundles_manifest(Path(plugin_dir))
     filename = str(entry.get("filename") or "")
-    expected_size = int(entry.get("size") or 0)
+    expected_size = 0 if requested_custom_url else int(entry.get("size") or 0)
     chunks = entry.get("chunks") if isinstance(entry.get("chunks"), list) else None
 
     raw_unpacked = int(entry.get("unpackedSize") or 0) or None
@@ -1850,28 +1866,32 @@ def download_and_install_bundle(
     target_dev = _resolve_target_dev(paths.bundles_dir)
     with _acquire_existing_bundle_exclusive_lease(existing_target, bundle_id, user=paths.user):
         old_target_reclaim = _measure_reclaimable_tree_bytes(existing_target, target_dev=target_dev)
+    existing_bun_resume = (
+        compute_existing_resume_bytes(paths.cache_dir, f".resume-bundle-{bundle_id}-")
+        + compute_existing_resume_bytes(paths.cache_dir, f".chunks-bundle-{bundle_id}-")
+    )
     if data_dev == target_dev:
         peak_needed = compute_install_space_needed(
             expected_size,
             pre_dl_unpacked_est,
             archive_already_on_disk=already_cached,
-            reclaimable_bytes=old_target_reclaim,
+            reclaimable_bytes=old_target_reclaim + existing_bun_resume,
         )
         avail_before_download = ensure_disk_space(
             paths.data_dir,
             peak_needed,
             label=f"bundle {bundle_id}",
             net_install_bytes=pre_dl_unpacked_est,
-            reclaimable_bytes=old_target_reclaim,
+            reclaimable_bytes=old_target_reclaim + existing_bun_resume,
         )
     else:
-        dl_peak_needed = (0 if already_cached else max(0, int(expected_size))) + INSTALL_DISK_MARGIN_BYTES
+        dl_peak_needed = (0 if already_cached else max(0, int(expected_size) - existing_bun_resume)) + INSTALL_DISK_MARGIN_BYTES
         avail_before_download = ensure_disk_space(
             paths.data_dir,
             dl_peak_needed,
             label=f"download bundle {bundle_id}",
             net_install_bytes=0,
-            reclaimable_bytes=0,
+            reclaimable_bytes=existing_bun_resume,
             min_post_install_free_bytes=0,
         )
         target_peak_needed = compute_install_space_needed(
@@ -1910,6 +1930,8 @@ def download_and_install_bundle(
             max_download_bytes=max_download_bytes,
             on_progress=on_progress,
         )
+    except (DownloadPausedError, DownloadCancelledError):
+        raise
     except Exception as archive_exc:
         if (isinstance(archive_exc, OSError) and archive_exc.errno == errno.ENOSPC) or raw_fb is None:
             raise
@@ -1928,7 +1950,7 @@ def download_and_install_bundle(
             fallback_exc=archive_exc,
         )
 
-    is_cached = paths.cache_dir in dl_path.parents
+    is_cached = (paths.cache_dir in dl_path.parents) and not dl_path.name.startswith(".resume-")
     reclaim_dl_bytes = (
         0
         if is_cached

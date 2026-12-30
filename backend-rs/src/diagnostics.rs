@@ -8,7 +8,7 @@
 use crate::ibus_dbus::resolve_ibus_address;
 use crate::net_ifaddrs::{LanIpv4Candidate, enumerate_lan_ipv4_candidates};
 use crate::paths::{
-    KBPaths, PROTOCOL_VERSION, VERSION, binary_identity_for_path,
+    KBPaths, PROTOCOL_VERSION, VERSION, binary_identity_for_path, write_bytes_anchored_in_dir,
     format_user_display_path, load_state, read_recent_crashes_for_paths,
     save_user_download_anchored_no_overwrite_with_euid,
 };
@@ -2279,19 +2279,124 @@ impl DiagnosticCloudTransport for CurlDiagnosticTransport {
     }
 }
 
+pub const DIAG_UPLOAD_TOKEN_FILENAME: &str = "diag-upload-token";
+
+pub fn is_valid_uuid_v4(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        match idx {
+            8 | 13 | 18 | 23 => {
+                if ch != b'-' {
+                    return false;
+                }
+            }
+            14 => {
+                if ch != b'4' {
+                    return false;
+                }
+            }
+            19 => {
+                if !matches!(ch, b'8' | b'9' | b'a' | b'b' | b'A' | b'B') {
+                    return false;
+                }
+            }
+            _ => {
+                if !ch.is_ascii_hexdigit() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn generate_random_uuid_v4() -> String {
+    let hex = random_hex_128();
+    let mut bytes = [0u8; 16];
+    for i in 0..16 {
+        bytes[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    )
+}
+
+/// Lazily reads or generates a local 0600 random UUID v4 token under `paths.data_dir`
+/// used solely in the `X-KB-Diag-Token` upload request header (never inside report JSON).
+pub fn get_or_create_diag_upload_token(paths: &KBPaths) -> Result<String, String> {
+    if let Ok(meta) = fs::symlink_metadata(&paths.data_dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err("Unsafe data_dir for diagnostic upload token".to_string());
+        }
+    } else {
+        fs::create_dir_all(&paths.data_dir)
+            .map_err(|e| format!("Failed to create data_dir for diagnostic token: {e}"))?;
+    }
+
+    let token_path = paths.data_dir.join(DIAG_UPLOAD_TOKEN_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&token_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err("Refusing symlink or non-regular diagnostic upload token file".to_string());
+        }
+        if meta.len() <= 128
+            && let Ok(mut file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&token_path)
+        {
+            let mut raw = String::new();
+            if file.read_to_string(&mut raw).is_ok() {
+                let trimmed = raw.trim().to_ascii_lowercase();
+                if is_valid_uuid_v4(&trimmed) {
+                    return Ok(trimmed);
+                }
+            }
+        }
+    }
+
+    let fresh = generate_random_uuid_v4();
+    let payload = format!("{fresh}
+");
+    write_bytes_anchored_in_dir(&paths.data_dir, DIAG_UPLOAD_TOKEN_FILENAME, payload.as_bytes(), 0o600)
+        .map_err(|e| format!("Failed to persist diagnostic upload token: {e}"))?;
+    Ok(fresh)
+}
+
 pub fn upload_diagnostic_payload_bytes(
     payload: &[u8],
     category: &str,
     transport: &dyn DiagnosticCloudTransport,
 ) -> Result<Value, String> {
+    upload_diagnostic_payload_bytes_with_token(payload, category, None, transport)
+}
+
+pub fn upload_diagnostic_payload_bytes_with_token(
+    payload: &[u8],
+    category: &str,
+    diag_token: Option<&str>,
+    transport: &dyn DiagnosticCloudTransport,
+) -> Result<Value, String> {
     let norm_cat = normalize_kb_diag_category(category);
     let body_sha = sha256_hex_bytes(payload);
     let nonce = solve_diag_pow_12bit(&format!("kb-diag-v1:{body_sha}:"));
-    let headers = [
+    let mut headers: Vec<(&str, &str)> = vec![
         ("X-Diag-Plugin", "keyboard-buddy"),
         ("X-KB-Nonce", nonce.as_str()),
         ("X-KB-Category", norm_cat),
     ];
+    if let Some(tok) = diag_token.map(str::trim).filter(|s| is_valid_uuid_v4(s)) {
+        headers.push(("X-KB-Diag-Token", tok));
+    }
     let raw_resp = transport
         .post_json(
             "/v1/diagnostics",
@@ -2341,7 +2446,13 @@ pub fn upload_diagnostic_report_with(
         live_daemon,
     );
     let payload = serialize_report_within_ceiling(&mut report)?;
-    let uploaded = upload_diagnostic_payload_bytes(&payload, category, transport)?;
+    let diag_token = get_or_create_diag_upload_token(paths)?;
+    let uploaded = upload_diagnostic_payload_bytes_with_token(
+        &payload,
+        category,
+        Some(diag_token.as_str()),
+        transport,
+    )?;
     Ok(json!({
         "ok": true,
         "code": uploaded["code"],
@@ -4894,7 +5005,16 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    struct MockKbCloudTransport;
+    struct MockKbCloudTransport {
+        seen_tokens: std::sync::Mutex<Vec<String>>,
+    }
+    impl MockKbCloudTransport {
+        fn new() -> Self {
+            Self {
+                seen_tokens: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
     impl DiagnosticCloudTransport for MockKbCloudTransport {
         fn post_json(
             &self,
@@ -4904,6 +5024,7 @@ mod tests {
             _timeout: Duration,
         ) -> Result<Vec<u8>, String> {
             assert_eq!(path, "/v1/diagnostics");
+            let body_str = std::str::from_utf8(body).map_err(|e| e.to_string())?;
             let doc: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
             assert_eq!(doc["plugin"]["name"].as_str(), Some("Keyboard Buddy"));
             let plugin_hdr = headers
@@ -4911,6 +5032,17 @@ mod tests {
                 .find(|(k, _)| k.eq_ignore_ascii_case("X-Diag-Plugin"))
                 .map(|(_, v)| *v);
             assert_eq!(plugin_hdr, Some("keyboard-buddy"));
+            let diag_tok = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("X-KB-Diag-Token"))
+                .map(|(_, v)| *v)
+                .unwrap_or("");
+            assert!(is_valid_uuid_v4(diag_tok), "Expected valid UUID v4 X-KB-Diag-Token, got {diag_tok}");
+            assert!(
+                !body_str.contains(diag_tok),
+                "Raw X-KB-Diag-Token must NEVER be embedded inside diagnostic JSON payload"
+            );
+            self.seen_tokens.lock().unwrap().push(diag_tok.to_string());
             let nonce = headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("X-KB-Nonce"))
@@ -4942,7 +5074,13 @@ mod tests {
             tmp.join("data"),
         );
         fs::create_dir_all(&paths.data_dir).unwrap();
+        let token_file = paths.data_dir.join(DIAG_UPLOAD_TOKEN_FILENAME);
 
+        // Local export must NOT lazily generate diag-upload-token
+        let _local_exp = export_diagnostic_report_with(&paths, &plugin_dir, &[], None, None).unwrap();
+        assert!(!token_file.exists(), "Local diagnostic export must not create upload token");
+
+        let transport = MockKbCloudTransport::new();
         let res = upload_diagnostic_report_with(
             &paths,
             &plugin_dir,
@@ -4950,7 +5088,7 @@ mod tests {
             &[],
             None,
             None,
-            &MockKbCloudTransport,
+            &transport,
         )
         .unwrap();
         assert_eq!(res["ok"].as_bool(), Some(true));
@@ -4959,6 +5097,46 @@ mod tests {
         assert_eq!(res["retentionDays"].as_i64(), Some(90));
         assert!(res["sizeBytes"].as_u64().unwrap_or(0) > 100);
         assert!(res["sizeBytes"].as_u64().unwrap_or(0) <= MAX_DIAGNOSTIC_REPORT_BYTES as u64);
+
+        let tok_meta = fs::symlink_metadata(&token_file).unwrap();
+        assert!(tok_meta.file_type().is_file());
+        assert_eq!(tok_meta.mode() & 0o777, 0o600, "diag-upload-token must be mode 0600");
+
+        // Second upload from same installation must reuse identical token for device clustering
+        let _res2 = upload_diagnostic_report_with(
+            &paths,
+            &plugin_dir,
+            "ime",
+            &[],
+            None,
+            None,
+            &transport,
+        )
+        .unwrap();
+        let tokens = transport.seen_tokens.lock().unwrap().clone();
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0], tokens[1], "Repeated uploads from same device must share token");
+
+        // Deleting local token rotates cleanly on next upload
+        fs::remove_file(&token_file).unwrap();
+        let _res3 = upload_diagnostic_report_with(
+            &paths,
+            &plugin_dir,
+            "swipe",
+            &[],
+            None,
+            None,
+            &transport,
+        )
+        .unwrap();
+        let tokens_after = transport.seen_tokens.lock().unwrap().clone();
+        assert_ne!(tokens_after[2], tokens[0], "Deleting token file must rotate upload token");
+
+        // Symlinked token file must be refused fail-closed
+        fs::remove_file(&token_file).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", &token_file).unwrap();
+        assert!(get_or_create_diag_upload_token(&paths).is_err());
+        fs::remove_file(&token_file).unwrap();
 
         let redacted = sanitize_diag_gateway_error("curl: (6) Could not resolve host: diag.192168233.xyz");
         assert!(!redacted.contains("192168233.xyz"));

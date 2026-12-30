@@ -93,7 +93,14 @@ class HostContext:
             "phase": "",
             "message": "",
             "progress": 0,
+            "targetId": "",
+            "actionKind": "",
+            "resumable": False,
+            "cancellable": False,
         }
+        self._active_dl_ctrl: Any = None
+        self._active_dl_done: asyncio.Event | None = None
+        self._dl_session_meta: dict[str, Any] = {}
         self._bg_lock: asyncio.Lock | None = None
         self._bg_lock_loop: asyncio.AbstractEventLoop | None = None
         self._daemon_lock: asyncio.Lock | None = None
@@ -108,6 +115,7 @@ class HostContext:
         self._subscriber_loop: asyncio.AbstractEventLoop | None = None
         self.stopping: bool = False
         self._deploy_suspended: bool = False
+        self._uncommitted_core_deploy: bool = False
         self._last_reconcile_error: str = ""
 
     def _sub_event(self) -> asyncio.Event:
@@ -161,13 +169,271 @@ class HostContext:
         core_bin = self.core_binary_path()
         return compute_binary_fingerprint(core_bin) if core_bin.is_file() else ""
 
-    def set_task(self, status: str, phase: str = "", message: str = "", progress: int = 0) -> None:
+    def set_task(
+        self,
+        status: str,
+        phase: str = "",
+        message: str = "",
+        progress: int = 0,
+        *,
+        target_id: str | None = None,
+        action_kind: str | None = None,
+        resumable: bool | None = None,
+        cancellable: bool | None = None,
+    ) -> None:
+        prev = self.task
+        keep_session = status in ("running", "paused")
+        eff_target = (
+            target_id
+            if target_id is not None
+            else (str(prev.get("targetId") or "") if keep_session else "")
+        )
+        eff_kind = (
+            action_kind
+            if action_kind is not None
+            else (str(prev.get("actionKind") or "") if keep_session else "")
+        )
+        if resumable is not None:
+            eff_resumable = bool(resumable)
+        elif keep_session and phase in ("downloading", "paused"):
+            eff_resumable = bool(prev.get("resumable", False))
+        else:
+            eff_resumable = False
+        if cancellable is not None:
+            eff_cancellable = bool(cancellable)
+        elif status == "paused" or (status == "running" and phase == "downloading" and self._active_dl_ctrl is not None):
+            eff_cancellable = True
+        else:
+            eff_cancellable = False
         self.task = {
             "status": status,
             "phase": phase,
             "message": message,
             "progress": max(0, min(100, int(progress))),
+            "targetId": eff_target,
+            "actionKind": eff_kind,
+            "resumable": eff_resumable,
+            "cancellable": eff_cancellable,
         }
+
+    def start_download_session(
+        self,
+        target_id: str,
+        action_kind: str,
+        *,
+        resumable: bool,
+        extra_meta: dict[str, Any] | None = None,
+    ) -> Any:
+        from .cdn_fetch import DownloadControlToken, set_active_download_control
+
+        # If a different target was previously paused, purge its partial artifacts so no orphan .part accumulates
+        if self.task.get("status") == "paused":
+            prev_target = str(self.task.get("targetId") or "")
+            prev_kind = str(self.task.get("actionKind") or "")
+            if prev_target and (prev_target != target_id or prev_kind != action_kind):
+                self._purge_download_target_sync(
+                    self.paths(),
+                    prev_target,
+                    prev_kind,
+                    dict(self._dl_session_meta),
+                )
+                self._dl_session_meta = {}
+
+        merged_meta = dict(self._dl_session_meta) if (
+            self.task.get("status") == "paused"
+            and self.task.get("targetId") == target_id
+            and self.task.get("actionKind") == action_kind
+        ) else {}
+        if extra_meta:
+            for k, v in extra_meta.items():
+                if k not in merged_meta or merged_meta[k] is None:
+                    merged_meta[k] = v
+        merged_meta["targetId"] = target_id
+        merged_meta["actionKind"] = action_kind
+        self._dl_session_meta = merged_meta
+
+        ctrl = DownloadControlToken(resumable=resumable)
+        self._active_dl_ctrl = ctrl
+        self._active_dl_done = asyncio.Event()
+        set_active_download_control(ctrl)
+        self.set_task(
+            "running",
+            "downloading",
+            self.task.get("message") or "",
+            int(self.task.get("progress") or 4),
+            target_id=target_id,
+            action_kind=action_kind,
+            resumable=resumable,
+            cancellable=True,
+        )
+        return ctrl
+
+    def enter_deploy_phase(self, message: str, progress: int) -> None:
+        from .cdn_fetch import set_active_download_control
+
+        ctrl = self._active_dl_ctrl
+        if ctrl is not None:
+            ctrl.check()
+        self._active_dl_ctrl = None
+        set_active_download_control(None)
+        if self._active_dl_done is not None:
+            self._active_dl_done.set()
+        self.set_task("running", "deploying", message, progress, resumable=False, cancellable=False)
+
+    def clear_download_session(self) -> None:
+        from .cdn_fetch import set_active_download_control
+
+        self._active_dl_ctrl = None
+        set_active_download_control(None)
+        if self._active_dl_done is not None:
+            self._active_dl_done.set()
+        if self.task.get("status") != "paused":
+            self._dl_session_meta = {}
+
+    def _purge_download_target_sync(
+        self,
+        paths: KBPaths,
+        target_id: str,
+        action_kind: str,
+        meta: dict[str, Any],
+    ) -> None:
+        from .cdn_fetch import purge_partial_download_prefixes
+        from .paths import invalidate_tree_bytes_cache, is_orphan_stage_dir_safe_to_clean, load_state, purge_entry_no_follow
+
+        roots = (paths.cache_dir, paths.data_dir)
+        prefixes: list[str] = []
+        if action_kind in ("bundle", "bundle_update") and target_id:
+            prefixes.extend(
+                [
+                    f".resume-bundle-{target_id}-",
+                    f".resume-raw-{target_id}-",
+                    f".chunks-bundle-{target_id}-",
+                    f".dl-bundle-{target_id}-",
+                    f".dl-raw-{target_id}-",
+                ]
+            )
+            if paths.bundles_dir.is_dir() and not paths.bundles_dir.is_symlink():
+                for ent in list(paths.bundles_dir.iterdir()):
+                    if ent.name.startswith((f".{target_id}.staging-", f".{target_id}.stage-backup-")) and is_orphan_stage_dir_safe_to_clean(ent):
+                        purge_entry_no_follow(ent, anchor_root=paths.bundles_dir)
+            invalidate_tree_bytes_cache(paths.bundles_dir)
+        elif action_kind in ("repo", "repo_update") and target_id:
+            prefixes.extend([f".resume-repo-{target_id}", f".repo-stage-{target_id}-"])
+            if bool(meta.get("runtimeWasAbsent")) and not str(load_state(paths).get("activeRepoId") or "").strip():
+                from .runtime import remove_runtime
+
+                remove_runtime(paths)
+        elif action_kind == "runtime":
+            prefixes.extend([".resume-runtime-", ".chunks-runtime-", ".dl-runtime-", ".runtime-stage-"])
+        elif action_kind == "bootstrap":
+            repo_id = str(meta.get("repoId") or "rime-ice")
+            prefixes.extend(
+                [
+                    ".resume-runtime-",
+                    ".chunks-runtime-",
+                    ".dl-runtime-",
+                    ".runtime-stage-",
+                    f".resume-repo-{repo_id}",
+                    f".repo-stage-{repo_id}-",
+                ]
+            )
+            if bool(meta.get("runtimeWasAbsent")) and not str(load_state(paths).get("activeRepoId") or "").strip():
+                from .runtime import remove_runtime
+
+                remove_runtime(paths)
+
+        if prefixes:
+            purge_partial_download_prefixes(roots, tuple(prefixes))
+        invalidate_tree_bytes_cache(paths.cache_dir)
+        invalidate_tree_bytes_cache(paths.data_dir)
+
+    async def handle_download_interrupt(self, exc: BaseException) -> bool:
+        from .cdn_fetch import DownloadCancelledError, DownloadPausedError, set_active_download_control
+
+        if isinstance(exc, DownloadPausedError):
+            self._active_dl_ctrl = None
+            set_active_download_control(None)
+            cur_msg = str(self.task.get("message") or "").strip()
+            for pfx in ("正在下载 ", "正在下载", "正在安装", "正在更新 ", "正在更新", "正在拉取 "):
+                if cur_msg.startswith(pfx):
+                    cur_msg = "已暂停 " + cur_msg[len(pfx):].lstrip()
+                    break
+            else:
+                cur_msg = f"已暂停 {cur_msg}".strip() if cur_msg else "下载已暂停"
+            if cur_msg.endswith("..."):
+                cur_msg = cur_msg[:-3]
+            self.set_task(
+                "paused",
+                "paused",
+                cur_msg,
+                max(4, int(self.task.get("progress") or 5)),
+                resumable=True,
+                cancellable=True,
+            )
+            if self._active_dl_done is not None:
+                self._active_dl_done.set()
+            return True
+
+        if isinstance(exc, DownloadCancelledError):
+            target_id = str(self.task.get("targetId") or self._dl_session_meta.get("targetId") or "")
+            action_kind = str(self.task.get("actionKind") or self._dl_session_meta.get("actionKind") or "")
+            meta_copy = dict(self._dl_session_meta)
+            self._active_dl_ctrl = None
+            set_active_download_control(None)
+            self._dl_session_meta = {}
+            await run_ephemeral_worker(
+                self._purge_download_target_sync,
+                self.paths(),
+                target_id,
+                action_kind,
+                meta_copy,
+            )
+            self.set_task("idle", "cancelled", "", 0)
+            if self._active_dl_done is not None:
+                self._active_dl_done.set()
+            return True
+
+        return False
+
+    async def pause_download_task(self) -> None:
+        ctrl = self._active_dl_ctrl
+        done_ev = self._active_dl_done
+        if ctrl is None or not bool(self.task.get("resumable")):
+            return
+        if ctrl.trigger("pause") and done_ev is not None:
+            try:
+                await asyncio.wait_for(done_ev.wait(), timeout=5.0)
+            except Exception:
+                pass
+
+    async def cancel_download_task(self) -> None:
+        ctrl = self._active_dl_ctrl
+        done_ev = self._active_dl_done
+        if ctrl is not None:
+            if ctrl.trigger("cancel") and done_ev is not None:
+                try:
+                    await asyncio.wait_for(done_ev.wait(), timeout=5.0)
+                except Exception:
+                    pass
+            return
+        if self.task.get("status") == "paused" and not self.lock().locked():
+            async with self.lock():
+                await self.clear_paused_download_unlocked()
+
+    async def clear_paused_download_unlocked(self) -> None:
+        if self.task.get("status") == "paused":
+            target_id = str(self.task.get("targetId") or self._dl_session_meta.get("targetId") or "")
+            action_kind = str(self.task.get("actionKind") or self._dl_session_meta.get("actionKind") or "")
+            meta_copy = dict(self._dl_session_meta)
+            self._dl_session_meta = {}
+            await run_ephemeral_worker(
+                self._purge_download_target_sync,
+                self.paths(),
+                target_id,
+                action_kind,
+                meta_copy,
+            )
+            self.set_task("idle", "cancelled", "", 0)
 
     async def _probe_live_socket(self, sock: Path, timeout: float = 0.25) -> bool:
         if not is_ibus_socket_file(sock):
@@ -571,7 +837,10 @@ class HostContext:
     ) -> dict[str, Any]:
         if not is_ibus_socket_file(paths.ibus_socket_file):
             return {"ok": False, "socketReady": False, "error": "IPC socket missing"}
-        ack = await async_send_ibus_command(paths.ibus_socket_file, {"action": "reload_state"}, 2.0)
+        st = load_state(paths)
+        swipe_on = bool(st.get("swipeEnabled", False))
+        reload_timeout = 15.0 if (swipe_on and not paths.ptrie_cache_file.is_file()) else 2.5
+        ack = await async_send_ibus_command(paths.ibus_socket_file, {"action": "reload_state"}, reload_timeout)
         if ack.get("ok") is not True:
             return {
                 "ok": False,
@@ -579,8 +848,6 @@ class HostContext:
                 "error": str(ack.get("error") or "reload_state command failed"),
             }
         engines = expected_engines if expected_engines is not None else desired_ibus_engines(paths)
-        st = load_state(paths)
-        swipe_on = bool(st.get("swipeEnabled", False))
         if "pinyin" in engines:
             if ack.get("rimeReady") is not True:
                 return {
@@ -706,6 +973,8 @@ class HostContext:
                         )
                 else:
                     await self.notify_core_reload(paths)
+                if _should_purge_mandarin_swipe_cache(paths):
+                    await run_ephemeral_worker(purge_compiled_swipe_caches, paths)
                 return ReconcileResult(
                     {
                         "ok": True,
@@ -823,6 +1092,8 @@ class HostContext:
 
             self._last_reload_error = ""
             reloaded = await self.notify_core_reload(paths) if daemon_ok else False
+            if _should_purge_mandarin_swipe_cache(paths):
+                await run_ephemeral_worker(purge_compiled_swipe_caches, paths)
 
             if not has_bin:
                 errors.append("Native keyboard-buddy-core binary is missing or not executable")
@@ -941,6 +1212,8 @@ class HostContext:
 
     async def unload(self) -> None:
         self.stopping = True
+        if self._active_dl_ctrl is not None:
+            self._active_dl_ctrl.trigger("pause" if self.task.get("resumable") else "cancel")
         if self._event_task is not None:
             self._event_task.cancel()
             self._event_task = None
@@ -972,3 +1245,77 @@ async def check_reconcile_ibus(host: Any, paths: KBPaths, force_restart: bool = 
             or "IBus / 原生守护进程状态同步失败"
         )
         raise RuntimeError(str(err))
+
+
+def host_start_download_session(
+    host: Any,
+    target_id: str,
+    action_kind: str,
+    *,
+    resumable: bool,
+    extra_meta: dict[str, Any] | None = None,
+) -> Any:
+    fn = getattr(host, "start_download_session", None)
+    if callable(fn):
+        return fn(target_id, action_kind, resumable=resumable, extra_meta=extra_meta)
+    return None
+
+
+def host_enter_deploy_phase(host: Any, message: str, progress: int) -> None:
+    fn = getattr(host, "enter_deploy_phase", None)
+    if callable(fn):
+        fn(message, progress)
+    else:
+        host.set_task("running", "deploying", message, progress)
+
+
+def host_clear_download_session(host: Any) -> None:
+    fn = getattr(host, "clear_download_session", None)
+    if callable(fn):
+        fn()
+
+
+async def host_handle_download_interrupt(host: Any, exc: BaseException) -> bool:
+    fn = getattr(host, "handle_download_interrupt", None)
+    if callable(fn):
+        return bool(await fn(exc))
+    return False
+
+
+def host_set_uncommitted_core_deploy(host: Any, active: bool) -> None:
+    if hasattr(host, "_uncommitted_core_deploy"):
+        setattr(host, "_uncommitted_core_deploy", bool(active))
+
+
+def _should_purge_mandarin_swipe_cache(paths: KBPaths) -> bool:
+    from .feature_gates import is_core_lexicon_active, is_swipe_effectively_active
+
+    st_cur = load_state(paths)
+    return not (is_core_lexicon_active(paths, st_cur) and is_swipe_effectively_active(paths, st_cur))
+
+
+def purge_compiled_swipe_caches(paths: KBPaths) -> None:
+    """Delete compiled swipe caches (pinyin-ptrie-*.bin, rime-embedded-en-*.json) when swipe input is disabled."""
+    from .paths import invalidate_tree_bytes_cache, purge_entry_no_follow
+
+    cdir = paths.cache_dir
+    if not cdir.is_dir() or cdir.is_symlink():
+        return
+    removed_any = False
+    try:
+        entries = list(cdir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        nm = entry.name
+        if (
+            (nm.startswith("pinyin-ptrie-") and nm.endswith(".bin"))
+            or (nm.startswith("rime-embedded-en-") and nm.endswith(".json"))
+            or (nm.startswith("pinyin-swipe-skeletons-") and nm.endswith(".json"))
+            or nm == "pinyin-swipe-lexicon.json"
+        ):
+            if purge_entry_no_follow(entry, anchor_root=cdir):
+                removed_any = True
+    if removed_any:
+        invalidate_tree_bytes_cache(cdir)
+        invalidate_tree_bytes_cache(paths.data_dir)

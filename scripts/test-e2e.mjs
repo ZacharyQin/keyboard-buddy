@@ -116,16 +116,24 @@ const viewportState = {
  * on `.kb-fullpage .kb-content` (including `.kb-rescue-kb-lift` / `:has([data-kb-mirror-rescue="1"])`).
  * ZERO hardcoded `340` or `420` in the test harness!
  */
-function parseComputedContentPaddingBottomPx(cssText, hasLiftClass, hasRescueDescendant) {
+function parseComputedContentPaddingBottomPx(cssText, hasLiftClass, hasRescueDescendant, styleVars) {
   let padBottom = 18; // base content padding
   const blockRe = /([^{}]+)\{([^{}]*)\}/g;
   let m;
   while ((m = blockRe.exec(cssText)) !== null) {
     const selectors = m[1].split(",").map((s) => s.trim());
     const body = m[2];
-    const pbMatch = body.match(/padding-bottom\s*:\s*(\d+(?:\.\d+)?)px/i);
-    if (!pbMatch) continue;
-    const val = Number(pbMatch[1]);
+    let val = null;
+    const varMatch = body.match(/padding-bottom\s*:\s*var\(\s*(--[a-z0-9-]+)\s*,\s*(\d+(?:\.\d+)?)px\s*\)/i);
+    if (varMatch) {
+      const rawVar = styleVars?.get(varMatch[1]);
+      const parsedVar = typeof rawVar === "string" && rawVar.endsWith("px") ? Number(rawVar.slice(0, -2)) : NaN;
+      val = Number.isFinite(parsedVar) ? parsedVar : Number(varMatch[2]);
+    } else {
+      const pbMatch = body.match(/padding-bottom\s*:\s*(\d+(?:\.\d+)?)px/i);
+      if (pbMatch) val = Number(pbMatch[1]);
+    }
+    if (val === null || !Number.isFinite(val)) continue;
     for (const sel of selectors) {
       if (sel.includes(".kb-content.kb-rescue-kb-lift") && hasLiftClass) {
         padBottom = Math.max(padBottom, val);
@@ -149,6 +157,18 @@ let latestContentLayout = {
 const liveScroller = {
   scrollTop: 0,
   classes: new Set(["kb-content"]),
+  styleVars: new Map(),
+  style: {
+    setProperty(k, v) {
+      liveScroller.styleVars.set(String(k), String(v));
+    },
+    removeProperty(k) {
+      liveScroller.styleVars.delete(String(k));
+    },
+    getPropertyValue(k) {
+      return liveScroller.styleVars.get(String(k)) || "";
+    },
+  },
   classList: {
     add(c) {
       liveScroller.classes.add(c);
@@ -171,6 +191,7 @@ const liveScroller = {
       mountedCssText,
       liveScroller.classes.has("kb-rescue-kb-lift"),
       Boolean(latestContentLayout.rescueBoxDom),
+      liveScroller.styleVars,
     );
   },
   get scrollHeight() {
@@ -345,6 +366,25 @@ function computeRealSubtreeFlowLayout(rootTree) {
         for (let i = chain.length - 1; i >= 0; i--) {
           if (typeof chain[i].props?.onFocus === "function") {
             chain[i].props.onFocus({ ...ev, currentTarget: chain[i] });
+          }
+        }
+      },
+      blur() {
+        const chain = [];
+        let cur = this;
+        while (cur) {
+          chain.unshift(cur);
+          cur = cur.parentDom;
+        }
+        const ev = { target: this, currentTarget: null };
+        for (const anc of chain) {
+          if (typeof anc.props?.onBlurCapture === "function") {
+            anc.props.onBlurCapture({ ...ev, currentTarget: anc });
+          }
+        }
+        for (let i = chain.length - 1; i >= 0; i--) {
+          if (typeof chain[i].props?.onBlur === "function") {
+            chain[i].props.onBlur({ ...ev, currentTarget: chain[i] });
           }
         }
       },
@@ -1493,12 +1533,12 @@ async function runInteractiveComponentVerification() {
   rescueToggleBtn.props.onClick({});
   tree = harness.rerender();
 
-  // Verify the CSS rule parsed from the real bundle `<style>` tag supplies the 420px bottom runway!
-  assert.equal(liveScroller.classList.contains("kb-rescue-kb-lift"), true);
+  // Expanding Mirror Rescue without input focus keeps natural height (no static 420px bloat)!
+  assert.equal(liveScroller.classList.contains("kb-rescue-kb-lift"), false);
   assert.equal(
     liveScroller.computedPaddingBottom,
-    420,
-    "Bundle <style> CSS must dynamically supply 420px padding-bottom runway (0 hardcoded test values)",
+    18,
+    "Expanding Mirror Rescue without input focus must preserve natural 18px base padding",
   );
 
   // Unconditionally verify BOTH `[data-kb-mirror-rescue="1"]` wrapper (`onFocusCapture` bound!) AND its real `<input>`!
@@ -1523,6 +1563,8 @@ async function runInteractiveComponentVerification() {
   // Scenario A: Floating SteamOS OSK on 1280x800 (`visualViewport.height` stays 800px, floating OSK covers y in [450, 790])!
   rescueInput.focus();
   for (const timer of Array.from(activeTimeouts.values())) timer.fn();
+  assert.equal(liveScroller.classList.contains("kb-rescue-kb-lift"), true);
+  assert.ok(liveScroller.computedPaddingBottom > 18 && liveScroller.computedPaddingBottom <= 340);
   const floatingInputRect = rescueInput.getBoundingClientRect();
   assert.ok(
     floatingInputRect.top >= viewportState.topBarHeight + 8 && floatingInputRect.bottom <= 450 - 12,
@@ -1551,7 +1593,13 @@ async function runInteractiveComponentVerification() {
     `Scenario C (Resized 800x500, docked OSK top=250): real <input> [${resizedInputRect.top}, ${resizedInputRect.bottom}] MUST sit inside visible band [56, 238]!`,
   );
 
-  // Collapse Mirror Rescue -> runway class removed & parsed padding returns to 18px
+  // Blur input -> adaptive runway collapses back to natural 18px immediately
+  latestContentLayout.rescueInputDom.blur();
+  for (const timer of Array.from(activeTimeouts.values())) timer.fn();
+  assert.equal(liveScroller.classList.contains("kb-rescue-kb-lift"), false);
+  assert.equal(liveScroller.computedPaddingBottom, 18);
+
+  // Collapse Mirror Rescue -> runway class remains absent & parsed padding stays 18px
   const rescueHideBtn = findButtonByText(tree, "收起网络救援设置") || findButtonByText(tree, "Hide Proxy Rescue");
   rescueHideBtn.props.onClick({});
   tree = harness.rerender();
