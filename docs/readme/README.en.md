@@ -26,7 +26,7 @@
 - **Dual-Trackpad &amp; Touch Swipe**: Touchscreen gliding plus dual-trackpad hover-to-aim and press or `L2/R2` soft-pull bimanual swiping, with an optional neural CTC encoder and mixed Chinese / English swiping.
 - **Offline &amp; Online Voice Input**: Opt-in local offline Mandarin voice pack (`0 MB` idle RAM, up to 60s continuous speech, under-key acoustic waveform) alongside OpenAI-compatible and ElevenLabs online ASR.
 - **Floating Compact OSK &amp; Spacebar Cursor**: 10-column compact layout, 6-anchor drag and corner resize, Steam Store / Workshop focus pass-through, 2-page symbol panel, 5 / 30 dual-tier candidate paging, custom wallpapers, and hold-Space caret scrubbing.
-- **Phone QR Companion &amp; Maintenance**: LAN phone QR typing / paste, 2D scrub pad, and live remote keyboard tuner, plus signed plugin updates, cascading asset uninstallers, and zero-input-content privacy diagnostics.
+- **Phone QR Companion &amp; Maintenance**: LAN phone QR typing / paste, 2D scrub pad, and live remote keyboard tuner, plus signed plugin updates, cascading asset uninstallers, and zero-input-content privacy diagnostics (`KB-XXXX-XXXX` one-click upload & phone QR pickup).
 
 <h2 id="assets">Opt-in Assets</h2>
 

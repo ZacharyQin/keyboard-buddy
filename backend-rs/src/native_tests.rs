@@ -49,7 +49,7 @@ fn make_qwerty_keys(scale: f64, offset_x: f64, offset_y: f64) -> Vec<Value> {
 
 #[test]
 fn test_version_and_steam_lookup_window() {
-    assert_eq!(VERSION, "0.1.0");
+    assert_eq!(VERSION, "0.0.1");
     let cands = vec![
         CandidateItem { text: "手握新风".into(), comment: String::new() },
         CandidateItem { text: "守望先锋".into(), comment: String::new() },

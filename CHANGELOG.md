@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (2026-12-30)
+## 0.0.1 (2026-12-30)
 
 ### English
 
@@ -18,7 +18,7 @@
 - Unified 5 Steam Deck enhancement lexicons (built-in `deck-tech-gaming`, offline `steam-local-library` VDF v42 extractor, `zhwiki-web-slang`, `mw2fcitx-moegirl`, and `zhwiktionary`) with transitive single-level `import_tables` flattening across Full/Double Pinyin, Swipe P-Trie, Offline Voice Stage 3/4 dynamic overlays, and Online ASR hotword prompts.
 - Added dual-mode Voice Dictation (`VoicePage` + `VoiceController`): an opt-in 5-stage zero-Python CPU offline workflow (`voice-zh-offline-v2`, pre-compiled read-only `.ort` `mmap` Paraformer-zh INT8 + `FireRedVAD` + dynamic English restorer + MIT lexicon & INT8 BERT homophone cleaner + `FireRedPunc` at `~12.4%` CPU and `~23 MB` peak anonymous RAM with deterministic per-stage memory release), OpenAI-compatible & ElevenLabs online ASR, and a Glimm under-key acoustic border waveform.
 - Added LAN Phone QR real-time companion typing & clipboard input (`lan_input.rs` + ISO/IEC 18004 SVG QR generator) and hold-and-slide Spacebar caret scrubbing.
-- Added an in-app RFC 8032 Ed25519-verified multi-CDN plugin OTA self-updater (`updater.rs` + `ed25519.rs` + `build-release-manifest.py` with Decky native loopback installer handoff and SemVer anti-downgrade guard), categorized local storage usage & safe cache cleanup (`storage.rs`), and a strict zero-input-content privacy-whitelisted diagnostic bundle exporter with 10-minute LAN QR phone pickup (`diagnostics.rs`).
+- Added an in-app RFC 8032 Ed25519-verified multi-CDN plugin OTA self-updater (`updater.rs` + `ed25519.rs` + `build-release-manifest.py` with Decky native loopback installer handoff and SemVer anti-downgrade guard), categorized local storage usage & safe cache cleanup (`storage.rs`), and a strict zero-input-content privacy-whitelisted diagnostic bundle exporter with one-click `KB-XXXX-XXXX` cloud diagnostic upload and 10-minute LAN QR phone pickup (`diagnostics.rs`).
 - Routed all third-party Rime schemas directly to verified upstream sources (Rime Ice via Nanjing University official mirror `mirror.nju.edu.cn` `.zip` in China Mainland with GitHub `main` live updates, Rime Wanxiang via Tencent `cnb.cool` git archive & GitHub `wanxiang`, and Rime Frost via GitHub `master`) with `contentSha256` workspace sync short-circuiting, and added opt-in direct-upstream Wanxiang LTS 3-gram Octagram language model support (`rime-wanxiang-gram`, `366 MiB` raw `.gram` via `cnb.cool` & GitHub `LTS` Releases with 0-byte GitHub `LTS` digest update checks and `Rime::Grammar/1.0` binary header validation) shared across Rime Ice, Wanxiang, Frost, and all 4 Shuangpin schemas.
 - Added a zero-overlap 2-page 10-column mobile symbol panel (`?123` / `#+=`, `38 + 38 = 76` disjoint symbols with locked `--kb-std-body-height` subpanel transitions), an aspect-locked (`stageW / 854`) overflow-adaptive Studio preview stage, and dual-tier `5 / 30` candidate paging (`L1 / R1` 5-per-page collapsed stepping plus instant `0x0100_F901` 30-per-page scrollable multi-row sheet with `librime` global iterator commit) unified across the real SteamOS OSK and all 3 interactive stages (`AppearancePage`, `VoicePage`, and `ShuangpinPage`).
 
@@ -37,6 +37,6 @@
 - 打通 5 类 Steam Deck 开源增强词库（内置掌机与游戏硬核术语、本机与存储卡 Steam 游戏库二进制 VDF v42 离线提取器、中文网络流行语、萌娘百科、中文维基词典），采用单层拍平 `import_tables` 原地挂载并同步生效于全拼、双拼、滑行词图、离线语音 Stage 3/4 动态覆盖层及在线 ASR 热词提示。
 - 新增双模语音输入与键缝声波导光（`VoicePage` + `VoiceController`）：提供按需选装的五阶段零 Python 本地离线工作流（`voice-zh-offline-v2`，采用预转换只读 `.ort` 零拷贝映射 `Paraformer-zh INT8` + `FireRedVAD` + 动态英文专名还原 + MIT 词表与 INT8 BERT 同音消歧 + `FireRedPunc`，整机 CPU `~12.4%`、峰值匿名内存仅 `~23 MB` 且逐级即时释放）与 OpenAI 兼容 / ElevenLabs 在线转写方案。
 - 新增局域网手机扫码实时协同打字/粘贴输入（`lan_input.rs`）与长按空格全键盘光标搓动控制。
-- 补齐发版与自维护工程闭环：内置 RFC 8032 Ed25519 离线验签多源 OTA 自更新（`updater.rs` + `ed25519.rs` + Decky 原生安装器本地回环移交与 SemVer 防降级守卫）、分类存储空间统计与安全缓存清理（`storage.rs`），以及严格零输入内容白名单隐私诊断包导出与 10 分钟局域网手机扫码反馈微页（`diagnostics.rs`）。
+- 补齐发版与自维护工程闭环：内置 RFC 8032 Ed25519 离线验签多源 OTA 自更新（`updater.rs` + `ed25519.rs` + Decky 原生安装器本地回环移交与 SemVer 防降级守卫）、分类存储空间统计与安全缓存清理（`storage.rs`），以及严格零输入内容白名单隐私诊断包一键上传（`KB-XXXX-XXXX` 短码，零后台遥测）、本地导出与 10 分钟局域网手机扫码反馈微页（`diagnostics.rs`）。
 - 全面切流第三方主词库至上游官方实时源（雾凇拼音国内优先走南京大学官方镜像 `mirror.nju.edu.cn` `.zip` 且在线更新直连 GitHub `main`，万象拼音国内优先走腾讯 `cnb.cool` 实时归档，白霜拼音直连上游 GitHub `master`）并支持 `contentSha256` 内容哈希比对短路提示；同时新增直连上游 `cnb.cool` / GitHub `LTS` Release 的可选万象 LTS 中文 3-Gram 上下文语言模型（`rime-wanxiang-gram`，`366 MiB` 裸 `.gram` 流式校验、0 流量 `LTS` 摘要比对在线更新与 `Rime::Grammar/1.0` 魔数校验），统一赋能雾凇、万象、白霜及四套双拼整句组词。
 - 新增 10 列精简布局双页 76 符无重叠符号面板（`?123` / `#+=`，锁定 `--kb-std-body-height` 切页零抖动）、按屏宽 `stageW / 854` 等比锁定且仅在溢出时自适应升高的预览舞台，以及真实系统键盘与三大交互舞台（外观、语音、双拼）统一对齐的双层 `5 / 30` 候选翻页机制（收起态固定每页 5 词支持 `L1 / R1` 零漏词步进，点击下拉通过私有键码 `0x0100_F901` 原地锚定切换 30 词滚动面板并直调 `librime` 全局游标精准上屏）。

@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.0.1";
 pub const PROTOCOL_VERSION: u32 = 2;
 pub const NATIVE_PINYIN_ENGINE: &str = "/usr/lib/ibus/ibus-engine-pinyin";
 pub const NATIVE_SIMPLE_ENGINE: &str = "/usr/lib/ibus/ibus-engine-simple";

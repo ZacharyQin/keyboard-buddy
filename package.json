@@ -1,6 +1,6 @@
 {
   "name": "keyboard-buddy",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "private": true,
   "description": "Full-modality Chinese & bilingual input suite for Steam Deck's native keyboard: user-space Rime Full Pinyin & 4-scheme Shuangpin, dual-trackpad & touchscreen neural swipe, 5-stage offline voice & online ASR, floating 10-column OSK studio, and LAN phone QR typing",
   "repository": "https://github.com/ZacharyQin/keyboard-buddy",

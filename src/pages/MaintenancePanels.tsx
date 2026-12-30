@@ -198,7 +198,7 @@ export function UpdatePanel() {
     }
   };
 
-  const curVer = status?.currentVersion || "0.1.0";
+  const curVer = status?.currentVersion || "0.0.1";
   const latest = status?.latest || null;
   const notes = latest
     ? locale === "zh-cn"
