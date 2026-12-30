@@ -99,11 +99,7 @@ jobs:
           mkdir -p dist bin
           cp -f dist-unpacked/keyboard-buddy/dist/notices.json dist/notices.json
           cp -f dist-unpacked/keyboard-buddy/bin/backend.json bin/backend.json
-          if [ -f dist/bin/rust-notices.json ]; then
-            cp -f dist/bin/rust-notices.json bin/rust-notices.json
-          elif [ -f dist/rust-notices.json ]; then
-            cp -f dist/rust-notices.json bin/rust-notices.json
-          fi
+          cp -f dist/rust-notices.json bin/rust-notices.json
 
           python3 - <<'PY'
           import json, os, shutil, subprocess, urllib.request

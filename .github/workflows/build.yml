@@ -56,12 +56,14 @@ jobs:
           BUILD_REF: ${{ inputs.ref || github.ref }}
         run: pnpm package
       - name: Verify matching-source rebuild archive
-        run: pnpm test:sources
+        run: |
+          pnpm test:sources
+          cp -f bin/rust-notices.json dist/rust-notices.json
       - uses: actions/upload-artifact@v4
         with:
           name: keyboard-buddy
           path: |
             ${{ steps.package.outputs.package_path }}
             ${{ steps.package.outputs.source_path }}
-            bin/rust-notices.json
+            dist/rust-notices.json
           if-no-files-found: error
