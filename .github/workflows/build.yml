@@ -63,4 +63,5 @@ jobs:
           path: |
             ${{ steps.package.outputs.package_path }}
             ${{ steps.package.outputs.source_path }}
+            bin/rust-notices.json
           if-no-files-found: error
