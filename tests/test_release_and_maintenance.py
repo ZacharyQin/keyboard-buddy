@@ -48,6 +48,7 @@ from keyboard_buddy.paths import (
     save_state,
 )
 from keyboard_buddy.plugin import Plugin
+from keyboard_buddy.version import __version__ as PLUGIN_VERSION
 from keyboard_buddy.rpc_host import HostContext
 
 
@@ -709,31 +710,31 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         self.assertFalse(
                             is_ibus_socket_ready(
                                 paths.ibus_socket_file,
-                                expected_version="0.1.0",
+                                expected_version=PLUGIN_VERSION,
                                 expected_fingerprint=real_fp,
                             )
                         )
                         p_ver = await async_probe_core_daemon(
                             paths.ibus_socket_file,
-                            expected_version="0.1.0",
+                            expected_version=PLUGIN_VERSION,
                             expected_fingerprint=real_fp,
                         )
                         self.assertEqual(p_ver["status"], "mismatch")
                         self.assertEqual(server_state["pingCount"], 2)
 
                         # 3b) Same version "0.1.0", different buildFingerprint
-                        server_state["version"] = "0.1.0"
+                        server_state["version"] = PLUGIN_VERSION
                         server_state["buildFingerprint"] = "123:deadbeef"
                         self.assertFalse(
                             is_ibus_socket_ready(
                                 paths.ibus_socket_file,
-                                expected_version="0.1.0",
+                                expected_version=PLUGIN_VERSION,
                                 expected_fingerprint=real_fp,
                             )
                         )
                         p_fp = await async_probe_core_daemon(
                             paths.ibus_socket_file,
-                            expected_version="0.1.0",
+                            expected_version=PLUGIN_VERSION,
                             expected_fingerprint=real_fp,
                         )
                         self.assertEqual(p_fp["status"], "mismatch")
@@ -744,13 +745,13 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         self.assertFalse(
                             is_ibus_socket_ready(
                                 paths.ibus_socket_file,
-                                expected_version="0.1.0",
+                                expected_version=PLUGIN_VERSION,
                                 expected_fingerprint=real_fp,
                             )
                         )
                         p_empty_fp = await async_probe_core_daemon(
                             paths.ibus_socket_file,
-                            expected_version="0.1.0",
+                            expected_version=PLUGIN_VERSION,
                             expected_fingerprint=real_fp,
                         )
                         self.assertEqual(p_empty_fp["status"], "mismatch")
@@ -762,13 +763,13 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         self.assertFalse(
                             is_ibus_socket_ready(
                                 paths.ibus_socket_file,
-                                expected_version="0.1.0",
+                                expected_version=PLUGIN_VERSION,
                                 expected_fingerprint=real_fp,
                             )
                         )
                         p_proto = await async_probe_core_daemon(
                             paths.ibus_socket_file,
-                            expected_version="0.1.0",
+                            expected_version=PLUGIN_VERSION,
                             expected_fingerprint=real_fp,
                         )
                         self.assertEqual(p_proto["status"], "mismatch")
@@ -779,13 +780,13 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         self.assertTrue(
                             is_ibus_socket_ready(
                                 paths.ibus_socket_file,
-                                expected_version="0.1.0",
+                                expected_version=PLUGIN_VERSION,
                                 expected_fingerprint=real_fp,
                             )
                         )
                         p_ok = await async_probe_core_daemon(
                             paths.ibus_socket_file,
-                            expected_version="0.1.0",
+                            expected_version=PLUGIN_VERSION,
                             expected_fingerprint=real_fp,
                         )
                         self.assertEqual(p_ok["status"], "ready")
@@ -830,7 +831,7 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         self.assertTrue(
                             is_ibus_socket_ready(
                                 paths.ibus_socket_file,
-                                expected_version="0.1.0",
+                                expected_version=PLUGIN_VERSION,
                                 expected_fingerprint=real_fp,
                             )
                         )
@@ -859,7 +860,7 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                             foreign_state["reply"] = fake_reply
                             p_inv = await async_probe_core_daemon(
                                 paths.ibus_socket_file,
-                                expected_version="0.1.0",
+                                expected_version=PLUGIN_VERSION,
                                 expected_fingerprint=real_fp,
                             )
                             self.assertEqual(p_inv["status"], "invalid_response")
@@ -887,7 +888,7 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                         return {
                             "ok": True,
                             "backend": "rust",
-                            "version": "0.1.0",
+                            "version": PLUGIN_VERSION,
                             "protocolVersion": PROTOCOL_VERSION,
                             "buildFingerprint": real_fp,
                             "ibusMode": True,
@@ -905,7 +906,7 @@ class TestReleaseAndMaintenance(unittest.TestCase):
                             "ibusMode": False,
                             "ibusConnected": False,
                         }
-                        retire_swapped = await host._retire_stale_daemon(paths, stale_probe_a, "0.1.0", real_fp)
+                        retire_swapped = await host._retire_stale_daemon(paths, stale_probe_a, PLUGIN_VERSION, real_fp)
                         self.assertEqual(retire_swapped, "ready")
                         self.assertEqual(proc_b_state["shutdowns"], 0, "New process B must NEVER receive stale shutdown!")
 
