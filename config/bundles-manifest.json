@@ -45,8 +45,8 @@
       "wordCount": 295392,
       "skipDefaultCdn": true,
       "urls": [
-        "https://hf-mirror.com/datasets/ZacharyQin/keyboard-buddy-assets/resolve/main/voice-zh-offline-linux-x86_64-v2.tar.zst",
-        "https://huggingface.co/datasets/ZacharyQin/keyboard-buddy-assets/resolve/main/voice-zh-offline-linux-x86_64-v2.tar.zst",
+        "https://hf-mirror.com/datasets/ZacharyM/keyboard-buddy-assets/resolve/main/voice-zh-offline-linux-x86_64-v2.tar.zst",
+        "https://huggingface.co/datasets/ZacharyM/keyboard-buddy-assets/resolve/main/voice-zh-offline-linux-x86_64-v2.tar.zst",
         "https://github.com/ZacharyQin/keyboard-buddy/releases/download/assets-v1/voice-zh-offline-linux-x86_64-v2.tar.zst"
       ]
     },
